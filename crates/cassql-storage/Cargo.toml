@@ -1,0 +1,18 @@
+[package]
+name = "cassql-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Motor de armazenamento em disco com páginas de 8 KB CRC32, buffer pool LRU, heap, índices B-Tree e LOB do casSQL"
+
+[dependencies]
+cassql-core = { path = "../cassql-core" }
+cassql-types = { path = "../cassql-types" }
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+crc32fast.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true

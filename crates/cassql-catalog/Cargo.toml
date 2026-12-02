@@ -1,0 +1,18 @@
+[package]
+name = "cassql-catalog"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Catálogo multi-database persistido e views de sistema sys.* e INFORMATION_SCHEMA.* do casSQL"
+
+[dependencies]
+cassql-core = { path = "../cassql-core" }
+cassql-types = { path = "../cassql-types" }
+cassql-storage = { path = "../cassql-storage" }
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true

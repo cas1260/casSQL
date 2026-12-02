@@ -1,0 +1,418 @@
+# Guia de Operação, Segurança, Monitoramento e Backup/Restore — casSQL
+
+Este manual reúne os procedimentos operacionais reais do **casSQL** (`v0.1.0`), cobrindo compilação multiplataforma (**Windows x64 MSVC**, **macOS** e **Linux**), execução via **Docker / Docker Compose**, configuração segura do servidor `cassql`, uso completo do `cassql-cli` (incluindo TLS 8.0, `--file` e `CASSQL_PASSWORD`), instalação como serviço nativo (**macOS `launchd`**, **Linux `systemd`** e **Windows via WinSW/NSSM**), operações de Backup e Restore (`.bak` / MTF 1.0), segurança, monitoramento via DMVs/`DBCC CHECKDB` e resolução de problemas.
+
+Todos os comandos, flags, arquivos e comportamentos documentados aqui foram verificados diretamente no código-fonte e em testes ao vivo em **2026-11-30**.
+
+---
+
+## 1. Compilação (Windows x64 MSVC, macOS e Linux)
+
+### 1.1. Pré-requisitos
+- **Toolchain Rust estável** (Edition 2021; validado em Windows x64 MSVC com `rustc 1.97.1` / `cargo 1.97.1` e em macOS ARM64 com `rustc 1.92.0`).
+- **`cmake` e compilador C/C++** (necessários para compilar o crate `aws-lc-sys` utilizado pelo `rustls`):
+  - **Windows:** Visual Studio / Build Tools MSVC (C++) + `cmake`.
+  - **macOS:** Xcode Command Line Tools + `cmake`.
+  - **Linux (Debian/Ubuntu):** `build-essential` + `cmake`.
+- Zero dependências externas de runtime para o servidor (TLS nativo via `rustls` / `tokio-rustls`; compressão via `flate2`; criptografia via `aes-gcm`, `pbkdf2`, `sha2`).
+
+### 1.2. Compilação Nativa (Host Atual)
+```bash
+# Compilar servidor (cassql) e CLI (cassql-cli) em modo release respeitando Cargo.lock
+cargo build --release --locked -p cassql-server -p cassql-cli
+
+# Binários gerados (Linux / macOS):
+#   target/release/cassql
+#   target/release/cassql-cli
+# Binários gerados (Windows x64 MSVC):
+#   target\release\cassql.exe
+#   target\release\cassql-cli.exe
+```
+
+### 1.3. Targets Multiplataforma
+
+| Plataforma / Arquitetura | Target Rust | Comando de Compilação | Status / Observação |
+| :--- | :--- | :--- | :--- |
+| Windows x64 (Nativo MSVC) | `x86_64-pc-windows-msvc` | `cargo build --release --locked --target x86_64-pc-windows-msvc -p cassql-server -p cassql-cli` | **Validado nativamente** (`cassql.exe` 14,7 MB, `cassql-cli.exe` 6,5 MB, 0 warnings) |
+| macOS Apple Silicon (ARM64) | `aarch64-apple-darwin` | `cargo build --release --locked --target aarch64-apple-darwin -p cassql-server -p cassql-cli` | **Validado nativamente** em Macs M1/M2/M3/M4 |
+| macOS Intel (x86_64) | `x86_64-apple-darwin` | `cargo build --release --locked --target x86_64-apple-darwin -p cassql-server -p cassql-cli` | Requer `rustup target add x86_64-apple-darwin` (também gerado no workflow `release.yml`) |
+| Linux x64 (GNU) | `x86_64-unknown-linux-gnu` | `cargo build --release --locked --target x86_64-unknown-linux-gnu -p cassql-server -p cassql-cli` | Suportado via build nativo, `Dockerfile` multi-stage e CI Ubuntu |
+
+---
+
+## 2. Configuração do Servidor
+
+### 2.1. Arquivo JSON (`ServerConfig`)
+O servidor lê configurações opcionais em JSON via `--config <caminho>` (definido em `cassql_core::ServerConfig`). Um modelo pronto e seguro está disponível na raiz do repositório em [`config.example.json`](../config.example.json):
+
+```json
+{
+  "data_dir": "./data",
+  "log_dir": "./logs",
+  "listen_addr": "127.0.0.1",
+  "port": 1433,
+  "max_connections": 100,
+  "buffer_pool_pages": 1024,
+  "page_size": 8192
+}
+```
+
+- **Validação estrita:** quando `--config` aponta para um arquivo existente, `ServerConfig::load` valida o JSON de forma estrita e falha imediatamente com `CasError::Invalid` em caso de sintaxe inválida (nunca descarta silenciosamente a configuração do operador).
+- **Precedência:** flags passadas por linha de comando sobrescrevem os campos equivalentes do arquivo JSON.
+- **Buffer Pool real:** o valor `buffer_pool_pages` (padrão `1024`, mínimo aplicado `16`) é conectado diretamente ao `BufferPool` via `Engine::open_with_buffer_pool`.
+
+### 2.2. Variáveis de Ambiente
+
+Veja o modelo em [`.env.example`](../.env.example):
+
+| Variável | Uso no casSQL |
+| :--- | :--- |
+| `CASSQL_SA_PASSWORD` | Define a senha forte inicial do login `sa` na primeira inicialização de um novo `data_dir` (quando `security.json` ainda não existe). **Segurança de startup:** se nem `CASSQL_SA_PASSWORD` nem `--sa-password` forem informados e `sa` ainda estiver com a senha padrão de bootstrap, o servidor **recusa iniciar** em endereços não-loopback (como `0.0.0.0`, salvo `--no-auth`) e emite um **aviso alto (`WARN`)** em loopback (`127.0.0.1`). |
+| `CASSQL_PASSWORD` | Senha lida automaticamente por `cassql-cli query` quando `--password` não é passado na linha de comando (recomendado para não expor senhas no histórico do shell ou lista de processos). |
+| `RUST_LOG` | Controla efetivamente o nível de log do `cassql` (`error`, `warn`, `info`, `debug`, `trace`; padrão `info`). Os logs são emitidos **simultaneamente** em `stderr` e no arquivo `<log_dir>/cassql.log`. |
+| `HOME` / `PROGRAMDATA` | Utilizados por `cassql-platform` para resolver diretórios padrão por sistema operacional. |
+
+### 2.3. Diretórios Padrão por Sistema Operacional (`PlatformInfo`)
+
+| Sistema Operacional | Escopo | `data_dir` | `log_dir` | `config_dir` |
+| :--- | :--- | :--- | :--- | :--- |
+| Linux | Sistema (`systemd`) | `/var/lib/cassql` | `/var/log/cassql` | `/etc/cassql` |
+| macOS | Usuário (`LaunchAgent`) | `~/Library/Application Support/casSQL/data` | `~/Library/Logs/casSQL` | `~/Library/Application Support/casSQL/config` |
+| macOS | Sistema (`LaunchDaemon`) | `/Library/Application Support/casSQL/data` | `/Library/Logs/casSQL` | `/Library/Application Support/casSQL/config` |
+| Windows | Sistema | `C:\ProgramData\casSQL\data` | `C:\ProgramData\casSQL\logs` | `C:\ProgramData\casSQL\config` |
+
+### 2.4. Configuração de TLS (PEM)
+O suporte a TLS é habilitado fornecendo **ambas** as flags `--tls-cert <cert.pem>` e `--tls-key <key.pem>` ao servidor `cassql`:
+- **Certificados aceitos:** cadeia X.509 em blocos `-----BEGIN CERTIFICATE-----` (carregados por `cassql_crypto::load_certs_from_file`).
+- **Chaves privadas aceitas:** blocos PEM `PRIVATE KEY` (PKCS#8), `RSA PRIVATE KEY` (PKCS#1) ou `EC PRIVATE KEY` (SEC1).
+- **Modos suportados na mesma porta (`cassql-net`):**
+  - **TDS 8.0 Strict TLS:** handshake TLS imediato com ALPN `tds/8.0` quando o primeiro byte do stream TCP é `0x16` (`ClientHello`).
+  - **MS-TDS 7.4 PreLogin-encapsulated TLS:** negociação via pacote `PRELOGIN (0x12)` com `EncryptionMode::On`/`Off` (TLS 1.2 compatível com `Microsoft.Data.SqlClient`).
+- Caso apenas uma das flags (`--tls-cert` ou `--tls-key`) seja fornecida, o servidor recusa iniciar com erro explícito (`Invalid`).
+
+---
+
+## 3. Inicialização e Ciclo de Vida do Servidor (`cassql`)
+
+### 3.1. Flags do Binário `cassql`
+
+```bash
+cassql [OPÇÕES]
+```
+
+| Flag | Tipo | Descrição |
+| :--- | :--- | :--- |
+| `--config <PATH>` | Caminho | Arquivo JSON no formato `ServerConfig` (validado estritamente). |
+| `--data-dir <PATH>` | Caminho | Diretório de dados (`casdata.db`, `caswal.log`, `catalog_meta.json`, `security.json`, etc.). |
+| `--log-dir <PATH>` | Caminho | Diretório de logs onde o servidor grava `<log_dir>/cassql.log`. |
+| `--listen <ADDR>` | String | Endereço de interface TCP (padrão seguro: **`127.0.0.1`**). |
+| `--port <U16>` | Inteiro | Porta TCP MS-TDS (padrão: `1433`). |
+| `--max-connections <USIZE>` | Inteiro | Limite máximo de conexões simultâneas controladas por semáforo (padrão: `100`). |
+| `--tls-cert <PATH>` | Caminho | Cadeia de certificados TLS em PEM. |
+| `--tls-key <PATH>` | Caminho | Chave privada TLS em PEM. |
+| `--sa-password <STRING>` | String | Define/atualiza a senha do login `sa` na inicialização (prefira `CASSQL_SA_PASSWORD` em produção). |
+| `--no-auth` | Booleano | Desativa autenticação no `LOGIN7` (**somente desenvolvimento/testes locais isolados**; autenticação vem **ativada por padrão**). |
+
+### 3.2. Exemplos de Inicialização Recomendada
+
+**Linux / macOS:**
+```bash
+export CASSQL_SA_PASSWORD="MinhaSenhaForte!2026"
+export RUST_LOG=info
+
+./target/release/cassql \
+  --data-dir ./casdata \
+  --log-dir ./caslogs \
+  --listen 127.0.0.1 \
+  --port 1433 \
+  --max-connections 200 \
+  --tls-cert ./certs/server.crt.pem \
+  --tls-key ./certs/server.key.pem
+```
+
+**Windows (PowerShell — script `run.ps1`):**
+```powershell
+$env:CASSQL_SA_PASSWORD = "MinhaSenhaForte!2026"
+$env:RUST_LOG = "info"
+
+# Compila em release e inicia em 127.0.0.1:1433 por padrão (exige CASSQL_SA_PASSWORD)
+.\run.ps1
+
+# Parâmetros opcionais:
+.\run.ps1 -Listen 127.0.0.1 -Port 1433 -DataDir ".\casdata"
+```
+
+### 3.3. Execução via Docker e Docker Compose
+
+O repositório inclui [`Dockerfile`](../Dockerfile) (build multi-stage `rust:bookworm` → `debian:bookworm-slim`, executando com usuário sem privilégios `cassql`, instalando `cassql` e `cassql-cli` em `/usr/local/bin/`) e [`docker-compose.yml`](../docker-compose.yml):
+
+```bash
+cp .env.example .env
+# Edite .env definindo uma senha forte em CASSQL_SA_PASSWORD
+
+docker compose up -d --build
+docker compose logs -f cassql
+```
+
+- A porta `1433` é mapeada apenas em `127.0.0.1:1433:1433` no host por padrão.
+- O Compose exige explicitamente `CASSQL_SA_PASSWORD` (`${CASSQL_SA_PASSWORD:?...}`), alinhado à recusa do servidor em expor `0.0.0.0` dentro do container com senha padrão.
+- Os dados e logs são preservados nos volumes nomeados `cassql_data` (`/var/lib/cassql`) e `cassql_logs` (`/var/log/cassql`).
+
+### 3.4. Sequência de Startup e Desligamento Gracioso
+- **Startup:**
+  1. Resolve configuração (`ServerConfig::load` + flags CLI) e cria `data_dir` e `log_dir`.
+  2. Inicializa logging estruturado (`RUST_LOG`) gravando em `stderr` e em `<log_dir>/cassql.log` via `TeeWriter` thread-safe.
+  3. Abre `Engine::open_with_buffer_pool(data_dir, buffer_pool_pages)`: executa `WalManager::repair_tail()` e `RecoveryEngine::recover_from_wal` (análise ARIES + Redo/Undo de DML e DDL de tabelas + checkpoint).
+  4. Aplica `--sa-password` (se informado) e executa a guarda de segurança de bootstrap (bloqueia bind não-loopback com senha padrão).
+  5. Inicia o agendador `AgentManager` (a cada 5 s) e o listener `TdsServer` (com timeouts de 30 s de handshake e 600 s de idle).
+- **Desligamento gracioso (`Ctrl+C` ou `SIGTERM`):**
+  1. Sinaliza parada do accept loop do `TdsServer` e do `AgentManager`.
+  2. Drena conexões ativas (timeout 2 s) e faz rollback de transações abertas desconectadas.
+  3. Executa `cat.storage().checkpoint()`, grava `WalRecordType::Checkpoint` e chama `wal.flush()` (`sync_all()`).
+
+---
+
+## 4. Referência Completa do `cassql-cli`
+
+O binário `cassql-cli` implementa **9 subcomandos** (8 administrativos locais + 1 cliente MS-TDS 7.4 / TDS 8.0 Strict TLS).
+
+### 4.1. `inspect-backup`, `verify-backup`, `header-only` e `file-list`
+```bash
+cassql-cli inspect-backup /caminho/para/banco.bak
+cassql-cli verify-backup  /caminho/para/banco.bak --file 1 [--key "MinhaChave!2026"]
+cassql-cli header-only    /caminho/para/banco.bak
+cassql-cli file-list      /caminho/para/banco.bak --file 1
+```
+
+### 4.2. `backup` e `restore`
+```bash
+# Backup local MTF 1.0 (cassql-cli habilita checksum automaticamente)
+cassql-cli backup \
+  --data-dir ./casdata \
+  --db AppDB \
+  --output ./backups/AppDB.bak \
+  --compress \
+  [--noinit] \
+  [--key "MinhaChaveSecreta!2026"]
+
+# Restauração local MTF 1.0
+cassql-cli restore ./backups/AppDB.bak \
+  --target-dir ./casdata_restored \
+  --db AppDB \
+  --replace \
+  --file 1 \
+  [--norecovery] \
+  [--key "MinhaChaveSecreta!2026"]
+```
+*(A opção `--key` aceita passphrase UTF-8 ou bytes hexadecimais prefixados com `0x` ou `hex:`.)*
+
+### 4.3. `checkdb`
+Executa `DBCC CHECKDB` offline/local sobre um `data_dir` (retorna código de saída `1` se `is_clean == false`):
+```bash
+cassql-cli checkdb --data-dir ./casdata --db AppDB
+```
+
+### 4.4. `service-config` (`macos`, `linux` e `windows`)
+Gera manifestos e comandos de instalação de serviço nativo:
+```bash
+# Linux (systemd)
+cassql-cli service-config \
+  --binary /usr/local/bin/cassql \
+  --data-dir /var/lib/cassql \
+  --log-dir /var/log/cassql \
+  --port 1433 \
+  --os linux
+
+# macOS (LaunchDaemon de sistema)
+cassql-cli service-config \
+  --binary /usr/local/bin/cassql \
+  --data-dir "/Library/Application Support/casSQL/data" \
+  --log-dir "/Library/Logs/casSQL" \
+  --port 1433 \
+  --os macos \
+  --system-daemon
+
+# Windows (especificação XML/JSON pronta para WinSW/NSSM)
+cassql-cli service-config \
+  --binary "C:\Program Files\casSQL\cassql.exe" \
+  --data-dir "C:\ProgramData\casSQL\data" \
+  --log-dir "C:\ProgramData\casSQL\logs" \
+  --port 1433 \
+  --os windows
+```
+
+### 4.5. `query` (MS-TDS 7.4 e TDS 8.0 Strict TLS)
+Conecta-se a uma instância casSQL (ou SQL Server compatível) via TCP ou **TDS 8.0 Strict TLS** (`ALPN = tds/8.0`), aceitando senha via `CASSQL_PASSWORD` (ou `--password`) e SQL via `--sql` ou `--file <caminho.sql>`:
+
+```bash
+export CASSQL_PASSWORD="MinhaSenhaForte!2026"
+
+# 1. Consulta inline sobre TCP local
+cassql-cli query \
+  --host 127.0.0.1 \
+  --port 1433 \
+  --user sa \
+  --database master \
+  --sql "SELECT @@VERSION AS versao, DB_NAME() AS banco"
+
+# 2. Execução de arquivo .sql (suporta UTF-8 com ou sem BOM)
+cassql-cli query \
+  --host 127.0.0.1 \
+  --user sa \
+  --file ./scripts/migracao.sql
+
+# 3. Conexão segura via TDS 8.0 Strict TLS validando CA (recomendado em produção)
+cassql-cli query \
+  --host 127.0.0.1 \
+  --port 1433 \
+  --user sa \
+  --tls \
+  --ca-cert ./certs/ca.pem \
+  --sql "SELECT 1 AS tls_ok"
+
+# 4. Conexão TLS em ambiente local de testes com certificado autoassinado
+cassql-cli query \
+  --host 127.0.0.1 \
+  --user sa \
+  --tls \
+  --trust-server-cert \
+  --sql "SELECT 1 AS tls_dev"
+```
+
+---
+
+## 5. Instalação Nativa como Serviço
+
+### 5.1. Linux (`systemd`)
+
+O `cassql-platform` gera uma unit completa (`cassql.service`) com `User=cassql`, `Restart=on-failure`, `LimitNOFILE=16384` e `EnvironmentFile=-/etc/cassql/cassql.env`:
+
+```bash
+# 1. Criar usuário dedicado e diretórios
+sudo useradd --system --home-dir /var/lib/cassql --shell /usr/sbin/nologin cassql
+sudo mkdir -p /var/lib/cassql /var/log/cassql /etc/cassql
+sudo chown -R cassql:cassql /var/lib/cassql /var/log/cassql
+
+# 2. Definir segredos com permissão restrita
+echo 'CASSQL_SA_PASSWORD=MinhaSenhaForte!2026' | sudo tee /etc/cassql/cassql.env >/dev/null
+echo 'RUST_LOG=info' | sudo tee -a /etc/cassql/cassql.env >/dev/null
+sudo chmod 600 /etc/cassql/cassql.env
+sudo chown cassql:cassql /etc/cassql/cassql.env
+
+# 3. Gerar e instalar a unit usando o campo `unit_file` retornado por service-config
+cassql-cli service-config \
+  --binary /usr/local/bin/cassql \
+  --data-dir /var/lib/cassql \
+  --log-dir /var/log/cassql \
+  --port 1433 \
+  --os linux
+
+# Após salvar o conteúdo de `unit_file` em /etc/systemd/system/cassql.service:
+sudo systemctl daemon-reload
+sudo systemctl enable --now cassql
+sudo systemctl status cassql
+```
+
+### 5.2. macOS (`launchd`)
+
+1. Gere o plano com `cassql-cli service-config --os macos` (adicione `--system-daemon` para serviço de sistema).
+2. Salve o conteúdo do campo `plist` em `~/Library/LaunchAgents/com.cassql.server.plist` (usuário) ou `/Library/LaunchDaemons/com.cassql.server.plist` (sistema).
+3. Instale e ative:
+
+```bash
+sudo mkdir -p "/Library/Application Support/casSQL/data" "/Library/Logs/casSQL"
+sudo launchctl bootstrap system "/Library/LaunchDaemons/com.cassql.server.plist"
+sudo launchctl enable system/com.cassql.server
+```
+
+### 5.3. Windows (Wrapper WinSW / NSSM — Nota Importante sobre SCM)
+
+> **Nota Técnica Honesta sobre Serviço Windows:** `cassql.exe` é um executável de console multiplataforma e **não implementa** o despachante nativo do Windows Service Control Manager (`StartServiceCtrlDispatcher`). Por esse motivo, tentar iniciar o binário diretamente via `sc.exe create` + `sc.exe start` sem um wrapper resultará em **Erro 1053** (*O serviço não respondeu à requisição de início ou controle em tempo hábil*).
+
+Para executar o `cassql.exe` como Serviço Windows de forma confiável:
+1. Execute `cassql-cli service-config --os windows` e extraia o campo `xml_config` (pronto para **WinSW**) ou use **NSSM**.
+2. Defina `CASSQL_SA_PASSWORD` nas variáveis de ambiente do serviço (ou configure previamente o `security.json` em `C:\ProgramData\casSQL\data`).
+3. Instale com **WinSW** (ex.: `cassql-service.exe install` e `cassql-service.exe start`) ou **NSSM** (`nssm install casSQL "C:\Program Files\casSQL\cassql.exe" "--data-dir \"C:\ProgramData\casSQL\data\" --log-dir \"C:\ProgramData\casSQL\logs\" --listen 127.0.0.1 --port 1433"`).
+
+---
+
+## 6. Guia de Backup e Restore (`.bak` / MTF 1.0)
+
+### 6.1. Formato do Contêiner MTF 1.0 no casSQL
+- Blocos descritores alinhados a 1.024 bytes (`TAPE`, `SSET`, `VOLB`, `SFMB`, `ESET`, `EOTM`) com cabeçalho comum de 52 bytes protegido por checksum XOR-16.
+- Nos backups gerados pelo casSQL (`BackupSourceFormat::CasSqlMtf`, vendor `0xCA55`), cada backup set contém os streams `CSMD` (catálogo `DatabaseSnapshot`), `CSPG` (dados com compressão gzip e/ou criptografia AES-256-GCM opcionais) e `CSCK` (checksums CRC32 quando `WITH CHECKSUM` está ativo).
+- **Padrão de Checksum (`NO_CHECKSUM` vs. `WITH CHECKSUM`):** alinhado ao Microsoft SQL Server, em T-SQL `BACKUP DATABASE` sem `WITH CHECKSUM` grava `HasBackupChecksums = False` no `RESTORE HEADERONLY` (`BackupOptions::default().checksum = false`). Informe explicitamente `WITH CHECKSUM` (recomendado) para ativar verificação completa (`HasBackupChecksums = True`). O subcomando `cassql-cli backup` habilita checksum por padrão.
+
+### 6.2. Comandos T-SQL de Backup e Inspeção
+```sql
+-- Backup completo com compressão, checksum e sobrescrita (INIT)
+BACKUP DATABASE AppDB
+TO DISK = '/backups/AppDB.bak'
+WITH COMPRESSION, CHECKSUM, INIT,
+     NAME = 'AppDB-Full',
+     DESCRIPTION = 'Backup completo diário';
+
+-- Backup diferencial anexado ao mesmo arquivo .bak (NOINIT -> FILE = 2)
+BACKUP DATABASE AppDB
+TO DISK = '/backups/AppDB.bak'
+WITH DIFFERENTIAL, COMPRESSION, CHECKSUM, NOINIT,
+     NAME = 'AppDB-Diff';
+
+-- Backup de log de transações
+BACKUP LOG AppDB
+TO DISK = '/backups/AppDB_log.bak'
+WITH CHECKSUM, INIT;
+
+-- Inspeção e verificação
+RESTORE LABELONLY    FROM DISK = '/backups/AppDB.bak';
+RESTORE HEADERONLY   FROM DISK = '/backups/AppDB.bak';
+RESTORE FILELISTONLY FROM DISK = '/backups/AppDB.bak' WITH FILE = 1;
+RESTORE VERIFYONLY   FROM DISK = '/backups/AppDB.bak' WITH FILE = 1;
+```
+
+### 6.3. Restauração (`REPLACE`, `MOVE` e Cadeia `NORECOVERY -> RECOVERY`)
+```sql
+-- Restauração sobrescrevendo banco existente
+RESTORE DATABASE AppDB
+FROM DISK = '/backups/AppDB.bak'
+WITH FILE = 1, REPLACE, CHECKSUM, RECOVERY;
+
+-- Cadeia Full + Differential + Log
+RESTORE DATABASE AppDB FROM DISK = '/backups/AppDB.bak' WITH FILE = 1, REPLACE, NORECOVERY;
+RESTORE DATABASE AppDB FROM DISK = '/backups/AppDB.bak' WITH FILE = 2, NORECOVERY;
+RESTORE LOG      AppDB FROM DISK = '/backups/AppDB_log.bak' WITH RECOVERY;
+```
+
+### 6.4. Escopo Validado vs. Limitação Atual para `.bak` Externos do SQL Server
+
+| Cenário | Status Atual | Detalhamento |
+| :--- | :--- | :--- |
+| Ciclo completo `casSQL <-> casSQL` (`Full`, `Differential`, `Log`, `CopyOnly`, `NOINIT`/`FILE = n`, `COMPRESSION`, `CHECKSUM`/`NO_CHECKSUM`, AES-256-GCM, `MOVE`, `REPLACE`, `NORECOVERY` → `RECOVERY`) | **Validado nativamente** | Coberto por 23 testes em `cassql-backup`, `integration_e2e`, `cassql-cli` e auditoria T-SQL. |
+| Decodificador `sql_page.rs` de páginas SQL Server de 8 KB | **Validado contra `.mdf` de sistema** | Validado em páginas reais (`master`/`model`/`msdb` com restauração de torn bits e boot page) via teste `#[ignore]` `report_real_mdf_pages`. |
+| Restauração ponta a ponta de `.bak` externos oficiais do Microsoft SQL Server | **Não suportado / BLOQUEADO** | Streams `MQDA` com compressão proprietária ou criptografia SQL Server retornam erro explícito; reconstrução automática de metadados `sys.sysschobjs` de `.bak` externo permanece fora da `v0.1.0`. |
+
+---
+
+## 7. Segurança, Monitoramento e Administração
+
+- **Segurança:** autenticação PBKDF2-HMAC-SHA256 (100.000 iterações, salt 16 B `OsRng`, comparação em tempo constante), lockout (5 falhas → 300 s), RBAC (`GRANT`/`DENY`/`REVOKE`, roles fixas + `CREATE`/`ALTER WITH NAME`/`DROP SERVER ROLE`), hierarquia `SMK -> DMK -> Symmetric Keys/Certificates` com AES-256-GCM (`DROP MASTER KEY`, `CLOSE ALL SYMMETRIC KEYS`), auditoria JSONL (`<data_dir>/security_audit.log`). Veja o checklist completo em [`SECURITY.md`](../SECURITY.md).
+- **DMVs vivas:** `sys.dm_exec_sessions`, `sys.dm_exec_requests`, `sys.dm_exec_connections`, `sys.dm_exec_query_stats`, `sys.dm_tran_locks`.
+- **Manutenção:** `DBCC CHECKDB` (online e via `cassql-cli checkdb`), `CHECKPOINT`, `sp_configure` + `RECONFIGURE`, `sp_who`/`sp_who2`, `sp_help*`, `sp_spaceused`, `sp_rename`.
+
+---
+
+## 8. Troubleshooting
+
+| Sintoma / Código de Erro | Causa Provável | Ação Corretiva |
+| :--- | :--- | :--- |
+| Servidor recusa iniciar em `0.0.0.0` (ou interface não-loopback) | Tentativa de expor rede utilizando a senha padrão de bootstrap do login `sa`. | Defina uma senha forte em `CASSQL_SA_PASSWORD`, altere a senha via `ALTER LOGIN sa WITH PASSWORD = '...'` ou mantenha `--listen 127.0.0.1`. |
+| Erro `CasError::Invalid` ao usar `--config` | Arquivo JSON de configuração malformado ou com campos inválidos. | Valide a sintaxe JSON comparando com `config.example.json`. |
+| Erro `1053` ao iniciar serviço Windows via `sc.exe start` | `cassql.exe` é binário de console sem SCM nativo (`StartServiceCtrlDispatcher`). | Instale o serviço usando um wrapper como **WinSW** (XML gerado por `cassql-cli service-config --os windows`) ou **NSSM**. |
+| `Msg 18456` (State 1 ou State 38) | Senha incorreta, conta bloqueada por lockout (5 falhas / 300 s) ou banco em modo `RESTRICTED_USER` (State 38) para login sem `sysadmin`/`db_owner`. | Consulte `<data_dir>/security_audit.log`, verifique `LOGINPROPERTY('<login>', 'IsLocked')` ou ajuste permissões/estado do banco. |
+| `Msg 4060`: Cannot open database | Banco inicial informado na conexão não existe ou está indisponível. | Conecte-se em `master` e consulte `SELECT name, state_desc FROM sys.databases`. |
+| `Msg 15118`: Password validation failed | Senha não atende à `PasswordPolicy` ativa. | Utilize senha com 8+ caracteres combinando maiúsculas, minúsculas, dígitos e símbolos. |
+| `Msg 1205` / `Msg 3960` / `Msg 3930` | Deadlock (`1205`), conflito de snapshot (`3960`) ou transação não comitável (`3930`). | Execute `ROLLBACK TRANSACTION` e reexecute a transação na aplicação. |
+| `Msg 8631`: Recursion depth limit exceeded | Expressão T-SQL ultrapassou o limite de segurança de profundidade (256 níveis). | Simplifique a expressão aninhada ou divida-a em variáveis/CTEs. |
+| `CRC32 mismatch` ou falha de descriptografia no `.bak` | Arquivo corrompido/truncado ou `--key` ausente/incorreta. | Valide com `cassql-cli verify-backup` e confirme a chave exata (`0x...` para hex). |
+| `both tls_cert_path and tls_key_path must be specified` | Apenas uma das flags TLS foi informada. | Informe ambos os arquivos PEM válidos ou omita ambos em loopback local. |
+| `Address already in use` | Outra instância já ocupa a porta `1433`. | Altere `--port` ou encerre o processo conflitante. |

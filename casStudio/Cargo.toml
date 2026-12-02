@@ -1,0 +1,30 @@
+[package]
+name = "casstudio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "cas Management Studio (casStudio): ferramenta grafica de administracao e consultas do casSQL, no estilo do SQL Server Management Studio"
+build = "build.rs"
+
+[[bin]]
+name = "casstudio"
+path = "src/main.rs"
+
+[dependencies]
+cassql-core = { path = "../crates/cassql-core" }
+cassql-types = { path = "../crates/cassql-types" }
+cassql-tds = { path = "../crates/cassql-tds" }
+cassql-sql-parser = { path = "../crates/cassql-sql-parser" }
+cassql-sql-lexer = { path = "../crates/cassql-sql-lexer" }
+cassql-platform = { path = "../crates/cassql-platform" }
+cassql-crypto = { path = "../crates/cassql-crypto" }
+tokio.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+chrono.workspace = true
+rand.workspace = true

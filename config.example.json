@@ -1,0 +1,9 @@
+{
+  "data_dir": "./data",
+  "log_dir": "./logs",
+  "listen_addr": "127.0.0.1",
+  "port": 1433,
+  "max_connections": 100,
+  "buffer_pool_pages": 1024,
+  "page_size": 8192
+}

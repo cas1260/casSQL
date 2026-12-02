@@ -1,0 +1,17 @@
+[package]
+name = "cassql-plan"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Planejador lógico/físico, otimizador baseado em custo, estatísticas e cache de planos do casSQL"
+
+[dependencies]
+cassql-core = { path = "../cassql-core" }
+cassql-types = { path = "../cassql-types" }
+cassql-catalog = { path = "../cassql-catalog" }
+cassql-sql-bind = { path = "../cassql-sql-bind" }
+cassql-sql-parser = { path = "../cassql-sql-parser" }
+thiserror.workspace = true
+serde.workspace = true
+tracing.workspace = true

@@ -1,0 +1,510 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>casSQL Setup</title>
+<style>
+  /* Mesmo visual do instalador Windows (windows/modern-ui.iss): Fluent, minimalista. */
+  :root {
+    --window:   #f3f3f3;
+    --sidebar:  #fafafa;
+    --card:     #ffffff;
+    --divider:  #e5e5e5;
+    --accent:   #0067c0;
+    --accent-h: #005fb8;
+    --accent-l: #cfe4fa;
+    --text:     #1a1a1a;
+    --text-2:   #616161;
+    --text-3:   #8a8a8a;
+    --ok:       #0f7b0f;
+    --err:      #c42b1c;
+    --warn-bg:  #fff4ce;
+    --radius:   6px;
+    --side-w:   268px;
+    --head-h:   56px;
+    --foot-h:   72px;
+    --pad:      28px;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0; background: var(--window); color: var(--text);
+    font: 14px/1.5 "Segoe UI Variable Text", "Segoe UI", -apple-system,
+          BlinkMacSystemFont, "Helvetica Neue", Ubuntu, sans-serif;
+    display: grid; place-items: center; min-height: 100vh;
+  }
+  #win {
+    width: min(940px, 100vw); height: min(660px, 100vh);
+    display: grid; grid-template-rows: var(--head-h) 1fr var(--foot-h);
+    grid-template-columns: var(--side-w) 1fr;
+    background: var(--window); border: 1px solid var(--divider);
+    border-radius: 8px; overflow: hidden;
+    box-shadow: 0 8px 32px rgba(0,0,0,.14), 0 2px 6px rgba(0,0,0,.08);
+  }
+
+  /* ---------------- topo ---------------- */
+  #head {
+    grid-column: 1 / -1; display: flex; align-items: center; gap: 12px;
+    padding: 0 var(--pad); border-bottom: 1px solid var(--divider);
+  }
+  #head .word { font-size: 24px; letter-spacing: -.2px; }
+  #head .word b { font-weight: 700; }
+  #head .word span { color: var(--text-2); margin-left: 6px; }
+
+  /* ---------------- barra lateral ---------------- */
+  #side {
+    grid-row: 2 / 4; background: var(--sidebar); border-right: 1px solid var(--divider);
+    padding: 28px var(--pad) 22px; display: flex; flex-direction: column;
+  }
+  .step { display: flex; align-items: center; gap: 12px; height: 40px; color: var(--text-3); }
+  /* O ponto e o visto sao absolutos: como item de grid ao lado do numero (que so
+     fica transparente) eles caiam numa segunda linha, abaixo do circulo. */
+  .step .mark {
+    position: relative; flex: 0 0 20px; height: 20px; border-radius: 50%;
+    border: 2px solid var(--divider); display: grid; place-items: center;
+    font-size: 10px; color: var(--text-3);
+  }
+  .step.on { color: var(--text); font-weight: 600; }
+  .step.on .mark, .step.done .mark { font-size: 0; }
+  .step.on .mark { border-color: var(--accent); }
+  .step.on .mark::after {
+    content: ""; position: absolute; inset: 0; margin: auto;
+    width: 8px; height: 8px; border-radius: 50%; background: var(--accent);
+  }
+  .step.done { color: var(--text-2); }
+  .step.done .mark { background: var(--accent); border-color: var(--accent); }
+  .step.done .mark::after {
+    content: ""; position: absolute; left: 5px; top: 2px; width: 4px; height: 8px;
+    border: solid #fff; border-width: 0 2px 2px 0; transform: rotate(45deg);
+  }
+  #side hr { border: 0; border-top: 1px solid var(--divider); margin: 12px 0 18px; }
+  #hint { color: var(--text-3); font-size: 13px; }
+  #status { margin-top: 10px; font-size: 13px; font-weight: 600; color: var(--accent); min-height: 20px; }
+  #wordmark { margin-top: auto; display: flex; align-items: center; gap: 8px; color: var(--text-3); font-weight: 700; }
+
+  /* ---------------- cartao de conteudo ---------------- */
+  #card { background: var(--card); padding: var(--pad); overflow: auto; min-height: 0; }
+  #foot {
+    grid-column: 2; display: flex; align-items: center; justify-content: flex-end; gap: 10px;
+    padding: 0 var(--pad); border-top: 1px solid var(--divider); background: var(--window);
+  }
+  #foot .grow { margin-right: auto; }
+
+  button {
+    font: inherit; min-width: 118px; height: 34px; padding: 0 16px; cursor: pointer;
+    border-radius: var(--radius); border: 1px solid #d1d1d1; border-bottom-color: #b8b8b8;
+    background: #fdfdfd; color: var(--text);
+  }
+  button:hover:not(:disabled) { background: #f6f6f6; }
+  button:active:not(:disabled) { background: #f0f0f0; border-bottom-color: #d1d1d1; }
+  button.primary { background: var(--accent); border-color: var(--accent-h); color: #fff; font-weight: 600; }
+  button.primary:hover:not(:disabled) { background: var(--accent-h); }
+  button:disabled { opacity: .45; cursor: default; }
+  button:focus-visible, input:focus-visible, select:focus-visible {
+    outline: 2px solid var(--accent); outline-offset: 1px;
+  }
+
+  .page { display: none; }
+  .page.on { display: block; }
+  h1 { font-size: 22px; font-weight: 600; margin: 0 0 2px; letter-spacing: -.2px; }
+  .sub { color: var(--text-2); margin: 0 0 22px; }
+  p { margin: 0 0 12px; color: var(--text-2); }
+  ul { margin: 0 0 14px; padding-left: 20px; color: var(--text-2); }
+  li { margin: 2px 0; }
+  label { display: block; margin: 14px 0 5px; font-size: 13px; color: var(--text); }
+  input[type=text], input[type=password], input[type=number], select {
+    width: 100%; height: 32px; padding: 0 10px; font: inherit; color: var(--text);
+    background: #fff; border: 1px solid #d1d1d1; border-bottom: 1px solid #8a8a8a;
+    border-radius: 4px; appearance: none; -webkit-appearance: none;
+  }
+  input:focus, select:focus { border-bottom: 2px solid var(--accent); outline: none; }
+  select { background-image: linear-gradient(45deg, transparent 50%, var(--text-2) 50%),
+           linear-gradient(135deg, var(--text-2) 50%, transparent 50%);
+           background-position: calc(100% - 16px) 13px, calc(100% - 11px) 13px;
+           background-size: 5px 5px; background-repeat: no-repeat; padding-right: 30px; }
+  input[type=number] { -moz-appearance: textfield; }
+  .row { display: flex; gap: 16px; }
+  .row > div { flex: 1 1 0; min-width: 0; }
+  .check { display: flex; gap: 10px; align-items: center; margin-top: 12px; }
+  .check input { width: 16px; height: 16px; accent-color: var(--accent); margin: 0; }
+  .check label { margin: 0; }
+  .note { font-size: 12px; color: var(--text-3); margin-top: 14px; }
+  .warn {
+    font-size: 13px; color: #6b5200; background: var(--warn-bg); border-radius: var(--radius);
+    padding: 8px 12px; margin-top: 16px;
+  }
+  .meter { height: 4px; margin-top: 8px; background: var(--divider); border-radius: 2px; overflow: hidden; }
+  .meter i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .15s; }
+  #match { font-size: 12px; color: var(--err); margin-top: 6px; min-height: 18px; }
+  pre {
+    margin: 8px 0 14px; padding: 10px 12px; background: var(--window); color: var(--text);
+    border: 1px solid var(--divider); border-radius: var(--radius);
+    font: 12px/1.5 "Cascadia Mono", Consolas, "SF Mono", Menlo, monospace;
+    white-space: pre-wrap; word-break: break-word; max-height: 160px; overflow: auto;
+  }
+  dl { margin: 0; display: grid; grid-template-columns: 170px 1fr; gap: 8px 16px; }
+  dt { color: var(--text-2); }
+  dd { margin: 0; font-weight: 600; word-break: break-all; }
+  .ok { color: var(--ok); }
+  .err { color: var(--err); }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+</head>
+<body>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="disk" viewBox="0 0 22 28">
+      <rect x="0" y="4" width="22" height="20" fill="#0067c0"/>
+      <ellipse cx="11" cy="24" rx="11" ry="4" fill="#0067c0"/>
+      <ellipse cx="11" cy="4" rx="11" ry="4" fill="#4c9ae8"/>
+    </symbol>
+  </defs>
+</svg>
+
+<div id="win">
+  <header id="head">
+    <svg width="22" height="28" aria-hidden="true"><use href="#disk"/></svg>
+    <div class="word"><b>casSQL</b><span>Setup</span></div>
+  </header>
+
+  <aside id="side">
+    <nav id="steps" aria-label="Etapas da instalação"></nav>
+    <hr>
+    <div id="hint"></div>
+    <div id="status" role="status" aria-live="polite"></div>
+    <div id="wordmark"><svg width="14" height="18" aria-hidden="true"><use href="#disk"/></svg>casSQL</div>
+  </aside>
+
+  <main id="card">
+    <section class="page on" data-step="1" data-title="Bem-vindo ao casSQL"
+             data-hint="Este assistente configura o serviço do casSQL neste computador.">
+      <h1>Bem-vindo ao casSQL</h1>
+      <p class="sub">Servidor de banco de dados compatível com o Microsoft SQL Server.</p>
+      <p>Este assistente configura o casSQL neste computador:</p>
+      <ul>
+        <li>define a senha do login <b>sa</b>, a conta administrativa do servidor;</li>
+        <li>escolhe a porta, o endereço de escuta e as pastas de dados e de log;</li>
+        <li>gera os arquivos do serviço do sistema (launchd, systemd ou Windows).</li>
+      </ul>
+      <p>Para administrar o servidor e executar consultas, use o <b>cas Management Studio</b>,
+         instalado junto com o casSQL.</p>
+      <p>Clique em Avançar para começar.</p>
+    </section>
+
+    <section class="page" data-step="2" data-title="Seu sistema"
+             data-hint="Confira o sistema detectado antes de continuar.">
+      <h1>Seu sistema</h1>
+      <p class="sub">Confira o sistema detectado e o tipo de serviço a configurar.</p>
+      <dl>
+        <dt>Sistema operacional</dt><dd id="v-os">…</dd>
+        <dt>Arquitetura</dt><dd id="v-arch">…</dd>
+        <dt>Computador</dt><dd id="v-host">…</dd>
+        <dt>Servidor casSQL</dt><dd id="v-bin">…</dd>
+      </dl>
+      <label for="f-target">Configurar o serviço para</label>
+      <select id="f-target">
+        <option value="windows">Windows (serviço do Windows)</option>
+        <option value="macos">macOS (launchd)</option>
+        <option value="linux">Linux (systemd)</option>
+      </select>
+      <div class="check">
+        <input type="checkbox" id="f-system">
+        <label for="f-system">Serviço do sistema, não do usuário (exige privilégio de administrador)</label>
+      </div>
+    </section>
+
+    <section class="page" data-step="3" data-title="Senha do administrador"
+             data-hint="A senha é gravada como hash PBKDF2 e não pode ser recuperada depois. Guarde-a em local seguro.">
+      <h1>Senha do administrador</h1>
+      <p class="sub">Mínimo de 12 caracteres, com letra maiúscula, letra minúscula, dígito e símbolo.</p>
+      <div class="row">
+        <div>
+          <label for="f-pw">Senha</label>
+          <input type="password" id="f-pw" autocomplete="new-password">
+          <div class="meter" aria-hidden="true"><i id="bar"></i></div>
+        </div>
+        <div>
+          <label for="f-pw2">Confirmar senha</label>
+          <input type="password" id="f-pw2" autocomplete="new-password">
+          <div id="match" aria-live="polite"></div>
+        </div>
+      </div>
+      <div class="check">
+        <input type="checkbox" id="f-show">
+        <label for="f-show">Mostrar a senha</label>
+      </div>
+      <div class="check">
+        <input type="checkbox" id="f-gen">
+        <label for="f-gen">Gerar uma senha forte automaticamente (exibida ao final)</label>
+      </div>
+      <p class="note">A senha é gravada como hash PBKDF2-HMAC-SHA256 com 100.000 iterações.
+         O valor original não pode ser recuperado depois.</p>
+    </section>
+
+    <section class="page" data-step="4" data-title="Rede e armazenamento"
+             data-hint="Mantenha 127.0.0.1 enquanto o TLS e o firewall não estiverem configurados.">
+      <h1>Rede e armazenamento</h1>
+      <p class="sub">Escolha a porta, o endereço de escuta e as pastas usadas pelo servidor.</p>
+      <div class="row">
+        <div>
+          <label for="f-port">Porta TCP</label>
+          <input type="number" id="f-port" min="1" max="65535" value="1433">
+        </div>
+        <div>
+          <label for="f-listen">Endereço de escuta</label>
+          <input type="text" id="f-listen" value="127.0.0.1" spellcheck="false">
+        </div>
+      </div>
+      <label for="f-data">Pasta de dados</label>
+      <input type="text" id="f-data" spellcheck="false">
+      <label for="f-log">Pasta de logs</label>
+      <input type="text" id="f-log" spellcheck="false">
+      <label for="f-out">Destino dos arquivos de serviço</label>
+      <input type="text" id="f-out" spellcheck="false">
+      <div class="warn">Escutar em 0.0.0.0 expõe o servidor na rede. Mantenha 127.0.0.1
+         até configurar o TLS e o firewall.</div>
+    </section>
+
+    <section class="page" data-step="5" data-title="Pronto para configurar"
+             data-hint="Nada foi gravado ainda. Use Simular para ver o resultado sem alterar o disco.">
+      <h1>Pronto para configurar</h1>
+      <p class="sub">Revise as opções antes de gravar qualquer arquivo.</p>
+      <dl id="review"></dl>
+      <p class="note">Instalar grava a senha do login sa e os arquivos de serviço.
+         Simular mostra o que seria feito, sem gravar nada.</p>
+    </section>
+
+    <section class="page" data-step="6" data-title="Concluir" data-hint="">
+      <h1 id="r-title">Concluir</h1>
+      <div id="r-body"></div>
+    </section>
+  </main>
+
+  <footer id="foot">
+    <button type="button" class="grow" id="b-dry">Simular</button>
+    <button type="button" id="b-back" disabled>Voltar</button>
+    <button type="button" id="b-quit">Cancelar</button>
+    <button type="button" class="primary" id="b-next">Avançar</button>
+  </footer>
+</div>
+
+<script>
+const T = new URLSearchParams(location.search).get("t") || "";
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+const STEP_LABELS = ["Boas-vindas", "Sistema", "Senha", "Rede", "Revisão", "Concluir"];
+$("steps").innerHTML = STEP_LABELS.map((t, i) =>
+  `<div class="step" data-i="${i + 1}"><span class="mark">${i + 1}</span><span>${esc(t)}</span></div>`
+).join("");
+
+const pages = [...document.querySelectorAll(".page")];
+const REVIEW = 4;
+let at = 0;
+let finished = false;
+
+function markStep(n) {
+  document.querySelectorAll(".step").forEach((el) => {
+    const i = Number(el.dataset.i);
+    el.classList.toggle("on", i === n);
+    el.classList.toggle("done", i < n);
+  });
+}
+
+function show(i) {
+  at = i;
+  pages.forEach((p, k) => p.classList.toggle("on", k === i));
+  const page = pages[i];
+  markStep(Number(page.dataset.step));
+  if (page.dataset.hint) $("hint").textContent = page.dataset.hint;
+  const last = i === pages.length - 1;
+  $("b-back").disabled = (i === 0) || finished;
+  $("b-dry").style.visibility = (i === REVIEW) ? "visible" : "hidden";
+  // Na pagina de resultado nao ha proxima pagina: depois de simular o caminho e
+  // Voltar (para instalar) ou Fechar.
+  $("b-next").style.display = (finished || last) ? "none" : "";
+  $("b-next").textContent = (i === REVIEW) ? "Instalar" : "Avançar";
+  $("b-quit").textContent = last ? "Fechar" : "Cancelar";
+  if (i === REVIEW) fillReview();
+}
+
+fetch("/defaults?t=" + encodeURIComponent(T)).then((r) => r.json()).then((d) => {
+  $("v-os").textContent = d.detected_os || "?";
+  $("v-arch").textContent = d.arch || "?";
+  $("v-host").textContent = d.hostname || "?";
+  $("v-bin").textContent = d.binary || "?";
+  if (d.target) $("f-target").value = d.target;
+  if (d.data_dir) $("f-data").value = d.data_dir;
+  if (d.log_dir) $("f-log").value = d.log_dir;
+  if (d.output_dir) $("f-out").value = d.output_dir;
+  if (d.port) $("f-port").value = d.port;
+  if (d.listen_addr) $("f-listen").value = d.listen_addr;
+  window.__bin = d.binary || "";
+}).catch(() => { $("v-os").textContent = "indisponível"; });
+
+$("f-show").addEventListener("change", (e) => {
+  const t = e.target.checked ? "text" : "password";
+  $("f-pw").type = t; $("f-pw2").type = t;
+});
+
+$("f-gen").addEventListener("change", (e) => {
+  const g = e.target.checked;
+  $("f-pw").disabled = g; $("f-pw2").disabled = g; $("f-show").disabled = g;
+  $("bar").style.width = g ? "100%" : "0";
+  $("match").textContent = "";
+});
+
+function meetsPolicy(p) {
+  return p.length >= 12 && /[A-Z]/.test(p) && /[a-z]/.test(p)
+         && /[0-9]/.test(p) && /[^A-Za-z0-9]/.test(p);
+}
+function score(p) {
+  let s = 0;
+  if (p.length >= 12) s++;
+  if (p.length >= 16) s++;
+  if (/[A-Z]/.test(p) && /[a-z]/.test(p)) s++;
+  if (/[0-9]/.test(p)) s++;
+  if (/[^A-Za-z0-9]/.test(p)) s++;
+  return s;
+}
+$("f-pw").addEventListener("input", (e) => {
+  $("bar").style.width = (score(e.target.value) / 5) * 100 + "%";
+});
+$("f-pw2").addEventListener("input", () => {
+  const a = $("f-pw").value, b = $("f-pw2").value;
+  $("match").textContent = (!b || a === b) ? "" : "As senhas não conferem.";
+});
+
+function payload(apply) {
+  return {
+    target: $("f-target").value,
+    binary: window.__bin || "",
+    data_dir: $("f-data").value,
+    log_dir: $("f-log").value,
+    output_dir: $("f-out").value,
+    listen_addr: $("f-listen").value,
+    port: Number($("f-port").value),
+    sa_password: $("f-gen").checked ? "" : $("f-pw").value,
+    generate_password: $("f-gen").checked,
+    system_wide: $("f-system").checked,
+    apply,
+  };
+}
+
+function fillReview() {
+  const p = payload(true);
+  const rows = [
+    ["Sistema alvo", p.target],
+    ["Servidor", p.binary],
+    ["Pasta de dados", p.data_dir],
+    ["Pasta de logs", p.log_dir],
+    ["Arquivos de serviço", p.output_dir],
+    ["Endereço", p.listen_addr + ":" + p.port],
+    ["Senha do sa", p.generate_password ? "gerada automaticamente" : "definida por você"],
+  ];
+  $("review").innerHTML = rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("");
+}
+
+function validate() {
+  if (at === 2) {
+    if ($("f-gen").checked) return true;
+    if (!meetsPolicy($("f-pw").value)) {
+      alert("A senha precisa ter no mínimo 12 caracteres, com letra maiúscula, "
+            + "letra minúscula, dígito e símbolo.");
+      $("f-pw").focus();
+      return false;
+    }
+    if ($("f-pw").value !== $("f-pw2").value) {
+      alert("As senhas digitadas não conferem.");
+      $("f-pw2").focus();
+      return false;
+    }
+  }
+  if (at === 3) {
+    const port = Number($("f-port").value);
+    if (!(port >= 1 && port <= 65535)) { alert("Porta TCP inválida. Informe um número entre 1 e 65535."); return false; }
+    for (const [id, nome] of [["f-listen", "o endereço de escuta"],
+                              ["f-data", "a pasta de dados"],
+                              ["f-log", "a pasta de logs"],
+                              ["f-out", "o destino dos arquivos de serviço"]]) {
+      if (!$(id).value.trim()) { alert("Informe " + nome + "."); $(id).focus(); return false; }
+    }
+  }
+  return true;
+}
+
+async function run(apply) {
+  $("b-next").disabled = $("b-dry").disabled = true;
+  $("status").textContent = apply ? "Instalando…" : "Simulando…";
+  try {
+    const r = await fetch("/install?t=" + encodeURIComponent(T), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload(apply)),
+    });
+    report(await r.json(), apply);
+  } catch (e) {
+    report({ ok: false, error: String(e) }, apply);
+  } finally {
+    $("b-next").disabled = $("b-dry").disabled = false;
+  }
+}
+
+function report(d, apply) {
+  if (!d.ok) {
+    finished = false;
+    $("status").textContent = "";
+    $("r-title").innerHTML = '<span class="err">A configuração falhou</span>';
+    $("r-body").innerHTML = `<pre>${esc(d.error || "erro desconhecido")}</pre>`
+      + `<p class="note">Corrija o problema e clique em Voltar para tentar de novo.</p>`;
+    $("hint").textContent = "Nada foi alterado no serviço.";
+    show(5);
+    $("b-back").disabled = false;
+    return;
+  }
+  finished = apply;
+  $("status").textContent = apply ? "Concluído" : "";
+  $("r-title").innerHTML = apply
+    ? `<span class="ok">Configuração concluída</span>`
+    : `Simulação concluída`;
+  $("hint").textContent = apply
+    ? "Execute os comandos abaixo para ativar o serviço."
+    : "Nada foi gravado. Use Voltar e Instalar para aplicar.";
+  let html = `<p class="sub">Serviço: <b>${esc(d.service_name || "")}</b></p>`;
+  if (d.generated_sa_password)
+    html += `<p><b>Senha gerada para o login sa.</b> Guarde agora: ela não será exibida de novo.</p>`
+          + `<pre>${esc(d.generated_sa_password)}</pre>`;
+  if (d.written_files?.length)
+    html += `<p>Arquivos gravados:</p><pre>${esc(d.written_files.join("\n"))}</pre>`;
+  if (d.install_commands?.length)
+    html += `<p>Execute com privilégio de administrador:</p><pre>${esc(d.install_commands.join("\n"))}</pre>`;
+  if (d.uninstall_commands?.length)
+    html += `<p>Para remover o serviço:</p><pre>${esc(d.uninstall_commands.join("\n"))}</pre>`;
+  if (d.notes?.length)
+    html += `<p>Observações:</p><pre>${esc(d.notes.join("\n\n"))}</pre>`;
+  html += `<p>Depois, abra o <b>cas Management Studio</b> e conecte com o login sa.</p>`;
+  $("r-body").innerHTML = html;
+  show(5);
+}
+
+$("b-next").addEventListener("click", () => {
+  if (!validate()) return;
+  if (at === REVIEW) { run(true); return; }
+  if (at < pages.length - 1) show(at + 1);
+});
+$("b-dry").addEventListener("click", () => { if (validate()) run(false); });
+$("b-back").addEventListener("click", () => { if (at > 0) show(at === 5 ? REVIEW : at - 1); });
+$("b-quit").addEventListener("click", () => {
+  if (finished || at === pages.length - 1 || confirm("Sair do casSQL Setup?")) {
+    fetch("/quit?t=" + encodeURIComponent(T), { method: "POST" }).catch(() => {});
+    document.body.innerHTML =
+      '<p style="font:14px \'Segoe UI\',sans-serif;color:#616161">casSQL Setup encerrado. Pode fechar esta janela.</p>';
+  }
+});
+
+show(0);
+</script>
+</body>
+</html>

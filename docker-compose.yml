@@ -1,0 +1,24 @@
+services:
+  cassql:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: cassql
+    restart: unless-stopped
+    ports:
+      # Expõe apenas em loopback por padrão; ajuste conscientemente se precisar de acesso em rede
+      - "127.0.0.1:1433:1433"
+    environment:
+      CASSQL_SA_PASSWORD: "${CASSQL_SA_PASSWORD:?Defina CASSQL_SA_PASSWORD no ambiente ou no arquivo .env antes de iniciar o casSQL}"
+      RUST_LOG: "${RUST_LOG:-info}"
+    volumes:
+      - cassql_data:/var/lib/cassql
+      - cassql_logs:/var/log/cassql
+      # Para habilitar TLS (MS-TDS 7.4 e TDS 8.0 Strict), monte seus arquivos PEM
+      # e sobrescreva `command` com --tls-cert e --tls-key:
+      # - ./certs/server.crt.pem:/etc/cassql/tls/server.crt.pem:ro
+      # - ./certs/server.key.pem:/etc/cassql/tls/server.key.pem:ro
+
+volumes:
+  cassql_data:
+  cassql_logs:

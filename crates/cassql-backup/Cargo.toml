@@ -1,0 +1,24 @@
+[package]
+name = "cassql-backup"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Motor de BACKUP/RESTORE do casSQL com contêiner binário MTF 1.0 e decodificador de páginas SQL Server de 8 KB"
+
+[dependencies]
+cassql-core = { path = "../cassql-core" }
+cassql-types = { path = "../cassql-types" }
+cassql-crypto = { path = "../cassql-crypto" }
+cassql-storage = { path = "../cassql-storage" }
+cassql-catalog = { path = "../cassql-catalog" }
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+flate2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+bytes.workspace = true
+crc32fast.workspace = true
+chrono.workspace = true
+uuid.workspace = true

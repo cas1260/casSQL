@@ -1,0 +1,93 @@
+/* Segurança e SQL Server Agent (admin/security*.js, admin/agent*.js). Prefixo .asec-; só variáveis do tema. */
+.asec-form { display: flex; flex-direction: column; gap: 8px; padding: 4px 2px; }
+.asec-form .field { display: grid; grid-template-columns: 210px 1fr; align-items: center; gap: 8px; }
+.asec-form .field .lbl { white-space: normal; }
+.asec-form .inp { min-width: 0; }
+.asec-form .inp.num { width: 90px; }
+.asec-inline { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.asec-inline > .inp { flex: 1 1 120px; }
+.asec-form .field > .asec-inline { flex-wrap: nowrap; }
+.asec-inline > .inp.num { flex: 0 0 90px; width: 90px; }
+.asec-inline > input[type=time], .asec-inline > input[type=date] { flex: 0 0 auto; }
+.asec-inline > .field { flex: 1 1 auto; }
+.asec-inline2 { display: grid; grid-template-columns: auto 1fr; gap: 8px; align-items: center; }
+.asec-dots { min-width: 28px; padding: 0 6px; }
+.asec-sub { display: flex; flex-direction: column; gap: 6px; margin-left: 22px; padding: 4px 0; }
+.asec-radio { margin-top: 4px; }
+.asec-note { color: var(--fg-dim); padding: 2px 0; white-space: pre-wrap; line-height: 1.4; }
+.asec-note.ok { color: var(--ok); }
+.asec-note.err { color: var(--error); }
+.asec-sub-title { font-weight: 600; padding: 6px 0 2px; }
+.asec-ro .field span { color: var(--fg); }
+.asec-dim { color: var(--fg-dim); margin-left: 6px; font-size: .92em; }
+.asec-empty { color: var(--fg-dim); padding: 8px; font-style: italic; }
+.asec-btnrow { display: flex; gap: 6px; padding: 6px 0; flex-wrap: wrap; align-items: center; }
+.asec-note + .stable-wrap, .asec-sub-title + .stable-wrap { margin-top: 2px; }
+
+/* listas de seleção / diálogo Selecionar */
+.asec-sel { display: flex; flex-direction: column; gap: 6px; }
+.asec-names { width: 100%; resize: vertical; font-family: var(--font-ui); }
+.asec-browse-wrap { display: flex; flex-direction: column; gap: 6px; height: 100%; }
+.asec-browse-head { color: var(--fg-dim); }
+.asec-browse { flex: 1 1 auto; overflow: auto; border: 1px solid var(--border); background: var(--bg); min-height: 160px; }
+.asec-browse-row, .asec-check { display: flex; align-items: center; gap: 6px; padding: 2px 6px; cursor: default; }
+.asec-browse-row:hover, .asec-check:hover { background: var(--bg-hover); }
+.asec-check.disabled { opacity: .6; }
+.asec-checklist { border: 1px solid var(--border); background: var(--bg); overflow: auto; min-height: 120px; max-height: 340px; }
+
+/* membros */
+.asec-members { border: 1px solid var(--border); background: var(--bg); min-height: 90px; max-height: 190px; overflow: auto; }
+.asec-member { display: flex; align-items: center; gap: 6px; padding: 2px 6px; cursor: default; }
+.asec-member:hover { background: var(--bg-hover); }
+.asec-member.sel { background: var(--bg-sel); color: var(--fg-sel); }
+
+/* grades */
+.asec-permgrid { flex: 1 1 auto; min-height: 120px; max-height: 360px; }
+.asec-permgrid td.c, .asec-permgrid th { text-align: center; }
+.asec-permgrid td:first-child, .asec-permgrid th:first-child { text-align: left; }
+.stable td.c { text-align: center; }
+.asec-steps { max-height: 230px; }
+.asec-steps tr.sel td, .asec-hist-grid tr.sel td, .asec-maptable tr.sel td { background: var(--bg-sel); color: var(--fg-sel); }
+.asec-maptable { max-height: 190px; }
+.asec-map { display: flex; flex-direction: column; gap: 6px; }
+.asec-rolepane { border: 1px solid var(--border); padding: 4px; }
+
+/* itens protegíveis */
+.asec-sec { display: grid; grid-template-columns: 240px 1fr; gap: 10px; height: 100%; min-height: 300px; }
+.asec-secList { border: 1px solid var(--border); background: var(--bg); min-height: 150px; max-height: 300px; overflow: auto; }
+.asec-secRow { display: flex; align-items: center; gap: 6px; padding: 2px 6px; cursor: default; }
+.asec-secRow:hover { background: var(--bg-hover); }
+.asec-secRow.sel { background: var(--bg-sel); color: var(--fg-sel); }
+.asec-secGrid { min-width: 0; display: flex; flex-direction: column; }
+.asec-eff { padding: 4px 0; }
+
+/* agenda / etapa */
+.asec-days { display: flex; flex-wrap: wrap; gap: 4px 14px; }
+.asec-notify { display: grid; grid-template-columns: 150px 1fr 1fr; gap: 8px; align-items: center; }
+.asec-cmdhost { height: 230px; border: 1px solid var(--border); background: var(--bg); overflow: hidden; display: flex; }
+.asec-cmdhost > * { flex: 1 1 auto; min-width: 0; }
+.asec-cmd { width: 100%; height: 100%; resize: none; font-family: var(--font-mono); font-size: var(--editor-font-size, 13px); border: 0; }
+.asec-stepgeneral .field { grid-template-columns: 150px 1fr; }
+.asec-sched .field { grid-template-columns: auto 1fr; }
+.asec-sched fieldset.group { display: flex; flex-direction: column; gap: 6px; }
+.asec-summary { padding: 6px; border: 1px solid var(--border); background: var(--bg-alt); min-height: 40px; }
+
+/* histórico e monitor */
+.asec-doc { display: flex; flex-direction: column; height: 100%; min-height: 0; background: var(--bg); color: var(--fg); }
+.asec-doc > .split { flex: 1 1 auto; min-height: 0; }
+.asec-hist-tree { overflow: auto; background: var(--bg-panel); border-right: 1px solid var(--border); padding: 4px; }
+.asec-tree-head { font-weight: 600; padding: 4px; display: flex; gap: 6px; align-items: center; }
+.asec-tree-node { display: flex; gap: 6px; align-items: center; padding: 2px 6px 2px 18px; cursor: default; white-space: nowrap; }
+.asec-tree-node:hover { background: var(--bg-hover); }
+.asec-tree-node.sel { background: var(--bg-sel); color: var(--fg-sel); }
+.asec-hist-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; height: 100%; }
+.asec-hist-bar { display: flex; gap: 8px; align-items: center; padding: 6px; flex-wrap: wrap; border-bottom: 1px solid var(--border); background: var(--bg-panel); }
+.asec-hist-grid { flex: 1 1 auto; min-height: 120px; }
+.asec-hist-grid td.asec-msg { max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.asec-hist-status { padding: 3px 8px; color: var(--fg-dim); border-top: 1px solid var(--border); background: var(--bg-panel); }
+.asec-hist-detail { height: 190px; overflow: auto; padding: 6px 10px; border-top: 1px solid var(--border); background: var(--bg-alt); }
+.asec-hist-kv { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px 18px; }
+.asec-hist-msg { white-space: pre-wrap; margin: 6px 0 0; font-family: var(--font-mono); background: var(--bg); border: 1px solid var(--border); padding: 6px; }
+.asec-tw { display: inline-block; width: 14px; text-align: center; cursor: pointer; color: var(--fg-dim); }
+.asec-indent { display: inline-block; width: 26px; }
+tr.asec-child td { color: var(--fg-dim); }

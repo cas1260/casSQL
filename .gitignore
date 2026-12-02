@@ -1,0 +1,93 @@
+# ==============================================================================
+# Rust / Cargo
+# ==============================================================================
+# Artefatos de compilacao (debug, release, cross-compile)
+/target/
+**/target/
+
+# Pacotes gerados por install/packaging/ (.exe, .dmg, .pkg, .deb, .rpm, .zip, .tar.gz)
+/dist/
+
+# Binario de terceiros baixado por Get-WinSW.ps1 (verificado por SHA256, nao versionado)
+install/packaging/windows/vendor/
+**/*.rs.bk
+*.pdb
+*.profraw
+*.profdata
+
+# Nota: Cargo.lock deve permanecer versionado porque o workspace gera binarios
+# (cassql-server e cassql-cli).
+
+# ==============================================================================
+# casSQL - Dados em Execucao, Logs, Backups e Seguranca
+# ==============================================================================
+casdata/
+casdata_restored/
+caslogs/
+data/
+logs/
+backups/
+Microsoft.SqlServer.Management.Smo.Backup/
+
+*.db
+*.db-shm
+*.db-wal
+*.wal
+*.log
+*.bak
+*.trn
+*.mtf
+caswal.log*
+build_release.log
+docs/saida-run.txt
+
+security.json
+security_audit.log*
+catalog.json
+catalog_meta.json
+smk.json
+smk.kek
+keystore.json
+indexes.json
+restore_state.json
+extended_catalog.json
+server_config.json
+msdb_agent.json
+backup_history.json
+
+# ==============================================================================
+# Segredos, Certificados TLS e Variaveis de Ambiente
+# ==============================================================================
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.pfx
+*.p12
+
+
+# ==============================================================================
+# Sistema Operacional (macOS / Windows / Linux)
+# ==============================================================================
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+*.lnk
+
+# ==============================================================================
+# IDEs, Editores e Arquivos Temporarios
+# ==============================================================================
+.vscode/
+.idea/
+*.iml
+*.swp
+*.swo
+*~
+*.tmp
+*.temp

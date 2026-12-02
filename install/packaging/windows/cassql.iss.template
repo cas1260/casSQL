@@ -1,0 +1,1328 @@
+﻿; Instalador grafico do casSQL para Windows (Inno Setup 6).
+; Os marcadores @...@ sao substituidos por install/packaging/build-windows.ps1.
+;
+; O wizard coleta a senha do login `sa`, valida a politica em tempo real, registra o
+; servico com o WinSW e inicia o servidor. A desinstalacao para e remove o servico.
+
+#ifndef MyAppName
+  #define MyAppName "casSQL"
+#endif
+#define MyAppVersion "@VERSION@"
+#define MyAppPublisher "casSQL Team"
+#define MyAppURL "https://github.com/cassql/casSQL"
+; Sobrescreviveis com ISCC /D (build de teste lado a lado com uma instalacao real).
+#ifndef MyServiceName
+  #define MyServiceName "casSQL"
+#endif
+; GUID do AppId, sem chaves. O [Code] monta com ele a chave de desinstalacao da
+; versao instalada, para detectar a atualizacao.
+#ifndef MyAppId
+  #define MyAppId "8F3C21A4-5D7E-4B19-9C6A-CA55Q1000001"
+#endif
+; "{{" e a chave literal "{" do Inno. Montado aqui, e nao num {#...} inline: o
+; ISPP fecha o inline no primeiro "}", mesmo dentro de aspas, e o AppId saia com
+; uma aspa a mais (outra chave de desinstalacao, atualizacao nunca detectada).
+#define MyAppIdSetup "{{" + MyAppId + "}"
+#define MyFirewallRule MyServiceName + " Server (TDS)"
+#define EnvKey "SYSTEM\CurrentControlSet\Control\Session Manager\Environment"
+
+; Nomes dos atalhos, usados na criacao (CreateShortcuts) e no [UninstallDelete].
+#define LnkStudio "cas Management Studio"
+#define LnkConfig "Configurar serviço casSQL"
+#define LnkConsole "Console do casSQL (cassql-cli)"
+#define LnkDocs "Documentação"
+
+[Setup]
+AppId={#MyAppIdSetup}
+AppName={#MyAppName}
+AppVersion={#MyAppVersion}
+AppVerName={#MyAppName} {#MyAppVersion}
+AppPublisher={#MyAppPublisher}
+AppPublisherURL={#MyAppURL}
+AppSupportURL={#MyAppURL}/issues
+AppUpdatesURL={#MyAppURL}/releases
+VersionInfoVersion=@VERSION4@
+VersionInfoDescription={#MyAppName} {#MyAppVersion} - instalador
+DefaultDirName={autopf}\{#MyAppName}
+DefaultGroupName={#MyAppName}
+DisableProgramGroupPage=yes
+; "auto" pularia a pagina sempre que a chave de desinstalacao existe, mesmo com a
+; pasta apagada. Quem decide e o ShouldSkipPage (so pula na atualizacao).
+DisableDirPage=no
+DisableWelcomePage=no
+LicenseFile=@STAGE@\LICENSE
+OutputDir=@OUTDIR@
+OutputBaseFilename=@OUTNAME@
+SetupIconFile=@ASSETS@\icon.ico
+WizardImageFile=@ASSETS@\wizard-large.bmp
+WizardSmallImageFile=@ASSETS@\wizard-small.bmp
+; modern-ui.iss reestiliza o WizardForm no visual do Windows 11 (Fluent). O estilo
+; classico e a base porque nao desenha o painel branco nem o rodape proprios.
+WizardStyle=classic
+WizardResizable=no
+Compression=lzma2/max
+SolidCompression=yes
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+PrivilegesRequired=admin
+UninstallDisplayName={#MyAppName} {#MyAppVersion}
+UninstallDisplayIcon={app}\bin\cassql.exe
+ChangesEnvironment=yes
+; Reinstalar por cima: a pasta ja existe e nao e motivo para perguntar.
+DirExistsWarning=no
+; O casStudio e as ferramentas podem estar abertos durante uma atualizacao; o
+; Restart Manager oferece fecha-los. O servidor e parado em PrepareToInstall.
+CloseApplications=yes
+CloseApplicationsFilter=casstudio.exe,cassql-cli.exe,cassql-installer.exe
+
+[Languages]
+Name: "brazilianportuguese"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[CustomMessages]
+brazilianportuguese.SaPageCaption=Senha do administrador
+brazilianportuguese.SaPageDescription=Defina a senha do login `sa` do casSQL.
+brazilianportuguese.SaPasswordLabel=&Senha:
+brazilianportuguese.SaConfirmLabel=&Confirmar senha:
+brazilianportuguese.SaRulesLabel=A senha precisa ter no mínimo 12 caracteres, com letra maiúscula, letra minúscula, dígito e símbolo.
+brazilianportuguese.SaGenerateLabel=&Gerar uma senha forte automaticamente (exibida ao final)
+brazilianportuguese.SaShowLabel=&Mostrar a senha
+brazilianportuguese.NetPageCaption=Rede e armazenamento
+brazilianportuguese.NetPageDescription=Escolha a porta, o endereço de escuta e as pastas de dados.
+brazilianportuguese.PortLabel=&Porta TCP:
+brazilianportuguese.ListenLabel=&Endereço de escuta:
+brazilianportuguese.DataLabel=Pasta de &dados:
+brazilianportuguese.LogLabel=Pasta de &logs:
+brazilianportuguese.ListenWarning=Escutar em 0.0.0.0 expõe o servidor na rede. Mantenha 127.0.0.1 até configurar TLS e firewall.
+english.SaPageCaption=Administrator password
+english.SaPageDescription=Set the password for the casSQL `sa` login.
+english.SaPasswordLabel=&Password:
+english.SaConfirmLabel=&Confirm password:
+english.SaRulesLabel=The password must be at least 12 characters long and include an uppercase letter, a lowercase letter, a digit and a symbol.
+english.SaGenerateLabel=&Generate a strong password automatically (shown at the end)
+english.SaShowLabel=&Show password
+english.NetPageCaption=Network and storage
+english.NetPageDescription=Choose the port, listen address and data folders.
+english.PortLabel=&TCP port:
+english.ListenLabel=&Listen address:
+english.DataLabel=&Data folder:
+english.LogLabel=&Log folder:
+english.ListenWarning=Listening on 0.0.0.0 exposes the server to the network. Keep 127.0.0.1 until TLS and firewall are configured.
+
+[Types]
+Name: "full"; Description: "Completa: servidor, serviço, casStudio e ferramentas"
+Name: "tools"; Description: "Somente ferramentas (casStudio e linha de comando)"
+Name: "custom"; Description: "Personalizada"; Flags: iscustom
+
+[Components]
+Name: "server"; Description: "Servidor casSQL (cassql.exe)"; Types: full custom; Flags: fixed
+Name: "tools";  Description: "CLI administrativa e configurador (cassql-cli, cassql-installer)"; Types: full tools custom; Flags: fixed
+Name: "studio"; Description: "cas Management Studio (casStudio)"; Types: full tools custom
+Name: "service"; Description: "Registrar e iniciar como serviço do Windows"; Types: full custom
+
+[Tasks]
+Name: "addtopath"; Description: "Adicionar a pasta bin ao PATH do sistema"; GroupDescription: "Integração:"
+Name: "firewall"; Description: "Liberar a porta do casSQL no Firewall do Windows"; GroupDescription: "Integração:"; Components: service; Flags: unchecked
+Name: "studioicon"; Description: "Atalho do cas Management Studio na área de trabalho"; GroupDescription: "Integração:"; Components: studio
+Name: "sqlassoc"; Description: "Abrir arquivos .sql com o cas Management Studio"; GroupDescription: "Integração:"; Components: studio; Flags: unchecked
+
+[Files]
+Source: "@STAGE@\bin\cassql.exe";           DestDir: "{app}\bin"; Flags: ignoreversion; Components: server
+Source: "@STAGE@\bin\cassql-cli.exe";       DestDir: "{app}\bin"; Flags: ignoreversion; Components: tools
+Source: "@STAGE@\bin\cassql-installer.exe"; DestDir: "{app}\bin"; Flags: ignoreversion; Components: tools
+Source: "@STAGE@\bin\casstudio.exe";        DestDir: "{app}\bin"; Flags: ignoreversion; Components: studio
+Source: "@VENDOR@\WinSW.NET462.exe";        DestDir: "{app}\bin"; DestName: "cassql-service.exe"; Flags: ignoreversion; Components: service
+Source: "@STAGE@\LICENSE";                  DestDir: "{app}"; Flags: ignoreversion
+Source: "@STAGE@\README-casSQL.md";         DestDir: "{app}"; Flags: ignoreversion
+Source: "@STAGE@\README-installer.md";      DestDir: "{app}"; Flags: ignoreversion
+Source: "@STAGE@\config.example.json";      DestDir: "{app}"; Flags: ignoreversion
+Source: "@ASSETS@\icon.ico";                DestDir: "{app}"; Flags: ignoreversion
+Source: "@ASSETS@\studio.ico";              DestDir: "{app}"; Flags: ignoreversion; Components: studio
+
+; Bitmaps da interface: extraidos para {tmp} no inicio e nao instalados.
+Source: "@ASSETS@\bar.bmp";      Flags: dontcopy
+Source: "@ASSETS@\sidebar.bmp";  Flags: dontcopy
+Source: "@ASSETS@\card.bmp";     Flags: dontcopy
+Source: "@ASSETS@\divider.bmp";  Flags: dontcopy
+Source: "@ASSETS@\accent.bmp";   Flags: dontcopy
+Source: "@ASSETS@\white.bmp";    Flags: dontcopy
+Source: "@ASSETS@\logo.bmp";     Flags: dontcopy
+Source: "@ASSETS@\wordmark.bmp"; Flags: dontcopy
+Source: "@ASSETS@\hero.bmp";     Flags: dontcopy
+Source: "@ASSETS@\step-1-pending.bmp"; Flags: dontcopy
+Source: "@ASSETS@\step-1-active.bmp";  Flags: dontcopy
+Source: "@ASSETS@\step-1-done.bmp";    Flags: dontcopy
+Source: "@ASSETS@\step-2-pending.bmp"; Flags: dontcopy
+Source: "@ASSETS@\step-2-active.bmp";  Flags: dontcopy
+Source: "@ASSETS@\step-2-done.bmp";    Flags: dontcopy
+Source: "@ASSETS@\step-3-pending.bmp"; Flags: dontcopy
+Source: "@ASSETS@\step-3-active.bmp";  Flags: dontcopy
+Source: "@ASSETS@\step-3-done.bmp";    Flags: dontcopy
+Source: "@ASSETS@\step-4-pending.bmp"; Flags: dontcopy
+Source: "@ASSETS@\step-4-active.bmp";  Flags: dontcopy
+Source: "@ASSETS@\step-4-done.bmp";    Flags: dontcopy
+Source: "@ASSETS@\step-5-pending.bmp"; Flags: dontcopy
+Source: "@ASSETS@\step-5-active.bmp";  Flags: dontcopy
+Source: "@ASSETS@\step-5-done.bmp";    Flags: dontcopy
+Source: "@ASSETS@\step-6-pending.bmp"; Flags: dontcopy
+Source: "@ASSETS@\step-6-active.bmp";  Flags: dontcopy
+Source: "@ASSETS@\step-6-done.bmp";    Flags: dontcopy
+
+[Dirs]
+; Na atualizacao as pastas de dados e de log ja existem e nao sao tocadas.
+Name: "{code:GetDataDir}"; Permissions: admins-full; Components: service; Check: not IsUpgrade
+Name: "{code:GetLogDir}";  Permissions: admins-full; Components: service; Check: not IsUpgrade
+
+; Sem secao [Icons]: os atalhos sao criados em CreateShortcuts. Depois de cada
+; atalho do [Icons] o Inno chama SHChangeNotify com SHCNF_FLUSH, que espera todos
+; os ouvintes do Shell responderem; com um app UWP suspenso (Configuracoes, por
+; exemplo) a chamada nunca retorna e o instalador para em "Criando atalhos...".
+; CreateShellLink grava o .lnk sem notificar o Shell; o menu Iniciar e a area de
+; trabalho percebem os arquivos novos pelo proprio monitoramento de pastas.
+
+[Registry]
+Root: HKLM; Subkey: "{#EnvKey}"; \
+    ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}\bin"; \
+    Tasks: addtopath; Check: NeedsAddPath(ExpandConstant('{app}\bin'))
+Root: HKA; Subkey: "Software\Classes\.sql\OpenWithProgids"; ValueType: string; ValueName: "casStudio.sql"; ValueData: ""; Flags: uninsdeletevalue; Tasks: sqlassoc
+Root: HKA; Subkey: "Software\Classes\casStudio.sql"; ValueType: string; ValueName: ""; ValueData: "Script SQL (cas Management Studio)"; Flags: uninsdeletekey; Tasks: sqlassoc
+Root: HKA; Subkey: "Software\Classes\casStudio.sql\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\studio.ico"; Tasks: sqlassoc
+Root: HKA; Subkey: "Software\Classes\casStudio.sql\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\bin\casstudio.exe"" ""%1"""; Tasks: sqlassoc
+
+[Run]
+; A senha do `sa`, o XML do servico, o registro e a partida ficam todos em
+; CurStepChanged(ssPostInstall): as entradas [Run] executam ANTES de ssPostInstall,
+; logo o servico subiria sem a senha configurada se estivessem aqui.
+Filename: "{app}\bin\casstudio.exe"; \
+    Description: "Abrir o cas Management Studio"; \
+    Flags: postinstall nowait skipifsilent; Components: studio
+Filename: "{app}\bin\cassql-installer.exe"; Parameters: "gui"; \
+    Description: "Abrir o configurador do serviço"; \
+    Flags: postinstall nowait skipifsilent unchecked
+
+; Sem [UninstallRun]: o servico e removido em CurUninstallStepChanged. O Check de
+; uma entrada [UninstallRun] e avaliado na INSTALACAO, antes de ssPostInstall
+; registrar o servico, entao numa instalacao nova a remocao nunca era gravada.
+
+[UninstallDelete]
+; Atalhos criados em CreateShortcuts. Nomes explicitos, nao "*.lnk": a pasta do
+; menu Iniciar pode ter atalhos de outra instalacao do casSQL.
+; Check avaliado na instalacao: com /NOICONS nenhum atalho foi criado, entao os
+; de mesmo nome no grupo sao de outra instalacao e ficam.
+Type: files; Name: "{group}\{#LnkStudio}.lnk"; Check: not WizardNoIcons
+Type: files; Name: "{group}\{#LnkConfig}.lnk"; Check: not WizardNoIcons
+Type: files; Name: "{group}\{#LnkConsole}.lnk"; Check: not WizardNoIcons
+Type: files; Name: "{group}\{#LnkDocs}.lnk"; Check: not WizardNoIcons
+Type: files; Name: "{group}\{cm:UninstallProgram,{#MyAppName}}.lnk"; Check: not WizardNoIcons
+Type: dirifempty; Name: "{group}"; Check: not WizardNoIcons
+Type: files; Name: "{autodesktop}\{#LnkStudio}.lnk"; Tasks: studioicon
+; O arquivo de servico e gerado na instalacao, nao vem no pacote.
+Type: files; Name: "{app}\bin\cassql-service.xml"
+Type: files; Name: "{app}\bin\cassql-service.out.log"
+Type: files; Name: "{app}\bin\cassql-service.err.log"
+Type: files; Name: "{app}\bin\cassql-service.wrapper.log"
+Type: files; Name: "{app}\bin\config.json"
+
+
+[Code]
+{ Declaracoes do Windows usadas para passar a senha ao processo filho sem
+  colocar o segredo na linha de comando (visivel no Gerenciador de Tarefas). }
+function SetEnvironmentVariable(lpName: String; lpValue: String): Boolean;
+  external 'SetEnvironmentVariableW@kernel32.dll stdcall';
+
+{ Dimensoes da tela, para o assistente ocupar tudo como no instalador original. }
+function GetSystemMetrics(nIndex: Integer): Integer;
+  external 'GetSystemMetrics@user32.dll stdcall';
+
+{ Desliga o tema visual de um controle (usado por UiFlatten nas listas e memos,
+  cuja moldura tematizada destoa do cartao branco). }
+function SetWindowTheme(hWnd: HWND; pszSubAppName: String; pszSubIdList: String): Integer;
+  external 'SetWindowTheme@uxtheme.dll stdcall';
+
+#include "modern-ui.iss"
+
+var
+  SaPage: TInputQueryWizardPage;
+  NetPage: TInputQueryWizardPage;
+  GenerateCheck: TNewCheckBox;
+  ShowCheck: TNewCheckBox;
+  StrengthBar: TNewProgressBar;
+  HashNoteLabel: TNewStaticText;
+  ListenWarnLabel: TNewStaticText;
+  GeneratedPassword: String;
+  ConfigureFailed: Boolean;
+  { Parametros de linha de comando, para instalacao silenciosa. }
+  CmdSaPassword: String;
+  CmdGenerate: Boolean;
+  CmdPort: String;
+  CmdListen: String;
+  CmdDataDir: String;
+  CmdLogDir: String;
+  { Atualizacao: instalacao anterior encontrada pela chave de desinstalacao. }
+  UpgradeMode: Boolean;
+  PrevDir: String;
+  PrevVersion: String;
+  { Ultimo valor preenchido automaticamente nas pastas de dados e de log. }
+  AutoDataDir: String;
+  AutoLogDir: String;
+  { PrepareToInstall parou o servico em execucao e ninguem tentou inicia-lo de
+    novo ainda. Se a instalacao for cancelada ou falhar, DeinitializeSetup religa:
+    o servidor nunca fica parado por causa do instalador. }
+  ServiceRestartPending: Boolean;
+
+function NeedsAddPath(Param: String): Boolean;
+var
+  OrigPath: String;
+begin
+  if not RegQueryStringValue(HKLM, '{#EnvKey}', 'Path', OrigPath) then
+  begin
+    Result := True;
+    exit;
+  end;
+  Result := Pos(';' + Uppercase(Param) + ';', ';' + Uppercase(OrigPath) + ';') = 0;
+end;
+
+function HasUpper(const S: String): Boolean;
+var i: Integer;
+begin
+  Result := False;
+  for i := 1 to Length(S) do
+    if (S[i] >= 'A') and (S[i] <= 'Z') then begin Result := True; exit; end;
+end;
+
+function HasLower(const S: String): Boolean;
+var i: Integer;
+begin
+  Result := False;
+  for i := 1 to Length(S) do
+    if (S[i] >= 'a') and (S[i] <= 'z') then begin Result := True; exit; end;
+end;
+
+function HasDigit(const S: String): Boolean;
+var i: Integer;
+begin
+  Result := False;
+  for i := 1 to Length(S) do
+    if (S[i] >= '0') and (S[i] <= '9') then begin Result := True; exit; end;
+end;
+
+function HasSymbol(const S: String): Boolean;
+var
+  i: Integer;
+  c: Char;
+begin
+  Result := False;
+  for i := 1 to Length(S) do
+  begin
+    c := S[i];
+    if not (((c >= 'A') and (c <= 'Z')) or ((c >= 'a') and (c <= 'z'))
+            or ((c >= '0') and (c <= '9'))) then
+    begin
+      Result := True;
+      exit;
+    end;
+  end;
+end;
+
+{ Mesma politica aplicada pelo cassql-installer: 12 caracteres e as 4 classes. }
+function PasswordMeetsPolicy(const S: String): Boolean;
+begin
+  Result := (Length(S) >= 12) and HasUpper(S) and HasLower(S)
+            and HasDigit(S) and HasSymbol(S);
+end;
+
+function PasswordScore(const S: String): Integer;
+begin
+  Result := 0;
+  if Length(S) >= 12 then Result := Result + 1;
+  if Length(S) >= 16 then Result := Result + 1;
+  if HasUpper(S) and HasLower(S) then Result := Result + 1;
+  if HasDigit(S) then Result := Result + 1;
+  if HasSymbol(S) then Result := Result + 1;
+end;
+
+procedure UpdateStrength(Sender: TObject);
+begin
+  StrengthBar.Position := PasswordScore(SaPage.Values[0]) * 20;
+end;
+
+procedure ToggleGenerate(Sender: TObject);
+var
+  useGenerated: Boolean;
+begin
+  useGenerated := GenerateCheck.Checked;
+  SaPage.Edits[0].Enabled := not useGenerated;
+  SaPage.Edits[1].Enabled := not useGenerated;
+  SaPage.PromptLabels[0].Enabled := not useGenerated;
+  SaPage.PromptLabels[1].Enabled := not useGenerated;
+  ShowCheck.Enabled := not useGenerated;
+  if useGenerated then
+    StrengthBar.Position := 100
+  else
+    UpdateStrength(nil);
+end;
+
+procedure ToggleShow(Sender: TObject);
+begin
+  SaPage.Edits[0].Password := not ShowCheck.Checked;
+  SaPage.Edits[1].Password := not ShowCheck.Checked;
+end;
+
+{ Le os parametros de linha de comando que permitem instalacao silenciosa:
+    /SAPASSWORD="..."  /GENERATEPASSWORD  /PORT=1433
+    /LISTEN=127.0.0.1  /DATADIR="..."     /LOGDIR="..."  }
+procedure ReadCommandLineParams();
+begin
+  CmdSaPassword := ExpandConstant('{param:SAPASSWORD}');
+  CmdGenerate := ExpandConstant('{param:GENERATEPASSWORD|0}') <> '0';
+  CmdPort := ExpandConstant('{param:PORT|1433}');
+  CmdListen := ExpandConstant('{param:LISTEN|127.0.0.1}');
+  { Vazios por padrao: viram data e logs dentro da pasta de instalacao, que ainda
+    nao e conhecida aqui (ver GetDataDir e GetLogDir). }
+  CmdDataDir := ExpandConstant('{param:DATADIR}');
+  CmdLogDir := ExpandConstant('{param:LOGDIR}');
+end;
+
+{ Instalacao anterior: a chave de desinstalacao do Inno (mesmo AppId) e a pasta
+  que ela aponta. Sem a pasta, e uma instalacao nova.
+  A atualizacao nao le nem regrava a configuracao do servico: o XML do WinSW, a
+  pasta de dados (com a senha do sa) e os logs ficam exatamente como estao. }
+procedure DetectPreviousInstall();
+var
+  key, dir: String;
+begin
+  key := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{' + '{#MyAppId}' + '}_is1';
+  if not RegQueryStringValue(HKLM64, key, 'Inno Setup: App Path', dir) then exit;
+  if not DirExists(dir) then
+  begin
+    Log('casSQL: chave de desinstalacao aponta para pasta inexistente: ' + dir);
+    exit;
+  end;
+  UpgradeMode := True;
+  PrevDir := dir;
+  if not RegQueryStringValue(HKLM64, key, 'DisplayVersion', PrevVersion) then
+    PrevVersion := '?';
+  Log('casSQL: atualizacao de ' + PrevVersion + ' em ' + dir);
+end;
+
+function IsUpgrade(): Boolean;
+begin
+  Result := UpgradeMode;
+end;
+
+{ Extrai os bitmaps marcados com `dontcopy` para a pasta temporaria do Setup,
+  antes de InitializeWizard precisar deles. }
+procedure UiExtractAssets();
+var
+  i: Integer;
+begin
+  ExtractTemporaryFile('bar.bmp');
+  ExtractTemporaryFile('sidebar.bmp');
+  ExtractTemporaryFile('card.bmp');
+  ExtractTemporaryFile('divider.bmp');
+  ExtractTemporaryFile('accent.bmp');
+  ExtractTemporaryFile('white.bmp');
+  ExtractTemporaryFile('logo.bmp');
+  ExtractTemporaryFile('wordmark.bmp');
+  ExtractTemporaryFile('hero.bmp');
+  for i := 1 to 6 do
+  begin
+    ExtractTemporaryFile('step-' + IntToStr(i) + '-pending.bmp');
+    ExtractTemporaryFile('step-' + IntToStr(i) + '-active.bmp');
+    ExtractTemporaryFile('step-' + IntToStr(i) + '-done.bmp');
+  end;
+end;
+
+function InitializeSetup(): Boolean;
+var
+  installedVer, newVer: Int64;
+begin
+  Result := True;
+  ReadCommandLineParams();
+  UiExtractAssets();
+  DetectPreviousInstall();
+
+  { Voltar para uma versao mais antiga arrisca o formato dos bancos de dados. }
+  if UpgradeMode and StrToVersion(PrevVersion, installedVer)
+     and StrToVersion('{#MyAppVersion}', newVer)
+     and (ComparePackedVersion(installedVer, newVer) > 0) then
+  begin
+    Log('casSQL: versao instalada ' + PrevVersion + ' e mais nova que {#MyAppVersion}.');
+    SuppressibleMsgBox('O casSQL ' + PrevVersion + ' já está instalado em ' + PrevDir
+      + ' e é mais novo que esta versão ({#MyAppVersion}).' + #13#10#13#10
+      + 'Para não arriscar os bancos de dados, a instalação foi cancelada.',
+      mbError, MB_OK, IDOK);
+    Result := False;
+  end;
+end;
+
+{ Caminho do executavel do servico casSQL registrado, sem aspas. False se nao ha
+  servico com esse nome. }
+function ServiceImagePath(var Path: String): Boolean;
+begin
+  Result := RegQueryStringValue(HKLM,
+    'SYSTEM\CurrentControlSet\Services\{#MyServiceName}', 'ImagePath', Path);
+  if Result then
+    StringChangeEx(Path, '"', '', True);
+end;
+
+{ True se o servico casSQL registrado e o desta instalacao (o WinSW na pasta bin
+  do diretorio de instalacao).
+  Usado no [UninstallRun] e em PrepareToInstall para nunca parar, sobrescrever ou
+  apagar um servico casSQL que pertence a outra pasta. }
+function ServiceIsOurs(): Boolean;
+var
+  path: String;
+begin
+  Result := ServiceImagePath(path)
+    and (CompareText(Trim(path),
+         ExpandConstant('{app}\bin\cassql-service.exe')) = 0);
+end;
+
+{ Roda antes de copiar arquivos, inclusive em modo silencioso. Um texto nao vazio
+  aborta a instalacao e e mostrado ao usuario (codigo de saida 7 no silencioso). }
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  path: String;
+  rc: Integer;
+begin
+  Result := '';
+  if not IsComponentSelected('service') then exit;
+
+  { A senha so e obrigatoria quando ha servico: instalar so as ferramentas em
+    modo silencioso nao precisa dela. A atualizacao mantem a senha atual. }
+  if WizardSilent() and (not UpgradeMode) and (CmdSaPassword = '') and (not CmdGenerate) then
+  begin
+    Log('casSQL: instalacao silenciosa com servico sem /SAPASSWORD nem /GENERATEPASSWORD.');
+    Result := 'A instalação silenciosa com o serviço exige a senha do login sa.' + #13#10#13#10
+      + 'Use /SAPASSWORD="SuaSenhaForte!2026" ou /GENERATEPASSWORD,' + #13#10
+      + 'ou instale só as ferramentas com /COMPONENTS="server,tools,studio".';
+    exit;
+  end;
+
+  if not ServiceImagePath(path) then exit;
+
+  if not ServiceIsOurs() then
+  begin
+    Log('casSQL: servico de outra instalacao encontrado: ' + path);
+    Result := 'Já existe um serviço "casSQL" registrado por outra instalação:' + #13#10
+      + '    ' + path + #13#10#13#10
+      + 'Para não interromper esse servidor, a instalação foi cancelada. Remova o '
+      + 'serviço existente ou desmarque o componente "Registrar e iniciar como '
+      + 'serviço do Windows".';
+    exit;
+  end;
+
+  { Atualizacao: o servidor em execucao trava os binarios da pasta bin.
+    `net stop` so retorna depois que o servico parou. }
+  Log('casSQL: parando o servico para atualizar os arquivos.');
+  Exec(ExpandConstant('{sys}\net.exe'), 'stop {#MyServiceName}', '', SW_HIDE,
+    ewWaitUntilTerminated, rc);
+  { net stop: 0 parou um servico em execucao; 2 ele ja estava parado. }
+  ServiceRestartPending := rc = 0;
+end;
+
+procedure InitializeWizard;
+begin
+  { ---------------- Pagina da senha do `sa` ---------------- }
+  SaPage := CreateInputQueryPage(wpSelectTasks,
+    ExpandConstant('{cm:SaPageCaption}'),
+    ExpandConstant('{cm:SaPageDescription}'),
+    ExpandConstant('{cm:SaRulesLabel}'));
+  SaPage.Add(ExpandConstant('{cm:SaPasswordLabel}'), True);
+  SaPage.Add(ExpandConstant('{cm:SaConfirmLabel}'), True);
+  SaPage.Edits[0].OnChange := @UpdateStrength;
+
+  StrengthBar := TNewProgressBar.Create(SaPage);
+  StrengthBar.Parent := SaPage.Surface;
+  StrengthBar.Left := SaPage.Edits[1].Left;
+  StrengthBar.Width := SaPage.Edits[1].Width;
+  StrengthBar.Top := SaPage.Edits[1].Top + SaPage.Edits[1].Height + ScaleY(10);
+  StrengthBar.Height := ScaleY(8);
+  StrengthBar.Min := 0;
+  StrengthBar.Max := 100;
+  StrengthBar.Position := 0;
+
+  ShowCheck := TNewCheckBox.Create(SaPage);
+  ShowCheck.Parent := SaPage.Surface;
+  ShowCheck.Left := SaPage.Edits[1].Left;
+  ShowCheck.Width := SaPage.Edits[1].Width;
+  ShowCheck.Top := StrengthBar.Top + StrengthBar.Height + ScaleY(12);
+  ShowCheck.Height := ScaleY(17);
+  ShowCheck.Caption := ExpandConstant('{cm:SaShowLabel}');
+  ShowCheck.OnClick := @ToggleShow;
+
+  GenerateCheck := TNewCheckBox.Create(SaPage);
+  GenerateCheck.Parent := SaPage.Surface;
+  GenerateCheck.Left := SaPage.Edits[1].Left;
+  GenerateCheck.Width := SaPage.Edits[1].Width;
+  GenerateCheck.Top := ShowCheck.Top + ShowCheck.Height + ScaleY(6);
+  GenerateCheck.Height := ScaleY(17);
+  GenerateCheck.Caption := ExpandConstant('{cm:SaGenerateLabel}');
+  GenerateCheck.OnClick := @ToggleGenerate;
+
+  HashNoteLabel := TNewStaticText.Create(SaPage);
+  HashNoteLabel.Parent := SaPage.Surface;
+  HashNoteLabel.Left := SaPage.Edits[1].Left;
+  HashNoteLabel.Width := SaPage.Edits[1].Width;
+  HashNoteLabel.Top := GenerateCheck.Top + GenerateCheck.Height + ScaleY(14);
+  HashNoteLabel.WordWrap := True;
+  HashNoteLabel.Caption := 'A senha é gravada como hash PBKDF2-HMAC-SHA256 (100.000 iterações). ' +
+                           'Guarde-a: o valor original não pode ser recuperado depois.';
+  HashNoteLabel.AdjustHeight;
+
+  { ---------------- Pagina de rede e pastas ---------------- }
+  NetPage := CreateInputQueryPage(SaPage.ID,
+    ExpandConstant('{cm:NetPageCaption}'),
+    ExpandConstant('{cm:NetPageDescription}'), '');
+  NetPage.Add(ExpandConstant('{cm:PortLabel}'), False);
+  NetPage.Add(ExpandConstant('{cm:ListenLabel}'), False);
+  NetPage.Add(ExpandConstant('{cm:DataLabel}'), False);
+  NetPage.Add(ExpandConstant('{cm:LogLabel}'), False);
+  { /PORT, /LISTEN, /DATADIR e /LOGDIR tambem preenchem o assistente. Pastas de
+    dados e de log vazias sao preenchidas ao abrir a pagina, dentro da pasta de
+    instalacao escolhida (SyncDirDefaults). }
+  NetPage.Values[0] := CmdPort;
+  NetPage.Values[1] := CmdListen;
+  NetPage.Values[2] := CmdDataDir;
+  NetPage.Values[3] := CmdLogDir;
+
+  ListenWarnLabel := TNewStaticText.Create(NetPage);
+  ListenWarnLabel.Parent := NetPage.Surface;
+  ListenWarnLabel.Left := NetPage.Edits[3].Left;
+  ListenWarnLabel.Width := NetPage.Edits[3].Width;
+  ListenWarnLabel.Top := NetPage.Edits[3].Top + NetPage.Edits[3].Height + ScaleY(14);
+  ListenWarnLabel.WordWrap := True;
+  ListenWarnLabel.Caption := ExpandConstant('{cm:ListenWarning}');
+  ListenWarnLabel.AdjustHeight;
+
+  { Texto proprio de boas-vindas: o padrao do idioma ("Clique em Avancar pra
+    continuar...") e generico e nao cita o casStudio. }
+  if UpgradeMode then
+    WizardForm.WelcomeLabel2.Caption :=
+      'O casSQL ' + PrevVersion + ' já está instalado em ' + PrevDir + '.' + #13#10#13#10
+      + 'A atualização substitui só os programas. Continuam como estão:' + #13#10#13#10
+      + '•  os bancos de dados e os logs;' + #13#10
+      + '•  a senha do login sa e os demais logins;' + #13#10
+      + '•  a porta, o endereço de escuta e as pastas do serviço;' + #13#10
+      + '•  os atalhos e as opções escolhidas na instalação.' + #13#10#13#10
+      + 'O serviço casSQL fica parado durante a cópia dos arquivos e é iniciado '
+      + 'de novo ao final.' + #13#10#13#10
+      + 'Clique em Atualizar para continuar.'
+  else
+    WizardForm.WelcomeLabel2.Caption :=
+      'Este assistente instala o casSQL {#MyAppVersion} neste computador:' + #13#10#13#10
+      + '•  o servidor casSQL, compatível com o protocolo TDS e com T-SQL;' + #13#10
+      + '•  o serviço do Windows, com a senha do login sa definida por você;' + #13#10
+      + '•  o cas Management Studio, para administrar o servidor e executar consultas;' + #13#10
+      + '•  as ferramentas de linha de comando cassql-cli e cassql-installer.' + #13#10#13#10
+      + 'Feche outros programas antes de continuar. Clique em Avançar para começar.';
+
+  { Aplica o visual por ultimo: ele reparenta os controles do assistente, entao
+    todas as paginas precisam existir antes. }
+  UiApplyTheme();
+  UiFitInputPage(SaPage, 2);
+  UiFitInputPage(NetPage, 4);
+  StrengthBar.Width := SaPage.Edits[1].Width;
+  ShowCheck.Width := SaPage.Edits[1].Width;
+  GenerateCheck.Width := SaPage.Edits[1].Width;
+  HashNoteLabel.Width := SaPage.Edits[1].Width;
+  HashNoteLabel.AdjustHeight;
+  ListenWarnLabel.Width := NetPage.Edits[3].Width;
+  ListenWarnLabel.AdjustHeight;
+  if UpgradeMode then
+  begin
+    { Atualiza sempre a pasta instalada, mesmo com /DIR na linha de comando. }
+    WizardForm.DirEdit.Text := PrevDir;
+    UiUseUpgradeSteps();
+  end;
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  { Atualizacao: das boas-vindas direto para a instalacao. Pasta, componentes,
+    tarefas, senha e rede vem da instalacao anterior. }
+  if UpgradeMode then
+  begin
+    Result := (PageID <> wpWelcome) and (PageID <> wpPreparing)
+      and (PageID <> wpInstalling) and (PageID <> wpFinished);
+    exit;
+  end;
+  { Sem o componente de servico nao ha senha nem porta para configurar. }
+  Result := ((PageID = SaPage.ID) or (PageID = NetPage.ID))
+            and (not IsComponentSelected('service'));
+end;
+
+{ Pastas de dados e de log dentro da pasta de instalacao. Um campo que o usuario
+  editou fica como ele deixou; um campo intocado acompanha a pasta escolhida,
+  inclusive se ele voltar e trocar a pasta de instalacao. }
+procedure SyncDirDefaults();
+var
+  base: String;
+begin
+  base := AddBackslash(WizardDirValue);
+  if NetPage.Values[2] = AutoDataDir then
+  begin
+    AutoDataDir := base + 'data';
+    NetPage.Values[2] := AutoDataDir;
+  end;
+  if NetPage.Values[3] = AutoLogDir then
+  begin
+    AutoLogDir := base + 'logs';
+    NetPage.Values[3] := AutoLogDir;
+  end;
+end;
+
+function ValidatePort(const S: String): Boolean;
+var
+  i, v: Integer;
+begin
+  Result := False;
+  if (Length(S) = 0) or (Length(S) > 5) then exit;
+  for i := 1 to Length(S) do
+    if (S[i] < '0') or (S[i] > '9') then exit;
+  v := StrToIntDef(S, 0);
+  Result := (v >= 1) and (v <= 65535);
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+begin
+  Result := True;
+
+  { Em instalacao silenciosa esta funcao ainda e chamada, mas as paginas nunca
+    foram preenchidas e os valores vem da linha de comando (ja validados em
+    InitializeSetup). Validar aqui abriria um MsgBox que, com /SUPPRESSMSGBOXES,
+    nunca retorna e pendura o instalador. }
+  if WizardSilent() then exit;
+
+  if CurPageID = SaPage.ID then
+  begin
+    if GenerateCheck.Checked then exit;
+    if not PasswordMeetsPolicy(SaPage.Values[0]) then
+    begin
+      MsgBox(ExpandConstant('{cm:SaRulesLabel}'), mbError, MB_OK);
+      WizardForm.ActiveControl := SaPage.Edits[0];
+      Result := False;
+      exit;
+    end;
+    if SaPage.Values[0] <> SaPage.Values[1] then
+    begin
+      MsgBox('As senhas digitadas nao conferem.', mbError, MB_OK);
+      WizardForm.ActiveControl := SaPage.Edits[1];
+      Result := False;
+      exit;
+    end;
+  end;
+
+  if CurPageID = NetPage.ID then
+  begin
+    if not ValidatePort(NetPage.Values[0]) then
+    begin
+      MsgBox('Porta TCP invalida. Informe um numero entre 1 e 65535.', mbError, MB_OK);
+      WizardForm.ActiveControl := NetPage.Edits[0];
+      Result := False;
+      exit;
+    end;
+    if Trim(NetPage.Values[1]) = '' then
+    begin
+      MsgBox('Informe um endereco de escuta (por exemplo, 127.0.0.1).', mbError, MB_OK);
+      WizardForm.ActiveControl := NetPage.Edits[1];
+      Result := False;
+      exit;
+    end;
+    if Trim(NetPage.Values[2]) = '' then
+    begin
+      MsgBox('Informe a pasta de dados.', mbError, MB_OK);
+      WizardForm.ActiveControl := NetPage.Edits[2];
+      Result := False;
+      exit;
+    end;
+    if Trim(NetPage.Values[3]) = '' then
+    begin
+      MsgBox('Informe a pasta de logs.', mbError, MB_OK);
+      WizardForm.ActiveControl := NetPage.Edits[3];
+      Result := False;
+      exit;
+    end;
+  end;
+end;
+
+{ Em instalacao silenciosa as paginas do wizard nunca sao criadas, logo os valores
+  vem da linha de comando. }
+function GetPort(Param: String): String;
+begin
+  if WizardSilent() then Result := CmdPort else Result := NetPage.Values[0];
+end;
+
+function GetListen(Param: String): String;
+begin
+  if WizardSilent() then Result := Trim(CmdListen) else Result := Trim(NetPage.Values[1]);
+end;
+
+{ Sem valor (silencioso sem /DATADIR ou /LOGDIR): dentro da pasta de instalacao. }
+function GetDataDir(Param: String): String;
+begin
+  if WizardSilent() then Result := Trim(CmdDataDir) else Result := Trim(NetPage.Values[2]);
+  if Result = '' then Result := ExpandConstant('{app}\data');
+end;
+
+function GetLogDir(Param: String): String;
+begin
+  if WizardSilent() then Result := Trim(CmdLogDir) else Result := Trim(NetPage.Values[3]);
+  if Result = '' then Result := ExpandConstant('{app}\logs');
+end;
+
+function UseGeneratedPassword(): Boolean;
+begin
+  if WizardSilent() then Result := CmdGenerate else Result := GenerateCheck.Checked;
+end;
+
+function TypedPassword(): String;
+begin
+  if WizardSilent() then Result := CmdSaPassword else Result := SaPage.Values[0];
+end;
+
+{ Extrai o valor de uma chave string de um JSON simples.
+  Suficiente aqui porque o alfabeto de senha do gerador (OsRng) nao contem
+  `"` nem `\`, logo o valor nunca vem com escapes. }
+function JsonStringValue(const Json, Key: String): String;
+var
+  marker: String;
+  startPos, endPos: Integer;
+begin
+  Result := '';
+  marker := '"' + Key + '": "';
+  startPos := Pos(marker, Json);
+  if startPos = 0 then exit;
+  startPos := startPos + Length(marker);
+  endPos := startPos;
+  while (endPos <= Length(Json)) and (Json[endPos] <> '"') do
+    endPos := endPos + 1;
+  if endPos > Length(Json) then exit;
+  Result := Copy(Json, startPos, endPos - startPos);
+end;
+
+{ Roda o cassql-installer para gravar a senha do `sa` e os arquivos de servico.
+  A senha vai por CASSQL_SA_PASSWORD, nunca pela linha de comando. }
+function ConfigureSaPassword(): Boolean;
+var
+  installer, params, jsonPath, json, cmdLine, batPath: String;
+  jsonRaw: AnsiString;
+  bat: TStringList;
+  resultCode: Integer;
+begin
+  Result := False;
+  installer := ExpandConstant('{app}\bin\cassql-installer.exe');
+  jsonPath := ExpandConstant('{tmp}\cassql-install-result.json');
+
+  params := 'install --os windows'
+    + ' --binary "' + ExpandConstant('{app}\bin\cassql.exe') + '"'
+    + ' --data-dir "' + GetDataDir('') + '"'
+    + ' --log-dir "' + GetLogDir('') + '"'
+    + ' --output-dir "' + ExpandConstant('{app}\bin') + '"'
+    + ' --port ' + GetPort('')
+    + ' --listen ' + GetListen('')
+    + ' --json';
+
+  if UseGeneratedPassword() then
+    params := params + ' --generate-password'
+  else
+    SetEnvironmentVariable('CASSQL_SA_PASSWORD', TypedPassword());
+
+  { O Pascal Script nao captura stdout, entao a saida vai para um arquivo. O comando
+    fica num .cmd temporario: passar aspas aninhadas direto no /C do cmd.exe quebra
+    o parsing dos argumentos (foi o que fez o configurador sair com codigo 2). }
+  batPath := ExpandConstant('{tmp}\cassql-configure.cmd');
+  bat := TStringList.Create;
+  try
+    bat.Add('@echo off');
+    bat.Add('"' + installer + '" ' + params + ' > "' + jsonPath + '" 2>&1');
+    bat.Add('exit /b %ERRORLEVEL%');
+    bat.SaveToFile(batPath);
+  finally
+    bat.Free;
+  end;
+
+  cmdLine := '/C "' + batPath + '"';
+  try
+    if not Exec(ExpandConstant('{cmd}'), cmdLine, ExpandConstant('{app}\bin'), SW_HIDE,
+                ewWaitUntilTerminated, resultCode) then
+    begin
+      Log('casSQL: falha ao executar cassql-installer.');
+      SuppressibleMsgBox('Nao foi possivel executar o configurador do casSQL.',
+        mbError, MB_OK, IDOK);
+      exit;
+    end;
+  finally
+    SetEnvironmentVariable('CASSQL_SA_PASSWORD', '');
+    DeleteFile(batPath);
+  end;
+
+  if LoadStringFromFile(jsonPath, jsonRaw) then
+    json := String(jsonRaw)
+  else
+    json := '';
+
+  if resultCode <> 0 then
+  begin
+    Log('casSQL: cassql-installer retornou ' + IntToStr(resultCode) + '. Saida: ' + json);
+    SuppressibleMsgBox('A configuracao da senha do login `sa` falhou (codigo '
+      + IntToStr(resultCode) + ').' + #13#10#13#10 + json, mbError, MB_OK, IDOK);
+    exit;
+  end;
+
+  if UseGeneratedPassword() then
+  begin
+    GeneratedPassword := JsonStringValue(json, 'generated_sa_password');
+    if GeneratedPassword = '' then
+    begin
+      Log('casSQL: nao foi possivel ler generated_sa_password do JSON.');
+      SuppressibleMsgBox('A senha gerada nao pode ser lida da saida do configurador.',
+        mbError, MB_OK, IDOK);
+      exit;
+    end;
+  end;
+
+  DeleteFile(jsonPath);
+
+  { Em instalacao silenciosa nao ha pagina final para exibir a senha gerada,
+    entao ela e gravada ao lado dos binarios para quem automatizou a instalacao. }
+  if WizardSilent() and (GeneratedPassword <> '') then
+    SaveStringToFile(ExpandConstant('{app}\sa-password.txt'),
+      'Senha gerada para o login `sa` do casSQL.' + #13#10
+      + 'Guarde-a e apague este arquivo.' + #13#10#13#10
+      + GeneratedPassword + #13#10, False);
+
+  Result := True;
+end;
+
+{ Escreve o XML do WinSW apontando para os caminhos escolhidos no wizard. }
+procedure WriteServiceXml();
+var
+  xml: TStringList;
+  appDir: String;
+begin
+  appDir := ExpandConstant('{app}');
+  xml := TStringList.Create;
+  try
+    xml.Add('<?xml version="1.0" encoding="UTF-8"?>');
+    xml.Add('<!-- Gerado pelo instalador do casSQL. cassql.exe e um binario de console;');
+    xml.Add('     o WinSW faz a ponte com o Service Control Manager do Windows. -->');
+    xml.Add('<service>');
+    xml.Add('    <id>{#MyServiceName}</id>');
+    xml.Add('    <name>casSQL Database Engine</name>');
+    xml.Add('    <description>Motor de banco de dados casSQL, compativel com Microsoft SQL Server (MS-TDS 7.4/8.0).</description>');
+    xml.Add('    <executable>' + appDir + '\bin\cassql.exe</executable>');
+    xml.Add('    <arguments>--data-dir "' + GetDataDir('') + '" --log-dir "' + GetLogDir('')
+            + '" --listen ' + GetListen('') + ' --port ' + GetPort('') + '</arguments>');
+    xml.Add('    <workingdirectory>' + appDir + '\bin</workingdirectory>');
+    xml.Add('    <startmode>Automatic</startmode>');
+    xml.Add('    <logpath>' + GetLogDir('') + '</logpath>');
+    xml.Add('    <log mode="roll-by-size">');
+    xml.Add('        <sizeThreshold>10240</sizeThreshold>');
+    xml.Add('        <keepFiles>8</keepFiles>');
+    xml.Add('    </log>');
+    xml.Add('    <onfailure action="restart" delay="5 sec"/>');
+    xml.Add('    <onfailure action="restart" delay="10 sec"/>');
+    xml.Add('    <onfailure action="restart" delay="30 sec"/>');
+    xml.Add('    <resetfailure>1 hour</resetfailure>');
+    xml.Add('    <stoptimeout>30 sec</stoptimeout>');
+    xml.Add('</service>');
+    xml.SaveToFile(appDir + '\bin\cassql-service.xml');
+  finally
+    xml.Free;
+  end;
+end;
+
+{ Registra o servico com o WinSW, configura a politica de reinicio e inicia.
+  Retorna False se qualquer etapa obrigatoria falhar. }
+function RegisterAndStartService(): Boolean;
+var
+  wrapper: String;
+  resultCode: Integer;
+begin
+  Result := False;
+  ServiceRestartPending := False;
+  wrapper := ExpandConstant('{app}\bin\cassql-service.exe');
+
+  { Reinstalacao sem a chave de desinstalacao (nao detectada como atualizacao):
+    PrepareToInstall ja garantiu que o servico existente e o desta pasta. O WinSW
+    recusa `install` sobre um servico registrado, entao ele e removido e
+    registrado de novo com o XML novo. }
+  if ServiceIsOurs() then
+    Exec(wrapper, 'uninstall', ExpandConstant('{app}\bin'), SW_HIDE,
+      ewWaitUntilTerminated, resultCode);
+
+  if not Exec(wrapper, 'install', ExpandConstant('{app}\bin'), SW_HIDE,
+              ewWaitUntilTerminated, resultCode) or (resultCode <> 0) then
+  begin
+    Log('casSQL: WinSW install retornou ' + IntToStr(resultCode));
+    SuppressibleMsgBox('Nao foi possivel registrar o servico do Windows (codigo '
+      + IntToStr(resultCode) + ').', mbError, MB_OK, IDOK);
+    exit;
+  end;
+
+  { Politica de reinicio e conveniencia: uma falha aqui nao invalida a instalacao. }
+  if not Exec(ExpandConstant('{sys}\sc.exe'),
+              'failure {#MyServiceName} reset= 86400 actions= restart/5000/restart/10000/restart/30000',
+              '', SW_HIDE, ewWaitUntilTerminated, resultCode) then
+    Log('casSQL: nao foi possivel definir a politica de reinicio do servico.');
+
+  if WizardIsTaskSelected('firewall') then
+  begin
+    { Nome fixo: reinstalar nao duplica a regra e a desinstalacao consegue
+      remove-la sem saber qual porta foi escolhida. }
+    Exec(ExpandConstant('{sys}\netsh.exe'),
+      'advfirewall firewall delete rule name="{#MyFirewallRule}"',
+      '', SW_HIDE, ewWaitUntilTerminated, resultCode);
+    if not Exec(ExpandConstant('{sys}\netsh.exe'),
+                'advfirewall firewall add rule name="{#MyFirewallRule}" dir=in '
+                + 'action=allow protocol=TCP localport=' + GetPort(''),
+                '', SW_HIDE, ewWaitUntilTerminated, resultCode) then
+      Log('casSQL: nao foi possivel criar a regra de firewall.');
+  end;
+
+  if not Exec(wrapper, 'start', ExpandConstant('{app}\bin'), SW_HIDE,
+              ewWaitUntilTerminated, resultCode) or (resultCode <> 0) then
+  begin
+    Log('casSQL: WinSW start retornou ' + IntToStr(resultCode));
+    SuppressibleMsgBox('O servico foi registrado, mas nao iniciou (codigo '
+      + IntToStr(resultCode) + ').' + #13#10
+      + 'Verifique os logs em ' + GetLogDir('') + '.', mbError, MB_OK, IDOK);
+    exit;
+  end;
+
+  Result := True;
+end;
+
+{ Atualizacao: so inicia o servico de novo. O XML do WinSW, a senha do sa e o
+  registro no Windows ficam como estavam. }
+function StartServiceAfterUpgrade(): Boolean;
+var
+  rc: Integer;
+begin
+  Result := False;
+  ServiceRestartPending := False;
+  if not ServiceIsOurs() then
+  begin
+    Log('casSQL: atualizacao sem o servico desta pasta registrado; nada a iniciar.');
+    Result := True;
+    exit;
+  end;
+  WizardForm.StatusLabel.Caption := 'Iniciando o serviço casSQL...';
+  { PrepareToInstall parou o servico, entao qualquer codigo diferente de 0 e falha. }
+  Exec(ExpandConstant('{sys}\net.exe'), 'start {#MyServiceName}', '', SW_HIDE,
+    ewWaitUntilTerminated, rc);
+  if rc <> 0 then
+  begin
+    Log('casSQL: net start retornou ' + IntToStr(rc));
+    SuppressibleMsgBox('Os arquivos foram atualizados, mas o serviço casSQL não iniciou '
+      + '(código ' + IntToStr(rc) + ').' + #13#10#13#10
+      + 'Os bancos de dados não foram alterados. Veja o motivo no log do serviço, na '
+      + 'pasta de logs do casSQL.', mbError, MB_OK, IDOK);
+    exit;
+  end;
+  Result := True;
+end;
+
+{ Grava um atalho sem notificar o Shell (ver o comentario no lugar do [Icons]).
+  Falhar num atalho nao invalida a instalacao: so registra no log. }
+procedure AddShortcut(const LinkFile, Target, Params, WorkDir, Icon, Comment: String);
+begin
+  if not ForceDirectories(ExtractFileDir(LinkFile)) then
+  begin
+    Log('casSQL: nao foi possivel criar a pasta do atalho ' + LinkFile);
+    exit;
+  end;
+  try
+    CreateShellLink(LinkFile, Comment, Target, Params, WorkDir, Icon, 0, SW_SHOWNORMAL);
+    Log('casSQL: atalho criado: ' + LinkFile);
+  except
+    Log('casSQL: falha ao criar o atalho ' + LinkFile + ': ' + GetExceptionMessage);
+  end;
+end;
+
+procedure CreateShortcuts();
+var
+  grp, app, bin: String;
+begin
+  if WizardNoIcons then exit;
+  WizardForm.StatusLabel.Caption := 'Criando atalhos...';
+  grp := ExpandConstant('{group}');
+  app := ExpandConstant('{app}');
+  bin := app + '\bin';
+
+  if IsComponentSelected('studio') then
+  begin
+    AddShortcut(grp + '\{#LnkStudio}.lnk', bin + '\casstudio.exe', '', bin,
+      app + '\studio.ico', 'Administração e consultas do casSQL');
+    if WizardIsTaskSelected('studioicon') then
+      AddShortcut(ExpandConstant('{autodesktop}') + '\{#LnkStudio}.lnk',
+        bin + '\casstudio.exe', '', bin, app + '\studio.ico',
+        'Administração e consultas do casSQL');
+  end;
+  AddShortcut(grp + '\{#LnkConfig}.lnk', bin + '\cassql-installer.exe', 'gui', bin,
+    app + '\icon.ico', 'Abre a interface gráfica de configuração do serviço');
+  AddShortcut(grp + '\{#LnkConsole}.lnk', ExpandConstant('{cmd}'),
+    '/K "cd /d ' + bin + '"', bin, app + '\icon.ico', 'Prompt na pasta das ferramentas');
+  AddShortcut(grp + '\{#LnkDocs}.lnk', app + '\README-casSQL.md', '', app, '', '');
+  AddShortcut(grp + '\' + ExpandConstant('{cm:UninstallProgram,{#MyAppName}}') + '.lnk',
+    ExpandConstant('{uninstallexe}'), '', app, '', '');
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep <> ssPostInstall then exit;
+  CreateShortcuts();
+  if not IsComponentSelected('service') then exit;
+
+  if UpgradeMode then
+  begin
+    ConfigureFailed := not StartServiceAfterUpgrade();
+    exit;
+  end;
+
+  { ssPostInstall roda DEPOIS das entradas [Run], entao toda a sequencia que
+    depende da senha fica aqui, nesta ordem: senha -> XML -> registrar -> iniciar.
+    O cassql-installer tambem grava um cassql-service.xml, sem o endereco de
+    escuta; o XML do instalador vem depois para prevalecer. }
+  ConfigureFailed := not ConfigureSaPassword();
+  if not ConfigureFailed then
+  begin
+    WriteServiceXml();
+    ConfigureFailed := not RegisterAndStartService();
+  end;
+end;
+
+{ Liga cada pagina a uma etapa da barra lateral, ao titulo do cartao e a dica.
+  O mapeamento segue a ordem real do assistente, sem pular nem repetir etapa. }
+procedure UiSyncChrome(CurPageID: Integer);
+begin
+  if UpgradeMode then
+  begin
+    if CurPageID = wpWelcome then
+    begin
+      UiHighlightStep(1);
+      UiSetCardHeader('Atualizar o casSQL',
+        'Versão instalada: ' + PrevVersion + '. Nova versão: {#MyAppVersion}.');
+      UiSetHint('Nada é perguntado de novo: pasta, senha, porta e pastas de dados '
+        + 'continuam as da instalação atual.');
+      WizardForm.NextButton.Caption := 'Atualizar';
+    end
+    else if CurPageID = wpFinished then
+    begin
+      UiHighlightStep(3);
+      UiSetCardHeader('Atualização concluída',
+        'O casSQL {#MyAppVersion} substituiu a versão ' + PrevVersion + '.');
+      UiSetHint('Os bancos de dados e os logins não foram alterados.');
+    end
+    else
+    begin
+      UiHighlightStep(2);
+      UiSetCardHeader('Atualizando o casSQL',
+        'Parando o serviço, trocando os programas e iniciando o serviço de novo.');
+      UiSetHint('Os bancos de dados e os logs não são tocados.');
+    end;
+    exit;
+  end;
+
+  if CurPageID = wpWelcome then
+  begin
+    UiHighlightStep(1);
+    UiSetCardHeader('Bem-vindo ao casSQL',
+      'Servidor de banco de dados compatível com o Microsoft SQL Server.');
+    UiSetHint('Este assistente instala o casSQL e configura o serviço do Windows.');
+  end
+  else if CurPageID = wpLicense then
+  begin
+    UiHighlightStep(2);
+    UiSetCardHeader('Contrato de licença',
+      'Leia e aceite os termos para continuar.');
+    UiSetHint('O casSQL é distribuído sob a licença MIT.');
+  end
+  else if CurPageID = wpSelectDir then
+  begin
+    UiHighlightStep(3);
+    UiSetCardHeader('Local de instalação',
+      'Escolha a pasta onde os arquivos do programa serão gravados.');
+    UiSetHint('Os bancos de dados e os logs ficam dentro desta pasta, em data e '
+      + 'logs. Você pode trocá-las mais adiante.');
+  end
+  else if (CurPageID = wpSelectComponents) or (CurPageID = wpSelectTasks) then
+  begin
+    UiHighlightStep(4);
+    UiSetCardHeader('Componentes e integração',
+      'Selecione o que será instalado e como o casSQL se integra ao sistema.');
+    UiSetHint('O cas Management Studio administra o servidor e executa consultas. '
+      + 'Mantenha o serviço marcado para o casSQL iniciar com o Windows.');
+  end
+  else if CurPageID = SaPage.ID then
+  begin
+    UiHighlightStep(5);
+    UiSetCardHeader('Senha do administrador',
+      'Defina a senha do login sa, a conta administrativa do servidor.');
+    UiSetHint('A senha é gravada como hash PBKDF2 e não pode ser recuperada depois. Guarde-a em local seguro.');
+  end
+  else if CurPageID = NetPage.ID then
+  begin
+    UiHighlightStep(5);
+    UiSetCardHeader('Rede e armazenamento',
+      'Escolha a porta, o endereço de escuta e as pastas de dados e de log.');
+    UiSetHint('Mantenha 127.0.0.1 enquanto o TLS e o firewall não estiverem configurados.');
+  end
+  else if CurPageID = wpReady then
+  begin
+    UiHighlightStep(5);
+    UiSetCardHeader('Pronto para instalar',
+      'Revise as opções antes de gravar qualquer arquivo no disco.');
+    UiSetHint('Nada foi gravado ainda. Use Voltar para ajustar qualquer escolha.');
+  end
+  else if (CurPageID = wpPreparing) or (CurPageID = wpInstalling) then
+  begin
+    UiHighlightStep(5);
+    UiSetCardHeader('Instalando o casSQL',
+      'Copiando arquivos e registrando o serviço do Windows.');
+    UiSetHint('Isso costuma levar poucos segundos.');
+  end
+  else if CurPageID = wpFinished then
+  begin
+    UiHighlightStep(6);
+    UiSetCardHeader('Instalação concluída',
+      'O casSQL está instalado e pronto para receber conexões.');
+    UiSetHint('Use o atalho no menu Iniciar para abrir o configurador quando precisar.');
+  end;
+end;
+
+{ Texto da pagina final da atualizacao. Porta e endereco nao sao citados: a
+  atualizacao nao os le, so mantem o que esta configurado. }
+function UpgradeFinishedText(): String;
+begin
+  Result := 'O casSQL foi atualizado em ' + PrevDir + '.' + #13#10#13#10
+    + 'Os bancos de dados, os logs, a senha do login sa e a configuração do serviço '
+    + 'foram mantidos.';
+  if not IsComponentSelected('service') then exit;
+  if not ServiceIsOurs() then
+    Result := Result + #13#10#13#10
+      + 'Não há serviço do Windows registrado para esta pasta. Para registrá-lo, abra '
+      + '"Configurar serviço casSQL" no menu Iniciar.'
+  else if ConfigureFailed then
+    Result := Result + #13#10#13#10
+      + 'O serviço casSQL não iniciou depois da atualização. Abra "Serviços" do Windows '
+      + 'para iniciá-lo; o motivo fica no log do serviço, na pasta de logs do casSQL.'
+  else
+    Result := Result + #13#10#13#10 + 'O serviço casSQL foi iniciado de novo.';
+end;
+
+function InstallFinishedText(): String;
+begin
+  if not IsComponentSelected('service') then
+  begin
+    Result := 'Os arquivos do casSQL foram instalados. O serviço do Windows não foi registrado.'
+      + #13#10#13#10
+      + 'Para registrar o serviço depois, abra "Configurar serviço casSQL" no menu Iniciar.';
+    if IsComponentSelected('studio') then
+      Result := Result + #13#10#13#10
+        + 'O cas Management Studio está no menu Iniciar e conecta a qualquer servidor casSQL '
+        + 'ou SQL Server.';
+    exit;
+  end;
+
+  if ConfigureFailed then
+  begin
+    Result := 'Os arquivos foram instalados, mas a configuração do serviço falhou.' + #13#10#13#10
+      + 'Abra "Configurar serviço casSQL" no menu Iniciar para concluir a configuração. '
+      + 'O log da instalação traz o motivo da falha.';
+    exit;
+  end;
+
+  Result := 'O serviço casSQL está em execução em ' + GetListen('') + ':' + GetPort('') + '.'
+          + #13#10#13#10;
+  if GeneratedPassword <> '' then
+    Result := Result + 'Senha gerada para o login sa. Guarde agora: ela não será exibida de novo.'
+            + #13#10 + '    ' + GeneratedPassword + #13#10#13#10;
+  if IsComponentSelected('studio') then
+    Result := Result + 'Para administrar o servidor e executar consultas, abra o cas Management '
+            + 'Studio e conecte em ' + GetListen('') + ',' + GetPort('') + ' com o login sa.'
+  else
+    Result := Result + 'Para conectar pela linha de comando:' + #13#10
+            + '    cassql-cli query --host ' + GetListen('')
+            + ' --port ' + GetPort('') + ' --user sa --sql "SELECT @@VERSION"';
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  UiSyncChrome(CurPageID);
+
+  if CurPageID = NetPage.ID then
+    SyncDirDefaults();
+
+  if CurPageID <> wpFinished then exit;
+  if UpgradeMode then
+    WizardForm.FinishedLabel.Caption := UpgradeFinishedText()
+  else
+    WizardForm.FinishedLabel.Caption := InstallFinishedText();
+  UiLayoutFinished();
+end;
+
+{ Tira a pasta bin do PATH do sistema. A entrada do [Registry] so acrescenta, e
+  cada desinstalacao deixava uma pasta inexistente no PATH. }
+procedure RemoveFromSystemPath(const Dir: String);
+var
+  path, padded: String;
+  i: Integer;
+begin
+  if not RegQueryStringValue(HKLM, '{#EnvKey}', 'Path', path) then exit;
+  padded := ';' + path + ';';
+  i := Pos(';' + Uppercase(Dir) + ';', Uppercase(padded));
+  if i = 0 then exit;
+  Delete(padded, i, Length(Dir) + 1);
+  path := Copy(padded, 2, Length(padded) - 2);
+  if RegWriteExpandStringValue(HKLM, '{#EnvKey}', 'Path', path) then
+    Log('casSQL: removido do PATH: ' + Dir);
+end;
+
+{ Desinstalacao: para e remove o servico, e a regra de firewall dele, so se o
+  servico casSQL registrado for o desta pasta. Avaliado aqui, na hora de
+  desinstalar: desinstalar uma copia "so ferramentas" ou de outra pasta nao toca
+  no servidor de outra instalacao. Roda antes de os arquivos serem apagados. }
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  rc: Integer;
+begin
+  if CurUninstallStep <> usUninstall then exit;
+  RemoveFromSystemPath(ExpandConstant('{app}\bin'));
+  if not ServiceIsOurs() then
+  begin
+    Log('casSQL: o servico registrado nao e desta pasta (ou nao existe); mantido.');
+    exit;
+  end;
+  { net stop espera o servico parar: os binarios ficam livres para serem apagados. }
+  Exec(ExpandConstant('{sys}\net.exe'), 'stop {#MyServiceName}', '', SW_HIDE,
+    ewWaitUntilTerminated, rc);
+  Exec(ExpandConstant('{app}\bin\cassql-service.exe'), 'uninstall',
+    ExpandConstant('{app}\bin'), SW_HIDE, ewWaitUntilTerminated, rc);
+  if ServiceIsOurs() then
+    Exec(ExpandConstant('{sys}\sc.exe'), 'delete {#MyServiceName}', '', SW_HIDE,
+      ewWaitUntilTerminated, rc);
+  Exec(ExpandConstant('{sys}\netsh.exe'),
+    'advfirewall firewall delete rule name="{#MyFirewallRule}"', '', SW_HIDE,
+    ewWaitUntilTerminated, rc);
+  Log('casSQL: servico removido.');
+end;
+
+procedure DeinitializeSetup();
+var
+  rc: Integer;
+begin
+  { Nao deixa a senha em claro na memoria do script mais do que o necessario. }
+  GeneratedPassword := '';
+  SetEnvironmentVariable('CASSQL_SA_PASSWORD', '');
+
+  { Cancelada ou com erro depois de parar o servico: religa o servidor. }
+  if ServiceRestartPending then
+  begin
+    Log('casSQL: instalacao interrompida com o servico parado; iniciando de novo.');
+    Exec(ExpandConstant('{sys}\net.exe'), 'start {#MyServiceName}', '', SW_HIDE,
+      ewWaitUntilTerminated, rc);
+  end;
+end;

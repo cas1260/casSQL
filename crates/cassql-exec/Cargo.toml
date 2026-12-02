@@ -1,0 +1,32 @@
+[package]
+name = "cassql-exec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Motor de execução relacional, procedural e multi-sessão T-SQL do casSQL"
+
+[dependencies]
+cassql-core = { path = "../cassql-core" }
+cassql-types = { path = "../cassql-types" }
+cassql-storage = { path = "../cassql-storage" }
+cassql-catalog = { path = "../cassql-catalog" }
+cassql-plan = { path = "../cassql-plan" }
+cassql-txn = { path = "../cassql-txn" }
+cassql-wal = { path = "../cassql-wal" }
+cassql-sql-parser = { path = "../cassql-sql-parser" }
+cassql-sql-lexer = { path = "../cassql-sql-lexer" }
+cassql-funcs = { path = "../cassql-funcs" }
+cassql-backup = { path = "../cassql-backup" }
+cassql-auth = { path = "../cassql-auth" }
+cassql-crypto = { path = "../cassql-crypto" } # SEC: DDL/funcoes de criptografia
+cassql-admin = { path = "../cassql-admin" }
+cassql-agent = { path = "../cassql-agent" }
+cassql-diag = { path = "../cassql-diag" }
+chrono.workspace = true
+uuid.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true

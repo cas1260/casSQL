@@ -1,0 +1,18 @@
+[package]
+name = "cassql-installer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Instalador do serviço casSQL (Windows/macOS/Linux) com configuração da senha do login `sa`"
+
+[[bin]]
+name = "cassql-installer"
+path = "src/main.rs"
+
+[dependencies]
+cassql-auth = { path = "../../crates/cassql-auth" }
+cassql-platform = { path = "../../crates/cassql-platform" }
+clap.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true

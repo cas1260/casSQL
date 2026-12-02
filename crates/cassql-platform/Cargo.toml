@@ -1,0 +1,16 @@
+[package]
+name = "cassql-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Abstração multiplataforma para caminhos, fsync durável, serviços nativos (launchd/systemd/Windows) e sinais do casSQL"
+
+[dependencies]
+cassql-core = { path = "../cassql-core" }
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# Windows-specific APIs are accessed via std/conditional code; avoid heavy deps in v0.

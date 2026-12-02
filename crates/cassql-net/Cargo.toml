@@ -1,0 +1,23 @@
+[package]
+name = "cassql-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Servidor de rede assíncrono TCP/TLS multi-sessão sobre Tokio para MS-TDS 7.4 e 8.0 do casSQL"
+
+[dependencies]
+cassql-core = { path = "../cassql-core" }
+cassql-types = { path = "../cassql-types" }
+cassql-tds = { path = "../cassql-tds" }
+cassql-exec = { path = "../cassql-exec" }
+cassql-auth = { path = "../cassql-auth" }
+cassql-crypto = { path = "../cassql-crypto" }
+cassql-diag = { path = "../cassql-diag" }
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tokio-rustls.workspace = true
+rustls.workspace = true
+bytes.workspace = true
+uuid.workspace = true

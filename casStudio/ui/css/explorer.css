@@ -1,0 +1,53 @@
+/* Pesquisador de Objetos (.oe-) e Detalhes (.od-). Só variáveis de tema. */
+.oe-root { display: flex; flex-direction: column; height: 100%; min-height: 0; background: var(--bg-panel); color: var(--fg); font-size: var(--font-size, 12px); }
+.oe-bar { flex: 0 0 auto; border-bottom: 1px solid var(--border); }
+.oe-bar .tb-btn:disabled { opacity: .4; }
+.oe-bar .tb-btn.active { background: var(--bg-sel); }
+.oe-collapse-ic { font-size: 14px; line-height: 16px; display: inline-block; width: 16px; text-align: center; color: var(--fg-dim); }
+.oe-empty { padding: 14px 12px; color: var(--fg-dim); }
+.oe-tree { flex: 1 1 auto; overflow: auto; outline: none; padding: 2px 0 8px; user-select: none; }
+.oe-tree:focus-visible { box-shadow: inset 0 0 0 1px var(--accent); }
+.oe-row { display: flex; align-items: center; gap: 3px; height: 20px; padding-right: 8px; white-space: nowrap; cursor: default; }
+.oe-row:hover { background: var(--bg-hover); }
+.oe-row.oe-selected { background: var(--bg-sel-inactive); }
+.oe-tree:focus .oe-row.oe-selected { background: var(--bg-sel); color: var(--fg-sel); }
+.oe-row.oe-primary { outline: 1px dotted var(--accent); outline-offset: -1px; }
+.oe-tw { display: inline-block; width: 12px; text-align: center; color: var(--fg-dim); font-size: 10px; flex: 0 0 12px; cursor: pointer; }
+.oe-tree:focus .oe-row.oe-selected .oe-tw { color: var(--fg-sel); }
+.oe-label { overflow: hidden; text-overflow: ellipsis; }
+.oe-row .ic { flex: 0 0 16px; }
+.oe-disabled .oe-label { color: var(--fg-dim); text-decoration: line-through; text-decoration-thickness: 1px; }
+.oe-italic .oe-label { font-style: italic; color: var(--fg-dim); }
+.oe-tree:focus .oe-row.oe-selected.oe-italic .oe-label, .oe-tree:focus .oe-row.oe-selected.oe-disabled .oe-label { color: var(--fg-sel); }
+.oe-system .oe-label { opacity: .9; }
+.oe-dead .oe-label { color: var(--error); }
+.oe-more { height: 20px; line-height: 20px; color: var(--fg-dim); font-style: italic; }
+.oe-kids[hidden] { display: none; }
+
+.oe-frow { display: flex; align-items: center; gap: 8px; margin: 4px 0; }
+.oe-hint { color: var(--fg-dim); font-size: 11px; margin: 6px 0; white-space: normal; }
+.oe-depbox { white-space: pre-wrap; max-height: 90px; overflow: auto; }
+.oe-pg { padding: 4px 2px; }
+.oe-pg .propgrid { height: 360px; }
+
+/* Detalhes do Pesquisador de Objetos */
+.od { display: flex; flex-direction: column; height: 100%; min-height: 0; background: var(--bg); color: var(--fg); }
+.od-bar { display: flex; align-items: center; gap: 6px; padding: 3px 6px; border-bottom: 1px solid var(--border); background: var(--bg-panel); flex: 0 0 auto; }
+.od-crumbs { display: flex; align-items: center; gap: 2px; flex: 1 1 auto; overflow: hidden; white-space: nowrap; }
+.od-crumb { cursor: pointer; padding: 1px 4px; border-radius: 2px; }
+.od-crumb:hover { background: var(--bg-hover); }
+.od-crumb.last { font-weight: 600; cursor: default; }
+.od-sep { color: var(--fg-dim); }
+.od-search { display: flex; align-items: center; gap: 4px; }
+.od-search .inp { width: 190px; }
+.od-body { flex: 1 1 auto; min-height: 0; overflow: auto; }
+.od-table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+.od-table th { position: sticky; top: 0; background: var(--bg-alt); border-bottom: 1px solid var(--border); border-right: 1px solid var(--grid-line); text-align: left; padding: 3px 6px; font-weight: 600; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.od-table td { padding: 2px 6px; border-bottom: 1px solid var(--grid-line); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.od-table td.num, .od-table th.num { text-align: right; }
+.od-table tr.sel td { background: var(--bg-sel-inactive); }
+.od-body:focus-within .od-table tr.sel td { background: var(--bg-sel); color: var(--fg-sel); }
+.od-table tr:hover td { background: var(--bg-hover); }
+.od-name { display: flex; align-items: center; gap: 4px; }
+.od-status { flex: 0 0 auto; padding: 2px 8px; border-top: 1px solid var(--border); background: var(--bg-panel); color: var(--fg-dim); }
+.od-empty { padding: 16px; color: var(--fg-dim); }

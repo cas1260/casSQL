@@ -1,0 +1,1090 @@
+use cassql_core::{CasError, CasResult};
+use chrono::{FixedOffset, TimeZone};
+use uuid::Uuid;
+
+use crate::datetime::{
+    apply_time_scale, days_to_naive_date, dto_to_fixed_datetime, fixed_datetime_to_dto,
+    format_date, format_datetime, format_datetime_with_style, format_datetimeoffset, format_time,
+    micros_to_naive_datetime, naive_date_to_days, naive_datetime_to_micros, naive_time_to_micros,
+    parse_date, parse_datetime, parse_datetime_with_style, parse_datetimeoffset, parse_time,
+    to_smalldatetime, validate_datetime_range,
+};
+use crate::decimal::{format_decimal, overflow_error};
+use crate::{SqlType, SqlValue};
+
+/// Returns the SQL Server data type precedence rank (higher value = higher precedence).
+pub fn type_precedence(ty: &SqlType) -> u8 {
+    match ty {
+        SqlType::SqlVariant => 100,
+        SqlType::Xml => 95,
+        SqlType::DateTimeOffset { .. } => 90,
+        SqlType::DateTime2 { .. } => 85,
+        SqlType::DateTime => 80,
+        SqlType::SmallDateTime => 75,
+        SqlType::Date => 70,
+        SqlType::Time { .. } => 65,
+        SqlType::Float { .. } => 60,
+        SqlType::Real => 55,
+        SqlType::Decimal { .. } | SqlType::Numeric { .. } => 50,
+        SqlType::Money => 45,
+        SqlType::SmallMoney => 40,
+        SqlType::BigInt => 35,
+        SqlType::Int => 30,
+        SqlType::SmallInt => 25,
+        SqlType::TinyInt => 20,
+        SqlType::Bit => 15,
+        SqlType::UniqueIdentifier => 12,
+        SqlType::NVarChar { .. } => 10,
+        SqlType::NChar { .. } => 9,
+        SqlType::VarChar { .. } => 8,
+        SqlType::Char { .. } => 7,
+        SqlType::VarBinary { .. } => 5,
+        SqlType::Binary { .. } => 4,
+        SqlType::RowVersion => 3,
+    }
+}
+
+/// Returns whichever of the two types has higher SQL Server precedence.
+pub fn higher_precedence(a: &SqlType, b: &SqlType) -> SqlType {
+    if type_precedence(a) >= type_precedence(b) {
+        a.clone()
+    } else {
+        b.clone()
+    }
+}
+
+/// SQL Server `CAST(expr AS target)`.
+pub fn cast(val: &SqlValue, target: &SqlType) -> CasResult<SqlValue> {
+    convert(val, target, None)
+}
+
+/// SQL Server `TRY_CAST(expr AS target)` — returns `SqlValue::Null` on conversion error.
+pub fn try_cast(val: &SqlValue, target: &SqlType) -> SqlValue {
+    cast(val, target).unwrap_or(SqlValue::Null)
+}
+
+/// SQL Server `TRY_CONVERT(target, expr [, style])` — returns `SqlValue::Null` on conversion error.
+pub fn try_convert(val: &SqlValue, target: &SqlType, style: Option<i32>) -> SqlValue {
+    convert(val, target, style).unwrap_or(SqlValue::Null)
+}
+
+/// SQL Server `CONVERT(target, expr [, style])`.
+pub fn convert(val: &SqlValue, target: &SqlType, style: Option<i32>) -> CasResult<SqlValue> {
+    if val.is_null() {
+        return Ok(SqlValue::Null);
+    }
+
+    match target {
+        SqlType::SqlVariant => Ok(val.clone()),
+        SqlType::Bit => convert_to_bit(val),
+        SqlType::TinyInt => convert_to_tinyint(val),
+        SqlType::SmallInt => convert_to_smallint(val),
+        SqlType::Int => convert_to_int(val),
+        SqlType::BigInt => convert_to_bigint(val),
+        SqlType::Real => convert_to_real(val),
+        SqlType::Float { .. } => convert_to_float(val),
+        SqlType::Decimal { precision, scale } | SqlType::Numeric { precision, scale } => {
+            let dec = val.to_decimal()?;
+            let rescaled = dec.rescale(*precision, *scale)?;
+            Ok(rescaled.to_sql_value())
+        }
+        SqlType::Money => {
+            let dec = val.to_decimal()?;
+            let m = dec.to_money()?;
+            Ok(m.to_sql_value())
+        }
+        SqlType::SmallMoney => {
+            let dec = val.to_decimal()?;
+            let sm = dec.to_smallmoney()?;
+            Ok(sm.to_sql_value())
+        }
+        SqlType::Char { len } | SqlType::NChar { len } => {
+            let mut s = convert_to_string(val, style)?;
+            if matches!(target, SqlType::Char { .. }) {
+                s = to_cp1252_repr(s);
+            }
+            Ok(SqlValue::String(fit_fixed_char(&s, *len)))
+        }
+        SqlType::VarChar { max } | SqlType::NVarChar { max } => {
+            let mut s = convert_to_string(val, style)?;
+            if matches!(target, SqlType::VarChar { .. }) {
+                s = to_cp1252_repr(s);
+            }
+            Ok(SqlValue::String(fit_varchar_to(&s, *max, matches!(val, SqlValue::I8(_) | SqlValue::I16(_) | SqlValue::I32(_) | SqlValue::I64(_) | SqlValue::Decimal { .. } | SqlValue::F32(_) | SqlValue::F64(_)))))
+        }
+        SqlType::Binary { len } => {
+            let mut b = convert_to_bytes(val, style)?;
+            b.resize(*len, 0);
+            Ok(SqlValue::Bytes(b))
+        }
+        SqlType::VarBinary { max } => {
+            let mut b = convert_to_bytes(val, style)?;
+            if let Some(m) = max {
+                if b.len() > *m {
+                    b.truncate(*m);
+                }
+            }
+            Ok(SqlValue::Bytes(b))
+        }
+        SqlType::RowVersion => {
+            let mut b = convert_to_bytes(val, style)?;
+            b.resize(8, 0);
+            Ok(SqlValue::Bytes(b))
+        }
+        SqlType::Date => convert_to_date(val, style),
+        SqlType::Time { scale } => convert_to_time(val, *scale),
+        SqlType::DateTime => convert_to_datetime(val, style),
+        SqlType::SmallDateTime => convert_to_smalldatetime(val, style),
+        SqlType::DateTime2 { scale } => convert_to_datetime2(val, *scale, style),
+        SqlType::DateTimeOffset { scale } => convert_to_datetimeoffset(val, *scale, style),
+        SqlType::UniqueIdentifier => convert_to_guid(val),
+        SqlType::Xml => convert_to_xml(val),
+    }
+}
+
+/// SQL Server `PARSE(string_value AS data_type [USING culture])`.
+pub fn parse(text: &str, target: &SqlType, culture: Option<&str>) -> CasResult<SqlValue> {
+    let culture_raw = culture.unwrap_or("en-US").trim();
+    let culture_norm = culture_raw.to_ascii_lowercase();
+    let trimmed = text.trim();
+
+    match target {
+        SqlType::Date
+        | SqlType::DateTime
+        | SqlType::DateTime2 { .. }
+        | SqlType::SmallDateTime
+        | SqlType::DateTimeOffset { .. } => {
+            if let Some((sep, short_year)) = detect_non_iso_numeric_date(trimmed) {
+                let day_first = is_day_first_culture(&culture_norm);
+                let style = if day_first {
+                    match sep {
+                        '.' => Some(if short_year { 4 } else { 104 }),
+                        '-' => Some(if short_year { 5 } else { 105 }),
+                        '/' => Some(if short_year { 3 } else { 103 }),
+                        _ => None,
+                    }
+                } else {
+                    match sep {
+                        '/' => Some(if short_year { 1 } else { 101 }),
+                        '-' => Some(if short_year { 10 } else { 110 }),
+                        _ => None,
+                    }
+                };
+                return match style {
+                    Some(st) => convert(&SqlValue::String(trimmed.to_string()), target, Some(st))
+                        .map_err(|_| parse_error(trimmed, target, culture_raw)),
+                    None => Err(parse_error(trimmed, target, culture_raw)),
+                };
+            }
+            let normalized = normalize_localized_date(trimmed);
+            convert(&SqlValue::String(normalized), target, None)
+                .map_err(|_| parse_error(trimmed, target, culture_raw))
+        }
+        SqlType::Decimal { .. }
+        | SqlType::Numeric { .. }
+        | SqlType::Money
+        | SqlType::SmallMoney
+        | SqlType::Float { .. }
+        | SqlType::Real
+        | SqlType::BigInt
+        | SqlType::Int
+        | SqlType::SmallInt
+        | SqlType::TinyInt => {
+            let comma_decimal = is_comma_decimal_culture(&culture_norm);
+            let normalized = normalize_culture_number(trimmed, comma_decimal)
+                .ok_or_else(|| parse_error(trimmed, target, culture_raw))?;
+            convert(&SqlValue::String(normalized), target, None)
+                .map_err(|e| match e {
+                    CasError::Sql { number: 8115, .. } => e,
+                    _ => parse_error(trimmed, target, culture_raw),
+                })
+        }
+        _ => convert(&SqlValue::String(trimmed.to_string()), target, None),
+    }
+}
+
+/// SQL Server `TRY_PARSE(string_value AS data_type [USING culture])`.
+pub fn try_parse(text: &str, target: &SqlType, culture: Option<&str>) -> SqlValue {
+    parse(text, target, culture).unwrap_or(SqlValue::Null)
+}
+
+fn parse_error(text: &str, target: &SqlType, culture: &str) -> CasError {
+    CasError::Sql {
+        number: 9819,
+        message: format!(
+            "Error converting string value '{}' into data type {:?} using culture '{}'.",
+            text, target, culture
+        ),
+    }
+}
+
+fn is_day_first_culture(culture: &str) -> bool {
+    matches!(
+        culture,
+        "en-gb"
+            | "en-au"
+            | "en-nz"
+            | "en-ie"
+            | "en-za"
+            | "en-in"
+            | "de-de"
+            | "de-at"
+            | "de-ch"
+            | "de"
+            | "fr-fr"
+            | "fr-be"
+            | "fr-ch"
+            | "fr"
+            | "pt-br"
+            | "pt-pt"
+            | "pt"
+            | "es-es"
+            | "es-mx"
+            | "es-ar"
+            | "es-cl"
+            | "es-co"
+            | "es"
+            | "it-it"
+            | "it-ch"
+            | "it"
+            | "nl-nl"
+            | "nl-be"
+            | "nl"
+            | "pl-pl"
+            | "ru-ru"
+            | "da-dk"
+            | "nb-no"
+            | "fi-fi"
+            | "tr-tr"
+            | "cs-cz"
+            | "el-gr"
+            | "ro-ro"
+            | "vi-vn"
+            | "id-id"
+    )
+}
+
+fn is_comma_decimal_culture(culture: &str) -> bool {
+    matches!(
+        culture,
+        "de-de"
+            | "de-at"
+            | "de"
+            | "fr-fr"
+            | "fr-be"
+            | "fr-ca"
+            | "fr"
+            | "pt-br"
+            | "pt-pt"
+            | "pt"
+            | "es-es"
+            | "es-ar"
+            | "es-cl"
+            | "es-co"
+            | "es"
+            | "it-it"
+            | "it"
+            | "nl-nl"
+            | "nl-be"
+            | "nl"
+            | "pl-pl"
+            | "ru-ru"
+            | "sv-se"
+            | "da-dk"
+            | "nb-no"
+            | "fi-fi"
+            | "tr-tr"
+            | "cs-cz"
+            | "el-gr"
+            | "ro-ro"
+            | "hu-hu"
+            | "vi-vn"
+            | "id-id"
+    )
+}
+
+/// Detects a 3-part numeric date whose first component is NOT a 4-digit year (`a<sep>b<sep>c`),
+/// returning `(separator, has_short_year)`.
+fn detect_non_iso_numeric_date(s: &str) -> Option<(char, bool)> {
+    let date_part = s.split(|c: char| c.is_whitespace() || c == 'T').next()?;
+    let sep = ['/', '.', '-'].into_iter().find(|c| date_part.contains(*c))?;
+    let parts: Vec<&str> = date_part.split(sep).collect();
+    if parts.len() != 3
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || !p.chars().all(|c| c.is_ascii_digit()))
+    {
+        return None;
+    }
+    if parts[0].len() == 4 {
+        return None;
+    }
+    Some((sep, parts[2].len() <= 2))
+}
+
+fn normalize_localized_date(s: &str) -> String {
+    let mut work = s.trim();
+    if let Some((before, after)) = work.split_once(',') {
+        let low = before.trim().to_ascii_lowercase();
+        let is_weekday = matches!(
+            low.as_str(),
+            "monday"
+                | "tuesday"
+                | "wednesday"
+                | "thursday"
+                | "friday"
+                | "saturday"
+                | "sunday"
+                | "montag"
+                | "dienstag"
+                | "mittwoch"
+                | "donnerstag"
+                | "freitag"
+                | "samstag"
+                | "sonntag"
+                | "segunda"
+                | "segunda-feira"
+                | "terça"
+                | "terca"
+                | "terça-feira"
+                | "terca-feira"
+                | "quarta"
+                | "quarta-feira"
+                | "quinta"
+                | "quinta-feira"
+                | "sexta"
+                | "sexta-feira"
+                | "sábado"
+                | "sabado"
+                | "domingo"
+                | "lundi"
+                | "mardi"
+                | "mercredi"
+                | "jeudi"
+                | "vendredi"
+                | "samedi"
+                | "dimanche"
+                | "lunes"
+                | "martes"
+                | "miércoles"
+                | "miercoles"
+                | "jueves"
+                | "viernes"
+                | "lunedì"
+                | "martedì"
+                | "mercoledì"
+                | "giovedì"
+                | "venerdì"
+                | "sabato"
+                | "domenica"
+        );
+        if is_weekday {
+            work = after.trim();
+        }
+    }
+
+    let mut changed = false;
+    let mut tokens: Vec<String> = Vec::new();
+    for raw_tok in work.split_whitespace() {
+        let low = raw_tok.to_lowercase();
+        if low == "de" {
+            changed = true;
+            continue;
+        }
+        let cleaned = low.trim_end_matches('.');
+        if let Some(eng) = map_localized_month(cleaned) {
+            changed = true;
+            tokens.push(eng.to_string());
+        } else if raw_tok.ends_with('.')
+            && raw_tok[..raw_tok.len() - 1]
+                .chars()
+                .all(|c| c.is_ascii_digit())
+            && !raw_tok[..raw_tok.len() - 1].is_empty()
+        {
+            changed = true;
+            tokens.push(raw_tok[..raw_tok.len() - 1].to_string());
+        } else {
+            tokens.push(raw_tok.to_string());
+        }
+    }
+
+    if changed {
+        tokens.join(" ")
+    } else {
+        work.to_string()
+    }
+}
+
+fn map_localized_month(token: &str) -> Option<&'static str> {
+    match token {
+        "janeiro" | "januar" | "janvier" | "enero" | "gennaio" => Some("Jan"),
+        "fevereiro" | "fev" | "februar" | "février" | "fevrier" | "febrero" | "febbraio" => {
+            Some("Feb")
+        }
+        "março" | "marco" | "märz" | "marz" | "mär" | "mars" | "marzo" => Some("Mar"),
+        "abril" | "abr" | "avril" | "avr" | "aprile" => Some("Apr"),
+        "maio" | "mai" | "mayo" | "maggio" | "mag" => Some("May"),
+        "junho" | "juni" | "juin" | "junio" | "giugno" | "giu" => Some("Jun"),
+        "julho" | "juli" | "juillet" | "juil" | "julio" | "luglio" | "lug" => Some("Jul"),
+        "agosto" | "ago" | "août" | "aout" => Some("Aug"),
+        "setembro" | "set" | "septembre" | "septiembre" | "settembre" => Some("Sep"),
+        "outubro" | "out" | "oktober" | "okt" | "octobre" | "octubre" | "ottobre" | "ott" => {
+            Some("Oct")
+        }
+        "novembro" | "novembre" | "noviembre" => Some("Nov"),
+        "dezembro" | "dez" | "dezember" | "décembre" | "decembre" | "déc" | "diciembre"
+        | "dic" | "dicembre" => Some("Dec"),
+        _ => None,
+    }
+}
+
+fn normalize_culture_number(s: &str, comma_decimal: bool) -> Option<String> {
+    let mut work = s.trim();
+    if work.is_empty() {
+        return None;
+    }
+
+    let mut negative = false;
+    let mut sign_seen = false;
+
+    // Accounting format: "(1.234,56)" or "($1,234.56)"
+    if let Some(inner) = work.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+        negative = true;
+        sign_seen = true;
+        work = inner.trim();
+    }
+
+    // Remove all whitespace (regular spaces, NBSP \u{00A0}, narrow NBSP \u{202F})
+    let compact: String = work.chars().filter(|c| !c.is_whitespace()).collect();
+    let mut rest = compact.as_str();
+
+    // Leading sign before currency (e.g. "-R$1.234,56" or "-$1,234.56")
+    if let Some(r) = rest.strip_prefix('-') {
+        if sign_seen {
+            return None;
+        }
+        negative = true;
+        sign_seen = true;
+        rest = r;
+    } else if let Some(r) = rest.strip_prefix('+') {
+        if sign_seen {
+            return None;
+        }
+        sign_seen = true;
+        rest = r;
+    }
+
+    // Strip leading currency prefix/symbol
+    for cur in [
+        "R$", "US$", "CA$", "AU$", "NZ$", "HK$", "BRL", "USD", "EUR", "GBP", "CHF", "JPY", "€",
+        "£", "$", "¥",
+    ] {
+        if let Some(r) = rest.strip_prefix(cur) {
+            rest = r;
+            break;
+        }
+    }
+
+    // Leading sign after currency (e.g. "R$-1.234,56")
+    if let Some(r) = rest.strip_prefix('-') {
+        if sign_seen {
+            return None;
+        }
+        negative = true;
+        sign_seen = true;
+        rest = r;
+    } else if let Some(r) = rest.strip_prefix('+') {
+        if sign_seen {
+            return None;
+        }
+        sign_seen = true;
+        rest = r;
+    }
+
+    // Strip trailing currency symbol/code (e.g. "1.234,56€" or "1.234,56 EUR")
+    for cur in ["BRL", "USD", "EUR", "GBP", "CHF", "JPY", "€", "£", "$", "¥"] {
+        if let Some(r) = rest.strip_suffix(cur) {
+            rest = r;
+            break;
+        }
+    }
+
+    // Trailing sign (e.g. "1.234,56-")
+    if let Some(r) = rest.strip_suffix('-') {
+        if sign_seen {
+            return None;
+        }
+        negative = true;
+        rest = r;
+    } else if let Some(r) = rest.strip_suffix('+') {
+        if sign_seen {
+            return None;
+        }
+        rest = r;
+    }
+
+    if rest.is_empty() {
+        return None;
+    }
+
+    let normalized_body = if comma_decimal {
+        let comma_count = rest.chars().filter(|&c| c == ',').count();
+        if comma_count > 1 {
+            return None;
+        }
+        if let Some(comma_idx) = rest.find(',') {
+            // Thousands separator '.' cannot appear after decimal separator ','
+            if rest[comma_idx + 1..].contains('.') {
+                return None;
+            }
+        }
+        rest.replace('.', "").replace(',', ".")
+    } else {
+        let dot_count = rest.chars().filter(|&c| c == '.').count();
+        if dot_count > 1 {
+            return None;
+        }
+        if let Some(dot_idx) = rest.find('.') {
+            // Thousands separator ',' cannot appear after decimal separator '.'
+            if rest[dot_idx + 1..].contains(',') {
+                return None;
+            }
+        }
+        rest.replace(',', "")
+    };
+
+    if negative {
+        Some(format!("-{}", normalized_body))
+    } else {
+        Some(normalized_body)
+    }
+}
+
+fn fit_fixed_char(s: &str, len: usize) -> String {
+    let char_count = s.chars().count();
+    if char_count >= len {
+        s.chars().take(len).collect()
+    } else {
+        let mut out = String::with_capacity(s.len() + (len - char_count));
+        out.push_str(s);
+        for _ in 0..(len - char_count) {
+            out.push(' ');
+        }
+        out
+    }
+}
+
+/// Truncates to `max`; a number that does not fit becomes `*` (SQL Server behaviour).
+fn fit_varchar_to(s: &str, max: Option<usize>, numeric: bool) -> String {
+    match max {
+        Some(limit) if s.chars().count() > limit => {
+            if numeric {
+                "*".to_string()
+            } else {
+                s.chars().take(limit).collect()
+            }
+        }
+        _ => s.to_string(),
+    }
+}
+
+/// Maps characters outside Windows-1252 to `?` (what a varchar column of the default collation stores).
+fn to_cp1252_repr(s: String) -> String {
+    const HIGH: &str = "\u{20AC}\u{201A}\u{0192}\u{201E}\u{2026}\u{2020}\u{2021}\u{02C6}\u{2030}\u{0160}\u{2039}\u{0152}\u{017D}\u{2018}\u{2019}\u{201C}\u{201D}\u{2022}\u{2013}\u{2014}\u{02DC}\u{2122}\u{0161}\u{203A}\u{0153}\u{017E}\u{0178}";
+    if s.chars().all(|c| (c as u32) <= 0xFF || HIGH.contains(c)) {
+        return s;
+    }
+    s.chars()
+        .map(|c| if (c as u32) <= 0xFF || HIGH.contains(c) { c } else { '?' })
+        .collect()
+}
+
+fn convert_to_bit(val: &SqlValue) -> CasResult<SqlValue> {
+    Ok(SqlValue::Bool(val.to_bool()?))
+}
+
+fn convert_to_tinyint(val: &SqlValue) -> CasResult<SqlValue> {
+    let n = val.to_i64()?;
+    // NOTE: tinyint 0..=255 guardado em I8 como o mesmo byte (reinterpretado via `as u8`).
+    let b = u8::try_from(n).map_err(|_| overflow_error("tinyint"))?;
+    Ok(SqlValue::I8(b as i8))
+}
+
+fn convert_to_smallint(val: &SqlValue) -> CasResult<SqlValue> {
+    let n = val.to_i64()?;
+    let s = i16::try_from(n).map_err(|_| overflow_error("smallint"))?;
+    Ok(SqlValue::I16(s))
+}
+
+fn convert_to_int(val: &SqlValue) -> CasResult<SqlValue> {
+    let n = val.to_i64()?;
+    let i = i32::try_from(n).map_err(|_| overflow_error("int"))?;
+    Ok(SqlValue::I32(i))
+}
+
+fn convert_to_bigint(val: &SqlValue) -> CasResult<SqlValue> {
+    Ok(SqlValue::I64(val.to_i64()?))
+}
+
+fn convert_to_real(val: &SqlValue) -> CasResult<SqlValue> {
+    let f = val.to_f64()?;
+    let f32_v = f as f32;
+    if !f32_v.is_finite() {
+        return Err(overflow_error("real"));
+    }
+    Ok(SqlValue::F32(f32_v))
+}
+
+fn convert_to_float(val: &SqlValue) -> CasResult<SqlValue> {
+    let f = val.to_f64()?;
+    if !f.is_finite() {
+        return Err(overflow_error("float"));
+    }
+    Ok(SqlValue::F64(f))
+}
+
+fn convert_to_string(val: &SqlValue, style: Option<i32>) -> CasResult<String> {
+    match val {
+        SqlValue::Null => Ok("NULL".to_string()),
+        SqlValue::String(s) => Ok(s.clone()),
+        SqlValue::Bool(b) => Ok(if *b { "1" } else { "0" }.to_string()),
+        SqlValue::I8(v) => Ok((*v as u8).to_string()),
+        SqlValue::I16(v) => Ok(v.to_string()),
+        SqlValue::I32(v) => Ok(v.to_string()),
+        SqlValue::I64(v) => Ok(v.to_string()),
+        SqlValue::F32(v) => Ok(format_float_with_style(*v as f64, style)),
+        SqlValue::F64(v) => Ok(format_float_with_style(*v, style)),
+        SqlValue::Decimal { value, scale } => Ok(format_decimal_with_style(*value, *scale, style)),
+        SqlValue::Bytes(b) => match style.unwrap_or(0) {
+            1 => Ok(format!("0x{}", hex::encode_upper(b))),
+            2 => Ok(hex::encode_upper(b)),
+            // TYP: binary -> varchar sem estilo reinterpreta os bytes como caracteres (cp1252), nao UTF-8.
+            _ => Ok(b.iter().map(|&x| x as char).collect()),
+        },
+        SqlValue::Date(days) => {
+            if let Some(st) = style {
+                let dt = days_to_naive_date(*days)?.and_hms_opt(0, 0, 0).unwrap();
+                format_datetime_with_style(dt, st, None)
+            } else {
+                Ok(format_date(*days))
+            }
+        }
+        SqlValue::Time(us) => {
+            if let Some(st) = style {
+                let base = chrono::NaiveDate::from_ymd_opt(1900, 1, 1).unwrap();
+                let t = crate::datetime::micros_to_naive_time(*us)?;
+                format_datetime_with_style(base.and_time(t), st, None)
+            } else {
+                Ok(format_time(*us, None))
+            }
+        }
+        SqlValue::DateTime(us) => {
+            if let Some(st) = style {
+                let dt = micros_to_naive_datetime(*us)?;
+                format_datetime_with_style(dt, st, None)
+            } else if us % 1000 == 0 {
+                // NOTE: o valor nao distingue datetime de datetime2; resolucao de ms => datetime
+                // ('Nov 25 2026  7:50AM'); sub-ms => datetime2 (ISO).
+                let dt = micros_to_naive_datetime(*us)?;
+                format_datetime_with_style(dt, 100, None)
+            } else {
+                Ok(format_datetime(*us, None))
+            }
+        }
+        SqlValue::DateTimeOffset(us, off) => {
+            if let Some(st) = style {
+                let dto = dto_to_fixed_datetime(*us, *off)?;
+                format_datetime_with_style(dto.naive_local(), st, Some(*off))
+            } else {
+                Ok(format_datetimeoffset(*us, *off, None))
+            }
+        }
+        SqlValue::Guid(g) => Ok(Uuid::from_bytes(*g).to_string().to_uppercase()),
+    }
+}
+
+/// C-style `%.{sig}g` with SQL Server's exponent text (`e+010`). NOTE: um expoente de 2 digitos so
+/// quando a mantissa e de 1 digito (`1e+10`), senao 3 digitos (`1.23457e+006`), como nos exemplos do SQL Server.
+fn format_float_g(v: f64, sig: usize, force_sci: bool) -> String {
+    if v == 0.0 {
+        return if force_sci { format!("{:.*e}", sig - 1, 0.0).replace("e0", "e+000") } else { "0".to_string() };
+    }
+    let sci = format!("{:.*e}", sig - 1, v);
+    let (mant, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
+    let exp: i32 = exp.parse().unwrap_or(0);
+    if force_sci || exp < -4 || exp >= sig as i32 {
+        let mant = if mant.contains('.') && !force_sci { mant.trim_end_matches('0').trim_end_matches('.') } else { mant };
+        let sign = if exp < 0 { '-' } else { '+' };
+        let width = if !mant.contains('.') && !force_sci { 2 } else { 3 };
+        format!("{}e{}{:0w$}", mant, sign, exp.abs(), w = width)
+    } else {
+        let decimals = (sig as i32 - 1 - exp).max(0) as usize;
+        let s = format!("{:.*}", decimals, v);
+        if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s }
+    }
+}
+
+fn format_float_with_style(v: f64, style: Option<i32>) -> String {
+    match style.unwrap_or(0) {
+        1 => format_float_g(v, 9, true),
+        2 => format_float_g(v, 16, true),
+        3 => format_float_g(v, 17, true),
+        // style 0: at most 6 significant digits
+        _ => format_float_g(v, 6, false),
+    }
+}
+
+fn format_decimal_with_style(value: i128, scale: u8, style: Option<i32>) -> String {
+    let raw = format_decimal(value, scale);
+    match style {
+        Some(1) => {
+            // Insert thousands commas (SQL Server money style 1)
+            insert_thousands_commas(&raw)
+        }
+        _ => raw,
+    }
+}
+
+fn insert_thousands_commas(s: &str) -> String {
+    let (sign, rest) = if let Some(r) = s.strip_prefix('-') {
+        ("-", r)
+    } else {
+        ("", s)
+    };
+    let (int_part, frac_part) = match rest.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (rest, None),
+    };
+    let mut grouped = String::with_capacity(int_part.len() + int_part.len() / 3);
+    let len = int_part.len();
+    for (idx, ch) in int_part.chars().enumerate() {
+        if idx > 0 && (len - idx) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(ch);
+    }
+    match frac_part {
+        Some(f) => format!("{}{}.{}", sign, grouped, f),
+        None => format!("{}{}", sign, grouped),
+    }
+}
+
+fn convert_to_bytes(val: &SqlValue, style: Option<i32>) -> CasResult<Vec<u8>> {
+    match val {
+        SqlValue::Bytes(b) => Ok(b.clone()),
+        SqlValue::String(s) => match style.unwrap_or(0) {
+            1 => {
+                let hex_str = s
+                    .trim()
+                    .strip_prefix("0x")
+                    .or_else(|| s.trim().strip_prefix("0X"))
+                    .ok_or_else(|| conversion_error("Expected 0x-prefixed hex string for style 1"))?;
+                hex::decode(hex_str).map_err(|_| conversion_error("Invalid hex string"))
+            }
+            2 => hex::decode(s.trim()).map_err(|_| conversion_error("Invalid hex string")),
+            _ => Ok(s.as_bytes().to_vec()),
+        },
+        SqlValue::Bool(b) => Ok(vec![if *b { 1 } else { 0 }]),
+        SqlValue::I8(v) => Ok(vec![*v as u8]),
+        SqlValue::I16(v) => Ok(v.to_be_bytes().to_vec()),
+        SqlValue::I32(v) => Ok(v.to_be_bytes().to_vec()),
+        SqlValue::I64(v) => Ok(v.to_be_bytes().to_vec()),
+        SqlValue::F32(v) => Ok(v.to_be_bytes().to_vec()),
+        SqlValue::F64(v) => Ok(v.to_be_bytes().to_vec()),
+        SqlValue::Guid(g) => Ok(crate::guid_swap(*g).to_vec()),
+        SqlValue::Decimal { value, scale } => {
+            let mut out = Vec::with_capacity(17);
+            out.push(*scale);
+            out.extend_from_slice(&value.to_be_bytes());
+            Ok(out)
+        }
+        _ => Err(conversion_error("Cannot convert value to binary")),
+    }
+}
+
+fn convert_to_date(val: &SqlValue, style: Option<i32>) -> CasResult<SqlValue> {
+    match val {
+        SqlValue::Date(d) => Ok(SqlValue::Date(*d)),
+        SqlValue::DateTime(us) => {
+            let dt = micros_to_naive_datetime(*us)?;
+            Ok(SqlValue::Date(naive_date_to_days(dt.date())))
+        }
+        SqlValue::DateTimeOffset(us, off) => {
+            let dto = dto_to_fixed_datetime(*us, *off)?;
+            Ok(SqlValue::Date(naive_date_to_days(dto.date_naive())))
+        }
+        SqlValue::String(s) => {
+            let d = if let Some(st) = style {
+                parse_datetime_with_style(s, st)?.date()
+            } else {
+                parse_date(s)?
+            };
+            Ok(SqlValue::Date(naive_date_to_days(d)))
+        }
+        _ => Err(conversion_error("Cannot convert value to DATE")),
+    }
+}
+
+fn convert_to_time(val: &SqlValue, scale: u8) -> CasResult<SqlValue> {
+    let us = match val {
+        SqlValue::Time(t) => *t,
+        SqlValue::DateTime(dt_us) => {
+            let dt = micros_to_naive_datetime(*dt_us)?;
+            naive_time_to_micros(dt.time())
+        }
+        SqlValue::DateTimeOffset(dt_us, off) => {
+            let dto = dto_to_fixed_datetime(*dt_us, *off)?;
+            naive_time_to_micros(dto.time())
+        }
+        SqlValue::String(s) => naive_time_to_micros(parse_time(s)?),
+        _ => return Err(conversion_error("Cannot convert value to TIME")),
+    };
+    let scaled = apply_time_scale(us, scale) % (86_400 * 1_000_000);
+    Ok(SqlValue::Time(scaled))
+}
+
+fn convert_to_datetime(val: &SqlValue, style: Option<i32>) -> CasResult<SqlValue> {
+    let dt = match val {
+        SqlValue::DateTime(us) => micros_to_naive_datetime(*us)?,
+        SqlValue::Date(d) => days_to_naive_date(*d)?.and_hms_opt(0, 0, 0).unwrap(),
+        SqlValue::Time(t) => {
+            let base = chrono::NaiveDate::from_ymd_opt(1900, 1, 1).unwrap();
+            base.and_time(crate::datetime::micros_to_naive_time(*t)?)
+        }
+        SqlValue::DateTimeOffset(us, off) => dto_to_fixed_datetime(*us, *off)?.naive_local(),
+        SqlValue::String(s) => match style {
+            Some(st) => parse_datetime_with_style(s, st)?,
+            None => parse_datetime(s)?,
+        },
+        SqlValue::I8(_) | SqlValue::I16(_) | SqlValue::I32(_) | SqlValue::I64(_) => {
+            let days = val.to_i64()?;
+            let base = chrono::NaiveDate::from_ymd_opt(1900, 1, 1)
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap();
+            let delta = chrono::TimeDelta::try_days(days)
+                .ok_or_else(|| conversion_error("Numeric value out of range for DATETIME"))?;
+            base.checked_add_signed(delta)
+                .ok_or_else(|| conversion_error("Numeric value out of range for DATETIME"))?
+        }
+        SqlValue::F32(_) | SqlValue::F64(_) | SqlValue::Decimal { .. } => {
+            let days_f = val.to_f64()?;
+            if !days_f.is_finite() || !(-53_691.0..=2_958_465.0).contains(&days_f) {
+                return Err(CasError::Sql {
+                    number: 242,
+                    message: format!(
+                        "The conversion resulted in an out-of-range datetime value: {}",
+                        days_f
+                    ),
+                });
+            }
+            let micros = (days_f * 86_400_000_000.0).round() as i64;
+            let base = chrono::NaiveDate::from_ymd_opt(1900, 1, 1)
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap();
+            let delta = chrono::TimeDelta::microseconds(micros);
+            base.checked_add_signed(delta)
+                .ok_or_else(|| conversion_error("Numeric value out of range for DATETIME"))?
+        }
+        _ => return Err(conversion_error("Cannot convert value to DATETIME")),
+    };
+    validate_datetime_range(dt)?;
+    Ok(SqlValue::DateTime(naive_datetime_to_micros(dt)))
+}
+
+fn convert_to_smalldatetime(val: &SqlValue, style: Option<i32>) -> CasResult<SqlValue> {
+    let dt = match val {
+        SqlValue::DateTime(us) => micros_to_naive_datetime(*us)?,
+        SqlValue::Date(d) => days_to_naive_date(*d)?.and_hms_opt(0, 0, 0).unwrap(),
+        SqlValue::DateTimeOffset(us, off) => dto_to_fixed_datetime(*us, *off)?.naive_local(),
+        SqlValue::String(s) => match style {
+            Some(st) => parse_datetime_with_style(s, st)?,
+            None => parse_datetime(s)?,
+        },
+        SqlValue::I8(_) | SqlValue::I16(_) | SqlValue::I32(_) | SqlValue::I64(_) => {
+            let days = val.to_i64()?;
+            let base = chrono::NaiveDate::from_ymd_opt(1900, 1, 1)
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap();
+            let delta = chrono::TimeDelta::try_days(days)
+                .ok_or_else(|| conversion_error("Numeric value out of range for SMALLDATETIME"))?;
+            base.checked_add_signed(delta)
+                .ok_or_else(|| conversion_error("Numeric value out of range for SMALLDATETIME"))?
+        }
+        SqlValue::F32(_) | SqlValue::F64(_) | SqlValue::Decimal { .. } => {
+            let days_f = val.to_f64()?;
+            if !days_f.is_finite() || !(-1.0..=65_600.0).contains(&days_f) {
+                return Err(CasError::Sql {
+                    number: 242,
+                    message: format!("SmallDateTime value out of range: {}", days_f),
+                });
+            }
+            let micros = (days_f * 86_400_000_000.0).round() as i64;
+            let base = chrono::NaiveDate::from_ymd_opt(1900, 1, 1)
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap();
+            let delta = chrono::TimeDelta::microseconds(micros);
+            base.checked_add_signed(delta)
+                .ok_or_else(|| conversion_error("Numeric value out of range for SMALLDATETIME"))?
+        }
+        _ => return Err(conversion_error("Cannot convert value to SMALLDATETIME")),
+    };
+    let rounded = to_smalldatetime(dt)?;
+    Ok(SqlValue::DateTime(naive_datetime_to_micros(rounded)))
+}
+
+fn convert_to_datetime2(val: &SqlValue, scale: u8, style: Option<i32>) -> CasResult<SqlValue> {
+    let dt = match val {
+        SqlValue::DateTime(us) => micros_to_naive_datetime(*us)?,
+        SqlValue::Date(d) => days_to_naive_date(*d)?.and_hms_opt(0, 0, 0).unwrap(),
+        SqlValue::Time(t) => {
+            let base = chrono::NaiveDate::from_ymd_opt(1900, 1, 1).unwrap();
+            base.and_time(crate::datetime::micros_to_naive_time(*t)?)
+        }
+        SqlValue::DateTimeOffset(us, off) => dto_to_fixed_datetime(*us, *off)?.naive_local(),
+        SqlValue::String(s) => match style {
+            Some(st) => parse_datetime_with_style(s, st)?,
+            None => parse_datetime(s)?,
+        },
+        _ => return Err(conversion_error("Cannot convert value to DATETIME2")),
+    };
+    let us = apply_time_scale(naive_datetime_to_micros(dt), scale);
+    Ok(SqlValue::DateTime(us))
+}
+
+fn convert_to_datetimeoffset(val: &SqlValue, scale: u8, style: Option<i32>) -> CasResult<SqlValue> {
+    let (utc_us, off) = match val {
+        SqlValue::DateTimeOffset(us, off) => (*us, *off),
+        SqlValue::DateTime(us) => (*us, 0),
+        SqlValue::Date(d) => {
+            let dt = days_to_naive_date(*d)?.and_hms_opt(0, 0, 0).unwrap();
+            (naive_datetime_to_micros(dt), 0)
+        }
+        SqlValue::String(s) => {
+            if let Some(st) = style {
+                let dt = parse_datetime_with_style(s, st)?;
+                let utc = FixedOffset::east_opt(0).unwrap();
+                fixed_datetime_to_dto(utc.from_local_datetime(&dt).unwrap())
+            } else {
+                fixed_datetime_to_dto(parse_datetimeoffset(s)?)
+            }
+        }
+        _ => return Err(conversion_error("Cannot convert value to DATETIMEOFFSET")),
+    };
+    let scaled = apply_time_scale(utc_us, scale);
+    Ok(SqlValue::DateTimeOffset(scaled, off))
+}
+
+fn convert_to_guid(val: &SqlValue) -> CasResult<SqlValue> {
+    match val {
+        SqlValue::Guid(g) => Ok(SqlValue::Guid(*g)),
+        SqlValue::String(s) => {
+            let u = Uuid::parse_str(s.trim()).map_err(|_| CasError::Sql {
+                number: 8169,
+                message: format!("Conversion failed when converting from a character string '{}' to uniqueidentifier.", s),
+            })?;
+            Ok(SqlValue::Guid(*u.as_bytes()))
+        }
+        SqlValue::Bytes(b) if b.len() == 16 => {
+            let mut arr = [0_u8; 16];
+            arr.copy_from_slice(b);
+            Ok(SqlValue::Guid(crate::guid_swap(arr)))
+        }
+        _ => Err(conversion_error("Cannot convert value to UNIQUEIDENTIFIER")),
+    }
+}
+
+fn convert_to_xml(val: &SqlValue) -> CasResult<SqlValue> {
+    let s = convert_to_string(val, None)?;
+    // Basic well-formedness check for XML content
+    let trimmed = s.trim();
+    if !trimmed.is_empty() && !is_basic_xml_well_formed(trimmed) {
+        return Err(CasError::Sql {
+            number: 9400,
+            message: format!("XML parsing failed: malformed XML '{}'", trimmed),
+        });
+    }
+    Ok(SqlValue::String(s))
+}
+
+/// Validates basic XML tag nesting well-formedness.
+pub fn is_basic_xml_well_formed(xml: &str) -> bool {
+    let bytes = xml.as_bytes();
+    let mut i = 0;
+    let mut stack: Vec<String> = Vec::new();
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            // Comment <!-- ... -->
+            if xml[i..].starts_with("<!--") {
+                if let Some(end) = xml[i + 4..].find("-->") {
+                    i += 4 + end + 3;
+                    continue;
+                } else {
+                    return false;
+                }
+            }
+            // Processing instruction <? ... ?>
+            if xml[i..].starts_with("<?") {
+                if let Some(end) = xml[i + 2..].find("?>") {
+                    i += 2 + end + 2;
+                    continue;
+                } else {
+                    return false;
+                }
+            }
+            // CDATA <![CDATA[ ... ]]>
+            if xml[i..].starts_with("<![CDATA[") {
+                if let Some(end) = xml[i + 9..].find("]]>") {
+                    i += 9 + end + 3;
+                    continue;
+                } else {
+                    return false;
+                }
+            }
+            let Some(close_rel) = xml[i + 1..].find('>') else {
+                return false;
+            };
+            let inside = xml[i + 1..i + 1 + close_rel].trim();
+            if inside.is_empty() {
+                return false;
+            }
+            if let Some(closing) = inside.strip_prefix('/') {
+                let tag_name = closing.trim();
+                match stack.pop() {
+                    Some(open) if open == tag_name => {}
+                    _ => return false,
+                }
+            } else if inside.ends_with('/') {
+                // Self-closing tag
+                let tag_name = inside
+                    .trim_end_matches('/')
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("");
+                if tag_name.is_empty() {
+                    return false;
+                }
+            } else {
+                let tag_name = inside.split_whitespace().next().unwrap_or("");
+                if tag_name.is_empty() {
+                    return false;
+                }
+                stack.push(tag_name.to_string());
+            }
+            i += close_rel + 2;
+        } else {
+            i += 1;
+        }
+    }
+    stack.is_empty()
+}
+
+fn conversion_error(msg: &str) -> CasError {
+    CasError::Sql {
+        number: 245,
+        message: msg.to_string(),
+    }
+}

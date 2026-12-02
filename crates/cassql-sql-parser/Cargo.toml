@@ -1,0 +1,13 @@
+[package]
+name = "cassql-sql-parser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Parser recursivo descendente e AST completa da linguagem T-SQL (DQL, DML, DDL, procedural e backup) do casSQL"
+
+[dependencies]
+cassql-core = { path = "../cassql-core" }
+cassql-sql-lexer = { path = "../cassql-sql-lexer" }
+cassql-types = { path = "../cassql-types" }
+thiserror.workspace = true

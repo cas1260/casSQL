@@ -1,0 +1,18 @@
+[package]
+name = "cassql-admin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Rotinas administrativas do casSQL (sp_configure, DBCC CHECKDB, sp_help e sp_spaceused)"
+
+[dependencies]
+cassql-core = { path = "../cassql-core" }
+cassql-catalog = { path = "../cassql-catalog" }
+cassql-storage = { path = "../cassql-storage" }
+thiserror.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true

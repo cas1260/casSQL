@@ -1,0 +1,16 @@
+[package]
+name = "cassql-tds"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Implementação binária do protocolo MS-TDS 7.1–7.4 e 8.0 (PreLogin, Login7, SQL Batch, RPC e tokens tipados) do casSQL"
+
+[dependencies]
+cassql-core = { path = "../cassql-core" }
+cassql-types = { path = "../cassql-types" }
+thiserror.workspace = true
+bytes.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true

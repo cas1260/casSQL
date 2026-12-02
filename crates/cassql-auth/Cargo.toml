@@ -1,0 +1,21 @@
+[package]
+name = "cassql-auth"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Autenticação PBKDF2-SHA256, lockout, RBAC (GRANT/DENY/REVOKE) e auditoria de segurança do casSQL"
+
+[dependencies]
+cassql-core = { path = "../cassql-core" }
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+sha2.workspace = true
+pbkdf2.workspace = true
+rand.workspace = true
+hex.workspace = true
+base64.workspace = true
+tokio.workspace = true
+tracing.workspace = true

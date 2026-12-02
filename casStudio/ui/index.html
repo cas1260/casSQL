@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="pt-BR" data-theme="blue">
+<head>
+<meta charset="utf-8">
+<title>cas Management Studio</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" type="image/svg+xml" href="favicon.svg">
+<link rel="stylesheet" href="css/studio.css">
+<link rel="stylesheet" href="css/editor.css">
+<link rel="stylesheet" href="css/query.css">
+<link rel="stylesheet" href="css/explorer.css">
+<link rel="stylesheet" href="css/designer.css">
+<link rel="stylesheet" href="css/admin.css">
+<link rel="stylesheet" href="css/admin-db.css">
+<link rel="stylesheet" href="css/admin-sec.css">
+<link rel="stylesheet" href="css/tools.css">
+</head>
+<body>
+<div id="app">
+  <div id="menubar" role="menubar"></div>
+  <div id="toolbars"></div>
+  <div id="dock">
+    <div id="dock-left" class="dock-side"></div>
+    <div id="dock-center">
+      <div id="dock-main">
+        <div id="docs">
+          <div id="doctabs" class="hidden"></div>
+          <div id="docbody"><div id="welcome"></div></div>
+        </div>
+      </div>
+      <div id="dock-bottom" class="dock-side"></div>
+    </div>
+    <div id="dock-right" class="dock-side"></div>
+  </div>
+  <div id="statusbar"></div>
+</div>
+<div id="toasts"></div>
+<noscript>O cas Management Studio precisa de JavaScript.</noscript>
+<script type="module" src="js/app.js"></script>
+</body>
+</html>

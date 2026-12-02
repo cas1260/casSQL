@@ -1,0 +1,5467 @@
+pub mod system_views;
+
+use cassql_core::{CasError, CasResult};
+use cassql_storage::{ColumnDef, IndexKind, IndexMeta as StorageIndexMeta, StorageManager, TableDef};
+use cassql_types::{SqlType, SqlValue};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub use system_views::{
+    is_system_view, list_system_views, query_system_tvf, query_system_view, system_type_id_for_name,
+    SystemTypeInfo,
+    SYSTEM_TYPES,
+};
+
+pub const DEFAULT_COLLATION: &str = "SQL_Latin1_General_CP1_CI_AS";
+pub const DEFAULT_COMPATIBILITY_LEVEL: u8 = 160;
+const FIRST_USER_DATABASE_ID: i32 = 5;
+const FIRST_USER_SCHEMA_ID: i32 = 5;
+const FIRST_USER_OBJECT_ID: i32 = 100_001;
+
+fn default_collation() -> String {
+    DEFAULT_COLLATION.to_string()
+}
+
+fn default_compatibility_level() -> u8 {
+    DEFAULT_COMPATIBILITY_LEVEL
+}
+
+fn default_identity_seed() -> i64 {
+    1
+}
+
+fn default_identity_increment() -> i64 {
+    1
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_dbo() -> String {
+    "dbo".to_string()
+}
+
+fn default_master() -> String {
+    "master".to_string()
+}
+
+fn default_bigint() -> String {
+    "bigint".to_string()
+}
+
+fn default_next_db_id() -> i32 {
+    FIRST_USER_DATABASE_ID
+}
+
+fn default_next_object_id() -> i32 {
+    FIRST_USER_OBJECT_ID
+}
+
+pub fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Formats a Unix epoch millisecond timestamp as UTC `YYYY-MM-DD HH:MM:SS.mmm` using std only.
+pub fn format_timestamp_ms(epoch_ms: i64) -> String {
+    let secs = epoch_ms.div_euclid(1000);
+    let millis = epoch_ms.rem_euclid(1000);
+    let days = secs.div_euclid(86_400);
+    let secs_of_day = secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+
+    // Howard Hinnant's civil_from_days algorithm (days since 1970-01-01)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365; // [0, 399]
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let year = if m <= 2 { y + 1 } else { y };
+
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
+        year, m, d, hour, minute, second, millis
+    )
+}
+
+/// Parses SQL Server type metadata (max_length, precision, scale) from a type declaration string.
+pub fn parse_type_attributes(type_name: &str) -> (i16, u8, u8) {
+    let trimmed = type_name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let (base, params) = match lower.find('(') {
+        Some(idx) => {
+            let b = lower[..idx].trim();
+            let rest = lower[idx + 1..].trim_end_matches(')').trim();
+            (b, Some(rest))
+        }
+        None => (lower.as_str(), None),
+    };
+
+    match base {
+        "bit" => (1, 1, 0),
+        "tinyint" => (1, 3, 0),
+        "smallint" => (2, 5, 0),
+        "int" | "integer" => (4, 10, 0),
+        "bigint" => (8, 19, 0),
+        "smallmoney" => (4, 10, 4),
+        "money" => (8, 19, 4),
+        "real" => (4, 24, 0),
+        "float" => {
+            let n: u8 = params.and_then(|p| p.trim().parse().ok()).unwrap_or(53);
+            if n <= 24 {
+                (4, 24, 0)
+            } else {
+                (8, 53, 0)
+            }
+        }
+        "decimal" | "numeric" => {
+            let (p, s) = if let Some(pstr) = params {
+                let mut parts = pstr.split(',');
+                let p = parts
+                    .next()
+                    .and_then(|x| x.trim().parse::<u8>().ok())
+                    .unwrap_or(18);
+                let s = parts
+                    .next()
+                    .and_then(|x| x.trim().parse::<u8>().ok())
+                    .unwrap_or(0);
+                (p, s)
+            } else {
+                (18, 0)
+            };
+            let max_len = match p {
+                1..=9 => 5,
+                10..=19 => 9,
+                20..=28 => 13,
+                _ => 17,
+            };
+            (max_len, p, s)
+        }
+        "char" | "varchar" | "binary" | "varbinary" => {
+            let len = match params {
+                Some("max") => -1i16,
+                Some(n) => n.trim().parse::<i16>().unwrap_or(1),
+                None => 1,
+            };
+            (len, 0, 0)
+        }
+        "nchar" | "nvarchar" => {
+            let len = match params {
+                Some("max") => -1i16,
+                Some(n) => n
+                    .trim()
+                    .parse::<i16>()
+                    .map(|v| v.saturating_mul(2))
+                    .unwrap_or(2),
+                None => 2,
+            };
+            (len, 0, 0)
+        }
+        "date" => (3, 10, 0),
+        "time" => {
+            let s = params.and_then(|p| p.trim().parse().ok()).unwrap_or(7);
+            let len = match s {
+                0..=2 => 3,
+                3..=4 => 4,
+                _ => 5,
+            };
+            (len, if s == 0 { 8 } else { 9 + s }, s)
+        }
+        "datetime" => (8, 23, 3),
+        "smalldatetime" => (4, 16, 0),
+        "datetime2" => {
+            let s = params.and_then(|p| p.trim().parse().ok()).unwrap_or(7);
+            let len = match s {
+                0..=2 => 6,
+                3..=4 => 7,
+                _ => 8,
+            };
+            (len, if s == 0 { 19 } else { 20 + s }, s)
+        }
+        "datetimeoffset" => {
+            let s = params.and_then(|p| p.trim().parse().ok()).unwrap_or(7);
+            let len = match s {
+                0..=2 => 8,
+                3..=4 => 9,
+                _ => 10,
+            };
+            (len, if s == 0 { 26 } else { 27 + s }, s)
+        }
+        "uniqueidentifier" => (16, 0, 0),
+        "xml" => (-1, 0, 0),
+        "timestamp" | "rowversion" => (8, 0, 0),
+        "image" | "text" | "ntext" => (16, 0, 0),
+        _ => (0, 0, 0),
+    }
+}
+
+pub fn is_character_type(type_name: &str) -> bool {
+    let lower = type_name.trim().to_ascii_lowercase();
+    let base = lower.split('(').next().unwrap_or("").trim();
+    matches!(base, "char" | "varchar" | "nchar" | "nvarchar" | "text" | "ntext")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum DatabaseState {
+    #[default]
+    Online,
+    Restoring,
+    Recovering,
+    RecoveryPending,
+    Suspect,
+    Emergency,
+    Offline,
+}
+
+impl DatabaseState {
+    pub fn code(self) -> u8 {
+        match self {
+            DatabaseState::Online => 0,
+            DatabaseState::Restoring => 1,
+            DatabaseState::Recovering => 2,
+            DatabaseState::RecoveryPending => 3,
+            DatabaseState::Suspect => 4,
+            DatabaseState::Emergency => 5,
+            DatabaseState::Offline => 6,
+        }
+    }
+
+    pub fn desc(self) -> &'static str {
+        match self {
+            DatabaseState::Online => "ONLINE",
+            DatabaseState::Restoring => "RESTORING",
+            DatabaseState::Recovering => "RECOVERING",
+            DatabaseState::RecoveryPending => "RECOVERY_PENDING",
+            DatabaseState::Suspect => "SUSPECT",
+            DatabaseState::Emergency => "EMERGENCY",
+            DatabaseState::Offline => "OFFLINE",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum RecoveryModel {
+    #[default]
+    Full,
+    BulkLogged,
+    Simple,
+}
+
+impl RecoveryModel {
+    pub fn code(self) -> u8 {
+        match self {
+            RecoveryModel::Full => 1,
+            RecoveryModel::BulkLogged => 2,
+            RecoveryModel::Simple => 3,
+        }
+    }
+
+    pub fn desc(self) -> &'static str {
+        match self {
+            RecoveryModel::Full => "FULL",
+            RecoveryModel::BulkLogged => "BULK_LOGGED",
+            RecoveryModel::Simple => "SIMPLE",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SchemaMeta {
+    pub schema_id: i32,
+    #[serde(default = "default_master")]
+    pub database: String,
+    pub name: String,
+    #[serde(default = "default_principal_id")]
+    pub principal_id: i32,
+}
+
+fn default_principal_id() -> i32 {
+    1
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DatabaseMeta {
+    pub database_id: i32,
+    pub name: String,
+    #[serde(default = "default_compatibility_level")]
+    pub compatibility_level: u8,
+    #[serde(default = "default_collation")]
+    pub collation_name: String,
+    #[serde(default)]
+    pub state: DatabaseState,
+    #[serde(default)]
+    pub recovery_model: RecoveryModel,
+    #[serde(default)]
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub is_read_only: bool,
+    // ADM: MULTI_USER | SINGLE_USER | RESTRICTED_USER (ALTER DATABASE SET ...); lido por sys.databases.
+    #[serde(default = "default_user_access")]
+    pub user_access: String,
+    #[serde(default)]
+    pub is_system: bool,
+    #[serde(default)]
+    pub schemas: Vec<SchemaMeta>,
+    #[serde(default = "default_next_schema_id")]
+    pub next_schema_id: i32,
+}
+
+fn default_next_schema_id() -> i32 {
+    FIRST_USER_SCHEMA_ID
+}
+
+fn default_user_access() -> String {
+    "MULTI_USER".to_string()
+}
+
+impl DatabaseMeta {
+    fn new(
+        database_id: i32,
+        name: impl Into<String>,
+        recovery_model: RecoveryModel,
+        compatibility_level: u8,
+        collation_name: impl Into<String>,
+        is_system: bool,
+        created_at_ms: i64,
+    ) -> Self {
+        let db_name = name.into();
+        let schemas = default_schemas(&db_name);
+        Self {
+            database_id,
+            name: db_name,
+            compatibility_level,
+            collation_name: collation_name.into(),
+            state: DatabaseState::Online,
+            recovery_model,
+            created_at_ms,
+            is_read_only: false,
+            user_access: default_user_access(),
+            is_system,
+            schemas,
+            next_schema_id: FIRST_USER_SCHEMA_ID,
+        }
+    }
+
+    fn ensure_builtin_schemas(&mut self) {
+        for builtin in default_schemas(&self.name) {
+            if !self
+                .schemas
+                .iter()
+                .any(|s| s.name.eq_ignore_ascii_case(&builtin.name))
+            {
+                self.schemas.push(builtin);
+            }
+        }
+        let max_id = self
+            .schemas
+            .iter()
+            .map(|s| s.schema_id)
+            .max()
+            .unwrap_or(FIRST_USER_SCHEMA_ID - 1);
+        if self.next_schema_id <= max_id {
+            self.next_schema_id = max_id + 1;
+        }
+    }
+}
+
+fn default_schemas(db_name: &str) -> Vec<SchemaMeta> {
+    vec![
+        SchemaMeta {
+            schema_id: 1,
+            database: db_name.to_string(),
+            name: "dbo".to_string(),
+            principal_id: 1,
+        },
+        SchemaMeta {
+            schema_id: 2,
+            database: db_name.to_string(),
+            name: "guest".to_string(),
+            principal_id: 2,
+        },
+        SchemaMeta {
+            schema_id: 3,
+            database: db_name.to_string(),
+            name: "INFORMATION_SCHEMA".to_string(),
+            principal_id: 3,
+        },
+        SchemaMeta {
+            schema_id: 4,
+            database: db_name.to_string(),
+            name: "sys".to_string(),
+            principal_id: 4,
+        },
+    ]
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ColumnMeta {
+    pub name: String,
+    pub type_name: String,
+    pub nullable: bool,
+    pub is_pk: bool,
+    #[serde(default)]
+    pub is_identity: bool,
+    #[serde(default = "default_identity_seed")]
+    pub identity_seed: i64,
+    #[serde(default = "default_identity_increment")]
+    pub identity_increment: i64,
+    #[serde(default)]
+    pub identity_current: i64,
+    #[serde(default)]
+    pub identity_has_generated: bool,
+    #[serde(default)]
+    pub default_expr: Option<String>,
+    #[serde(default)]
+    pub computed_expr: Option<String>,
+    #[serde(default)]
+    pub is_persisted: bool,
+    #[serde(default)]
+    pub max_length: i16,
+    #[serde(default)]
+    pub precision: u8,
+    #[serde(default)]
+    pub scale: u8,
+    #[serde(default = "default_collation")]
+    pub collation: String,
+    /// CAT2: alias type (`CREATE TYPE x FROM base`) declared for the column; `type_name` already holds the base type.
+    #[serde(default)]
+    pub user_type: Option<String>,
+}
+
+impl Default for ColumnMeta {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            type_name: "int".to_string(),
+            nullable: true,
+            is_pk: false,
+            is_identity: false,
+            identity_seed: 1,
+            identity_increment: 1,
+            identity_current: 0,
+            identity_has_generated: false,
+            default_expr: None,
+            computed_expr: None,
+            is_persisted: false,
+            max_length: 0,
+            precision: 0,
+            scale: 0,
+            collation: DEFAULT_COLLATION.to_string(),
+            user_type: None,
+        }
+    }
+}
+
+impl ColumnMeta {
+    /// CAT2: points the column at alias type `ut` (base type, size and nullability default come from the alias).
+    pub fn apply_user_type(&mut self, ut: &UserTypeMeta, explicit_null: bool) {
+        let (len, prec, scale) = parse_type_attributes(&ut.base_type);
+        self.type_name = ut.base_type.clone();
+        self.max_length = len;
+        self.precision = prec;
+        self.scale = scale;
+        self.collation = if is_character_type(&ut.base_type) { DEFAULT_COLLATION.to_string() } else { String::new() };
+        if ut.not_null && !explicit_null && !self.is_identity {
+            self.nullable = false;
+        }
+        self.user_type = Some(ut.name.clone());
+    }
+
+    pub fn new(
+        name: impl Into<String>,
+        type_name: impl Into<String>,
+        nullable: bool,
+        is_pk: bool,
+    ) -> Self {
+        let type_name_s = type_name.into();
+        let (max_length, precision, scale) = parse_type_attributes(&type_name_s);
+        let collation = if is_character_type(&type_name_s) {
+            DEFAULT_COLLATION.to_string()
+        } else {
+            String::new()
+        };
+        Self {
+            name: name.into(),
+            type_name: type_name_s,
+            nullable: if is_pk { false } else { nullable },
+            is_pk,
+            max_length,
+            precision,
+            scale,
+            collation,
+            ..Default::default()
+        }
+    }
+
+    pub fn with_identity(mut self, seed: i64, increment: i64) -> Self {
+        self.is_identity = true;
+        self.identity_seed = seed;
+        self.identity_increment = increment;
+        self.identity_current = 0;
+        self.identity_has_generated = false;
+        self.nullable = false;
+        self
+    }
+
+    pub fn with_default(mut self, expr: impl Into<String>) -> Self {
+        self.default_expr = Some(expr.into());
+        self
+    }
+
+    pub fn with_computed(mut self, expr: impl Into<String>, persisted: bool) -> Self {
+        self.computed_expr = Some(expr.into());
+        self.is_persisted = persisted;
+        self
+    }
+
+    fn normalize_type_metadata(&mut self, db_collation: &str) {
+        let (parsed_len, parsed_prec, parsed_scale) = parse_type_attributes(&self.type_name);
+        if self.max_length == 0 {
+            self.max_length = parsed_len;
+        }
+        if self.precision == 0 {
+            self.precision = parsed_prec;
+        }
+        if self.scale == 0 {
+            self.scale = parsed_scale;
+        }
+        if is_character_type(&self.type_name) {
+            if self.collation.is_empty() {
+                self.collation = db_collation.to_string();
+            }
+        } else if self.collation == DEFAULT_COLLATION {
+            // Non-character columns have NULL collation in SQL Server
+            self.collation.clear();
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ReferentialAction {
+    #[default]
+    NoAction,
+    Cascade,
+    SetNull,
+    SetDefault,
+}
+
+impl ReferentialAction {
+    pub fn code(self) -> u8 {
+        match self {
+            ReferentialAction::NoAction => 0,
+            ReferentialAction::Cascade => 1,
+            ReferentialAction::SetNull => 2,
+            ReferentialAction::SetDefault => 3,
+        }
+    }
+
+    pub fn desc(self) -> &'static str {
+        match self {
+            ReferentialAction::NoAction => "NO_ACTION",
+            ReferentialAction::Cascade => "CASCADE",
+            ReferentialAction::SetNull => "SET_NULL",
+            ReferentialAction::SetDefault => "SET_DEFAULT",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ConstraintKind {
+    PrimaryKey {
+        columns: Vec<String>,
+        #[serde(default = "default_true")]
+        is_clustered: bool,
+    },
+    Unique {
+        columns: Vec<String>,
+        #[serde(default)]
+        is_clustered: bool,
+    },
+    ForeignKey {
+        columns: Vec<String>,
+        ref_schema: String,
+        ref_table: String,
+        ref_columns: Vec<String>,
+        #[serde(default)]
+        on_delete: ReferentialAction,
+        #[serde(default)]
+        on_update: ReferentialAction,
+    },
+    Check {
+        expr_sql: String,
+    },
+    Default {
+        column: String,
+        expr_sql: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConstraintMeta {
+    #[serde(default)]
+    pub object_id: i32,
+    #[serde(default = "default_master")]
+    pub database: String,
+    pub name: String,
+    #[serde(default = "default_dbo")]
+    pub schema: String,
+    #[serde(default)]
+    pub table_name: String,
+    pub kind: ConstraintKind,
+    #[serde(default)]
+    pub is_disabled: bool,
+    #[serde(default)]
+    pub is_system_named: bool,
+    #[serde(default)]
+    pub created_at_ms: i64,
+}
+
+impl ConstraintMeta {
+    pub fn primary_key(
+        name: impl Into<String>,
+        schema: impl Into<String>,
+        table_name: impl Into<String>,
+        columns: Vec<String>,
+        is_clustered: bool,
+    ) -> Self {
+        Self {
+            object_id: 0,
+            database: String::new(),
+            name: name.into(),
+            schema: schema.into(),
+            table_name: table_name.into(),
+            kind: ConstraintKind::PrimaryKey {
+                columns,
+                is_clustered,
+            },
+            is_disabled: false,
+            is_system_named: false,
+            created_at_ms: now_epoch_ms(),
+        }
+    }
+
+    pub fn unique(
+        name: impl Into<String>,
+        schema: impl Into<String>,
+        table_name: impl Into<String>,
+        columns: Vec<String>,
+        is_clustered: bool,
+    ) -> Self {
+        Self {
+            object_id: 0,
+            database: String::new(),
+            name: name.into(),
+            schema: schema.into(),
+            table_name: table_name.into(),
+            kind: ConstraintKind::Unique {
+                columns,
+                is_clustered,
+            },
+            is_disabled: false,
+            is_system_named: false,
+            created_at_ms: now_epoch_ms(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn foreign_key(
+        name: impl Into<String>,
+        schema: impl Into<String>,
+        table_name: impl Into<String>,
+        columns: Vec<String>,
+        ref_schema: impl Into<String>,
+        ref_table: impl Into<String>,
+        ref_columns: Vec<String>,
+        on_delete: ReferentialAction,
+        on_update: ReferentialAction,
+    ) -> Self {
+        Self {
+            object_id: 0,
+            database: String::new(),
+            name: name.into(),
+            schema: schema.into(),
+            table_name: table_name.into(),
+            kind: ConstraintKind::ForeignKey {
+                columns,
+                ref_schema: ref_schema.into(),
+                ref_table: ref_table.into(),
+                ref_columns,
+                on_delete,
+                on_update,
+            },
+            is_disabled: false,
+            is_system_named: false,
+            created_at_ms: now_epoch_ms(),
+        }
+    }
+
+    pub fn check(
+        name: impl Into<String>,
+        schema: impl Into<String>,
+        table_name: impl Into<String>,
+        expr_sql: impl Into<String>,
+    ) -> Self {
+        Self {
+            object_id: 0,
+            database: String::new(),
+            name: name.into(),
+            schema: schema.into(),
+            table_name: table_name.into(),
+            kind: ConstraintKind::Check {
+                expr_sql: expr_sql.into(),
+            },
+            is_disabled: false,
+            is_system_named: false,
+            created_at_ms: now_epoch_ms(),
+        }
+    }
+
+    pub fn default_constraint(
+        name: impl Into<String>,
+        schema: impl Into<String>,
+        table_name: impl Into<String>,
+        column: impl Into<String>,
+        expr_sql: impl Into<String>,
+    ) -> Self {
+        Self {
+            object_id: 0,
+            database: String::new(),
+            name: name.into(),
+            schema: schema.into(),
+            table_name: table_name.into(),
+            kind: ConstraintKind::Default {
+                column: column.into(),
+                expr_sql: expr_sql.into(),
+            },
+            is_disabled: false,
+            is_system_named: false,
+            created_at_ms: now_epoch_ms(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IndexColumnMeta {
+    pub name: String,
+    #[serde(default)]
+    pub is_descending: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IndexCatalogMeta {
+    #[serde(default)]
+    pub index_id: i32,
+    #[serde(default = "default_master")]
+    pub database: String,
+    pub name: String,
+    pub schema: String,
+    pub table: String,
+    #[serde(default)]
+    pub is_unique: bool,
+    #[serde(default)]
+    pub is_clustered: bool,
+    #[serde(default)]
+    pub is_primary_key: bool,
+    #[serde(default)]
+    pub is_unique_constraint: bool,
+    #[serde(default)]
+    pub columns: Vec<IndexColumnMeta>,
+    #[serde(default)]
+    pub include_columns: Vec<String>,
+    #[serde(default)]
+    pub filter_expr: Option<String>,
+    #[serde(default)]
+    pub is_disabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TableMeta {
+    #[serde(default)]
+    pub object_id: i32,
+    #[serde(default = "default_master")]
+    pub database: String,
+    pub schema: String,
+    pub name: String,
+    pub columns: Vec<ColumnMeta>,
+    #[serde(default)]
+    pub constraints: Vec<ConstraintMeta>,
+    #[serde(default)]
+    pub indexes: Vec<IndexCatalogMeta>,
+    #[serde(default)]
+    pub storage_key: String,
+    #[serde(default)]
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub modified_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ViewMeta {
+    #[serde(default)]
+    pub object_id: i32,
+    #[serde(default = "default_master")]
+    pub database: String,
+    pub schema: String,
+    pub name: String,
+    pub definition_sql: String,
+    #[serde(default)]
+    pub columns: Vec<ColumnMeta>,
+    #[serde(default)]
+    pub is_schema_bound: bool,
+    #[serde(default)]
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub modified_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParamMeta {
+    pub name: String,
+    pub type_name: String,
+    #[serde(default)]
+    pub default_sql: Option<String>,
+    #[serde(default)]
+    pub is_output: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProcedureMeta {
+    #[serde(default)]
+    pub object_id: i32,
+    #[serde(default = "default_master")]
+    pub database: String,
+    pub schema: String,
+    pub name: String,
+    #[serde(default)]
+    pub params: Vec<ParamMeta>,
+    #[serde(default)]
+    pub body_sql: String,
+    #[serde(default)]
+    pub definition_sql: String,
+    #[serde(default)]
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub modified_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FunctionKind {
+    Scalar,
+    InlineTable,
+    MultiStatementTable,
+}
+
+impl FunctionKind {
+    pub fn sql_type_code(self) -> &'static str {
+        match self {
+            FunctionKind::Scalar => "FN",
+            FunctionKind::InlineTable => "IF",
+            FunctionKind::MultiStatementTable => "TF",
+        }
+    }
+
+    pub fn sql_type_desc(self) -> &'static str {
+        match self {
+            FunctionKind::Scalar => "SQL_SCALAR_FUNCTION",
+            FunctionKind::InlineTable => "SQL_INLINE_TABLE_VALUED_FUNCTION",
+            FunctionKind::MultiStatementTable => "SQL_TABLE_VALUED_FUNCTION",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FunctionMeta {
+    #[serde(default)]
+    pub object_id: i32,
+    #[serde(default = "default_master")]
+    pub database: String,
+    pub schema: String,
+    pub name: String,
+    pub kind: FunctionKind,
+    #[serde(default)]
+    pub params: Vec<ParamMeta>,
+    pub return_type: String,
+    #[serde(default)]
+    pub body_sql: String,
+    #[serde(default)]
+    pub definition_sql: String,
+    #[serde(default)]
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub modified_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TriggerTiming {
+    After,
+    InsteadOf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TriggerEvent {
+    Insert,
+    Update,
+    Delete,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TriggerMeta {
+    #[serde(default)]
+    pub object_id: i32,
+    #[serde(default = "default_master")]
+    pub database: String,
+    pub schema: String,
+    pub name: String,
+    pub table_schema: String,
+    pub table_name: String,
+    pub timing: TriggerTiming,
+    #[serde(default)]
+    pub events: Vec<TriggerEvent>,
+    #[serde(default)]
+    pub body_sql: String,
+    #[serde(default)]
+    pub definition_sql: String,
+    #[serde(default)]
+    pub is_disabled: bool,
+    #[serde(default)]
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub modified_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SequenceMeta {
+    #[serde(default)]
+    pub object_id: i32,
+    #[serde(default = "default_master")]
+    pub database: String,
+    pub schema: String,
+    pub name: String,
+    #[serde(default = "default_bigint")]
+    pub data_type: String,
+    pub start_value: i64,
+    pub increment: i64,
+    pub min_value: i64,
+    pub max_value: i64,
+    pub current_value: i64,
+    #[serde(default)]
+    pub is_cycling: bool,
+    #[serde(default)]
+    pub has_generated: bool,
+    #[serde(default)]
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub modified_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SynonymMeta {
+    #[serde(default)]
+    pub object_id: i32,
+    #[serde(default = "default_master")]
+    pub database: String,
+    pub schema: String,
+    pub name: String,
+    pub target_name: String,
+    #[serde(default)]
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub modified_at_ms: i64,
+}
+
+/// CAT2: user-defined type. Alias (`CREATE TYPE x FROM base [NOT NULL]`): `base_type` set, `is_table_type` false.
+/// Table type (`CREATE TYPE x AS TABLE (...)`): `columns`/`constraints` set, `is_table_type` true.
+/// `object_id` doubles as `user_type_id`; `table_object_id` is the internal table object (`sys.table_types.type_table_object_id`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UserTypeMeta {
+    #[serde(default)]
+    pub object_id: i32,
+    #[serde(default)]
+    pub table_object_id: i32,
+    #[serde(default = "default_master")]
+    pub database: String,
+    pub schema: String,
+    pub name: String,
+    #[serde(default)]
+    pub base_type: String,
+    #[serde(default)]
+    pub not_null: bool,
+    #[serde(default)]
+    pub is_table_type: bool,
+    #[serde(default)]
+    pub columns: Vec<ColumnMeta>,
+    #[serde(default)]
+    pub constraints: Vec<ConstraintMeta>,
+    #[serde(default)]
+    pub created_at_ms: i64,
+}
+
+/// Full portable database metadata snapshot for backup/restore (`cassql-backup`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DatabaseSnapshot {
+    pub database: DatabaseMeta,
+    pub schemas: Vec<SchemaMeta>,
+    pub tables: Vec<TableMeta>,
+    pub views: Vec<ViewMeta>,
+    pub procedures: Vec<ProcedureMeta>,
+    pub functions: Vec<FunctionMeta>,
+    pub triggers: Vec<TriggerMeta>,
+    pub sequences: Vec<SequenceMeta>,
+    pub synonyms: Vec<SynonymMeta>,
+}
+
+/// RT2: imagem de um objeto do catalogo (e dos triggers da tabela) para desfazer DDL no ROLLBACK.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DdlSnap {
+    db: String,
+    key: String,
+    table: Option<TableMeta>,
+    view: Option<ViewMeta>,
+    procedure: Option<ProcedureMeta>,
+    function: Option<FunctionMeta>,
+    trigger: Option<TriggerMeta>,
+    sequence: Option<SequenceMeta>,
+    synonym: Option<SynonymMeta>,
+    user_type: Option<UserTypeMeta>,
+    table_triggers: Vec<TriggerMeta>,
+    schemas: Option<Vec<SchemaMeta>>,
+}
+
+/// RT2: resultado de `CatalogManager::ddl_restore`.
+#[derive(Debug, Clone, Default)]
+pub struct DdlRestored {
+    /// A tabela voltou ao catalogo e o storage foi recriado vazio: reinserir linhas e reconstruir indices.
+    pub recreated: bool,
+    pub table: Option<TableMeta>,
+}
+
+/// CAT: extended property (`sp_addextendedproperty`, `sys.extended_properties`). `class`: 0 database, 1 object/column,
+/// 3 schema. `major_id`/`minor_id` follow SQL Server (object_id / column_id, schema_id).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExtendedPropertyMeta {
+    pub database: String,
+    pub class: i32,
+    pub major_id: i32,
+    pub minor_id: i32,
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct CatalogFile {
+    #[serde(default)]
+    extended_properties: Vec<ExtendedPropertyMeta>,
+    #[serde(default)]
+    databases: HashMap<String, DatabaseMeta>,
+    #[serde(default)]
+    tables: HashMap<String, TableMeta>,
+    #[serde(default)]
+    views: HashMap<String, ViewMeta>,
+    #[serde(default)]
+    procedures: HashMap<String, ProcedureMeta>,
+    #[serde(default)]
+    functions: HashMap<String, FunctionMeta>,
+    #[serde(default)]
+    triggers: HashMap<String, TriggerMeta>,
+    #[serde(default)]
+    sequences: HashMap<String, SequenceMeta>,
+    #[serde(default)]
+    synonyms: HashMap<String, SynonymMeta>,
+    #[serde(default)]
+    user_types: HashMap<String, UserTypeMeta>, // CAT2
+    #[serde(default = "default_next_db_id")]
+    next_database_id: i32,
+    #[serde(default = "default_next_object_id")]
+    next_object_id: i32,
+}
+
+pub struct CatalogManager {
+    data_dir: PathBuf,
+    current_db: String,
+    databases: HashMap<String, DatabaseMeta>,
+    tables: HashMap<String, TableMeta>,
+    views: HashMap<String, ViewMeta>,
+    procedures: HashMap<String, ProcedureMeta>,
+    functions: HashMap<String, FunctionMeta>,
+    triggers: HashMap<String, TriggerMeta>,
+    sequences: HashMap<String, SequenceMeta>,
+    synonyms: HashMap<String, SynonymMeta>,
+    user_types: HashMap<String, UserTypeMeta>, // CAT2
+    next_database_id: i32,
+    next_object_id: i32,
+    storage: StorageManager,
+    extended_properties: Vec<ExtendedPropertyMeta>,
+    // PERF: contador IDENTITY alterado e ainda nao gravado em catalog_meta.json (gravado no commit/shutdown).
+    identity_dirty: bool,
+}
+
+// PERF: encerramento normal grava o contador IDENTITY adiado.
+impl Drop for CatalogManager {
+    fn drop(&mut self) {
+        let _ = self.flush_pending();
+    }
+}
+
+impl CatalogManager {
+    /// PERF: grava catalog_meta.json se houver contador IDENTITY adiado (chamado no COMMIT do motor).
+    pub fn flush_pending(&mut self) -> CasResult<()> {
+        if self.identity_dirty {
+            self.identity_dirty = false;
+            self.persist()?;
+        }
+        Ok(())
+    }
+
+    pub fn open(data_dir: PathBuf) -> CasResult<Self> {
+        Self::open_with_buffer_pool(data_dir, 256)
+    }
+
+    pub fn open_with_buffer_pool(data_dir: PathBuf, buffer_pool_pages: usize) -> CasResult<Self> {
+        std::fs::create_dir_all(&data_dir)?;
+        let storage = StorageManager::open_with_buffer_pool(data_dir.clone(), buffer_pool_pages)?;
+        let path = data_dir.join("catalog_meta.json");
+        let existed = path.exists();
+        let cf = if existed {
+            let s = std::fs::read_to_string(&path)?;
+            serde_json::from_str::<CatalogFile>(&s).unwrap_or_default()
+        } else {
+            CatalogFile {
+                next_database_id: FIRST_USER_DATABASE_ID,
+                next_object_id: FIRST_USER_OBJECT_ID,
+                ..Default::default()
+            }
+        };
+
+        let mut mgr = Self {
+            data_dir,
+            current_db: "master".to_string(),
+            databases: HashMap::new(),
+            tables: HashMap::new(),
+            views: HashMap::new(),
+            procedures: HashMap::new(),
+            functions: HashMap::new(),
+            triggers: HashMap::new(),
+            sequences: HashMap::new(),
+            synonyms: HashMap::new(),
+            user_types: HashMap::new(),
+            next_database_id: cf.next_database_id.max(FIRST_USER_DATABASE_ID),
+            next_object_id: cf.next_object_id.max(FIRST_USER_OBJECT_ID),
+            storage,
+            extended_properties: cf.extended_properties.clone(),
+            identity_dirty: false, // PERF
+        };
+
+        // Re-index databases with lowercase keys
+        for (_, mut db) in cf.databases {
+            db.ensure_builtin_schemas();
+            mgr.databases.insert(db.name.to_ascii_lowercase(), db);
+        }
+
+        // Bootstrap system databases: master(1), tempdb(2), model(3), msdb(4)
+        mgr.bootstrap_system_databases();
+
+        // Re-index tables with normalized db.schema.name keys (migrating legacy catalog_meta.json)
+        let mut max_obj_id = mgr.next_object_id - 1;
+        for (_, mut tbl) in cf.tables {
+            if tbl.database.is_empty() {
+                tbl.database = "master".to_string();
+            }
+            if tbl.storage_key.is_empty() {
+                tbl.storage_key = Self::compute_storage_key(&tbl.database, &tbl.schema, &tbl.name);
+            }
+            max_obj_id = max_obj_id.max(tbl.object_id);
+            for c in &tbl.constraints {
+                max_obj_id = max_obj_id.max(c.object_id);
+            }
+            let key = Self::obj_key(&tbl.database, &tbl.schema, &tbl.name);
+            mgr.tables.insert(key, tbl);
+        }
+        for (_, mut v) in cf.views {
+            if v.database.is_empty() {
+                v.database = "master".to_string();
+            }
+            max_obj_id = max_obj_id.max(v.object_id);
+            let key = Self::obj_key(&v.database, &v.schema, &v.name);
+            mgr.views.insert(key, v);
+        }
+        for (_, mut p) in cf.procedures {
+            if p.database.is_empty() {
+                p.database = "master".to_string();
+            }
+            max_obj_id = max_obj_id.max(p.object_id);
+            let key = Self::obj_key(&p.database, &p.schema, &p.name);
+            mgr.procedures.insert(key, p);
+        }
+        for (_, mut f) in cf.functions {
+            if f.database.is_empty() {
+                f.database = "master".to_string();
+            }
+            max_obj_id = max_obj_id.max(f.object_id);
+            let key = Self::obj_key(&f.database, &f.schema, &f.name);
+            mgr.functions.insert(key, f);
+        }
+        for (_, mut t) in cf.triggers {
+            if t.database.is_empty() {
+                t.database = "master".to_string();
+            }
+            max_obj_id = max_obj_id.max(t.object_id);
+            let key = Self::obj_key(&t.database, &t.schema, &t.name);
+            mgr.triggers.insert(key, t);
+        }
+        for (_, mut s) in cf.sequences {
+            if s.database.is_empty() {
+                s.database = "master".to_string();
+            }
+            max_obj_id = max_obj_id.max(s.object_id);
+            let key = Self::obj_key(&s.database, &s.schema, &s.name);
+            mgr.sequences.insert(key, s);
+        }
+        for (_, mut syn) in cf.synonyms {
+            if syn.database.is_empty() {
+                syn.database = "master".to_string();
+            }
+            max_obj_id = max_obj_id.max(syn.object_id);
+            let key = Self::obj_key(&syn.database, &syn.schema, &syn.name);
+            mgr.synonyms.insert(key, syn);
+        }
+        for (_, mut ut) in cf.user_types {
+            if ut.database.is_empty() {
+                ut.database = "master".to_string();
+            }
+            max_obj_id = max_obj_id.max(ut.object_id).max(ut.table_object_id);
+            let key = Self::obj_key(&ut.database, &ut.schema, &ut.name);
+            mgr.user_types.insert(key, ut);
+        }
+
+        if mgr.next_object_id <= max_obj_id {
+            mgr.next_object_id = max_obj_id + 1;
+        }
+
+        // Assign deterministic object_ids to any migrated legacy tables missing one
+        let mut legacy_keys: Vec<String> = mgr
+            .tables
+            .iter()
+            .filter(|(_, t)| t.object_id == 0)
+            .map(|(k, _)| k.clone())
+            .collect();
+        legacy_keys.sort();
+        for k in legacy_keys {
+            let oid = mgr.alloc_object_id();
+            if let Some(t) = mgr.tables.get_mut(&k) {
+                t.object_id = oid;
+            }
+        }
+
+        let max_db_id = mgr
+            .databases
+            .values()
+            .map(|d| d.database_id)
+            .max()
+            .unwrap_or(FIRST_USER_DATABASE_ID - 1);
+        if mgr.next_database_id <= max_db_id {
+            mgr.next_database_id = max_db_id + 1;
+        }
+
+        if !existed {
+            mgr.persist()?;
+        }
+
+        Ok(mgr)
+    }
+
+    fn bootstrap_system_databases(&mut self) {
+        let now = now_epoch_ms();
+        let system_dbs = [
+            (1, "master", RecoveryModel::Simple),
+            (2, "tempdb", RecoveryModel::Simple),
+            (3, "model", RecoveryModel::Full),
+            (4, "msdb", RecoveryModel::Simple),
+        ];
+        for (id, name, model) in system_dbs {
+            let key = name.to_ascii_lowercase();
+            let entry = self.databases.entry(key).or_insert_with(|| {
+                DatabaseMeta::new(
+                    id,
+                    name,
+                    model,
+                    DEFAULT_COMPATIBILITY_LEVEL,
+                    DEFAULT_COLLATION,
+                    true,
+                    now,
+                )
+            });
+            entry.database_id = id;
+            entry.is_system = true;
+            entry.ensure_builtin_schemas();
+        }
+    }
+
+    fn alloc_object_id(&mut self) -> i32 {
+        let id = self.next_object_id;
+        self.next_object_id += 1;
+        id
+    }
+
+    fn db_key(db: &str) -> String {
+        db.trim().to_ascii_lowercase()
+    }
+
+    fn obj_key(db: &str, schema: &str, name: &str) -> String {
+        format!(
+            "{}.{}.{}",
+            db.trim().to_ascii_lowercase(),
+            schema.trim().to_ascii_lowercase(),
+            name.trim().to_ascii_lowercase()
+        )
+    }
+
+    fn compute_storage_key(db: &str, schema: &str, name: &str) -> String {
+        if db.eq_ignore_ascii_case("master") {
+            format!("{}.{}", schema, name)
+        } else {
+            format!("{}.{}.{}", db, schema, name)
+        }
+    }
+
+    fn resolve_db_and_schema(&self, db: &str, schema: &str) -> CasResult<(String, String, String)> {
+        let db_meta = self.get_database(db).ok_or_else(|| {
+            CasError::Sql {
+                number: 911,
+                message: format!("Database '{}' does not exist.", db),
+            }
+        })?;
+        let schema_meta = db_meta
+            .schemas
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(schema))
+            .ok_or_else(|| CasError::Sql {
+                number: 2760,
+                message: format!(
+                    "The specified schema name '{}' does not exist in database '{}'.",
+                    schema, db_meta.name
+                ),
+            })?;
+        Ok((
+            db_meta.name.clone(),
+            schema_meta.name.clone(),
+            db_meta.collation_name.clone(),
+        ))
+    }
+
+    fn object_name_exists_in_schema(&self, db: &str, schema: &str, name: &str) -> bool {
+        let k = Self::obj_key(db, schema, name);
+        self.tables.contains_key(&k)
+            || self.views.contains_key(&k)
+            || self.procedures.contains_key(&k)
+            || self.functions.contains_key(&k)
+            || self.triggers.contains_key(&k)
+            || self.sequences.contains_key(&k)
+            || self.synonyms.contains_key(&k)
+    }
+
+    pub fn data_dir(&self) -> &PathBuf {
+        &self.data_dir
+    }
+
+    pub fn current_database(&self) -> &str {
+        &self.current_db
+    }
+
+    pub fn set_current_database(&mut self, name: &str) -> CasResult<()> {
+        let canon = self
+            .get_database(name)
+            .ok_or_else(|| CasError::Sql {
+                number: 911,
+                message: format!("Database '{}' does not exist.", name),
+            })?
+            .name
+            .clone();
+        self.current_db = canon;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Database CRUD
+    // -------------------------------------------------------------------------
+
+    pub fn create_database(&mut self, name: &str) -> CasResult<DatabaseMeta> {
+        self.create_database_with_options(name, None, None, None)
+    }
+
+    pub fn create_database_with_options(
+        &mut self,
+        name: &str,
+        collation: Option<&str>,
+        recovery_model: Option<RecoveryModel>,
+        compatibility_level: Option<u8>,
+    ) -> CasResult<DatabaseMeta> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(CasError::Invalid("database name cannot be empty".into()));
+        }
+        let key = Self::db_key(trimmed);
+        if self.databases.contains_key(&key) {
+            return Err(CasError::Sql {
+                number: 1801,
+                message: format!(
+                    "Database '{}' already exists. Choose a different database name.",
+                    trimmed
+                ),
+            });
+        }
+        let db_id = self.next_database_id;
+        self.next_database_id += 1;
+        let meta = DatabaseMeta::new(
+            db_id,
+            trimmed,
+            recovery_model.unwrap_or(RecoveryModel::Full),
+            compatibility_level.unwrap_or(DEFAULT_COMPATIBILITY_LEVEL),
+            collation.unwrap_or(DEFAULT_COLLATION),
+            false,
+            now_epoch_ms(),
+        );
+        self.databases.insert(key, meta.clone());
+        self.persist()?;
+        Ok(meta)
+    }
+
+    pub fn drop_database(&mut self, name: &str) -> CasResult<()> {
+        let key = Self::db_key(name);
+        let db_meta = self.databases.get(&key).ok_or_else(|| CasError::Sql {
+            number: 3701,
+            message: format!(
+                "Cannot drop the database '{}', because it does not exist.",
+                name
+            ),
+        })?;
+        if db_meta.is_system {
+            return Err(CasError::Sql {
+                number: 3708,
+                message: format!("Cannot drop the system database '{}'.", db_meta.name),
+            });
+        }
+        let db_canon = db_meta.name.clone();
+        // Drop all storage tables belonging to this database
+        let table_keys: Vec<(String, String)> = self
+            .tables
+            .iter()
+            .filter(|(_, t)| t.database.eq_ignore_ascii_case(&db_canon))
+            .map(|(k, t)| (k.clone(), t.storage_key.clone()))
+            .collect();
+        for (k, sk) in table_keys {
+            self.tables.remove(&k);
+            let _ = self.storage.drop_table(&sk);
+        }
+        self.views
+            .retain(|_, v| !v.database.eq_ignore_ascii_case(&db_canon));
+        self.procedures
+            .retain(|_, p| !p.database.eq_ignore_ascii_case(&db_canon));
+        self.functions
+            .retain(|_, f| !f.database.eq_ignore_ascii_case(&db_canon));
+        self.triggers
+            .retain(|_, t| !t.database.eq_ignore_ascii_case(&db_canon));
+        self.sequences
+            .retain(|_, s| !s.database.eq_ignore_ascii_case(&db_canon));
+        self.synonyms
+            .retain(|_, s| !s.database.eq_ignore_ascii_case(&db_canon));
+        self.user_types
+            .retain(|_, s| !s.database.eq_ignore_ascii_case(&db_canon)); // CAT2
+        self.extended_properties
+            .retain(|p| !p.database.eq_ignore_ascii_case(&db_canon));
+
+        self.databases.remove(&key);
+        if self.current_db.eq_ignore_ascii_case(&db_canon) {
+            self.current_db = "master".to_string();
+        }
+        self.persist()
+    }
+
+    pub fn list_databases(&self) -> Vec<DatabaseMeta> {
+        let mut dbs: Vec<DatabaseMeta> = self.databases.values().cloned().collect();
+        dbs.sort_by_key(|d| d.database_id);
+        dbs
+    }
+
+    pub fn get_database(&self, name: &str) -> Option<&DatabaseMeta> {
+        self.databases.get(&Self::db_key(name))
+    }
+
+    pub fn database_exists(&self, name: &str) -> bool {
+        self.databases.contains_key(&Self::db_key(name))
+    }
+
+    pub fn alter_database_state(&mut self, name: &str, state: DatabaseState) -> CasResult<()> {
+        let key = Self::db_key(name);
+        let db = self
+            .databases
+            .get_mut(&key)
+            .ok_or_else(|| CasError::NotFound(format!("database '{}'", name)))?;
+        db.state = state;
+        self.persist()
+    }
+
+    pub fn alter_database_recovery_model(
+        &mut self,
+        name: &str,
+        model: RecoveryModel,
+    ) -> CasResult<()> {
+        let key = Self::db_key(name);
+        let db = self
+            .databases
+            .get_mut(&key)
+            .ok_or_else(|| CasError::NotFound(format!("database '{}'", name)))?;
+        db.recovery_model = model;
+        self.persist()
+    }
+
+    // ADM: `ALTER DATABASE x SET READ_ONLY|READ_WRITE / SINGLE_USER|RESTRICTED_USER|MULTI_USER`.
+    pub fn alter_database_access(
+        &mut self,
+        name: &str,
+        read_only: bool,
+        user_access: &str,
+    ) -> CasResult<()> {
+        let key = Self::db_key(name);
+        let db = self.databases.get_mut(&key).ok_or_else(|| CasError::Sql {
+            number: 911,
+            message: format!("Database '{}' does not exist.", name),
+        })?;
+        db.is_read_only = read_only;
+        db.user_access = user_access.to_string();
+        self.persist()
+    }
+
+    /// `ALTER DATABASE x COLLATE c`: persists the database default collation (existing columns keep theirs).
+    pub fn alter_database_collation(&mut self, name: &str, collation: &str) -> CasResult<()> {
+        let key = Self::db_key(name);
+        let db = self.databases.get_mut(&key).ok_or_else(|| CasError::Sql {
+            number: 911,
+            message: format!("Database '{}' does not exist.", name),
+        })?;
+        db.collation_name = collation.trim().to_string();
+        self.persist()
+    }
+
+    /// `ALTER DATABASE old MODIFY NAME = new` / `sp_renamedb`.
+    /// Errors: 911 unknown database, 5030 system database (master/model/msdb/tempdb), 1801 new name exists.
+    /// Rewrites the database name in every catalog object and re-keys the maps, then persists
+    /// `catalog_meta.json` atomically. Row storage (`casdata.db` / `catalog.json` of the storage layer) is a
+    /// single shared store keyed by each table's `storage_key`, which is deliberately left unchanged
+    /// (there is no per-database folder to move), so no data is copied.
+    pub fn rename_database(&mut self, old: &str, new: &str) -> CasResult<DatabaseMeta> {
+        let old_key = Self::db_key(old);
+        let new_name = new.trim().to_string();
+        if new_name.is_empty() {
+            return Err(CasError::Invalid("database name cannot be empty".into()));
+        }
+        let Some(db_meta) = self.databases.get(&old_key) else {
+            return Err(CasError::Sql {
+                number: 911,
+                message: format!("Database '{}' does not exist.", old.trim()),
+            });
+        };
+        let is_system_name = matches!(
+            old_key.as_str(),
+            "master" | "model" | "msdb" | "tempdb"
+        );
+        if db_meta.is_system || is_system_name {
+            return Err(CasError::Sql {
+                number: 5030,
+                message: format!(
+                    "The database '{}' could not be exclusively locked to perform the operation (system database cannot be renamed).",
+                    db_meta.name
+                ),
+            });
+        }
+        let new_key = Self::db_key(&new_name);
+        if new_key != old_key && self.databases.contains_key(&new_key) {
+            return Err(CasError::Sql {
+                number: 1801,
+                message: format!(
+                    "Database '{}' already exists. Choose a different database name.",
+                    new_name
+                ),
+            });
+        }
+        let old_canon = db_meta.name.clone();
+
+        let mut meta = self.databases.remove(&old_key).expect("checked above");
+        meta.name = new_name.clone();
+        for s in &mut meta.schemas {
+            s.database = new_name.clone();
+        }
+        self.databases.insert(new_key, meta.clone());
+
+        let belongs = |db: &str| db.eq_ignore_ascii_case(&old_canon);
+        let tables = std::mem::take(&mut self.tables);
+        for (k, mut t) in tables {
+            if belongs(&t.database) {
+                t.database = new_name.clone();
+                for c in &mut t.constraints {
+                    c.database = new_name.clone();
+                }
+                for i in &mut t.indexes {
+                    i.database = new_name.clone();
+                }
+                self.tables.insert(Self::obj_key(&new_name, &t.schema, &t.name), t);
+            } else {
+                self.tables.insert(k, t);
+            }
+        }
+        macro_rules! rekey {
+            ($map:ident) => {{
+                let m = std::mem::take(&mut self.$map);
+                for (k, mut o) in m {
+                    if belongs(&o.database) {
+                        o.database = new_name.clone();
+                        self.$map.insert(Self::obj_key(&new_name, &o.schema, &o.name), o);
+                    } else {
+                        self.$map.insert(k, o);
+                    }
+                }
+            }};
+        }
+        rekey!(views);
+        rekey!(procedures);
+        rekey!(functions);
+        rekey!(triggers);
+        rekey!(sequences);
+        rekey!(synonyms);
+        rekey!(user_types); // CAT2
+        for p in &mut self.extended_properties {
+            if belongs(&p.database) {
+                p.database = new_name.clone();
+            }
+        }
+
+        if self.current_db.eq_ignore_ascii_case(&old_canon) {
+            self.current_db = new_name;
+        }
+        self.persist()?;
+        Ok(meta)
+    }
+
+    pub fn alter_database_compatibility_level(&mut self, name: &str, level: u8) -> CasResult<()> {
+        let key = Self::db_key(name);
+        let db = self
+            .databases
+            .get_mut(&key)
+            .ok_or_else(|| CasError::NotFound(format!("database '{}'", name)))?;
+        db.compatibility_level = level;
+        self.persist()
+    }
+
+    // -------------------------------------------------------------------------
+    // Schema CRUD
+    // -------------------------------------------------------------------------
+
+    pub fn create_schema(&mut self, name: &str) -> CasResult<SchemaMeta> {
+        let db = self.current_db.clone();
+        self.create_schema_in_db(&db, name)
+    }
+
+    pub fn create_schema_in_db(&mut self, db: &str, name: &str) -> CasResult<SchemaMeta> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(CasError::Invalid("schema name cannot be empty".into()));
+        }
+        let db_key = Self::db_key(db);
+        let db_meta = self.databases.get_mut(&db_key).ok_or_else(|| CasError::Sql {
+            number: 911,
+            message: format!("Database '{}' does not exist.", db),
+        })?;
+        if db_meta
+            .schemas
+            .iter()
+            .any(|s| s.name.eq_ignore_ascii_case(trimmed))
+        {
+            return Err(CasError::Sql {
+                number: 2714,
+                message: format!(
+                    "There is already an object named '{}' in the database.",
+                    trimmed
+                ),
+            });
+        }
+        let schema_id = db_meta.next_schema_id;
+        db_meta.next_schema_id += 1;
+        let sm = SchemaMeta {
+            schema_id,
+            database: db_meta.name.clone(),
+            name: trimmed.to_string(),
+            principal_id: 1,
+        };
+        db_meta.schemas.push(sm.clone());
+        self.persist()?;
+        Ok(sm)
+    }
+
+    pub fn drop_schema(&mut self, name: &str) -> CasResult<()> {
+        let db = self.current_db.clone();
+        self.drop_schema_in_db(&db, name)
+    }
+
+    pub fn drop_schema_in_db(&mut self, db: &str, name: &str) -> CasResult<()> {
+        if matches!(
+            name.to_ascii_lowercase().as_str(),
+            "dbo" | "sys" | "information_schema" | "guest"
+        ) {
+            return Err(CasError::Sql {
+                number: 15151,
+                message: format!("Cannot drop built-in schema '{}'.", name),
+            });
+        }
+        let has_objects = self
+            .tables
+            .values()
+            .any(|t| t.database.eq_ignore_ascii_case(db) && t.schema.eq_ignore_ascii_case(name))
+            || self
+                .views
+                .values()
+                .any(|v| v.database.eq_ignore_ascii_case(db) && v.schema.eq_ignore_ascii_case(name))
+            || self
+                .procedures
+                .values()
+                .any(|p| p.database.eq_ignore_ascii_case(db) && p.schema.eq_ignore_ascii_case(name))
+            || self
+                .functions
+                .values()
+                .any(|f| f.database.eq_ignore_ascii_case(db) && f.schema.eq_ignore_ascii_case(name))
+            || self
+                .triggers
+                .values()
+                .any(|t| t.database.eq_ignore_ascii_case(db) && t.schema.eq_ignore_ascii_case(name))
+            || self
+                .sequences
+                .values()
+                .any(|s| s.database.eq_ignore_ascii_case(db) && s.schema.eq_ignore_ascii_case(name))
+            || self
+                .synonyms
+                .values()
+                .any(|s| s.database.eq_ignore_ascii_case(db) && s.schema.eq_ignore_ascii_case(name));
+        if has_objects {
+            return Err(CasError::Sql {
+                number: 3729,
+                message: format!(
+                    "Cannot drop schema '{}' because it is being referenced by one or more objects.",
+                    name
+                ),
+            });
+        }
+        let db_key = Self::db_key(db);
+        let db_meta = self.databases.get_mut(&db_key).ok_or_else(|| CasError::Sql {
+            number: 911,
+            message: format!("Database '{}' does not exist.", db),
+        })?;
+        let pos = db_meta
+            .schemas
+            .iter()
+            .position(|s| s.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| CasError::Sql {
+                number: 15151,
+                message: format!(
+                    "Cannot drop the schema '{}', because it does not exist.",
+                    name
+                ),
+            })?;
+        db_meta.schemas.remove(pos);
+        self.persist()
+    }
+
+    pub fn list_schemas(&self) -> Vec<SchemaMeta> {
+        self.list_schemas_in_db(&self.current_db)
+    }
+
+    pub fn list_schemas_in_db(&self, db: &str) -> Vec<SchemaMeta> {
+        let mut out = self
+            .get_database(db)
+            .map(|d| d.schemas.clone())
+            .unwrap_or_default();
+        out.sort_by_key(|s| s.schema_id);
+        out
+    }
+
+    pub fn get_schema(&self, db: &str, name: &str) -> Option<&SchemaMeta> {
+        self.get_database(db)?
+            .schemas
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(name))
+    }
+
+    pub fn schema_exists(&self, db: &str, name: &str) -> bool {
+        self.get_schema(db, name).is_some()
+    }
+
+    // -------------------------------------------------------------------------
+    // Table CRUD (backward-compatible methods + multi-DB extensions)
+    // -------------------------------------------------------------------------
+
+    pub fn create_table(
+        &mut self,
+        schema: &str,
+        name: &str,
+        columns: Vec<ColumnMeta>,
+    ) -> CasResult<()> {
+        let db = self.current_db.clone();
+        self.create_table_in_db(&db, schema, name, columns)
+            .map(|_| ())
+    }
+
+    pub fn create_table_in_db(
+        &mut self,
+        db: &str,
+        schema: &str,
+        name: &str,
+        columns: Vec<ColumnMeta>,
+    ) -> CasResult<TableMeta> {
+        self.create_table_with_constraints(db, schema, name, columns, Vec::new())
+    }
+
+    pub fn create_table_with_constraints(
+        &mut self,
+        db: &str,
+        schema: &str,
+        name: &str,
+        mut columns: Vec<ColumnMeta>,
+        extra_constraints: Vec<ConstraintMeta>,
+    ) -> CasResult<TableMeta> {
+        let (db_canon, schema_canon, db_collation) = self.resolve_db_and_schema(db, schema)?;
+        if name.trim().is_empty() {
+            return Err(CasError::Invalid("table name cannot be empty".into()));
+        }
+        if self.object_name_exists_in_schema(&db_canon, &schema_canon, name) {
+            return Err(CasError::Invalid(format!(
+                "table exists: {}.{}",
+                schema_canon, name
+            )));
+        }
+
+        // Check duplicate column names (case-insensitive)
+        for i in 0..columns.len() {
+            for j in (i + 1)..columns.len() {
+                if columns[i].name.eq_ignore_ascii_case(&columns[j].name) {
+                    return Err(CasError::Sql {
+                        number: 2705,
+                        message: format!(
+                            "Column names in each table must be unique. Column name '{}' in table '{}.{}' is specified more than once.",
+                            columns[j].name, schema_canon, name
+                        ),
+                    });
+                }
+            }
+        }
+
+        for col in &mut columns {
+            col.normalize_type_metadata(&db_collation);
+        }
+
+        let storage_key = Self::compute_storage_key(&db_canon, &schema_canon, name);
+        let cols_def: Vec<ColumnDef> = columns
+            .iter()
+            .map(|c| ColumnDef {
+                name: c.name.clone(),
+                type_name: c.type_name.clone(),
+                nullable: c.nullable,
+            })
+            .collect();
+        self.storage.create_table(TableDef {
+            name: storage_key.clone(),
+            columns: cols_def,
+            pages: vec![],
+        })?;
+
+        let now = now_epoch_ms();
+        let object_id = self.alloc_object_id();
+        let mut constraints: Vec<ConstraintMeta> = Vec::new();
+        let mut indexes: Vec<IndexCatalogMeta> = Vec::new();
+
+        // Register explicit constraints first
+        let mut has_explicit_pk = false;
+        for mut c in extra_constraints {
+            c.object_id = self.alloc_object_id();
+            c.database = db_canon.clone();
+            c.schema = schema_canon.clone();
+            c.table_name = name.to_string();
+            if c.created_at_ms == 0 {
+                c.created_at_ms = now;
+            }
+            match &c.kind {
+                ConstraintKind::PrimaryKey {
+                    columns: pk_cols,
+                    is_clustered,
+                } => {
+                    has_explicit_pk = true;
+                    for pkc in pk_cols {
+                        if let Some(col) = columns
+                            .iter_mut()
+                            .find(|col| col.name.eq_ignore_ascii_case(pkc))
+                        {
+                            col.is_pk = true;
+                            col.nullable = false;
+                        }
+                    }
+                    let idx_id = Self::next_index_id_for(&indexes, *is_clustered);
+                    indexes.push(IndexCatalogMeta {
+                        index_id: idx_id,
+                        database: db_canon.clone(),
+                        name: c.name.clone(),
+                        schema: schema_canon.clone(),
+                        table: name.to_string(),
+                        is_unique: true,
+                        is_clustered: *is_clustered,
+                        is_primary_key: true,
+                        is_unique_constraint: false,
+                        columns: pk_cols
+                            .iter()
+                            .map(|cn| IndexColumnMeta {
+                                name: cn.clone(),
+                                is_descending: false,
+                            })
+                            .collect(),
+                        include_columns: Vec::new(),
+                        filter_expr: None,
+                        is_disabled: false,
+                    });
+                }
+                ConstraintKind::Unique {
+                    columns: uq_cols,
+                    is_clustered,
+                } => {
+                    let idx_id = Self::next_index_id_for(&indexes, *is_clustered);
+                    indexes.push(IndexCatalogMeta {
+                        index_id: idx_id,
+                        database: db_canon.clone(),
+                        name: c.name.clone(),
+                        schema: schema_canon.clone(),
+                        table: name.to_string(),
+                        is_unique: true,
+                        is_clustered: *is_clustered,
+                        is_primary_key: false,
+                        is_unique_constraint: true,
+                        columns: uq_cols
+                            .iter()
+                            .map(|cn| IndexColumnMeta {
+                                name: cn.clone(),
+                                is_descending: false,
+                            })
+                            .collect(),
+                        include_columns: Vec::new(),
+                        filter_expr: None,
+                        is_disabled: false,
+                    });
+                }
+                _ => {}
+            }
+            constraints.push(c);
+        }
+
+        // Auto-create PK constraint + clustered PK index if columns have is_pk=true and no explicit PK
+        if !has_explicit_pk {
+            let pk_cols: Vec<String> = columns
+                .iter()
+                .filter(|c| c.is_pk)
+                .map(|c| c.name.clone())
+                .collect();
+            if !pk_cols.is_empty() {
+                let pk_name = format!("PK_{}", name);
+                let pk_oid = self.alloc_object_id();
+                let is_clustered = !indexes.iter().any(|i| i.is_clustered);
+                constraints.push(ConstraintMeta {
+                    object_id: pk_oid,
+                    database: db_canon.clone(),
+                    name: pk_name.clone(),
+                    schema: schema_canon.clone(),
+                    table_name: name.to_string(),
+                    kind: ConstraintKind::PrimaryKey {
+                        columns: pk_cols.clone(),
+                        is_clustered,
+                    },
+                    is_disabled: false,
+                    is_system_named: true,
+                    created_at_ms: now,
+                });
+                let idx_id = Self::next_index_id_for(&indexes, is_clustered);
+                indexes.push(IndexCatalogMeta {
+                    index_id: idx_id,
+                    database: db_canon.clone(),
+                    name: pk_name,
+                    schema: schema_canon.clone(),
+                    table: name.to_string(),
+                    is_unique: true,
+                    is_clustered,
+                    is_primary_key: true,
+                    is_unique_constraint: false,
+                    columns: pk_cols
+                        .into_iter()
+                        .map(|cn| IndexColumnMeta {
+                            name: cn,
+                            is_descending: false,
+                        })
+                        .collect(),
+                    include_columns: Vec::new(),
+                    filter_expr: None,
+                    is_disabled: false,
+                });
+            }
+        }
+
+        // Auto-register Default constraints for inline column default_expr if not already in constraints
+        for col in &columns {
+            if let Some(ref expr) = col.default_expr {
+                let already = constraints.iter().any(|c| {
+                    matches!(
+                        &c.kind,
+                        ConstraintKind::Default { column, .. }
+                        if column.eq_ignore_ascii_case(&col.name)
+                    )
+                });
+                if !already {
+                    let df_oid = self.alloc_object_id();
+                    constraints.push(ConstraintMeta {
+                        object_id: df_oid,
+                        database: db_canon.clone(),
+                        name: format!("DF_{}_{}", name, col.name),
+                        schema: schema_canon.clone(),
+                        table_name: name.to_string(),
+                        kind: ConstraintKind::Default {
+                            column: col.name.clone(),
+                            expr_sql: expr.clone(),
+                        },
+                        is_disabled: false,
+                        is_system_named: true,
+                        created_at_ms: now,
+                    });
+                }
+            }
+        }
+
+        let meta = TableMeta {
+            object_id,
+            database: db_canon.clone(),
+            schema: schema_canon.clone(),
+            name: name.to_string(),
+            columns,
+            constraints,
+            indexes,
+            storage_key,
+            created_at_ms: now,
+            modified_at_ms: now,
+        };
+        let key = Self::obj_key(&db_canon, &schema_canon, name);
+        self.tables.insert(key, meta.clone());
+        self.persist()?;
+        Ok(meta)
+    }
+
+    pub fn drop_table(&mut self, schema: &str, name: &str) -> CasResult<()> {
+        let db = self.current_db.clone();
+        self.drop_table_in_db(&db, schema, name)
+    }
+
+    pub fn drop_table_in_db(&mut self, db: &str, schema: &str, name: &str) -> CasResult<()> {
+        let key = Self::obj_key(db, schema, name);
+        if let Some(removed) = self.tables.remove(&key) {
+            let _ = self.storage.drop_table(&removed.storage_key);
+            // Also drop triggers attached to this table
+            self.triggers.retain(|_, tr| {
+                !(tr.database.eq_ignore_ascii_case(&removed.database)
+                    && tr.table_schema.eq_ignore_ascii_case(&removed.schema)
+                    && tr.table_name.eq_ignore_ascii_case(&removed.name))
+            });
+        } else {
+            let legacy_storage_key = Self::compute_storage_key(db, schema, name);
+            let _ = self.storage.drop_table(&legacy_storage_key);
+        }
+        self.persist()
+    }
+
+    pub fn get_table(&self, schema: &str, name: &str) -> Option<&TableMeta> {
+        self.get_table_in_db(&self.current_db, schema, name)
+    }
+
+    pub fn get_table_in_db(&self, db: &str, schema: &str, name: &str) -> Option<&TableMeta> {
+        self.tables.get(&Self::obj_key(db, schema, name))
+    }
+
+    pub fn list_tables(&self, schema: Option<&str>) -> Vec<TableMeta> {
+        self.list_tables_in_db(&self.current_db, schema)
+    }
+
+    pub fn list_tables_in_db(&self, db: &str, schema: Option<&str>) -> Vec<TableMeta> {
+        let mut out: Vec<TableMeta> = self
+            .tables
+            .values()
+            .filter(|t| {
+                t.database.eq_ignore_ascii_case(db)
+                    && schema
+                        .map(|s| t.schema.eq_ignore_ascii_case(s))
+                        .unwrap_or(true)
+            })
+            .cloned()
+            .collect();
+        out.sort_by_key(|t| t.object_id);
+        out
+    }
+
+    pub fn table_exists(&self, schema: &str, name: &str) -> bool {
+        self.table_exists_in_db(&self.current_db, schema, name)
+    }
+
+    pub fn table_exists_in_db(&self, db: &str, schema: &str, name: &str) -> bool {
+        self.tables.contains_key(&Self::obj_key(db, schema, name))
+    }
+
+    pub fn storage_key_for(&self, db: &str, schema: &str, table: &str) -> Option<String> {
+        self.get_table_in_db(db, schema, table)
+            .map(|t| t.storage_key.clone())
+    }
+
+    pub fn find_table_by_storage_key(&self, storage_key: &str) -> Option<&TableMeta> {
+        self.tables.values().find(|t| t.storage_key == storage_key)
+    }
+
+    /// Atomically renames a table (catalog metadata, triggers, storage rows, and B-Tree indexes)
+    /// within `db` under a single catalog mutation, avoiding drop-and-reacquire races or global `current_db` drift.
+    pub fn rename_table_in_db(
+        &mut self,
+        db: &str,
+        old_schema: &str,
+        old_name: &str,
+        new_schema: &str,
+        new_name: &str,
+    ) -> CasResult<(String, String, String, String)> {
+        let new_trimmed = new_name.trim();
+        if new_trimmed.is_empty() {
+            return Err(CasError::Invalid("new name cannot be empty".into()));
+        }
+        let old_key = Self::obj_key(db, old_schema, old_name);
+        let old_tbl = self
+            .tables
+            .get(&old_key)
+            .cloned()
+            .ok_or_else(|| CasError::NotFound(format!("object '{}.{}' not found", old_schema, old_name)))?;
+
+        let target_schema = if new_schema.trim().is_empty() {
+            old_tbl.schema.clone()
+        } else {
+            new_schema.trim().to_string()
+        };
+        let target_key = Self::obj_key(&old_tbl.database, &target_schema, new_trimmed);
+        if target_key != old_key && self.tables.contains_key(&target_key) {
+            return Err(CasError::Invalid(format!(
+                "target table '{}.{}' already exists",
+                target_schema, new_trimmed
+            )));
+        }
+
+        let old_storage_key = old_tbl.storage_key.clone();
+        let new_storage_key = Self::compute_storage_key(&old_tbl.database, &target_schema, new_trimmed);
+        let rows = self.storage.scan_rows(&old_storage_key)?;
+
+        if new_storage_key != old_storage_key {
+            let cols_def: Vec<ColumnDef> = old_tbl
+                .columns
+                .iter()
+                .map(|c| ColumnDef {
+                    name: c.name.clone(),
+                    type_name: c.type_name.clone(),
+                    nullable: c.nullable,
+                })
+                .collect();
+            self.storage.create_table(TableDef {
+                name: new_storage_key.clone(),
+                columns: cols_def,
+                pages: vec![],
+            })?;
+            let mut inserted_rids = Vec::with_capacity(rows.len());
+            for raw in &rows {
+                match self.storage.insert_row_returning_id(&new_storage_key, raw.clone()) {
+                    Ok(rid) => inserted_rids.push((rid, raw)),
+                    Err(e) => {
+                        let _ = self.storage.drop_table(&new_storage_key);
+                        return Err(e);
+                    }
+                }
+            }
+
+            // Recreate backing B-Tree indexes under the new storage key
+            for idx in &old_tbl.indexes {
+                let col_names: Vec<String> = idx.columns.iter().map(|c| c.name.clone()).collect();
+                let col_idxs: Vec<usize> = col_names
+                    .iter()
+                    .filter_map(|cn| {
+                        old_tbl
+                            .columns
+                            .iter()
+                            .position(|mc| mc.name.eq_ignore_ascii_case(cn))
+                    })
+                    .collect();
+                if col_idxs.is_empty() {
+                    continue;
+                }
+                let kind = if idx.is_unique {
+                    IndexKind::Unique
+                } else if idx.is_clustered {
+                    IndexKind::Clustered
+                } else if idx.filter_expr.is_some() {
+                    IndexKind::Filtered
+                } else {
+                    IndexKind::Nonclustered
+                };
+                let mut sm = StorageIndexMeta::new(
+                    format!("{}::{}", new_storage_key, idx.name),
+                    new_storage_key.clone(),
+                    col_names,
+                    col_idxs,
+                    kind,
+                );
+                sm.unique = idx.is_unique;
+                let _ = self.storage.create_index(sm);
+            }
+            for (rid, raw) in inserted_rids {
+                if let Ok(vals) = serde_json::from_slice::<Vec<SqlValue>>(raw) {
+                    let _ = self
+                        .storage
+                        .maintain_indexes_on_insert(&new_storage_key, &vals, rid);
+                }
+            }
+
+            for im in self.storage.list_table_indexes(&old_storage_key) {
+                let _ = self.storage.drop_index(&im.name);
+            }
+            let _ = self.storage.drop_table(&old_storage_key);
+        }
+
+        let mut new_tbl = old_tbl.clone();
+        new_tbl.schema = target_schema.clone();
+        new_tbl.name = new_trimmed.to_string();
+        new_tbl.storage_key = new_storage_key;
+        new_tbl.modified_at_ms = now_epoch_ms();
+        for c in &mut new_tbl.constraints {
+            c.schema = target_schema.clone();
+            c.table_name = new_trimmed.to_string();
+        }
+        for idx in &mut new_tbl.indexes {
+            idx.schema = target_schema.clone();
+            idx.table = new_trimmed.to_string();
+        }
+
+        self.tables.remove(&old_key);
+        self.tables.insert(target_key, new_tbl);
+
+        for tr in self.triggers.values_mut() {
+            if Self::trigger_on(tr, &old_tbl) {
+                tr.table_schema = target_schema.clone();
+                tr.table_name = new_trimmed.to_string();
+            }
+        }
+
+        self.persist()?;
+        Ok((
+            old_tbl.schema,
+            old_tbl.name,
+            target_schema,
+            new_trimmed.to_string(),
+        ))
+    }
+
+    /// Atomically renames a column in `db` while preserving constraints, indexes, and existing row data.
+    pub fn rename_column_in_db(
+        &mut self,
+        db: &str,
+        schema: &str,
+        table: &str,
+        old_col: &str,
+        new_col: &str,
+    ) -> CasResult<(String, String, String, String)> {
+        let new_trimmed = new_col.trim();
+        if new_trimmed.is_empty() {
+            return Err(CasError::Invalid("new name cannot be empty".into()));
+        }
+        let key = Self::obj_key(db, schema, table);
+        let tbl = self
+            .tables
+            .get_mut(&key)
+            .ok_or_else(|| CasError::NotFound(format!("table '{}.{}' not found", schema, table)))?;
+
+        if tbl
+            .columns
+            .iter()
+            .any(|c| c.name.eq_ignore_ascii_case(new_trimmed) && !c.name.eq_ignore_ascii_case(old_col))
+        {
+            return Err(CasError::Invalid(format!(
+                "column '{}' already exists on '{}.{}'",
+                new_trimmed, tbl.schema, tbl.name
+            )));
+        }
+        let Some(col) = tbl
+            .columns
+            .iter_mut()
+            .find(|c| c.name.eq_ignore_ascii_case(old_col))
+        else {
+            return Err(CasError::NotFound(format!(
+                "column '{}' not found on '{}.{}'",
+                old_col, tbl.schema, tbl.name
+            )));
+        };
+        let old_col_canon = col.name.clone();
+        col.name = new_trimmed.to_string();
+
+        for idx in &mut tbl.indexes {
+            for ic in &mut idx.columns {
+                if ic.name.eq_ignore_ascii_case(&old_col_canon) {
+                    ic.name = new_trimmed.to_string();
+                }
+            }
+            for inc in &mut idx.include_columns {
+                if inc.eq_ignore_ascii_case(&old_col_canon) {
+                    *inc = new_trimmed.to_string();
+                }
+            }
+        }
+        for c in &mut tbl.constraints {
+            match &mut c.kind {
+                ConstraintKind::PrimaryKey { columns, .. }
+                | ConstraintKind::Unique { columns, .. }
+                | ConstraintKind::ForeignKey { columns, .. } => {
+                    for col_name in columns {
+                        if col_name.eq_ignore_ascii_case(&old_col_canon) {
+                            *col_name = new_trimmed.to_string();
+                        }
+                    }
+                }
+                ConstraintKind::Default { column, .. } => {
+                    if column.eq_ignore_ascii_case(&old_col_canon) {
+                        *column = new_trimmed.to_string();
+                    }
+                }
+                ConstraintKind::Check { .. } => {}
+            }
+        }
+        tbl.modified_at_ms = now_epoch_ms();
+        let sch_out = tbl.schema.clone();
+        let tbl_out = tbl.name.clone();
+        self.persist()?;
+        Ok((sch_out, tbl_out, old_col_canon, new_trimmed.to_string()))
+    }
+
+    /// Transfers a schema-scoped object (table, view, procedure, function, sequence, synonym, or user type)
+    /// from `obj_schema` to `target_schema` within `db` (`ALTER SCHEMA <target> TRANSFER <obj>`).
+    pub fn transfer_object_schema_in_db(
+        &mut self,
+        db: &str,
+        target_schema: &str,
+        obj_schema: &str,
+        obj_name: &str,
+    ) -> CasResult<()> {
+        let target_canon = self
+            .get_database(db)
+            .and_then(|d| {
+                d.schemas
+                    .iter()
+                    .find(|s| s.name.eq_ignore_ascii_case(target_schema))
+                    .map(|s| s.name.clone())
+            })
+            .ok_or_else(|| CasError::Sql {
+                number: 15151,
+                message: format!(
+                    "Cannot find the schema '{}', because it does not exist or you do not have permission.",
+                    target_schema
+                ),
+            })?;
+
+        let old_key = Self::obj_key(db, obj_schema, obj_name);
+
+        // 1. Table (moves storage key, rows, indexes, constraints, triggers, and updates incoming FK refs)
+        if let Some(tbl) = self.tables.get(&old_key).cloned() {
+            if !tbl.schema.eq_ignore_ascii_case(&target_canon) {
+                let (old_sch, old_nm, new_sch, _) = self.rename_table_in_db(
+                    &tbl.database,
+                    &tbl.schema,
+                    &tbl.name,
+                    &target_canon,
+                    &tbl.name,
+                )?;
+                let mut fk_updated = false;
+                for other in self.tables.values_mut() {
+                    if !other.database.eq_ignore_ascii_case(&tbl.database) {
+                        continue;
+                    }
+                    for c in &mut other.constraints {
+                        if let ConstraintKind::ForeignKey {
+                            ref_schema,
+                            ref_table,
+                            ..
+                        } = &mut c.kind
+                        {
+                            if ref_schema.eq_ignore_ascii_case(&old_sch)
+                                && ref_table.eq_ignore_ascii_case(&old_nm)
+                            {
+                                *ref_schema = new_sch.clone();
+                                fk_updated = true;
+                            }
+                        }
+                    }
+                }
+                if fk_updated {
+                    self.persist()?;
+                }
+            }
+            return Ok(());
+        }
+
+        // Helper macro for transferring non-table schema-scoped objects
+        macro_rules! transfer_map {
+            ($map:ident) => {
+                if let Some(cur) = self.$map.get(&old_key).cloned() {
+                    if cur.schema.eq_ignore_ascii_case(&target_canon) {
+                        return Ok(());
+                    }
+                    let new_key = Self::obj_key(&cur.database, &target_canon, &cur.name);
+                    if self.$map.contains_key(&new_key) {
+                        return Err(CasError::Sql {
+                            number: 2714,
+                            message: format!(
+                                "There is already an object named '{}' in the database.",
+                                cur.name
+                            ),
+                        });
+                    }
+                    let mut moved = self.$map.remove(&old_key).unwrap();
+                    moved.schema = target_canon;
+                    self.$map.insert(new_key, moved);
+                    self.persist()?;
+                    return Ok(());
+                }
+            };
+        }
+
+        transfer_map!(views);
+        transfer_map!(procedures);
+        transfer_map!(functions);
+        transfer_map!(sequences);
+        transfer_map!(synonyms);
+        transfer_map!(user_types);
+
+        Err(CasError::Sql {
+            number: 15151,
+            message: format!(
+                "Cannot find the object '{}', because it does not exist or you do not have permission.",
+                obj_name
+            ),
+        })
+    }
+
+    pub fn storage(&mut self) -> &mut StorageManager {
+        &mut self.storage
+    }
+
+    pub fn storage_ref(&self) -> &StorageManager {
+        &self.storage
+    }
+
+    // -------------------------------------------------------------------------
+    // ALTER TABLE column operations & IDENTITY generation
+    // -------------------------------------------------------------------------
+
+    pub fn alter_table_add_column(
+        &mut self,
+        schema: &str,
+        table: &str,
+        column: ColumnMeta,
+    ) -> CasResult<()> {
+        let db = self.current_db.clone();
+        self.alter_table_add_column_in_db(&db, schema, table, column)
+    }
+
+    pub fn alter_table_add_column_in_db(
+        &mut self,
+        db: &str,
+        schema: &str,
+        table: &str,
+        mut column: ColumnMeta,
+    ) -> CasResult<()> {
+        let db_collation = self
+            .get_database(db)
+            .map(|d| d.collation_name.clone())
+            .unwrap_or_else(|| DEFAULT_COLLATION.to_string());
+        let key = Self::obj_key(db, schema, table);
+        {
+            let tbl = self
+                .tables
+                .get(&key)
+                .ok_or_else(|| CasError::NotFound(format!("table '{}.{}'", schema, table)))?;
+            if tbl
+                .columns
+                .iter()
+                .any(|c| c.name.eq_ignore_ascii_case(&column.name))
+            {
+                return Err(CasError::Sql {
+                    number: 2705,
+                    message: format!(
+                        "Column '{}' already exists in table '{}.{}'.",
+                        column.name, tbl.schema, tbl.name
+                    ),
+                });
+            }
+        }
+        column.normalize_type_metadata(&db_collation);
+        let default_expr = column.default_expr.clone();
+        let col_name = column.name.clone();
+        let df_oid = if default_expr.is_some() {
+            Some(self.alloc_object_id())
+        } else {
+            None
+        };
+        let now = now_epoch_ms();
+        let tbl = self.tables.get_mut(&key).unwrap();
+        tbl.columns.push(column);
+        if let (Some(expr), Some(oid)) = (default_expr, df_oid) {
+            tbl.constraints.push(ConstraintMeta {
+                object_id: oid,
+                database: tbl.database.clone(),
+                name: format!("DF_{}_{}", tbl.name, col_name),
+                schema: tbl.schema.clone(),
+                table_name: tbl.name.clone(),
+                kind: ConstraintKind::Default {
+                    column: col_name,
+                    expr_sql: expr,
+                },
+                is_disabled: false,
+                is_system_named: true,
+                created_at_ms: now,
+            });
+        }
+        tbl.modified_at_ms = now;
+        self.persist()
+    }
+
+    pub fn alter_table_drop_column(
+        &mut self,
+        schema: &str,
+        table: &str,
+        column_name: &str,
+    ) -> CasResult<()> {
+        let db = self.current_db.clone();
+        self.alter_table_drop_column_in_db(&db, schema, table, column_name)
+    }
+
+    pub fn alter_table_drop_column_in_db(
+        &mut self,
+        db: &str,
+        schema: &str,
+        table: &str,
+        column_name: &str,
+    ) -> CasResult<()> {
+        let key = Self::obj_key(db, schema, table);
+        let tbl = self
+            .tables
+            .get_mut(&key)
+            .ok_or_else(|| CasError::NotFound(format!("table '{}.{}'", schema, table)))?;
+        let pos = tbl
+            .columns
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case(column_name))
+            .ok_or_else(|| CasError::Sql {
+                number: 4924,
+                message: format!(
+                    "ALTER TABLE DROP COLUMN failed because column '{}' does not exist in table '{}.{}'.",
+                    column_name, tbl.schema, tbl.name
+                ),
+            })?;
+        tbl.columns.remove(pos);
+        tbl.constraints.retain(|c| {
+            !matches!(
+                &c.kind,
+                ConstraintKind::Default { column, .. }
+                if column.eq_ignore_ascii_case(column_name)
+            )
+        });
+        tbl.modified_at_ms = now_epoch_ms();
+        self.persist()
+    }
+
+    pub fn alter_table_alter_column(
+        &mut self,
+        schema: &str,
+        table: &str,
+        column: ColumnMeta,
+    ) -> CasResult<()> {
+        let db = self.current_db.clone();
+        self.alter_table_alter_column_in_db(&db, schema, table, column)
+    }
+
+    pub fn alter_table_alter_column_in_db(
+        &mut self,
+        db: &str,
+        schema: &str,
+        table: &str,
+        mut column: ColumnMeta,
+    ) -> CasResult<()> {
+        let db_collation = self
+            .get_database(db)
+            .map(|d| d.collation_name.clone())
+            .unwrap_or_else(|| DEFAULT_COLLATION.to_string());
+        column.normalize_type_metadata(&db_collation);
+        let key = Self::obj_key(db, schema, table);
+        let tbl = self
+            .tables
+            .get_mut(&key)
+            .ok_or_else(|| CasError::NotFound(format!("table '{}.{}'", schema, table)))?;
+        let target = tbl
+            .columns
+            .iter_mut()
+            .find(|c| c.name.eq_ignore_ascii_case(&column.name))
+            .ok_or_else(|| {
+                CasError::NotFound(format!("column '{}' on '{}.{}'", column.name, schema, table))
+            })?;
+        target.type_name = column.type_name;
+        target.nullable = column.nullable;
+        target.max_length = column.max_length;
+        target.precision = column.precision;
+        target.scale = column.scale;
+        target.collation = column.collation;
+        tbl.modified_at_ms = now_epoch_ms();
+        self.persist()
+    }
+
+    /// Allocates and persists the next IDENTITY value for the table's identity column.
+    pub fn next_identity(&mut self, schema: &str, table: &str) -> CasResult<i64> {
+        let db = self.current_db.clone();
+        self.next_identity_in_db(&db, schema, table)
+    }
+
+    pub fn next_identity_in_db(&mut self, db: &str, schema: &str, table: &str) -> CasResult<i64> {
+        let key = Self::obj_key(db, schema, table);
+        let tbl = self
+            .tables
+            .get_mut(&key)
+            .ok_or_else(|| CasError::NotFound(format!("table '{}.{}'", schema, table)))?;
+        let col = tbl
+            .columns
+            .iter_mut()
+            .find(|c| c.is_identity)
+            .ok_or_else(|| {
+                CasError::Invalid(format!(
+                    "table '{}.{}' does not have an IDENTITY column",
+                    schema, table
+                ))
+            })?;
+        if col.identity_increment == 0 {
+            return Err(CasError::Invalid("IDENTITY increment cannot be 0".into()));
+        }
+        let next_val = if !col.identity_has_generated {
+            col.identity_current = col.identity_seed;
+            col.identity_has_generated = true;
+            col.identity_current
+        } else {
+            let next = col
+                .identity_current
+                .checked_add(col.identity_increment)
+                .ok_or_else(|| CasError::Sql {
+                    number: 8115,
+                    message: "Arithmetic overflow error converting IDENTITY to data type.".into(),
+                })?;
+            col.identity_current = next;
+            next
+        };
+        // PERF: nao regrava catalog_meta.json por linha; o motor chama flush_pending() no COMMIT.
+        // Queda antes do commit: o contador volta ao ultimo valor gravado (lacuna nunca duplicata, pois as linhas
+        // nao confirmadas tambem somem).
+        self.identity_dirty = true;
+        Ok(next_val)
+    }
+
+    /// Reseeds the IDENTITY column of a table (DBCC CHECKIDENT RESEED semantics).
+    pub fn reseed_identity(
+        &mut self,
+        db: &str,
+        schema: &str,
+        table: &str,
+        new_reseed_value: i64,
+    ) -> CasResult<()> {
+        let key = Self::obj_key(db, schema, table);
+        let tbl = self
+            .tables
+            .get_mut(&key)
+            .ok_or_else(|| CasError::NotFound(format!("table '{}.{}'", schema, table)))?;
+        let col = tbl
+            .columns
+            .iter_mut()
+            .find(|c| c.is_identity)
+            .ok_or_else(|| {
+                CasError::Invalid(format!(
+                    "table '{}.{}' does not have an IDENTITY column",
+                    schema, table
+                ))
+            })?;
+        col.identity_current = new_reseed_value;
+        col.identity_has_generated = true;
+        self.persist()
+    }
+
+    // -------------------------------------------------------------------------
+    // Constraints CRUD
+    // -------------------------------------------------------------------------
+
+    pub fn add_constraint(
+        &mut self,
+        schema: &str,
+        table: &str,
+        constraint: ConstraintMeta,
+    ) -> CasResult<ConstraintMeta> {
+        let db = self.current_db.clone();
+        self.add_constraint_in_db(&db, schema, table, constraint)
+    }
+
+    pub fn add_constraint_in_db(
+        &mut self,
+        db: &str,
+        schema: &str,
+        table: &str,
+        mut constraint: ConstraintMeta,
+    ) -> CasResult<ConstraintMeta> {
+        let key = Self::obj_key(db, schema, table);
+        let (db_canon, schema_canon, table_canon) = {
+            let tbl = self
+                .tables
+                .get(&key)
+                .ok_or_else(|| CasError::NotFound(format!("table '{}.{}'", schema, table)))?;
+            if tbl
+                .constraints
+                .iter()
+                .any(|c| c.name.eq_ignore_ascii_case(&constraint.name))
+            {
+                return Err(CasError::Sql {
+                    number: 2714,
+                    message: format!(
+                        "There is already an object named '{}' in the database.",
+                        constraint.name
+                    ),
+                });
+            }
+            (tbl.database.clone(), tbl.schema.clone(), tbl.name.clone())
+        };
+
+        // Validate referenced table for ForeignKey
+        if let ConstraintKind::ForeignKey {
+            ref ref_schema,
+            ref ref_table,
+            ..
+        } = constraint.kind
+        {
+            if !self.table_exists_in_db(&db_canon, ref_schema, ref_table) {
+                return Err(CasError::Sql {
+                    number: 1767,
+                    message: format!(
+                        "Foreign key '{}' references invalid table '{}.{}'.",
+                        constraint.name, ref_schema, ref_table
+                    ),
+                });
+            }
+        }
+
+        let oid = self.alloc_object_id();
+        let now = now_epoch_ms();
+        constraint.object_id = oid;
+        constraint.database = db_canon.clone();
+        constraint.schema = schema_canon.clone();
+        constraint.table_name = table_canon.clone();
+        if constraint.created_at_ms == 0 {
+            constraint.created_at_ms = now;
+        }
+
+        let tbl = self.tables.get_mut(&key).unwrap();
+        match &constraint.kind {
+            ConstraintKind::PrimaryKey {
+                columns,
+                is_clustered,
+            } => {
+                for pkc in columns {
+                    if let Some(col) = tbl
+                        .columns
+                        .iter_mut()
+                        .find(|col| col.name.eq_ignore_ascii_case(pkc))
+                    {
+                        col.is_pk = true;
+                        col.nullable = false;
+                    }
+                }
+                let idx_id = Self::next_index_id_for(&tbl.indexes, *is_clustered);
+                tbl.indexes.push(IndexCatalogMeta {
+                    index_id: idx_id,
+                    database: db_canon,
+                    name: constraint.name.clone(),
+                    schema: schema_canon,
+                    table: table_canon,
+                    is_unique: true,
+                    is_clustered: *is_clustered,
+                    is_primary_key: true,
+                    is_unique_constraint: false,
+                    columns: columns
+                        .iter()
+                        .map(|cn| IndexColumnMeta {
+                            name: cn.clone(),
+                            is_descending: false,
+                        })
+                        .collect(),
+                    include_columns: Vec::new(),
+                    filter_expr: None,
+                    is_disabled: false,
+                });
+            }
+            ConstraintKind::Unique {
+                columns,
+                is_clustered,
+            } => {
+                let idx_id = Self::next_index_id_for(&tbl.indexes, *is_clustered);
+                tbl.indexes.push(IndexCatalogMeta {
+                    index_id: idx_id,
+                    database: db_canon,
+                    name: constraint.name.clone(),
+                    schema: schema_canon,
+                    table: table_canon,
+                    is_unique: true,
+                    is_clustered: *is_clustered,
+                    is_primary_key: false,
+                    is_unique_constraint: true,
+                    columns: columns
+                        .iter()
+                        .map(|cn| IndexColumnMeta {
+                            name: cn.clone(),
+                            is_descending: false,
+                        })
+                        .collect(),
+                    include_columns: Vec::new(),
+                    filter_expr: None,
+                    is_disabled: false,
+                });
+            }
+            ConstraintKind::Default { column, expr_sql } => {
+                if let Some(col) = tbl
+                    .columns
+                    .iter_mut()
+                    .find(|col| col.name.eq_ignore_ascii_case(column))
+                {
+                    col.default_expr = Some(expr_sql.clone());
+                }
+            }
+            _ => {}
+        }
+
+        tbl.constraints.push(constraint.clone());
+        tbl.modified_at_ms = now;
+        self.persist()?;
+        Ok(constraint)
+    }
+
+    pub fn drop_constraint(
+        &mut self,
+        schema: &str,
+        table: &str,
+        constraint_name: &str,
+    ) -> CasResult<()> {
+        let db = self.current_db.clone();
+        self.drop_constraint_in_db(&db, schema, table, constraint_name)
+    }
+
+    pub fn drop_constraint_in_db(
+        &mut self,
+        db: &str,
+        schema: &str,
+        table: &str,
+        constraint_name: &str,
+    ) -> CasResult<()> {
+        let key = Self::obj_key(db, schema, table);
+        let tbl = self
+            .tables
+            .get_mut(&key)
+            .ok_or_else(|| CasError::NotFound(format!("table '{}.{}'", schema, table)))?;
+        let pos = tbl
+            .constraints
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case(constraint_name))
+            .ok_or_else(|| CasError::Sql {
+                number: 3728,
+                message: format!("'{}' is not a constraint.", constraint_name),
+            })?;
+        let removed = tbl.constraints.remove(pos);
+        match removed.kind {
+            ConstraintKind::PrimaryKey { .. } | ConstraintKind::Unique { .. } => {
+                tbl.indexes
+                    .retain(|i| !i.name.eq_ignore_ascii_case(&removed.name));
+            }
+            ConstraintKind::Default { column, .. } => {
+                if let Some(col) = tbl
+                    .columns
+                    .iter_mut()
+                    .find(|c| c.name.eq_ignore_ascii_case(&column))
+                {
+                    col.default_expr = None;
+                }
+            }
+            _ => {}
+        }
+        tbl.modified_at_ms = now_epoch_ms();
+        self.persist()
+    }
+
+    pub fn list_constraints(&self, schema: Option<&str>, table: Option<&str>) -> Vec<ConstraintMeta> {
+        self.list_constraints_in_db(&self.current_db, schema, table)
+    }
+
+    pub fn list_constraints_in_db(
+        &self,
+        db: &str,
+        schema: Option<&str>,
+        table: Option<&str>,
+    ) -> Vec<ConstraintMeta> {
+        let mut out = Vec::new();
+        for t in self.list_tables_in_db(db, schema) {
+            if let Some(tn) = table {
+                if !t.name.eq_ignore_ascii_case(tn) {
+                    continue;
+                }
+            }
+            out.extend(t.constraints);
+        }
+        out.sort_by_key(|c| c.object_id);
+        out
+    }
+
+    // -------------------------------------------------------------------------
+    // Indexes CRUD
+    // -------------------------------------------------------------------------
+
+    fn next_index_id_for(indexes: &[IndexCatalogMeta], is_clustered: bool) -> i32 {
+        if is_clustered {
+            1
+        } else {
+            let max_nc = indexes
+                .iter()
+                .map(|i| i.index_id)
+                .filter(|&id| id >= 2)
+                .max()
+                .unwrap_or(1);
+            max_nc + 1
+        }
+    }
+
+    pub fn create_index(&mut self, index: IndexCatalogMeta) -> CasResult<IndexCatalogMeta> {
+        let db = self.current_db.clone();
+        self.create_index_in_db(&db, index)
+    }
+
+    pub fn create_index_in_db(
+        &mut self,
+        db: &str,
+        mut index: IndexCatalogMeta,
+    ) -> CasResult<IndexCatalogMeta> {
+        let key = Self::obj_key(db, &index.schema, &index.table);
+        let tbl = self
+            .tables
+            .get_mut(&key)
+            .ok_or_else(|| CasError::NotFound(format!("table '{}.{}'", index.schema, index.table)))?;
+        if tbl
+            .indexes
+            .iter()
+            .any(|i| i.name.eq_ignore_ascii_case(&index.name))
+        {
+            return Err(CasError::Sql {
+                number: 1913,
+                message: format!(
+                    "The operation failed because an index or statistics with name '{}' already exists on table '{}.{}'.",
+                    index.name, tbl.schema, tbl.name
+                ),
+            });
+        }
+        if index.is_clustered && tbl.indexes.iter().any(|i| i.is_clustered) {
+            return Err(CasError::Sql {
+                number: 1902,
+                message: format!(
+                    "Cannot create more than one clustered index on table '{}.{}'.",
+                    tbl.schema, tbl.name
+                ),
+            });
+        }
+        for col in &index.columns {
+            if !tbl
+                .columns
+                .iter()
+                .any(|c| c.name.eq_ignore_ascii_case(&col.name))
+            {
+                return Err(CasError::Sql {
+                    number: 1911,
+                    message: format!(
+                        "Column name '{}' does not exist in the target table '{}.{}'.",
+                        col.name, tbl.schema, tbl.name
+                    ),
+                });
+            }
+        }
+        index.database = tbl.database.clone();
+        index.schema = tbl.schema.clone();
+        index.table = tbl.name.clone();
+        index.index_id = Self::next_index_id_for(&tbl.indexes, index.is_clustered);
+        tbl.indexes.push(index.clone());
+        tbl.modified_at_ms = now_epoch_ms();
+        self.persist()?;
+        Ok(index)
+    }
+
+    pub fn drop_index(&mut self, schema: &str, table: &str, index_name: &str) -> CasResult<()> {
+        let db = self.current_db.clone();
+        self.drop_index_in_db(&db, schema, table, index_name)
+    }
+
+    pub fn drop_index_in_db(
+        &mut self,
+        db: &str,
+        schema: &str,
+        table: &str,
+        index_name: &str,
+    ) -> CasResult<()> {
+        let key = Self::obj_key(db, schema, table);
+        let tbl = self
+            .tables
+            .get_mut(&key)
+            .ok_or_else(|| CasError::NotFound(format!("table '{}.{}'", schema, table)))?;
+        let pos = tbl
+            .indexes
+            .iter()
+            .position(|i| i.name.eq_ignore_ascii_case(index_name))
+            .ok_or_else(|| CasError::Sql {
+                number: 3701,
+                message: format!(
+                    "Cannot drop the index '{}.{}.{}', because it does not exist.",
+                    schema, table, index_name
+                ),
+            })?;
+        tbl.indexes.remove(pos);
+        tbl.modified_at_ms = now_epoch_ms();
+        self.persist()
+    }
+
+    pub fn get_index(
+        &self,
+        db: &str,
+        schema: &str,
+        table: &str,
+        index_name: &str,
+    ) -> Option<&IndexCatalogMeta> {
+        self.get_table_in_db(db, schema, table)?
+            .indexes
+            .iter()
+            .find(|i| i.name.eq_ignore_ascii_case(index_name))
+    }
+
+    pub fn list_indexes(&self, schema: Option<&str>, table: Option<&str>) -> Vec<IndexCatalogMeta> {
+        self.list_indexes_in_db(&self.current_db, schema, table)
+    }
+
+    pub fn list_indexes_in_db(
+        &self,
+        db: &str,
+        schema: Option<&str>,
+        table: Option<&str>,
+    ) -> Vec<IndexCatalogMeta> {
+        let mut out = Vec::new();
+        for t in self.list_tables_in_db(db, schema) {
+            if let Some(tn) = table {
+                if !t.name.eq_ignore_ascii_case(tn) {
+                    continue;
+                }
+            }
+            out.extend(t.indexes);
+        }
+        out
+    }
+
+    // -------------------------------------------------------------------------
+    // Views CRUD
+    // -------------------------------------------------------------------------
+
+    pub fn create_view(
+        &mut self,
+        schema: &str,
+        name: &str,
+        definition_sql: &str,
+    ) -> CasResult<ViewMeta> {
+        let db = self.current_db.clone();
+        self.create_view_in_db(&db, schema, name, definition_sql, Vec::new())
+    }
+
+    pub fn create_view_in_db(
+        &mut self,
+        db: &str,
+        schema: &str,
+        name: &str,
+        definition_sql: &str,
+        columns: Vec<ColumnMeta>,
+    ) -> CasResult<ViewMeta> {
+        let (db_canon, schema_canon, _) = self.resolve_db_and_schema(db, schema)?;
+        if self.object_name_exists_in_schema(&db_canon, &schema_canon, name) {
+            return Err(CasError::Sql {
+                number: 2714,
+                message: format!(
+                    "There is already an object named '{}' in the database.",
+                    name
+                ),
+            });
+        }
+        let now = now_epoch_ms();
+        let meta = ViewMeta {
+            object_id: self.alloc_object_id(),
+            database: db_canon.clone(),
+            schema: schema_canon.clone(),
+            name: name.to_string(),
+            definition_sql: definition_sql.to_string(),
+            columns,
+            is_schema_bound: false,
+            created_at_ms: now,
+            modified_at_ms: now,
+        };
+        self.views
+            .insert(Self::obj_key(&db_canon, &schema_canon, name), meta.clone());
+        self.persist()?;
+        Ok(meta)
+    }
+
+    pub fn alter_view(
+        &mut self,
+        schema: &str,
+        name: &str,
+        definition_sql: &str,
+    ) -> CasResult<ViewMeta> {
+        let db = self.current_db.clone();
+        self.alter_view_in_db(&db, schema, name, definition_sql, None)
+    }
+
+    pub fn alter_view_in_db(
+        &mut self,
+        db: &str,
+        schema: &str,
+        name: &str,
+        definition_sql: &str,
+        columns: Option<Vec<ColumnMeta>>,
+    ) -> CasResult<ViewMeta> {
+        let key = Self::obj_key(db, schema, name);
+        let view = self
+            .views
+            .get_mut(&key)
+            .ok_or_else(|| CasError::NotFound(format!("view '{}.{}'", schema, name)))?;
+        view.definition_sql = definition_sql.to_string();
+        if let Some(cols) = columns {
+            view.columns = cols;
+        }
+        view.modified_at_ms = now_epoch_ms();
+        let cloned = view.clone();
+        self.persist()?;
+        Ok(cloned)
+    }
+
+    pub fn drop_view(&mut self, schema: &str, name: &str) -> CasResult<()> {
+        let db = self.current_db.clone();
+        self.drop_view_in_db(&db, schema, name)
+    }
+
+    pub fn drop_view_in_db(&mut self, db: &str, schema: &str, name: &str) -> CasResult<()> {
+        let key = Self::obj_key(db, schema, name);
+        self.views
+            .remove(&key)
+            .ok_or_else(|| CasError::NotFound(format!("view '{}.{}'", schema, name)))?;
+        self.persist()
+    }
+
+    pub fn get_view(&self, schema: &str, name: &str) -> Option<&ViewMeta> {
+        self.get_view_in_db(&self.current_db, schema, name)
+    }
+
+    pub fn get_view_in_db(&self, db: &str, schema: &str, name: &str) -> Option<&ViewMeta> {
+        self.views.get(&Self::obj_key(db, schema, name))
+    }
+
+    pub fn list_views(&self, schema: Option<&str>) -> Vec<ViewMeta> {
+        self.list_views_in_db(&self.current_db, schema)
+    }
+
+    pub fn list_views_in_db(&self, db: &str, schema: Option<&str>) -> Vec<ViewMeta> {
+        let mut out: Vec<ViewMeta> = self
+            .views
+            .values()
+            .filter(|v| {
+                v.database.eq_ignore_ascii_case(db)
+                    && schema
+                        .map(|s| v.schema.eq_ignore_ascii_case(s))
+                        .unwrap_or(true)
+            })
+            .cloned()
+            .collect();
+        out.sort_by_key(|v| v.object_id);
+        out
+    }
+
+    // -------------------------------------------------------------------------
+    // Stored Procedures CRUD
+    // -------------------------------------------------------------------------
+
+    pub fn create_procedure(&mut self, proc_meta: ProcedureMeta) -> CasResult<ProcedureMeta> {
+        let db = self.current_db.clone();
+        self.create_procedure_in_db(&db, proc_meta)
+    }
+
+    pub fn create_procedure_in_db(
+        &mut self,
+        db: &str,
+        mut proc_meta: ProcedureMeta,
+    ) -> CasResult<ProcedureMeta> {
+        let (db_canon, schema_canon, _) = self.resolve_db_and_schema(db, &proc_meta.schema)?;
+        if self.object_name_exists_in_schema(&db_canon, &schema_canon, &proc_meta.name) {
+            return Err(CasError::Sql {
+                number: 2714,
+                message: format!(
+                    "There is already an object named '{}' in the database.",
+                    proc_meta.name
+                ),
+            });
+        }
+        let now = now_epoch_ms();
+        proc_meta.object_id = self.alloc_object_id();
+        proc_meta.database = db_canon.clone();
+        proc_meta.schema = schema_canon.clone();
+        proc_meta.created_at_ms = now;
+        proc_meta.modified_at_ms = now;
+        if proc_meta.definition_sql.is_empty() && !proc_meta.body_sql.is_empty() {
+            proc_meta.definition_sql = format!(
+                "CREATE PROCEDURE {}.{} AS {}",
+                schema_canon, proc_meta.name, proc_meta.body_sql
+            );
+        }
+        self.procedures.insert(
+            Self::obj_key(&db_canon, &schema_canon, &proc_meta.name),
+            proc_meta.clone(),
+        );
+        self.persist()?;
+        Ok(proc_meta)
+    }
+
+    pub fn alter_procedure(&mut self, proc_meta: ProcedureMeta) -> CasResult<ProcedureMeta> {
+        let db = self.current_db.clone();
+        self.alter_procedure_in_db(&db, proc_meta)
+    }
+
+    pub fn alter_procedure_in_db(
+        &mut self,
+        db: &str,
+        proc_meta: ProcedureMeta,
+    ) -> CasResult<ProcedureMeta> {
+        let key = Self::obj_key(db, &proc_meta.schema, &proc_meta.name);
+        let existing = self.procedures.get_mut(&key).ok_or_else(|| {
+            CasError::NotFound(format!("procedure '{}.{}'", proc_meta.schema, proc_meta.name))
+        })?;
+        existing.params = proc_meta.params;
+        existing.body_sql = proc_meta.body_sql;
+        existing.definition_sql = proc_meta.definition_sql;
+        existing.modified_at_ms = now_epoch_ms();
+        let cloned = existing.clone();
+        self.persist()?;
+        Ok(cloned)
+    }
+
+    pub fn drop_procedure(&mut self, schema: &str, name: &str) -> CasResult<()> {
+        let db = self.current_db.clone();
+        self.drop_procedure_in_db(&db, schema, name)
+    }
+
+    pub fn drop_procedure_in_db(&mut self, db: &str, schema: &str, name: &str) -> CasResult<()> {
+        let key = Self::obj_key(db, schema, name);
+        self.procedures
+            .remove(&key)
+            .ok_or_else(|| CasError::NotFound(format!("procedure '{}.{}'", schema, name)))?;
+        self.persist()
+    }
+
+    pub fn get_procedure(&self, schema: &str, name: &str) -> Option<&ProcedureMeta> {
+        self.get_procedure_in_db(&self.current_db, schema, name)
+    }
+
+    pub fn get_procedure_in_db(&self, db: &str, schema: &str, name: &str) -> Option<&ProcedureMeta> {
+        self.procedures.get(&Self::obj_key(db, schema, name))
+    }
+
+    pub fn list_procedures(&self, schema: Option<&str>) -> Vec<ProcedureMeta> {
+        self.list_procedures_in_db(&self.current_db, schema)
+    }
+
+    pub fn list_procedures_in_db(&self, db: &str, schema: Option<&str>) -> Vec<ProcedureMeta> {
+        let mut out: Vec<ProcedureMeta> = self
+            .procedures
+            .values()
+            .filter(|p| {
+                p.database.eq_ignore_ascii_case(db)
+                    && schema
+                        .map(|s| p.schema.eq_ignore_ascii_case(s))
+                        .unwrap_or(true)
+            })
+            .cloned()
+            .collect();
+        out.sort_by_key(|p| p.object_id);
+        out
+    }
+
+    // -------------------------------------------------------------------------
+    // Functions CRUD
+    // -------------------------------------------------------------------------
+
+    pub fn create_function(&mut self, func_meta: FunctionMeta) -> CasResult<FunctionMeta> {
+        let db = self.current_db.clone();
+        self.create_function_in_db(&db, func_meta)
+    }
+
+    pub fn create_function_in_db(
+        &mut self,
+        db: &str,
+        mut func_meta: FunctionMeta,
+    ) -> CasResult<FunctionMeta> {
+        let (db_canon, schema_canon, _) = self.resolve_db_and_schema(db, &func_meta.schema)?;
+        if self.object_name_exists_in_schema(&db_canon, &schema_canon, &func_meta.name) {
+            return Err(CasError::Sql {
+                number: 2714,
+                message: format!(
+                    "There is already an object named '{}' in the database.",
+                    func_meta.name
+                ),
+            });
+        }
+        let now = now_epoch_ms();
+        func_meta.object_id = self.alloc_object_id();
+        func_meta.database = db_canon.clone();
+        func_meta.schema = schema_canon.clone();
+        func_meta.created_at_ms = now;
+        func_meta.modified_at_ms = now;
+        self.functions.insert(
+            Self::obj_key(&db_canon, &schema_canon, &func_meta.name),
+            func_meta.clone(),
+        );
+        self.persist()?;
+        Ok(func_meta)
+    }
+
+    pub fn alter_function(&mut self, func_meta: FunctionMeta) -> CasResult<FunctionMeta> {
+        let db = self.current_db.clone();
+        self.alter_function_in_db(&db, func_meta)
+    }
+
+    pub fn alter_function_in_db(
+        &mut self,
+        db: &str,
+        func_meta: FunctionMeta,
+    ) -> CasResult<FunctionMeta> {
+        let key = Self::obj_key(db, &func_meta.schema, &func_meta.name);
+        let existing = self.functions.get_mut(&key).ok_or_else(|| {
+            CasError::NotFound(format!("function '{}.{}'", func_meta.schema, func_meta.name))
+        })?;
+        existing.kind = func_meta.kind;
+        existing.params = func_meta.params;
+        existing.return_type = func_meta.return_type;
+        existing.body_sql = func_meta.body_sql;
+        existing.definition_sql = func_meta.definition_sql;
+        existing.modified_at_ms = now_epoch_ms();
+        let cloned = existing.clone();
+        self.persist()?;
+        Ok(cloned)
+    }
+
+    pub fn drop_function(&mut self, schema: &str, name: &str) -> CasResult<()> {
+        let db = self.current_db.clone();
+        self.drop_function_in_db(&db, schema, name)
+    }
+
+    pub fn drop_function_in_db(&mut self, db: &str, schema: &str, name: &str) -> CasResult<()> {
+        let key = Self::obj_key(db, schema, name);
+        self.functions
+            .remove(&key)
+            .ok_or_else(|| CasError::NotFound(format!("function '{}.{}'", schema, name)))?;
+        self.persist()
+    }
+
+    pub fn get_function(&self, schema: &str, name: &str) -> Option<&FunctionMeta> {
+        self.get_function_in_db(&self.current_db, schema, name)
+    }
+
+    pub fn get_function_in_db(&self, db: &str, schema: &str, name: &str) -> Option<&FunctionMeta> {
+        self.functions.get(&Self::obj_key(db, schema, name))
+    }
+
+    pub fn list_functions(&self, schema: Option<&str>) -> Vec<FunctionMeta> {
+        self.list_functions_in_db(&self.current_db, schema)
+    }
+
+    pub fn list_functions_in_db(&self, db: &str, schema: Option<&str>) -> Vec<FunctionMeta> {
+        let mut out: Vec<FunctionMeta> = self
+            .functions
+            .values()
+            .filter(|f| {
+                f.database.eq_ignore_ascii_case(db)
+                    && schema
+                        .map(|s| f.schema.eq_ignore_ascii_case(s))
+                        .unwrap_or(true)
+            })
+            .cloned()
+            .collect();
+        out.sort_by_key(|f| f.object_id);
+        out
+    }
+
+    // -------------------------------------------------------------------------
+    // Triggers CRUD
+    // -------------------------------------------------------------------------
+
+    pub fn create_trigger(&mut self, trig_meta: TriggerMeta) -> CasResult<TriggerMeta> {
+        let db = self.current_db.clone();
+        self.create_trigger_in_db(&db, trig_meta)
+    }
+
+    pub fn create_trigger_in_db(
+        &mut self,
+        db: &str,
+        mut trig_meta: TriggerMeta,
+    ) -> CasResult<TriggerMeta> {
+        let (db_canon, schema_canon, _) = self.resolve_db_and_schema(db, &trig_meta.schema)?;
+        if self.object_name_exists_in_schema(&db_canon, &schema_canon, &trig_meta.name) {
+            return Err(CasError::Sql {
+                number: 2714,
+                message: format!(
+                    "There is already an object named '{}' in the database.",
+                    trig_meta.name
+                ),
+            });
+        }
+        // Target must exist as either a table or view
+        if !self.table_exists_in_db(&db_canon, &trig_meta.table_schema, &trig_meta.table_name)
+            && self
+                .get_view_in_db(&db_canon, &trig_meta.table_schema, &trig_meta.table_name)
+                .is_none()
+        {
+            return Err(CasError::Sql {
+                number: 8197,
+                message: format!(
+                    "The object '{}.{}' does not exist or is invalid for this operation.",
+                    trig_meta.table_schema, trig_meta.table_name
+                ),
+            });
+        }
+        let now = now_epoch_ms();
+        trig_meta.object_id = self.alloc_object_id();
+        trig_meta.database = db_canon.clone();
+        trig_meta.schema = schema_canon.clone();
+        trig_meta.created_at_ms = now;
+        trig_meta.modified_at_ms = now;
+        self.triggers.insert(
+            Self::obj_key(&db_canon, &schema_canon, &trig_meta.name),
+            trig_meta.clone(),
+        );
+        self.persist()?;
+        Ok(trig_meta)
+    }
+
+    pub fn set_trigger_disabled(
+        &mut self,
+        db: &str,
+        schema: &str,
+        name: &str,
+        is_disabled: bool,
+    ) -> CasResult<()> {
+        let key = Self::obj_key(db, schema, name);
+        let tr = self
+            .triggers
+            .get_mut(&key)
+            .ok_or_else(|| CasError::NotFound(format!("trigger '{}.{}'", schema, name)))?;
+        tr.is_disabled = is_disabled;
+        tr.modified_at_ms = now_epoch_ms();
+        self.persist()
+    }
+
+    pub fn drop_trigger(&mut self, schema: &str, name: &str) -> CasResult<()> {
+        let db = self.current_db.clone();
+        self.drop_trigger_in_db(&db, schema, name)
+    }
+
+    pub fn drop_trigger_in_db(&mut self, db: &str, schema: &str, name: &str) -> CasResult<()> {
+        let key = Self::obj_key(db, schema, name);
+        self.triggers
+            .remove(&key)
+            .ok_or_else(|| CasError::NotFound(format!("trigger '{}.{}'", schema, name)))?;
+        self.persist()
+    }
+
+    pub fn get_trigger(&self, schema: &str, name: &str) -> Option<&TriggerMeta> {
+        self.get_trigger_in_db(&self.current_db, schema, name)
+    }
+
+    pub fn get_trigger_in_db(&self, db: &str, schema: &str, name: &str) -> Option<&TriggerMeta> {
+        self.triggers.get(&Self::obj_key(db, schema, name))
+    }
+
+    pub fn list_triggers(&self, schema: Option<&str>) -> Vec<TriggerMeta> {
+        self.list_triggers_in_db(&self.current_db, schema)
+    }
+
+    pub fn list_triggers_in_db(&self, db: &str, schema: Option<&str>) -> Vec<TriggerMeta> {
+        let mut out: Vec<TriggerMeta> = self
+            .triggers
+            .values()
+            .filter(|t| {
+                t.database.eq_ignore_ascii_case(db)
+                    && schema
+                        .map(|s| t.schema.eq_ignore_ascii_case(s))
+                        .unwrap_or(true)
+            })
+            .cloned()
+            .collect();
+        out.sort_by_key(|t| t.object_id);
+        out
+    }
+
+    pub fn list_triggers_for_table(
+        &self,
+        db: &str,
+        table_schema: &str,
+        table_name: &str,
+    ) -> Vec<TriggerMeta> {
+        let mut out: Vec<TriggerMeta> = self
+            .triggers
+            .values()
+            .filter(|t| {
+                t.database.eq_ignore_ascii_case(db)
+                    && t.table_schema.eq_ignore_ascii_case(table_schema)
+                    && t.table_name.eq_ignore_ascii_case(table_name)
+            })
+            .cloned()
+            .collect();
+        out.sort_by_key(|t| t.object_id);
+        out
+    }
+
+    // -------------------------------------------------------------------------
+    // Sequences CRUD & NEXT VALUE FOR
+    // -------------------------------------------------------------------------
+
+    pub fn create_sequence(&mut self, seq: SequenceMeta) -> CasResult<SequenceMeta> {
+        let db = self.current_db.clone();
+        self.create_sequence_in_db(&db, seq)
+    }
+
+    pub fn create_sequence_in_db(
+        &mut self,
+        db: &str,
+        mut seq: SequenceMeta,
+    ) -> CasResult<SequenceMeta> {
+        let (db_canon, schema_canon, _) = self.resolve_db_and_schema(db, &seq.schema)?;
+        if self.object_name_exists_in_schema(&db_canon, &schema_canon, &seq.name) {
+            return Err(CasError::Sql {
+                number: 2714,
+                message: format!(
+                    "There is already an object named '{}' in the database.",
+                    seq.name
+                ),
+            });
+        }
+        if seq.increment == 0 {
+            return Err(CasError::Sql {
+                number: 11703,
+                message: "The increment value for a sequence object cannot be zero.".into(),
+            });
+        }
+        if seq.min_value > seq.max_value {
+            return Err(CasError::Sql {
+                number: 11704,
+                message: "The minimum value for a sequence object must be less than or equal to the maximum value.".into(),
+            });
+        }
+        if seq.start_value < seq.min_value || seq.start_value > seq.max_value {
+            return Err(CasError::Sql {
+                number: 11705,
+                message: "The start value for a sequence object must be between the minimum and maximum values.".into(),
+            });
+        }
+        let now = now_epoch_ms();
+        seq.object_id = self.alloc_object_id();
+        seq.database = db_canon.clone();
+        seq.schema = schema_canon.clone();
+        seq.current_value = seq.start_value;
+        seq.has_generated = false;
+        seq.created_at_ms = now;
+        seq.modified_at_ms = now;
+        self.sequences
+            .insert(Self::obj_key(&db_canon, &schema_canon, &seq.name), seq.clone());
+        self.persist()?;
+        Ok(seq)
+    }
+
+    pub fn drop_sequence(&mut self, schema: &str, name: &str) -> CasResult<()> {
+        let db = self.current_db.clone();
+        self.drop_sequence_in_db(&db, schema, name)
+    }
+
+    pub fn drop_sequence_in_db(&mut self, db: &str, schema: &str, name: &str) -> CasResult<()> {
+        let key = Self::obj_key(db, schema, name);
+        self.sequences
+            .remove(&key)
+            .ok_or_else(|| CasError::NotFound(format!("sequence '{}.{}'", schema, name)))?;
+        self.persist()
+    }
+
+    pub fn get_sequence(&self, schema: &str, name: &str) -> Option<&SequenceMeta> {
+        self.get_sequence_in_db(&self.current_db, schema, name)
+    }
+
+    pub fn get_sequence_in_db(&self, db: &str, schema: &str, name: &str) -> Option<&SequenceMeta> {
+        self.sequences.get(&Self::obj_key(db, schema, name))
+    }
+
+    /// CAT2: `ALTER SEQUENCE`. `restart`: None = keep, Some(None) = restart at the START value, Some(Some(n)) = RESTART WITH n.
+    #[allow(clippy::too_many_arguments)]
+    pub fn alter_sequence_in_db(
+        &mut self,
+        db: &str,
+        schema: &str,
+        name: &str,
+        restart: Option<Option<i64>>,
+        increment_by: Option<i64>,
+        min_value: Option<i64>,
+        max_value: Option<i64>,
+        cycle: Option<bool>,
+    ) -> CasResult<()> {
+        let key = Self::obj_key(db, schema, name);
+        let seq = self.sequences.get_mut(&key).ok_or_else(|| CasError::Sql {
+            number: 15151,
+            message: format!(
+                "Cannot alter the sequence '{}', because it does not exist or you do not have permission.",
+                name
+            ),
+        })?;
+        let mut n = seq.clone();
+        if let Some(v) = increment_by {
+            if v == 0 {
+                return Err(CasError::Sql {
+                    number: 11703,
+                    message: "The increment value for a sequence object cannot be zero.".into(),
+                });
+            }
+            n.increment = v;
+        }
+        if let Some(v) = min_value {
+            n.min_value = v;
+        }
+        if let Some(v) = max_value {
+            n.max_value = v;
+        }
+        if let Some(c) = cycle {
+            n.is_cycling = c;
+        }
+        if n.min_value > n.max_value {
+            return Err(CasError::Sql {
+                number: 11704,
+                message: "The minimum value for a sequence object must be less than or equal to the maximum value.".into(),
+            });
+        }
+        if let Some(r) = restart {
+            let v = r.unwrap_or(n.start_value);
+            if v < n.min_value || v > n.max_value {
+                return Err(CasError::Sql {
+                    number: 11705,
+                    message: "The start value for a sequence object must be between the minimum and maximum values.".into(),
+                });
+            }
+            n.current_value = v;
+            n.has_generated = false;
+        }
+        n.modified_at_ms = now_epoch_ms();
+        *seq = n;
+        self.persist()
+    }
+
+    // CAT2: user-defined types (alias / table type)
+    pub fn create_user_type_in_db(&mut self, db: &str, mut ut: UserTypeMeta) -> CasResult<UserTypeMeta> {
+        let (db_canon, schema_canon, _) = self.resolve_db_and_schema(db, &ut.schema)?;
+        let key = Self::obj_key(&db_canon, &schema_canon, &ut.name);
+        let builtin = SqlType::from_name(&ut.name).is_some()
+            || matches!(ut.name.to_ascii_lowercase().as_str(), "text" | "ntext" | "image" | "geography" | "geometry" | "hierarchyid");
+        if self.user_types.contains_key(&key) || builtin {
+            return Err(CasError::Sql {
+                number: 2714,
+                message: format!("There is already an object named '{}' in the database.", ut.name),
+            });
+        }
+        ut.object_id = self.alloc_object_id();
+        ut.table_object_id = if ut.is_table_type { self.alloc_object_id() } else { 0 };
+        ut.database = db_canon.clone();
+        ut.schema = schema_canon;
+        ut.created_at_ms = now_epoch_ms();
+        self.user_types.insert(key, ut.clone());
+        self.persist()?;
+        Ok(ut)
+    }
+
+    pub fn drop_user_type_in_db(&mut self, db: &str, schema: &str, name: &str) -> CasResult<()> {
+        let key = Self::obj_key(db, schema, name);
+        let ut = self.user_types.get(&key).ok_or_else(|| CasError::Sql {
+            number: 3701,
+            message: format!("Cannot drop type '{}', because it does not exist or you do not have permission.", name),
+        })?;
+        let uname = ut.name.clone();
+        let used = self.tables.values().any(|t| {
+            t.database.eq_ignore_ascii_case(db)
+                && t.columns.iter().any(|c| c.user_type.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(&uname)))
+        });
+        if used {
+            return Err(CasError::Sql {
+                number: 3732,
+                message: format!("Cannot drop type '{}' because it is currently in use.", name),
+            });
+        }
+        self.user_types.remove(&key);
+        self.persist()
+    }
+
+    pub fn get_user_type_in_db(&self, db: &str, schema: &str, name: &str) -> Option<&UserTypeMeta> {
+        self.user_types.get(&Self::obj_key(db, schema, name))
+    }
+
+    /// Resolves `[schema.]name` (schema defaults to dbo) against user types of `db`.
+    pub fn find_user_type(&self, db: &str, schema: Option<&str>, name: &str) -> Option<&UserTypeMeta> {
+        self.get_user_type_in_db(db, schema.unwrap_or("dbo"), name)
+    }
+
+    pub fn list_user_types_in_db(&self, db: &str) -> Vec<UserTypeMeta> {
+        let mut out: Vec<UserTypeMeta> = self
+            .user_types
+            .values()
+            .filter(|t| t.database.eq_ignore_ascii_case(db))
+            .cloned()
+            .collect();
+        out.sort_by_key(|t| t.object_id);
+        out
+    }
+
+    pub fn list_sequences(&self, schema: Option<&str>) -> Vec<SequenceMeta> {
+        self.list_sequences_in_db(&self.current_db, schema)
+    }
+
+    pub fn list_sequences_in_db(&self, db: &str, schema: Option<&str>) -> Vec<SequenceMeta> {
+        let mut out: Vec<SequenceMeta> = self
+            .sequences
+            .values()
+            .filter(|s| {
+                s.database.eq_ignore_ascii_case(db)
+                    && schema
+                        .map(|sc| s.schema.eq_ignore_ascii_case(sc))
+                        .unwrap_or(true)
+            })
+            .cloned()
+            .collect();
+        out.sort_by_key(|s| s.object_id);
+        out
+    }
+
+    pub fn next_sequence_value(&mut self, schema: &str, name: &str) -> CasResult<i64> {
+        let db = self.current_db.clone();
+        self.next_sequence_value_in_db(&db, schema, name)
+    }
+
+    pub fn next_sequence_value_in_db(
+        &mut self,
+        db: &str,
+        schema: &str,
+        name: &str,
+    ) -> CasResult<i64> {
+        let key = Self::obj_key(db, schema, name);
+        let seq = self
+            .sequences
+            .get_mut(&key)
+            .ok_or_else(|| CasError::NotFound(format!("sequence '{}.{}'", schema, name)))?;
+        let val = if !seq.has_generated {
+            // CAT2: current_value is the next value to hand out (start_value, or the ALTER SEQUENCE ... RESTART value)
+            seq.has_generated = true;
+            seq.current_value
+        } else {
+            let candidate = seq.current_value.checked_add(seq.increment);
+            if seq.increment > 0 {
+                match candidate {
+                    Some(v) if v <= seq.max_value => {
+                        seq.current_value = v;
+                        v
+                    }
+                    _ => {
+                        if seq.is_cycling {
+                            seq.current_value = seq.min_value;
+                            seq.min_value
+                        } else {
+                            return Err(CasError::Sql {
+                                number: 11728,
+                                message: format!(
+                                    "The sequence object '{}.{}' has reached its minimum or maximum value. Restart the sequence object to allow new values to be generated.",
+                                    seq.schema, seq.name
+                                ),
+                            });
+                        }
+                    }
+                }
+            } else {
+                match candidate {
+                    Some(v) if v >= seq.min_value => {
+                        seq.current_value = v;
+                        v
+                    }
+                    _ => {
+                        if seq.is_cycling {
+                            seq.current_value = seq.max_value;
+                            seq.max_value
+                        } else {
+                            return Err(CasError::Sql {
+                                number: 11728,
+                                message: format!(
+                                    "The sequence object '{}.{}' has reached its minimum or maximum value. Restart the sequence object to allow new values to be generated.",
+                                    seq.schema, seq.name
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        };
+        seq.modified_at_ms = now_epoch_ms();
+        self.persist()?;
+        Ok(val)
+    }
+
+    pub fn restart_sequence(
+        &mut self,
+        db: &str,
+        schema: &str,
+        name: &str,
+        restart_with: Option<i64>,
+    ) -> CasResult<()> {
+        let key = Self::obj_key(db, schema, name);
+        let seq = self
+            .sequences
+            .get_mut(&key)
+            .ok_or_else(|| CasError::NotFound(format!("sequence '{}.{}'", schema, name)))?;
+        if let Some(val) = restart_with {
+            if val < seq.min_value || val > seq.max_value {
+                return Err(CasError::Sql {
+                    number: 11705,
+                    message: "Restart value must be between min_value and max_value.".into(),
+                });
+            }
+            seq.start_value = val;
+        }
+        seq.current_value = seq.start_value;
+        seq.has_generated = false;
+        seq.modified_at_ms = now_epoch_ms();
+        self.persist()
+    }
+
+    // -------------------------------------------------------------------------
+    // Synonyms CRUD
+    // -------------------------------------------------------------------------
+
+    pub fn create_synonym(
+        &mut self,
+        schema: &str,
+        name: &str,
+        target_name: &str,
+    ) -> CasResult<SynonymMeta> {
+        let db = self.current_db.clone();
+        self.create_synonym_in_db(&db, schema, name, target_name)
+    }
+
+    pub fn create_synonym_in_db(
+        &mut self,
+        db: &str,
+        schema: &str,
+        name: &str,
+        target_name: &str,
+    ) -> CasResult<SynonymMeta> {
+        let (db_canon, schema_canon, _) = self.resolve_db_and_schema(db, schema)?;
+        if self.object_name_exists_in_schema(&db_canon, &schema_canon, name) {
+            return Err(CasError::Sql {
+                number: 2714,
+                message: format!(
+                    "There is already an object named '{}' in the database.",
+                    name
+                ),
+            });
+        }
+        let now = now_epoch_ms();
+        let meta = SynonymMeta {
+            object_id: self.alloc_object_id(),
+            database: db_canon.clone(),
+            schema: schema_canon.clone(),
+            name: name.to_string(),
+            target_name: target_name.to_string(),
+            created_at_ms: now,
+            modified_at_ms: now,
+        };
+        self.synonyms
+            .insert(Self::obj_key(&db_canon, &schema_canon, name), meta.clone());
+        self.persist()?;
+        Ok(meta)
+    }
+
+    pub fn drop_synonym(&mut self, schema: &str, name: &str) -> CasResult<()> {
+        let db = self.current_db.clone();
+        self.drop_synonym_in_db(&db, schema, name)
+    }
+
+    pub fn drop_synonym_in_db(&mut self, db: &str, schema: &str, name: &str) -> CasResult<()> {
+        let key = Self::obj_key(db, schema, name);
+        self.synonyms
+            .remove(&key)
+            .ok_or_else(|| CasError::NotFound(format!("synonym '{}.{}'", schema, name)))?;
+        self.persist()
+    }
+
+    pub fn get_synonym(&self, schema: &str, name: &str) -> Option<&SynonymMeta> {
+        self.get_synonym_in_db(&self.current_db, schema, name)
+    }
+
+    pub fn get_synonym_in_db(&self, db: &str, schema: &str, name: &str) -> Option<&SynonymMeta> {
+        self.synonyms.get(&Self::obj_key(db, schema, name))
+    }
+
+    pub fn list_synonyms(&self, schema: Option<&str>) -> Vec<SynonymMeta> {
+        self.list_synonyms_in_db(&self.current_db, schema)
+    }
+
+    pub fn list_synonyms_in_db(&self, db: &str, schema: Option<&str>) -> Vec<SynonymMeta> {
+        let mut out: Vec<SynonymMeta> = self
+            .synonyms
+            .values()
+            .filter(|s| {
+                s.database.eq_ignore_ascii_case(db)
+                    && schema
+                        .map(|sc| s.schema.eq_ignore_ascii_case(sc))
+                        .unwrap_or(true)
+            })
+            .cloned()
+            .collect();
+        out.sort_by_key(|s| s.object_id);
+        out
+    }
+
+    // -------------------------------------------------------------------------
+    // Object ID Lookup Helpers
+    // -------------------------------------------------------------------------
+
+    pub fn get_object_id(&self, db: &str, schema: &str, name: &str) -> Option<i32> {
+        let k = Self::obj_key(db, schema, name);
+        if let Some(t) = self.tables.get(&k) {
+            return Some(t.object_id);
+        }
+        if let Some(v) = self.views.get(&k) {
+            return Some(v.object_id);
+        }
+        if let Some(p) = self.procedures.get(&k) {
+            return Some(p.object_id);
+        }
+        if let Some(f) = self.functions.get(&k) {
+            return Some(f.object_id);
+        }
+        if let Some(t) = self.triggers.get(&k) {
+            return Some(t.object_id);
+        }
+        if let Some(s) = self.sequences.get(&k) {
+            return Some(s.object_id);
+        }
+        if let Some(s) = self.synonyms.get(&k) {
+            return Some(s.object_id);
+        }
+        for tbl in self.tables.values() {
+            if tbl.database.eq_ignore_ascii_case(db) && tbl.schema.eq_ignore_ascii_case(schema) {
+                if let Some(c) = tbl
+                    .constraints
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(name))
+                {
+                    return Some(c.object_id);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn get_object_name(&self, db: &str, object_id: i32) -> Option<(String, String)> {
+        for t in self.tables.values() {
+            if t.database.eq_ignore_ascii_case(db) {
+                if t.object_id == object_id {
+                    return Some((t.schema.clone(), t.name.clone()));
+                }
+                if let Some(c) = t.constraints.iter().find(|c| c.object_id == object_id) {
+                    return Some((c.schema.clone(), c.name.clone()));
+                }
+            }
+        }
+        for v in self.views.values() {
+            if v.database.eq_ignore_ascii_case(db) && v.object_id == object_id {
+                return Some((v.schema.clone(), v.name.clone()));
+            }
+        }
+        for p in self.procedures.values() {
+            if p.database.eq_ignore_ascii_case(db) && p.object_id == object_id {
+                return Some((p.schema.clone(), p.name.clone()));
+            }
+        }
+        for f in self.functions.values() {
+            if f.database.eq_ignore_ascii_case(db) && f.object_id == object_id {
+                return Some((f.schema.clone(), f.name.clone()));
+            }
+        }
+        for tr in self.triggers.values() {
+            if tr.database.eq_ignore_ascii_case(db) && tr.object_id == object_id {
+                return Some((tr.schema.clone(), tr.name.clone()));
+            }
+        }
+        for s in self.sequences.values() {
+            if s.database.eq_ignore_ascii_case(db) && s.object_id == object_id {
+                return Some((s.schema.clone(), s.name.clone()));
+            }
+        }
+        for syn in self.synonyms.values() {
+            if syn.database.eq_ignore_ascii_case(db) && syn.object_id == object_id {
+                return Some((syn.schema.clone(), syn.name.clone()));
+            }
+        }
+        None
+    }
+
+    // -------------------------------------------------------------------------
+    // CAT: Extended properties (sys.extended_properties / sp_*extendedproperty)
+    // -------------------------------------------------------------------------
+
+    pub fn list_extended_properties(&self, db: &str) -> Vec<ExtendedPropertyMeta> {
+        self.extended_properties
+            .iter()
+            .filter(|p| p.database.eq_ignore_ascii_case(db))
+            .cloned()
+            .collect()
+    }
+
+    /// Adds (error 15233 when it exists) a property. `class` 0 = database, 1 = object/column, 3 = schema.
+    pub fn add_extended_property(&mut self, p: ExtendedPropertyMeta) -> CasResult<()> {
+        if self.find_extended_property(&p).is_some() {
+            return Err(CasError::Sql {
+                number: 15233,
+                message: format!(
+                    "Property cannot be added. Property '{}' already exists for '{}'.",
+                    p.name, p.name
+                ),
+            });
+        }
+        self.extended_properties.push(p);
+        self.persist()
+    }
+
+    /// Updates the value (error 15217 when it does not exist).
+    pub fn update_extended_property(&mut self, p: ExtendedPropertyMeta) -> CasResult<()> {
+        let idx = self.find_extended_property(&p).ok_or_else(|| CasError::Sql {
+            number: 15217,
+            message: format!("Property cannot be updated or deleted. Property '{}' does not exist.", p.name),
+        })?;
+        self.extended_properties[idx].value = p.value;
+        self.persist()
+    }
+
+    pub fn drop_extended_property(&mut self, p: &ExtendedPropertyMeta) -> CasResult<()> {
+        let idx = self.find_extended_property(p).ok_or_else(|| CasError::Sql {
+            number: 15217,
+            message: format!("Property cannot be updated or deleted. Property '{}' does not exist.", p.name),
+        })?;
+        self.extended_properties.remove(idx);
+        self.persist()
+    }
+
+    /// Resolves `@level0type/@level0name .. @level2type/@level2name` of `sp_*extendedproperty` to `(class, major_id, minor_id)`.
+    /// NOTE: level2 só COLUMN tem minor_id real; INDEX/CONSTRAINT/TRIGGER/PARAMETER caem em minor 0 (class 1).
+    pub fn resolve_extended_property_target(
+        &self,
+        db: &str,
+        levels: [(Option<&str>, Option<&str>); 3],
+    ) -> CasResult<(i32, i32, i32)> {
+        let [(t0, n0), (t1, n1), (t2, n2)] = levels;
+        let bad = |what: &str| CasError::Sql {
+            number: 15135,
+            message: format!("Object is invalid. Extended properties are not permitted on '{}', or the object does not exist.", what),
+        };
+        let Some(t0) = t0.filter(|t| !t.is_empty()) else { return Ok((0, 0, 0)) };
+        if !t0.eq_ignore_ascii_case("SCHEMA") {
+            return Err(bad(n0.unwrap_or(t0)));
+        }
+        let schema = n0.unwrap_or("dbo");
+        let sch = self.get_schema(db, schema).ok_or_else(|| bad(schema))?;
+        let Some(_t1) = t1.filter(|t| !t.is_empty()) else { return Ok((3, sch.schema_id, 0)) };
+        let obj = n1.unwrap_or("");
+        let oid = self.get_object_id(db, schema, obj).ok_or_else(|| bad(obj))?;
+        let Some(t2) = t2.filter(|t| !t.is_empty()) else { return Ok((1, oid, 0)) };
+        if t2.eq_ignore_ascii_case("COLUMN") {
+            let col = n2.unwrap_or("");
+            let cid = self
+                .get_table_in_db(db, schema, obj)
+                .and_then(|t| t.columns.iter().position(|c| c.name.eq_ignore_ascii_case(col)))
+                .map(|p| p as i32 + 1)
+                .or_else(|| {
+                    self.get_view_in_db(db, schema, obj)
+                        .and_then(|v| v.columns.iter().position(|c| c.name.eq_ignore_ascii_case(col)))
+                        .map(|p| p as i32 + 1)
+                })
+                .ok_or_else(|| bad(col))?;
+            return Ok((1, oid, cid));
+        }
+        Ok((1, oid, 0))
+    }
+
+    fn find_extended_property(&self, p: &ExtendedPropertyMeta) -> Option<usize> {
+        self.extended_properties.iter().position(|e| {
+            e.database.eq_ignore_ascii_case(&p.database)
+                && e.class == p.class
+                && e.major_id == p.major_id
+                && e.minor_id == p.minor_id
+                && e.name.eq_ignore_ascii_case(&p.name)
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // Export / Import Database Snapshot (for cassql-backup)
+    // -------------------------------------------------------------------------
+
+    pub fn export_database_snapshot(&self, db_name: &str) -> CasResult<DatabaseSnapshot> {
+        let database = self
+            .get_database(db_name)
+            .ok_or_else(|| CasError::Sql {
+                number: 911,
+                message: format!("Database '{}' does not exist.", db_name),
+            })?
+            .clone();
+        let db = &database.name;
+        Ok(DatabaseSnapshot {
+            schemas: self.list_schemas_in_db(db),
+            tables: self.list_tables_in_db(db, None),
+            views: self.list_views_in_db(db, None),
+            procedures: self.list_procedures_in_db(db, None),
+            functions: self.list_functions_in_db(db, None),
+            triggers: self.list_triggers_in_db(db, None),
+            sequences: self.list_sequences_in_db(db, None),
+            synonyms: self.list_synonyms_in_db(db, None),
+            database,
+        })
+    }
+
+    pub fn import_database_snapshot(
+        &mut self,
+        snapshot: DatabaseSnapshot,
+        target_db_name: Option<&str>,
+        replace: bool,
+    ) -> CasResult<()> {
+        let target_name = target_db_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| snapshot.database.name.clone());
+        let target_key = Self::db_key(&target_name);
+
+        if let Some(existing) = self.databases.get(&target_key) {
+            if !replace {
+                return Err(CasError::Sql {
+                    number: 3159,
+                    message: format!(
+                        "Database '{}' already exists. Specify WITH REPLACE to overwrite.",
+                        existing.name
+                    ),
+                });
+            }
+            let existing_name = existing.name.clone();
+            let existing_is_system = existing.is_system;
+            // Remove existing tables & objects in target database
+            let old_tables: Vec<(String, String)> = self
+                .tables
+                .iter()
+                .filter(|(_, t)| t.database.eq_ignore_ascii_case(&existing_name))
+                .map(|(k, t)| (k.clone(), t.storage_key.clone()))
+                .collect();
+            for (k, sk) in old_tables {
+                self.tables.remove(&k);
+                let _ = self.storage.drop_table(&sk);
+            }
+            self.views
+                .retain(|_, v| !v.database.eq_ignore_ascii_case(&existing_name));
+            self.procedures
+                .retain(|_, p| !p.database.eq_ignore_ascii_case(&existing_name));
+            self.functions
+                .retain(|_, f| !f.database.eq_ignore_ascii_case(&existing_name));
+            self.triggers
+                .retain(|_, t| !t.database.eq_ignore_ascii_case(&existing_name));
+            self.sequences
+                .retain(|_, s| !s.database.eq_ignore_ascii_case(&existing_name));
+            self.synonyms
+                .retain(|_, s| !s.database.eq_ignore_ascii_case(&existing_name));
+
+            let mut updated_db = snapshot.database.clone();
+            updated_db.name = target_name.clone();
+            updated_db.database_id = existing.database_id;
+            updated_db.is_system = existing_is_system;
+            updated_db.state = DatabaseState::Online;
+            updated_db.schemas = snapshot
+                .schemas
+                .iter()
+                .map(|s| {
+                    let mut sc = s.clone();
+                    sc.database = target_name.clone();
+                    sc
+                })
+                .collect();
+            updated_db.ensure_builtin_schemas();
+            self.databases.insert(target_key, updated_db);
+        } else {
+            let db_id = self.next_database_id;
+            self.next_database_id += 1;
+            let mut new_db = snapshot.database.clone();
+            new_db.database_id = db_id;
+            new_db.name = target_name.clone();
+            new_db.is_system = false;
+            new_db.state = DatabaseState::Online;
+            new_db.schemas = snapshot
+                .schemas
+                .iter()
+                .map(|s| {
+                    let mut sc = s.clone();
+                    sc.database = target_name.clone();
+                    sc
+                })
+                .collect();
+            new_db.ensure_builtin_schemas();
+            self.databases.insert(target_key, new_db);
+        }
+
+        // Import tables and ensure corresponding storage tables exist
+        for mut tbl in snapshot.tables {
+            tbl.database = target_name.clone();
+            tbl.storage_key = Self::compute_storage_key(&target_name, &tbl.schema, &tbl.name);
+            if tbl.object_id == 0 {
+                tbl.object_id = self.alloc_object_id();
+            } else if tbl.object_id >= self.next_object_id {
+                self.next_object_id = tbl.object_id + 1;
+            }
+            for c in &mut tbl.constraints {
+                c.database = target_name.clone();
+                if c.object_id == 0 {
+                    c.object_id = self.alloc_object_id();
+                } else if c.object_id >= self.next_object_id {
+                    self.next_object_id = c.object_id + 1;
+                }
+            }
+            for idx in &mut tbl.indexes {
+                idx.database = target_name.clone();
+            }
+            let cols_def: Vec<ColumnDef> = tbl
+                .columns
+                .iter()
+                .map(|c| ColumnDef {
+                    name: c.name.clone(),
+                    type_name: c.type_name.clone(),
+                    nullable: c.nullable,
+                })
+                .collect();
+            let _ = self.storage.drop_table(&tbl.storage_key);
+            self.storage.create_table(TableDef {
+                name: tbl.storage_key.clone(),
+                columns: cols_def,
+                pages: vec![],
+            })?;
+            let key = Self::obj_key(&target_name, &tbl.schema, &tbl.name);
+            self.tables.insert(key, tbl);
+        }
+
+        for mut v in snapshot.views {
+            v.database = target_name.clone();
+            if v.object_id == 0 {
+                v.object_id = self.alloc_object_id();
+            } else if v.object_id >= self.next_object_id {
+                self.next_object_id = v.object_id + 1;
+            }
+            let key = Self::obj_key(&target_name, &v.schema, &v.name);
+            self.views.insert(key, v);
+        }
+
+        for mut p in snapshot.procedures {
+            p.database = target_name.clone();
+            if p.object_id == 0 {
+                p.object_id = self.alloc_object_id();
+            } else if p.object_id >= self.next_object_id {
+                self.next_object_id = p.object_id + 1;
+            }
+            let key = Self::obj_key(&target_name, &p.schema, &p.name);
+            self.procedures.insert(key, p);
+        }
+
+        for mut f in snapshot.functions {
+            f.database = target_name.clone();
+            if f.object_id == 0 {
+                f.object_id = self.alloc_object_id();
+            } else if f.object_id >= self.next_object_id {
+                self.next_object_id = f.object_id + 1;
+            }
+            let key = Self::obj_key(&target_name, &f.schema, &f.name);
+            self.functions.insert(key, f);
+        }
+
+        for mut t in snapshot.triggers {
+            t.database = target_name.clone();
+            if t.object_id == 0 {
+                t.object_id = self.alloc_object_id();
+            } else if t.object_id >= self.next_object_id {
+                self.next_object_id = t.object_id + 1;
+            }
+            let key = Self::obj_key(&target_name, &t.schema, &t.name);
+            self.triggers.insert(key, t);
+        }
+
+        for mut s in snapshot.sequences {
+            s.database = target_name.clone();
+            if s.object_id == 0 {
+                s.object_id = self.alloc_object_id();
+            } else if s.object_id >= self.next_object_id {
+                self.next_object_id = s.object_id + 1;
+            }
+            let key = Self::obj_key(&target_name, &s.schema, &s.name);
+            self.sequences.insert(key, s);
+        }
+
+        for mut syn in snapshot.synonyms {
+            syn.database = target_name.clone();
+            if syn.object_id == 0 {
+                syn.object_id = self.alloc_object_id();
+            } else if syn.object_id >= self.next_object_id {
+                self.next_object_id = syn.object_id + 1;
+            }
+            let key = Self::obj_key(&target_name, &syn.schema, &syn.name);
+            self.synonyms.insert(key, syn);
+        }
+
+        self.persist()
+    }
+
+    // RT2: snapshots granulares para DDL transacional (ROLLBACK de DROP/ALTER/CREATE ...).
+    // NOTE: restaura so o objeto capturado (e os triggers da tabela); identity de tabela volta ao valor da captura.
+    pub fn ddl_capture(&self, db: &str, schema: &str, name: &str) -> Vec<u8> {
+        let key = Self::obj_key(db, schema, name);
+        let table = self.tables.get(&key).cloned();
+        let table_triggers: Vec<TriggerMeta> = match &table {
+            Some(t) => self
+                .triggers
+                .values()
+                .filter(|tr| Self::trigger_on(tr, t))
+                .cloned()
+                .collect(),
+            None => Vec::new(),
+        };
+        let s = DdlSnap {
+            db: db.to_string(),
+            view: self.views.get(&key).cloned(),
+            procedure: self.procedures.get(&key).cloned(),
+            function: self.functions.get(&key).cloned(),
+            trigger: self.triggers.get(&key).cloned(),
+            sequence: self.sequences.get(&key).cloned(),
+            synonym: self.synonyms.get(&key).cloned(),
+            user_type: self.user_types.get(&key).cloned(),
+            key,
+            table,
+            table_triggers,
+            schemas: None,
+        };
+        serde_json::to_vec(&s).unwrap_or_default()
+    }
+
+    /// RT2: captura a lista de schemas do banco (CREATE/DROP SCHEMA).
+    pub fn ddl_capture_schemas(&self, db: &str) -> Vec<u8> {
+        let s = DdlSnap {
+            db: db.to_string(),
+            key: String::new(),
+            table: None,
+            view: None,
+            procedure: None,
+            function: None,
+            trigger: None,
+            sequence: None,
+            synonym: None,
+            user_type: None,
+            table_triggers: Vec::new(),
+            schemas: self.databases.get(&Self::db_key(db)).map(|d| d.schemas.clone()),
+        };
+        serde_json::to_vec(&s).unwrap_or_default()
+    }
+
+    fn trigger_on(tr: &TriggerMeta, t: &TableMeta) -> bool {
+        tr.database.eq_ignore_ascii_case(&t.database)
+            && tr.table_schema.eq_ignore_ascii_case(&t.schema)
+            && tr.table_name.eq_ignore_ascii_case(&t.name)
+    }
+
+    /// RT2: devolve o objeto ao estado capturado por `ddl_capture`. Se a tabela voltou sem storage,
+    /// recria a tabela vazia no storage (`recreated`): quem chama reinsere as linhas e reconstroi os indices.
+    pub fn ddl_restore(&mut self, snap: &[u8]) -> CasResult<DdlRestored> {
+        let s: DdlSnap =
+            serde_json::from_slice(snap).map_err(|e| CasError::Serde(e.to_string()))?;
+        let mut out = DdlRestored::default();
+        if let Some(sc) = s.schemas {
+            if let Some(d) = self.databases.get_mut(&Self::db_key(&s.db)) {
+                d.schemas = sc;
+            }
+            self.persist()?;
+            return Ok(out);
+        }
+        let cur = self.tables.get(&s.key).cloned();
+        if let Some(c) = &cur {
+            self.triggers.retain(|_, tr| !Self::trigger_on(tr, c));
+        }
+        match s.table {
+            Some(t) => {
+                let sk = t.storage_key.clone();
+                if !self.storage.list_tables().iter().any(|n| n == &sk) {
+                    let cols_def: Vec<ColumnDef> = t
+                        .columns
+                        .iter()
+                        .map(|c| ColumnDef {
+                            name: c.name.clone(),
+                            type_name: c.type_name.clone(),
+                            nullable: c.nullable,
+                        })
+                        .collect();
+                    self.storage.create_table(TableDef {
+                        name: sk,
+                        columns: cols_def,
+                        pages: vec![],
+                    })?;
+                    out.recreated = true;
+                }
+                self.tables.insert(s.key.clone(), t.clone());
+                out.table = Some(t);
+            }
+            None => {
+                if let Some(c) = cur {
+                    self.tables.remove(&s.key);
+                    let _ = self.storage.drop_table(&c.storage_key);
+                }
+            }
+        }
+        for tr in s.table_triggers {
+            let k = Self::obj_key(&tr.database, &tr.schema, &tr.name);
+            self.triggers.insert(k, tr);
+        }
+        macro_rules! put {
+            ($map:ident, $v:expr) => {
+                match $v {
+                    Some(x) => {
+                        self.$map.insert(s.key.clone(), x);
+                    }
+                    None => {
+                        self.$map.remove(&s.key);
+                    }
+                }
+            };
+        }
+        put!(views, s.view);
+        put!(procedures, s.procedure);
+        put!(functions, s.function);
+        put!(sequences, s.sequence);
+        put!(synonyms, s.synonym);
+        put!(user_types, s.user_type);
+        match s.trigger {
+            Some(x) => {
+                self.triggers.insert(s.key.clone(), x);
+            }
+            None => {
+                self.triggers.remove(&s.key);
+            }
+        }
+        self.persist()?;
+        Ok(out)
+    }
+
+    // -------------------------------------------------------------------------
+    // Atomic Persistence
+    // -------------------------------------------------------------------------
+
+    fn persist(&self) -> CasResult<()> {
+        let cf = CatalogFile {
+            extended_properties: self.extended_properties.clone(),
+            databases: self.databases.clone(),
+            tables: self.tables.clone(),
+            views: self.views.clone(),
+            procedures: self.procedures.clone(),
+            functions: self.functions.clone(),
+            triggers: self.triggers.clone(),
+            sequences: self.sequences.clone(),
+            synonyms: self.synonyms.clone(),
+            user_types: self.user_types.clone(),
+            next_database_id: self.next_database_id,
+            next_object_id: self.next_object_id,
+        };
+        let payload =
+            serde_json::to_string_pretty(&cf).map_err(|e| CasError::Serde(e.to_string()))?;
+        let final_path = self.data_dir.join("catalog_meta.json");
+        let tmp_path = self.data_dir.join("catalog_meta.json.tmp");
+        {
+            let mut file = std::fs::File::create(&tmp_path)?;
+            file.write_all(payload.as_bytes())?;
+            file.sync_all()?;
+        }
+        std::fs::rename(&tmp_path, &final_path)?;
+        Ok(())
+    }
+}
+
+/// Helper re-export to resolve a SQL Server type name to `SqlType`.
+pub fn sqltype_from_name(n: &str) -> Option<SqlType> {
+    SqlType::from_name(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cassql_types::SqlValue;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let n = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "cassql_catalog_test_{}_{}_{}",
+            std::process::id(),
+            label,
+            n
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn test_system_databases_bootstrap_and_user_db_crud() {
+        let dir = temp_dir("sysdb");
+        let mut cat = CatalogManager::open(dir.clone()).expect("open catalog");
+
+        let dbs = cat.list_databases();
+        assert_eq!(dbs.len(), 4);
+        assert_eq!(dbs[0].name, "master");
+        assert_eq!(dbs[0].database_id, 1);
+        assert_eq!(dbs[0].compatibility_level, 160);
+        assert_eq!(dbs[0].collation_name, DEFAULT_COLLATION);
+        assert_eq!(dbs[0].state, DatabaseState::Online);
+        assert!(dbs[0].is_system);
+
+        assert_eq!(dbs[1].name, "tempdb");
+        assert_eq!(dbs[1].database_id, 2);
+        assert_eq!(dbs[2].name, "model");
+        assert_eq!(dbs[2].database_id, 3);
+        assert_eq!(dbs[2].recovery_model, RecoveryModel::Full);
+        assert_eq!(dbs[3].name, "msdb");
+        assert_eq!(dbs[3].database_id, 4);
+
+        // Case-insensitive lookup
+        assert!(cat.database_exists("MASTER"));
+        assert!(cat.get_database("MsDb").is_some());
+
+        // Cannot drop system databases
+        assert!(cat.drop_database("master").is_err());
+        assert!(cat.drop_database("TEMPDB").is_err());
+
+        // Create user database
+        let sales = cat
+            .create_database_with_options("SalesDB", None, Some(RecoveryModel::Full), Some(160))
+            .expect("create SalesDB");
+        assert_eq!(sales.database_id, 5);
+        assert!(!sales.is_system);
+        assert!(cat.database_exists("salesdb"));
+
+        // Duplicate database (case-insensitive) fails
+        assert!(cat.create_database("SALESDB").is_err());
+
+        // Alter database properties
+        cat.alter_database_recovery_model("salesdb", RecoveryModel::Simple)
+            .unwrap();
+        cat.alter_database_compatibility_level("salesdb", 150)
+            .unwrap();
+        cat.alter_database_state("salesdb", DatabaseState::Offline)
+            .unwrap();
+        let sales_after = cat.get_database("SalesDB").unwrap();
+        assert_eq!(sales_after.recovery_model, RecoveryModel::Simple);
+        assert_eq!(sales_after.compatibility_level, 150);
+        assert_eq!(sales_after.state, DatabaseState::Offline);
+
+        // Drop user database
+        cat.drop_database("SALESDB").unwrap();
+        assert!(!cat.database_exists("SalesDB"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_multi_schema_case_insensitive_resolution() {
+        let dir = temp_dir("schemas");
+        let mut cat = CatalogManager::open(dir.clone()).unwrap();
+
+        let schemas = cat.list_schemas();
+        let names: Vec<String> = schemas.iter().map(|s| s.name.clone()).collect();
+        assert!(names.contains(&"dbo".to_string()));
+        assert!(names.contains(&"sys".to_string()));
+        assert!(names.contains(&"INFORMATION_SCHEMA".to_string()));
+
+        // Create custom schema
+        let hr = cat.create_schema("HumanResources").unwrap();
+        assert_eq!(hr.schema_id, 5);
+        assert!(cat.schema_exists("master", "humanresources"));
+        assert!(cat.create_schema("HUMANRESOURCES").is_err());
+
+        // Cannot drop built-in schemas
+        assert!(cat.drop_schema("dbo").is_err());
+        assert!(cat.drop_schema("SYS").is_err());
+        assert!(cat.drop_schema("information_schema").is_err());
+
+        // Create table in custom schema -> prevents dropping schema
+        cat.create_table(
+            "humanresources",
+            "Employee",
+            vec![ColumnMeta::new("Id", "int", false, true)],
+        )
+        .unwrap();
+        assert!(cat.table_exists("HUMANRESOURCES", "employee"));
+        assert!(cat.drop_schema("HumanResources").is_err());
+
+        // Drop table -> now schema can be dropped
+        cat.drop_table("HUMANRESOURCES", "EMPLOYEE").unwrap();
+        cat.drop_schema("humanresources").unwrap();
+        assert!(!cat.schema_exists("master", "HumanResources"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_table_alter_columns_constraints_indexes_and_identity() {
+        let dir = temp_dir("tables_ident");
+        let mut cat = CatalogManager::open(dir.clone()).unwrap();
+
+        let cols = vec![
+            ColumnMeta::new("UserId", "int", false, true).with_identity(100, 5),
+            ColumnMeta::new("Email", "nvarchar(255)", false, false),
+            ColumnMeta::new("IsActive", "bit", false, false).with_default("1"),
+            ColumnMeta::new("Salary", "decimal(18, 2)", true, false),
+            ColumnMeta::new("FullLabel", "nvarchar(300)", true, false)
+                .with_computed("Email + '_active'", true),
+        ];
+        cat.create_table("dbo", "Users", cols).unwrap();
+
+        let tbl = cat.get_table("DBO", "users").unwrap();
+        assert!(tbl.object_id >= FIRST_USER_OBJECT_ID);
+        assert_eq!(tbl.columns.len(), 5);
+        assert_eq!(tbl.columns[1].max_length, 510); // nvarchar(255) => 510 bytes
+        assert_eq!(tbl.columns[3].precision, 18);
+        assert_eq!(tbl.columns[3].scale, 2);
+        assert!(tbl.columns[4].is_persisted);
+        // Auto-registered PK + Default constraints
+        assert!(tbl
+            .constraints
+            .iter()
+            .any(|c| matches!(c.kind, ConstraintKind::PrimaryKey { .. })));
+        assert!(tbl
+            .constraints
+            .iter()
+            .any(|c| matches!(c.kind, ConstraintKind::Default { .. })));
+
+        // IDENTITY generation
+        assert_eq!(cat.next_identity("dbo", "Users").unwrap(), 100);
+        assert_eq!(cat.next_identity("DBO", "users").unwrap(), 105);
+        assert_eq!(cat.next_identity("dbo", "Users").unwrap(), 110);
+        cat.reseed_identity("master", "dbo", "Users", 500).unwrap();
+        assert_eq!(cat.next_identity("dbo", "Users").unwrap(), 505);
+
+        // ALTER TABLE ADD / ALTER / DROP COLUMN
+        cat.alter_table_add_column(
+            "dbo",
+            "Users",
+            ColumnMeta::new("Bio", "varchar(max)", true, false),
+        )
+        .unwrap();
+        assert_eq!(cat.get_table("dbo", "Users").unwrap().columns.len(), 6);
+        assert_eq!(cat.get_table("dbo", "Users").unwrap().columns[5].max_length, -1);
+
+        cat.alter_table_alter_column(
+            "dbo",
+            "Users",
+            ColumnMeta::new("Bio", "nvarchar(500)", false, false),
+        )
+        .unwrap();
+        assert_eq!(
+            cat.get_table("dbo", "Users").unwrap().columns[5].type_name,
+            "nvarchar(500)"
+        );
+        assert!(!cat.get_table("dbo", "Users").unwrap().columns[5].nullable);
+
+        cat.alter_table_drop_column("dbo", "Users", "BIO").unwrap();
+        assert_eq!(cat.get_table("dbo", "Users").unwrap().columns.len(), 5);
+
+        // Unique & Check constraints
+        cat.add_constraint(
+            "dbo",
+            "Users",
+            ConstraintMeta::unique(
+                "UQ_Users_Email",
+                "dbo",
+                "Users",
+                vec!["Email".into()],
+                false,
+            ),
+        )
+        .unwrap();
+        cat.add_constraint(
+            "dbo",
+            "Users",
+            ConstraintMeta::check("CK_Users_Salary", "dbo", "Users", "Salary >= 0"),
+        )
+        .unwrap();
+
+        // Create Orders table with ForeignKey referencing Users
+        cat.create_table(
+            "dbo",
+            "Orders",
+            vec![
+                ColumnMeta::new("OrderId", "bigint", false, true),
+                ColumnMeta::new("UserId", "int", false, false),
+                ColumnMeta::new("Total", "money", false, false),
+            ],
+        )
+        .unwrap();
+        cat.add_constraint(
+            "dbo",
+            "Orders",
+            ConstraintMeta::foreign_key(
+                "FK_Orders_Users",
+                "dbo",
+                "Orders",
+                vec!["UserId".into()],
+                "dbo",
+                "Users",
+                vec!["UserId".into()],
+                ReferentialAction::Cascade,
+                ReferentialAction::NoAction,
+            ),
+        )
+        .unwrap();
+
+        // Nonclustered filtered index with INCLUDE columns
+        let idx = cat
+            .create_index(IndexCatalogMeta {
+                index_id: 0,
+                database: "master".into(),
+                name: "IX_Orders_UserId_Total".into(),
+                schema: "dbo".into(),
+                table: "Orders".into(),
+                is_unique: false,
+                is_clustered: false,
+                is_primary_key: false,
+                is_unique_constraint: false,
+                columns: vec![
+                    IndexColumnMeta {
+                        name: "UserId".into(),
+                        is_descending: false,
+                    },
+                    IndexColumnMeta {
+                        name: "OrderId".into(),
+                        is_descending: true,
+                    },
+                ],
+                include_columns: vec!["Total".into()],
+                filter_expr: Some("Total > 0".into()),
+                is_disabled: false,
+            })
+            .unwrap();
+        assert!(idx.index_id >= 2);
+        assert!(cat.get_index("master", "dbo", "Orders", "ix_orders_userid_total").is_some());
+
+        // Cannot create a second clustered index on Orders (PK is already clustered)
+        assert!(cat
+            .create_index(IndexCatalogMeta {
+                index_id: 0,
+                database: "master".into(),
+                name: "CIX_Orders_Duplicate".into(),
+                schema: "dbo".into(),
+                table: "Orders".into(),
+                is_unique: false,
+                is_clustered: true,
+                is_primary_key: false,
+                is_unique_constraint: false,
+                columns: vec![IndexColumnMeta {
+                    name: "UserId".into(),
+                    is_descending: false,
+                }],
+                include_columns: vec![],
+                filter_expr: None,
+                is_disabled: false,
+            })
+            .is_err());
+
+        cat.drop_index("dbo", "Orders", "IX_Orders_UserId_Total")
+            .unwrap();
+        cat.drop_constraint("dbo", "Users", "CK_Users_Salary")
+            .unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_views_procs_funcs_triggers_sequences_synonyms_and_restart_persistence() {
+        let dir = temp_dir("all_objects_persist");
+        {
+            let mut cat = CatalogManager::open(dir.clone()).unwrap();
+            cat.create_database("AppDB").unwrap();
+            cat.set_current_database("AppDB").unwrap();
+            cat.create_schema("sales").unwrap();
+
+            cat.create_table(
+                "sales",
+                "Invoices",
+                vec![
+                    ColumnMeta::new("InvoiceId", "int", false, true).with_identity(1, 1),
+                    ColumnMeta::new("Amount", "decimal(12,2)", false, false),
+                ],
+            )
+            .unwrap();
+            assert_eq!(cat.next_identity("sales", "Invoices").unwrap(), 1);
+            assert_eq!(cat.next_identity("sales", "Invoices").unwrap(), 2);
+
+            cat.create_view_in_db(
+                "AppDB",
+                "sales",
+                "v_LargeInvoices",
+                "CREATE VIEW sales.v_LargeInvoices AS SELECT InvoiceId, Amount FROM sales.Invoices WHERE Amount > 1000",
+                vec![
+                    ColumnMeta::new("InvoiceId", "int", false, false),
+                    ColumnMeta::new("Amount", "decimal(12,2)", false, false),
+                ],
+            )
+            .unwrap();
+
+            cat.create_procedure(ProcedureMeta {
+                object_id: 0,
+                database: "AppDB".into(),
+                schema: "sales".into(),
+                name: "usp_GetInvoice".into(),
+                params: vec![
+                    ParamMeta {
+                        name: "@InvoiceId".into(),
+                        type_name: "int".into(),
+                        default_sql: None,
+                        is_output: false,
+                    },
+                    ParamMeta {
+                        name: "@Amount".into(),
+                        type_name: "decimal(12,2)".into(),
+                        default_sql: Some("0".into()),
+                        is_output: true,
+                    },
+                ],
+                body_sql: "SELECT @Amount = Amount FROM sales.Invoices WHERE InvoiceId = @InvoiceId".into(),
+                definition_sql: "CREATE PROCEDURE sales.usp_GetInvoice @InvoiceId int, @Amount decimal(12,2) OUTPUT AS BEGIN SELECT @Amount = Amount FROM sales.Invoices WHERE InvoiceId = @InvoiceId END".into(),
+                created_at_ms: 0,
+                modified_at_ms: 0,
+            })
+            .unwrap();
+
+            cat.create_function(FunctionMeta {
+                object_id: 0,
+                database: "AppDB".into(),
+                schema: "sales".into(),
+                name: "fn_Tax".into(),
+                kind: FunctionKind::Scalar,
+                params: vec![ParamMeta {
+                    name: "@Amount".into(),
+                    type_name: "decimal(12,2)".into(),
+                    default_sql: None,
+                    is_output: false,
+                }],
+                return_type: "decimal(12,2)".into(),
+                body_sql: "RETURN @Amount * 0.1".into(),
+                definition_sql: "CREATE FUNCTION sales.fn_Tax(@Amount decimal(12,2)) RETURNS decimal(12,2) AS BEGIN RETURN @Amount * 0.1 END".into(),
+                created_at_ms: 0,
+                modified_at_ms: 0,
+            })
+            .unwrap();
+
+            cat.create_trigger(TriggerMeta {
+                object_id: 0,
+                database: "AppDB".into(),
+                schema: "sales".into(),
+                name: "trg_Invoices_Audit".into(),
+                table_schema: "sales".into(),
+                table_name: "Invoices".into(),
+                timing: TriggerTiming::After,
+                events: vec![TriggerEvent::Insert, TriggerEvent::Update],
+                body_sql: "PRINT 'audited'".into(),
+                definition_sql: "CREATE TRIGGER sales.trg_Invoices_Audit ON sales.Invoices AFTER INSERT, UPDATE AS PRINT 'audited'".into(),
+                is_disabled: false,
+                created_at_ms: 0,
+                modified_at_ms: 0,
+            })
+            .unwrap();
+
+            // Non-cycling sequence
+            cat.create_sequence(SequenceMeta {
+                object_id: 0,
+                database: "AppDB".into(),
+                schema: "sales".into(),
+                name: "SeqInvoiceNo".into(),
+                data_type: "bigint".into(),
+                start_value: 10,
+                increment: 10,
+                min_value: 10,
+                max_value: 30,
+                current_value: 10,
+                is_cycling: false,
+                has_generated: false,
+                created_at_ms: 0,
+                modified_at_ms: 0,
+            })
+            .unwrap();
+            assert_eq!(cat.next_sequence_value("sales", "SeqInvoiceNo").unwrap(), 10);
+            assert_eq!(cat.next_sequence_value("sales", "SeqInvoiceNo").unwrap(), 20);
+            assert_eq!(cat.next_sequence_value("sales", "SeqInvoiceNo").unwrap(), 30);
+            // Exhausted
+            assert!(cat.next_sequence_value("sales", "SeqInvoiceNo").is_err());
+
+            // Cycling descending sequence
+            cat.create_sequence(SequenceMeta {
+                object_id: 0,
+                database: "AppDB".into(),
+                schema: "sales".into(),
+                name: "SeqCycleDown".into(),
+                data_type: "int".into(),
+                start_value: 2,
+                increment: -1,
+                min_value: 1,
+                max_value: 3,
+                current_value: 2,
+                is_cycling: true,
+                has_generated: false,
+                created_at_ms: 0,
+                modified_at_ms: 0,
+            })
+            .unwrap();
+            assert_eq!(cat.next_sequence_value("sales", "SeqCycleDown").unwrap(), 2);
+            assert_eq!(cat.next_sequence_value("sales", "SeqCycleDown").unwrap(), 1);
+            assert_eq!(cat.next_sequence_value("sales", "SeqCycleDown").unwrap(), 3);
+
+            cat.create_synonym("sales", "SynInv", "sales.Invoices")
+                .unwrap();
+        }
+
+        // Re-open catalog from disk to verify full persistence!
+        let mut cat = CatalogManager::open(dir.clone()).unwrap();
+        assert!(cat.database_exists("AppDB"));
+        assert!(cat.schema_exists("AppDB", "sales"));
+        assert!(cat.get_table_in_db("AppDB", "sales", "Invoices").is_some());
+        assert_eq!(cat.next_identity_in_db("AppDB", "sales", "Invoices").unwrap(), 3);
+        assert!(cat.get_view_in_db("AppDB", "sales", "v_LargeInvoices").is_some());
+        assert!(cat.get_procedure_in_db("AppDB", "sales", "usp_GetInvoice").is_some());
+        assert!(cat.get_function_in_db("AppDB", "sales", "fn_Tax").is_some());
+        assert_eq!(
+            cat.list_triggers_for_table("AppDB", "sales", "Invoices").len(),
+            1
+        );
+        assert_eq!(
+            cat.next_sequence_value_in_db("AppDB", "sales", "SeqCycleDown")
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            cat.get_synonym_in_db("AppDB", "sales", "SynInv")
+                .unwrap()
+                .target_name,
+            "sales.Invoices"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_legacy_catalog_meta_json_backward_compatibility() {
+        let dir = temp_dir("legacy_json");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Write a v0 catalog_meta.json with ONLY the old 4 ColumnMeta fields
+        let legacy = r#"{
+            "tables": {
+                "dbo.LegacyItems": {
+                    "schema": "dbo",
+                    "name": "LegacyItems",
+                    "columns": [
+                        { "name": "id", "type_name": "int", "nullable": false, "is_pk": true },
+                        { "name": "title", "type_name": "varchar(100)", "nullable": true, "is_pk": false }
+                    ]
+                }
+            }
+        }"#;
+        std::fs::write(dir.join("catalog_meta.json"), legacy).unwrap();
+
+        let cat = CatalogManager::open(dir.clone()).unwrap();
+        assert_eq!(cat.list_databases().len(), 4);
+        let tbl = cat.get_table("dbo", "legacyitems").expect("legacy table loaded");
+        assert_eq!(tbl.name, "LegacyItems");
+        assert_eq!(tbl.database, "master");
+        assert!(tbl.object_id >= FIRST_USER_OBJECT_ID);
+        assert_eq!(tbl.storage_key, "dbo.LegacyItems");
+        assert_eq!(tbl.columns.len(), 2);
+        assert_eq!(sqltype_from_name("int"), Some(SqlType::Int));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_database_snapshot_export_and_import() {
+        let dir = temp_dir("snapshot");
+        let mut cat = CatalogManager::open(dir.clone()).unwrap();
+        cat.create_database("SourceDB").unwrap();
+        cat.create_schema_in_db("SourceDB", "app").unwrap();
+        cat.create_table_in_db(
+            "SourceDB",
+            "app",
+            "Customers",
+            vec![
+                ColumnMeta::new("CustomerId", "int", false, true).with_identity(1, 1),
+                ColumnMeta::new("Name", "nvarchar(100)", false, false),
+            ],
+        )
+        .unwrap();
+        cat.create_view_in_db(
+            "SourceDB",
+            "app",
+            "v_Customers",
+            "SELECT CustomerId, Name FROM app.Customers",
+            vec![],
+        )
+        .unwrap();
+
+        let snap = cat.export_database_snapshot("SourceDB").unwrap();
+        assert_eq!(snap.tables.len(), 1);
+        assert_eq!(snap.views.len(), 1);
+
+        // Import under a new database name
+        cat.import_database_snapshot(snap.clone(), Some("RestoredDB"), false)
+            .unwrap();
+        assert!(cat.database_exists("RestoredDB"));
+        assert!(cat.table_exists_in_db("RestoredDB", "app", "Customers"));
+        assert!(cat.get_view_in_db("RestoredDB", "app", "v_Customers").is_some());
+
+        // Import without replace onto existing DB fails
+        assert!(cat
+            .import_database_snapshot(snap.clone(), Some("RestoredDB"), false)
+            .is_err());
+        // Import with replace succeeds
+        cat.import_database_snapshot(snap, Some("RestoredDB"), true)
+            .unwrap();
+
+        // Verify storage table works on restored database
+        let sk = cat.storage_key_for("RestoredDB", "app", "Customers").unwrap();
+        cat.storage().insert_row(&sk, b"[1,\"Alice\"]".to_vec()).unwrap();
+        assert_eq!(cat.storage_ref().scan_rows(&sk).unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_dynamic_system_views_and_information_schema() {
+        let dir = temp_dir("sysviews");
+        let mut cat = CatalogManager::open(dir.clone()).unwrap();
+
+        cat.create_database("ShopDB").unwrap();
+        cat.create_schema_in_db("ShopDB", "store").unwrap();
+
+        // Heap table (no PK / no clustered index)
+        cat.create_table_in_db(
+            "ShopDB",
+            "store",
+            "Logs",
+            vec![ColumnMeta::new("Msg", "nvarchar(200)", true, false)],
+        )
+        .unwrap();
+
+        // Table with PK, identity, default
+        cat.create_table_in_db(
+            "ShopDB",
+            "store",
+            "Products",
+            vec![
+                ColumnMeta::new("ProductId", "int", false, true).with_identity(1, 1),
+                ColumnMeta::new("Sku", "varchar(50)", false, false),
+                ColumnMeta::new("Price", "decimal(10, 2)", false, false).with_default("0.00"),
+            ],
+        )
+        .unwrap();
+
+        cat.create_table_in_db(
+            "ShopDB",
+            "store",
+            "OrderLines",
+            vec![
+                ColumnMeta::new("LineId", "bigint", false, true),
+                ColumnMeta::new("ProductId", "int", false, false),
+            ],
+        )
+        .unwrap();
+
+        cat.add_constraint_in_db(
+            "ShopDB",
+            "store",
+            "OrderLines",
+            ConstraintMeta::foreign_key(
+                "FK_OrderLines_Products",
+                "store",
+                "OrderLines",
+                vec!["ProductId".into()],
+                "store",
+                "Products",
+                vec!["ProductId".into()],
+                ReferentialAction::Cascade,
+                ReferentialAction::NoAction,
+            ),
+        )
+        .unwrap();
+
+        cat.create_index_in_db(
+            "ShopDB",
+            IndexCatalogMeta {
+                index_id: 0,
+                database: "ShopDB".into(),
+                name: "IX_Products_Sku".into(),
+                schema: "store".into(),
+                table: "Products".into(),
+                is_unique: true,
+                is_clustered: false,
+                is_primary_key: false,
+                is_unique_constraint: false,
+                columns: vec![IndexColumnMeta {
+                    name: "Sku".into(),
+                    is_descending: false,
+                }],
+                include_columns: vec!["Price".into()],
+                filter_expr: Some("Price > 0".into()),
+                is_disabled: false,
+            },
+        )
+        .unwrap();
+
+        cat.create_view_in_db(
+            "ShopDB",
+            "store",
+            "v_Products",
+            "CREATE VIEW store.v_Products AS SELECT ProductId, Sku, Price FROM store.Products",
+            vec![
+                ColumnMeta::new("ProductId", "int", false, false),
+                ColumnMeta::new("Sku", "varchar(50)", false, false),
+            ],
+        )
+        .unwrap();
+
+        cat.create_procedure_in_db(
+            "ShopDB",
+            ProcedureMeta {
+                object_id: 0,
+                database: "ShopDB".into(),
+                schema: "store".into(),
+                name: "usp_ListProducts".into(),
+                params: vec![],
+                body_sql: "SELECT * FROM store.Products".into(),
+                definition_sql: "CREATE PROCEDURE store.usp_ListProducts AS SELECT * FROM store.Products".into(),
+                created_at_ms: 0,
+                modified_at_ms: 0,
+            },
+        )
+        .unwrap();
+
+        cat.create_function_in_db(
+            "ShopDB",
+            FunctionMeta {
+                object_id: 0,
+                database: "ShopDB".into(),
+                schema: "store".into(),
+                name: "fn_Double".into(),
+                kind: FunctionKind::Scalar,
+                params: vec![],
+                return_type: "int".into(),
+                body_sql: "RETURN 2".into(),
+                definition_sql: "CREATE FUNCTION store.fn_Double() RETURNS int AS BEGIN RETURN 2 END".into(),
+                created_at_ms: 0,
+                modified_at_ms: 0,
+            },
+        )
+        .unwrap();
+
+        cat.create_trigger_in_db(
+            "ShopDB",
+            TriggerMeta {
+                object_id: 0,
+                database: "ShopDB".into(),
+                schema: "store".into(),
+                name: "trg_Products_Ins".into(),
+                table_schema: "store".into(),
+                table_name: "Products".into(),
+                timing: TriggerTiming::InsteadOf,
+                events: vec![TriggerEvent::Insert],
+                body_sql: "SELECT 1".into(),
+                definition_sql: "CREATE TRIGGER store.trg_Products_Ins ON store.Products INSTEAD OF INSERT AS SELECT 1".into(),
+                is_disabled: false,
+                created_at_ms: 0,
+                modified_at_ms: 0,
+            },
+        )
+        .unwrap();
+
+        cat.create_sequence_in_db(
+            "ShopDB",
+            SequenceMeta {
+                object_id: 0,
+                database: "ShopDB".into(),
+                schema: "store".into(),
+                name: "SeqProduct".into(),
+                data_type: "bigint".into(),
+                start_value: 1,
+                increment: 1,
+                min_value: 1,
+                max_value: 1000,
+                current_value: 1,
+                is_cycling: false,
+                has_generated: false,
+                created_at_ms: 0,
+                modified_at_ms: 0,
+            },
+        )
+        .unwrap();
+
+        // 1. sys.databases
+        let (cols, rows) = query_system_view(&cat, "ShopDB", "sys", "databases").unwrap();
+        assert_eq!(cols[0], "name");
+        assert_eq!(rows.len(), 5); // 4 system + ShopDB
+        assert!(rows.iter().any(|r| r[0] == SqlValue::String("ShopDB".into())));
+
+        // 2. sys.schemas
+        let (_, rows) = query_system_view(&cat, "ShopDB", "SYS", "SCHEMAS").unwrap();
+        assert_eq!(rows.len(), 5); // dbo, guest, INFORMATION_SCHEMA, sys, store
+
+        // 3. sys.tables
+        let (_, rows) = query_system_view(&cat, "ShopDB", "sys", "tables").unwrap();
+        assert_eq!(rows.len(), 3);
+
+        // 4. sys.columns
+        let (_, rows) = query_system_view(&cat, "ShopDB", "sys", "columns").unwrap();
+        // Logs(1) + Products(3) + OrderLines(2) + v_Products(2) = 8
+        assert_eq!(rows.len(), 8);
+        // Verify int has system_type_id = 56 and decimal has 106
+        let prod_id_row = rows
+            .iter()
+            .find(|r| r[1] == SqlValue::String("ProductId".into()))
+            .unwrap();
+        assert_eq!(prod_id_row[3], SqlValue::I32(56));
+        assert_eq!(prod_id_row[12], SqlValue::Bool(true)); // is_identity
+
+        // 5. sys.types — verify all 27 required SQL Server system_type_id values!
+        let (_, type_rows) = query_system_view(&cat, "ShopDB", "sys", "types").unwrap();
+        let expected_types = [
+            ("image", 34),
+            ("uniqueidentifier", 36),
+            ("date", 40),
+            ("time", 41),
+            ("datetime2", 42),
+            ("datetimeoffset", 43),
+            ("tinyint", 48),
+            ("smallint", 52),
+            ("int", 56),
+            ("smalldatetime", 58),
+            ("real", 59),
+            ("money", 60),
+            ("datetime", 61),
+            ("float", 62),
+            ("bit", 104),
+            ("decimal", 106),
+            ("numeric", 108),
+            ("smallmoney", 122),
+            ("bigint", 127),
+            ("varbinary", 165),
+            ("varchar", 167),
+            ("binary", 173),
+            ("char", 175),
+            ("timestamp", 189),
+            ("nvarchar", 231),
+            ("nchar", 239),
+            ("xml", 241),
+        ];
+        for (name, tid) in expected_types {
+            assert!(
+                type_rows
+                    .iter()
+                    .any(|r| r[0] == SqlValue::String(name.into()) && r[1] == SqlValue::I32(tid)),
+                "missing sys.types entry {} = {}",
+                name,
+                tid
+            );
+        }
+
+        // 6. sys.indexes (HEAP for Logs + PK_Products + IX_Products_Sku + PK_OrderLines = 4)
+        let (_, idx_rows) = query_system_view(&cat, "ShopDB", "sys", "indexes").unwrap();
+        assert_eq!(idx_rows.len(), 4);
+        assert!(idx_rows.iter().any(|r| r[4] == SqlValue::String("HEAP".into())));
+        assert!(idx_rows.iter().any(|r| {
+            r[1] == SqlValue::String("IX_Products_Sku".into())
+                && r[14] == SqlValue::Bool(true)
+                && r[15] == SqlValue::String("Price > 0".into())
+        }));
+
+        // 7. sys.index_columns (PK_Products(1) + IX_Products_Sku(1 key + 1 include) + PK_OrderLines(1) = 4)
+        let (_, ic_rows) = query_system_view(&cat, "ShopDB", "sys", "index_columns").unwrap();
+        assert_eq!(ic_rows.len(), 4);
+        assert!(ic_rows.iter().any(|r| r[7] == SqlValue::Bool(true))); // is_included_column
+
+        // 8. sys.foreign_keys
+        let (_, fk_rows) = query_system_view(&cat, "ShopDB", "sys", "foreign_keys").unwrap();
+        assert_eq!(fk_rows.len(), 1);
+        assert_eq!(fk_rows[0][0], SqlValue::String("FK_OrderLines_Products".into()));
+        assert_eq!(fk_rows[0][13], SqlValue::String("CASCADE".into()));
+
+        // 9. sys.key_constraints (PK_Products + PK_OrderLines = 2)
+        let (_, kc_rows) = query_system_view(&cat, "ShopDB", "sys", "key_constraints").unwrap();
+        assert_eq!(kc_rows.len(), 2);
+
+        // 10. sys.default_constraints (DF_Products_Price = 1)
+        let (_, dc_rows) = query_system_view(&cat, "ShopDB", "sys", "default_constraints").unwrap();
+        assert_eq!(dc_rows.len(), 1);
+        assert_eq!(dc_rows[0][10], SqlValue::String("0.00".into()));
+
+        // 11. sys.sql_modules (view + proc + func + trigger = 4)
+        let (_, mod_rows) = query_system_view(&cat, "ShopDB", "sys", "sql_modules").unwrap();
+        assert_eq!(mod_rows.len(), 4);
+
+        // 12-16. sys.procedures, sys.views, sys.triggers, sys.sequences, sys.objects
+        assert_eq!(
+            query_system_view(&cat, "ShopDB", "sys", "procedures")
+                .unwrap()
+                .1
+                .len(),
+            1
+        );
+        assert_eq!(
+            query_system_view(&cat, "ShopDB", "sys", "views")
+                .unwrap()
+                .1
+                .len(),
+            1
+        );
+        let (_, trig_rows) = query_system_view(&cat, "ShopDB", "sys", "triggers").unwrap();
+        assert_eq!(trig_rows.len(), 1);
+        assert_eq!(trig_rows[0][12], SqlValue::Bool(true)); // is_instead_of_trigger
+        assert_eq!(
+            query_system_view(&cat, "ShopDB", "sys", "sequences")
+                .unwrap()
+                .1
+                .len(),
+            1
+        );
+        let (_, obj_rows) = query_system_view(&cat, "ShopDB", "sys", "objects").unwrap();
+        // 3 tables + 2 PKs + 1 DF + 1 FK + 1 view + 1 proc + 1 func + 1 trig + 1 seq = 12
+        assert_eq!(obj_rows.len(), 12);
+
+        // 17-22. INFORMATION_SCHEMA.*
+        let (_, is_tables) =
+            query_system_view(&cat, "ShopDB", "information_schema", "tables").unwrap();
+        assert_eq!(is_tables.len(), 4); // 3 BASE TABLE + 1 VIEW
+        let (_, is_cols) =
+            query_system_view(&cat, "ShopDB", "INFORMATION_SCHEMA", "COLUMNS").unwrap();
+        assert_eq!(is_cols.len(), 8);
+        let (_, is_schemata) =
+            query_system_view(&cat, "ShopDB", "INFORMATION_SCHEMA", "SCHEMATA").unwrap();
+        assert_eq!(is_schemata.len(), 5);
+        let (_, is_views) =
+            query_system_view(&cat, "ShopDB", "INFORMATION_SCHEMA", "VIEWS").unwrap();
+        assert_eq!(is_views.len(), 1);
+        let (_, is_routines) =
+            query_system_view(&cat, "ShopDB", "INFORMATION_SCHEMA", "ROUTINES").unwrap();
+        assert_eq!(is_routines.len(), 2); // 1 PROCEDURE + 1 FUNCTION
+        let (_, is_tcons) =
+            query_system_view(&cat, "ShopDB", "INFORMATION_SCHEMA", "TABLE_CONSTRAINTS").unwrap();
+        assert_eq!(is_tcons.len(), 3); // 2 PRIMARY KEY + 1 FOREIGN KEY
+
+        // Unknown view returns None
+        assert!(query_system_view(&cat, "ShopDB", "sys", "nonexistent").is_none());
+
+        // Dynamic reflection: drop a table -> sys.tables updates immediately
+        cat.drop_table_in_db("ShopDB", "store", "Logs").unwrap();
+        assert_eq!(
+            query_system_view(&cat, "ShopDB", "sys", "tables")
+                .unwrap()
+                .1
+                .len(),
+            2
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w2_rename_database_and_collation() {
+        let dir = temp_dir("w2_rename_db");
+        let mut cat = CatalogManager::open(dir.clone()).unwrap();
+        cat.create_database("OldDB").unwrap();
+        cat.create_database("Other").unwrap();
+        cat.create_table_in_db(
+            "OldDB",
+            "dbo",
+            "t",
+            vec![ColumnMeta::new("id", "int", false, false)],
+        )
+        .unwrap();
+        // errors
+        let err = |r: CasResult<DatabaseMeta>| match r {
+            Err(CasError::Sql { number, .. }) => number,
+            other => panic!("expected sql error, got {:?}", other.map(|d| d.name)),
+        };
+        assert_eq!(err(cat.rename_database("nope", "x")), 911);
+        assert_eq!(err(cat.rename_database("master", "x")), 5030);
+        assert_eq!(err(cat.rename_database("tempdb", "x")), 5030);
+        assert_eq!(err(cat.rename_database("OldDB", "other")), 1801);
+        // ok
+        let sk_before = cat.storage_key_for("OldDB", "dbo", "t").unwrap();
+        cat.rename_database("OldDB", "NewDB").unwrap();
+        assert!(!cat.database_exists("OldDB"));
+        assert!(cat.database_exists("NewDB"));
+        assert!(cat.table_exists_in_db("NewDB", "dbo", "t"));
+        assert!(!cat.table_exists_in_db("OldDB", "dbo", "t"));
+        assert_eq!(cat.get_table_in_db("NewDB", "dbo", "t").unwrap().database, "NewDB");
+        assert_eq!(cat.storage_key_for("NewDB", "dbo", "t").unwrap(), sk_before);
+        cat.alter_database_collation("NewDB", "Latin1_General_CI_AS").unwrap();
+        // survives reopen
+        drop(cat);
+        let cat2 = CatalogManager::open(dir.clone()).unwrap();
+        assert!(cat2.database_exists("NewDB"));
+        assert!(!cat2.database_exists("OldDB"));
+        assert_eq!(cat2.get_database("NewDB").unwrap().collation_name, "Latin1_General_CI_AS");
+        assert!(cat2.table_exists_in_db("NewDB", "dbo", "t"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

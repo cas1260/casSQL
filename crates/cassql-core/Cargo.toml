@@ -1,0 +1,15 @@
+[package]
+name = "cassql-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Tipos base, contratos de erro SQL, configuração do servidor, IDs e níveis de isolamento do casSQL"
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+tracing.workspace = true

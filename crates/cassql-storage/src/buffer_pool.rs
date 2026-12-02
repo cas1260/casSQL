@@ -1,0 +1,472 @@
+use crate::page::{Page, PAGE_SIZE};
+use cassql_core::{CasError, CasResult};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BufferPoolStats {
+    pub capacity: usize,
+    pub cached_pages: usize,
+    pub dirty_pages: usize,
+    pub pinned_pages: usize,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+}
+
+pub struct BufferPool {
+    path: PathBuf,
+    capacity: usize,
+    cache: HashMap<u64, Page>,
+    order: VecDeque<u64>,
+    dirty: HashSet<u64>,
+    pin_counts: HashMap<u64, usize>,
+    file_len_pages: u64,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+    // PERF: paginas escritas por eviccao sem fsync; o proximo flush() sincroniza o arquivo.
+    unsynced: bool,
+    // PERF: protocolo WAL — chamado antes de qualquer pagina suja ir ao arquivo de dados (o motor entrega o buffer do log).
+    pre_write_hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl BufferPool {
+    pub fn open(path: PathBuf, capacity: usize) -> CasResult<Self> {
+        if !path.exists() {
+            File::create(&path)?;
+        }
+        let meta = std::fs::metadata(&path)?;
+        let file_len_pages = meta.len() / PAGE_SIZE as u64;
+        Ok(Self {
+            path,
+            capacity: capacity.max(1),
+            cache: HashMap::new(),
+            order: VecDeque::new(),
+            dirty: HashSet::new(),
+            pin_counts: HashMap::new(),
+            file_len_pages,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+            unsynced: false,
+            pre_write_hook: None,
+        })
+    }
+
+    pub fn set_pre_write_hook(&mut self, hook: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        self.pre_write_hook = Some(hook);
+    }
+
+    fn touch_lru(&mut self, page_id: u64) {
+        // PERF: insercoes sequenciais batem sempre na mesma pagina (ja e a mais recente).
+        if self.order.back() == Some(&page_id) {
+            return;
+        }
+        if let Some(pos) = self.order.iter().position(|&id| id == page_id) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(page_id);
+    }
+
+    fn evict_one(&mut self) -> CasResult<()> {
+        let victim_pos = self
+            .order
+            .iter()
+            .position(|id| self.pin_counts.get(id).copied().unwrap_or(0) == 0);
+        let Some(pos) = victim_pos else {
+            return Err(CasError::Storage(
+                "buffer pool exhausted: all cached pages are pinned".into(),
+            ));
+        };
+        let ev = self.order[pos];
+        if self.dirty.contains(&ev) {
+            if let Some(h) = &self.pre_write_hook {
+                h();
+            }
+            if let Some(p) = self.cache.get(&ev) {
+                self.write_page_to_disk(ev, p)?;
+                self.unsynced = true; // PERF: sem fsync por pagina; flush() sincroniza
+            }
+        }
+        self.order.remove(pos);
+        self.dirty.remove(&ev);
+        self.cache.remove(&ev);
+        self.evictions += 1;
+        Ok(())
+    }
+
+    fn read_page_from_disk(&self, page_id: u64) -> CasResult<Page> {
+        let mut f = File::open(&self.path)?;
+        let file_len = f.metadata()?.len();
+        let offset = page_id.saturating_mul(PAGE_SIZE as u64);
+        if offset >= file_len {
+            return Ok(Page::new(page_id));
+        }
+        f.seek(SeekFrom::Start(offset))?;
+        let mut buf = vec![0u8; PAGE_SIZE];
+        match f.read_exact(&mut buf) {
+            Ok(()) => {
+                let page = Page::from_bytes(&buf, page_id);
+                if !page.verify_checksum() {
+                    return Err(CasError::Storage(format!(
+                        "corrupt page {}: CRC32 checksum mismatch",
+                        page_id
+                    )));
+                }
+                Ok(page)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Err(CasError::Storage(
+                format!("corrupt page {}: truncated page on disk", page_id),
+            )),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn read_page_raw_for_verify(&self, page_id: u64) -> CasResult<Page> {
+        if self.dirty.contains(&page_id) {
+            if let Some(p) = self.cache.get(&page_id) {
+                return Ok(p.clone());
+            }
+        }
+        let mut f = File::open(&self.path)?;
+        let offset = page_id.saturating_mul(PAGE_SIZE as u64);
+        f.seek(SeekFrom::Start(offset))?;
+        let mut buf = vec![0u8; PAGE_SIZE];
+        match f.read_exact(&mut buf) {
+            Ok(()) => Ok(Page::from_bytes(&buf, page_id)),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Err(CasError::Storage(
+                format!("truncated page {} on disk", page_id),
+            )),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn pin(&mut self, page_id: u64) {
+        *self.pin_counts.entry(page_id).or_insert(0) += 1;
+    }
+
+    pub fn unpin(&mut self, page_id: u64) {
+        if let Some(count) = self.pin_counts.get_mut(&page_id) {
+            if *count <= 1 {
+                self.pin_counts.remove(&page_id);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    pub fn is_pinned(&self, page_id: u64) -> bool {
+        self.pin_counts.get(&page_id).copied().unwrap_or(0) > 0
+    }
+
+    pub fn pin_count(&self, page_id: u64) -> usize {
+        self.pin_counts.get(&page_id).copied().unwrap_or(0)
+    }
+
+    pub fn get(&mut self, page_id: u64) -> CasResult<Page> {
+        self.ensure_cached(page_id)?;
+        Ok(self.cache.get(&page_id).unwrap().clone())
+    }
+
+    fn ensure_cached(&mut self, page_id: u64) -> CasResult<()> {
+        if self.cache.contains_key(&page_id) {
+            self.hits += 1;
+            self.touch_lru(page_id);
+            return Ok(());
+        }
+        self.misses += 1;
+        if self.cache.len() >= self.capacity {
+            self.evict_one()?;
+        }
+        let p = self.read_page_from_disk(page_id)?;
+        self.cache.insert(page_id, p);
+        self.order.push_back(page_id);
+        Ok(())
+    }
+
+    /// PERF: insere o registro direto na pagina em cache, sem clonar os 8 KB. `None` = nao coube.
+    pub fn insert_record_in_page(
+        &mut self,
+        page_id: u64,
+        rec: &[u8],
+        flags: u16,
+    ) -> CasResult<Option<u16>> {
+        self.ensure_cached(page_id)?;
+        let slot = self
+            .cache
+            .get_mut(&page_id)
+            .and_then(|p| p.insert_record_with_flags(rec, flags));
+        if slot.is_some() {
+            self.dirty.insert(page_id);
+        }
+        Ok(slot)
+    }
+
+    pub fn put(&mut self, page: Page, dirty: bool) -> CasResult<()> {
+        let id = page.header.page_id;
+        if !self.cache.contains_key(&id) && self.cache.len() >= self.capacity {
+            self.evict_one()?;
+        }
+        self.cache.insert(id, page);
+        self.touch_lru(id);
+        if dirty {
+            self.dirty.insert(id);
+        }
+        if id >= self.file_len_pages {
+            self.file_len_pages = id + 1;
+        }
+        Ok(())
+    }
+
+    fn write_page_to_disk(&self, page_id: u64, page: &Page) -> CasResult<()> {
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&self.path)?;
+        f.seek(SeekFrom::Start(page_id.saturating_mul(PAGE_SIZE as u64)))?;
+        f.write_all(&page.data)?;
+        f.flush()?;
+        Ok(())
+    }
+
+    pub fn flush(&mut self) -> CasResult<()> {
+        // PERF: sem paginas sujas e sem escrita pendente de fsync nao ha o que gravar (evita open+sync_all).
+        if self.dirty.is_empty() && !self.unsynced {
+            return Ok(());
+        }
+        if !self.dirty.is_empty() {
+            if let Some(h) = &self.pre_write_hook {
+                h();
+            }
+        }
+        let mut ids: Vec<u64> = self.dirty.iter().copied().collect();
+        ids.sort_unstable();
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&self.path)?;
+        for &id in &ids {
+            if let Some(p) = self.cache.get(&id) {
+                f.seek(SeekFrom::Start(id.saturating_mul(PAGE_SIZE as u64)))?;
+                f.write_all(&p.data)?;
+            }
+        }
+        f.flush()?;
+        f.sync_all()?;
+        self.dirty.clear();
+        self.unsynced = false;
+        Ok(())
+    }
+
+    pub fn allocate_page(&mut self) -> CasResult<u64> {
+        let id = self.file_len_pages;
+        let empty = Page::new(id);
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&self.path)?;
+        f.seek(SeekFrom::Start(id.saturating_mul(PAGE_SIZE as u64)))?;
+        f.write_all(&empty.data)?;
+        f.flush()?;
+        self.file_len_pages += 1;
+        Ok(id)
+    }
+
+    pub fn num_pages(&self) -> u64 {
+        self.file_len_pages
+    }
+
+    pub fn stats(&self) -> BufferPoolStats {
+        BufferPoolStats {
+            capacity: self.capacity,
+            cached_pages: self.cache.len(),
+            dirty_pages: self.dirty.len(),
+            pinned_pages: self.pin_counts.values().filter(|&&c| c > 0).count(),
+            hits: self.hits,
+            misses: self.misses,
+            evictions: self.evictions,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn temp_db(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "cassql_bp_{}_{}.db",
+            name,
+            uuid::Uuid::new_v4()
+        ))
+    }
+
+    fn cleanup(p: &Path) {
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn test_lru_eviction_and_stats() {
+        let path = temp_db("lru");
+        let mut bp = BufferPool::open(path.clone(), 2).unwrap();
+        let p0 = bp.allocate_page().unwrap();
+        let p1 = bp.allocate_page().unwrap();
+        let p2 = bp.allocate_page().unwrap();
+
+        let _ = bp.get(p0).unwrap(); // miss -> cache [0]
+        let _ = bp.get(p1).unwrap(); // miss -> cache [0, 1]
+        let _ = bp.get(p0).unwrap(); // hit  -> cache [1, 0] (0 is MRU)
+        let _ = bp.get(p2).unwrap(); // miss -> evicts 1 -> cache [0, 2]
+
+        let stats = bp.stats();
+        assert_eq!(stats.capacity, 2);
+        assert_eq!(stats.cached_pages, 2);
+        assert_eq!(stats.hits, 1);
+        assert_eq!(stats.misses, 3);
+        assert_eq!(stats.evictions, 1);
+
+        // Page 0 must still be a cache hit
+        let _ = bp.get(p0).unwrap();
+        assert_eq!(bp.stats().hits, 2);
+
+        // Page 1 must be a miss (was evicted)
+        let _ = bp.get(p1).unwrap();
+        assert_eq!(bp.stats().misses, 4);
+
+        cleanup(&path);
+    }
+
+    #[test]
+    fn test_pin_prevents_eviction() {
+        let path = temp_db("pin");
+        let mut bp = BufferPool::open(path.clone(), 2).unwrap();
+        let p0 = bp.allocate_page().unwrap();
+        let p1 = bp.allocate_page().unwrap();
+        let p2 = bp.allocate_page().unwrap();
+
+        let _ = bp.get(p0).unwrap();
+        bp.pin(p0);
+        bp.pin(p0); // nested pin count = 2
+        assert_eq!(bp.pin_count(p0), 2);
+        assert_eq!(bp.stats().pinned_pages, 1);
+
+        let _ = bp.get(p1).unwrap();
+        // Now p0 is LRU, p1 is MRU, but p0 is pinned so p1 must be evicted instead!
+        let _ = bp.get(p2).unwrap();
+        assert_eq!(bp.stats().evictions, 1);
+        // p0 must still be cached (hit)
+        let hits_before = bp.stats().hits;
+        let _ = bp.get(p0).unwrap();
+        assert_eq!(bp.stats().hits, hits_before + 1);
+
+        // Pin p2 as well: now all cached pages are pinned
+        bp.pin(p2);
+        assert_eq!(bp.stats().pinned_pages, 2);
+        let err = bp.get(p1).unwrap_err();
+        assert!(matches!(err, CasError::Storage(_)));
+
+        // Unpin once keeps p0 pinned (refcount 1)
+        bp.unpin(p0);
+        assert!(bp.is_pinned(p0));
+        // Unpin second time releases p0
+        bp.unpin(p0);
+        assert!(!bp.is_pinned(p0));
+        assert!(bp.get(p1).is_ok());
+
+        cleanup(&path);
+    }
+
+    #[test]
+    fn test_checksum_verification_on_disk_corruption() {
+        let path = temp_db("corrupt");
+        {
+            let mut bp = BufferPool::open(path.clone(), 4).unwrap();
+            let pid = bp.allocate_page().unwrap();
+            let mut page = Page::new(pid);
+            page.insert_record(b"durable payload").unwrap();
+            bp.put(page, true).unwrap();
+            bp.flush().unwrap();
+        }
+
+        // Corrupt a payload byte on disk
+        {
+            let mut f = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+            f.seek(SeekFrom::Start((PAGE_SIZE - 5) as u64)).unwrap();
+            f.write_all(&[0xDE, 0xAD]).unwrap();
+            f.sync_all().unwrap();
+        }
+
+        let mut bp = BufferPool::open(path.clone(), 4).unwrap();
+        let err = bp.get(0).unwrap_err();
+        assert!(matches!(err, CasError::Storage(_)));
+
+        cleanup(&path);
+    }
+
+    #[test]
+    fn test_dirty_and_cache_preserved_on_write_failure() {
+        let path = temp_db("write_fail");
+        let mut bp = BufferPool::open(path.clone(), 2).unwrap();
+        let p0 = bp.allocate_page().unwrap();
+        let p1 = bp.allocate_page().unwrap();
+
+        let mut page0 = Page::new(p0);
+        page0.insert_record(b"important-page-0").unwrap();
+        let mut page1 = Page::new(p1);
+        page1.insert_record(b"important-page-1").unwrap();
+
+        bp.put(page0, true).unwrap();
+        bp.put(page1, true).unwrap();
+        assert_eq!(bp.stats().dirty_pages, 2);
+        assert_eq!(bp.stats().cached_pages, 2);
+
+        // Induce deterministic I/O write failure by replacing db file with a directory
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+
+        // 1. flush() fails and preserves dirty flags
+        assert!(bp.flush().is_err());
+        assert_eq!(bp.stats().dirty_pages, 2);
+        assert_eq!(bp.stats().cached_pages, 2);
+
+        // 2. evict_one() via put() of a 3rd page fails and preserves cache, order, dirty flags, and eviction count
+        let mut page2 = Page::new(2);
+        page2.insert_record(b"page-2").unwrap();
+        assert!(bp.put(page2, true).is_err());
+        assert_eq!(bp.stats().dirty_pages, 2);
+        assert_eq!(bp.stats().cached_pages, 2);
+        assert_eq!(bp.stats().evictions, 0);
+
+        // Page 0 must still be cached with its unsaved dirty record
+        let cached0 = bp.get(p0).unwrap();
+        assert_eq!(cached0.read_record(0).unwrap(), b"important-page-0");
+
+        // Restore writable path and verify subsequent flush persists both dirty pages cleanly
+        std::fs::remove_dir(&path).unwrap();
+        bp.flush().unwrap();
+        assert_eq!(bp.stats().dirty_pages, 0);
+
+        let mut reopened = BufferPool::open(path.clone(), 2).unwrap();
+        assert_eq!(
+            reopened.get(p0).unwrap().read_record(0).unwrap(),
+            b"important-page-0"
+        );
+        assert_eq!(
+            reopened.get(p1).unwrap().read_record(0).unwrap(),
+            b"important-page-1"
+        );
+
+        cleanup(&path);
+    }
+}

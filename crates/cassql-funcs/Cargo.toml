@@ -1,0 +1,18 @@
+[package]
+name = "cassql-funcs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Biblioteca de funções nativas T-SQL (string, matemática, data/hora, JSON, XML e sistema) do casSQL"
+
+[dependencies]
+cassql-core = { path = "../cassql-core" }
+cassql-types = { path = "../cassql-types" }
+thiserror.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+rand.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+flate2.workspace = true

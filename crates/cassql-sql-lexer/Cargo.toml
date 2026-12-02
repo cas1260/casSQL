@@ -1,0 +1,11 @@
+[package]
+name = "cassql-sql-lexer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Analisador léxico (tokenizer) T-SQL com rastreamento de spans e separação de batches GO do casSQL"
+
+[dependencies]
+cassql-core = { path = "../cassql-core" }
+thiserror.workspace = true

@@ -1,0 +1,522 @@
+pub mod recovery;
+
+pub use recovery::{RecoveryEngine, RecoveryPlan, RecoveryReport};
+
+use cassql_core::{CasError, CasResult};
+use serde::{Deserialize, Serialize};
+use std::fs::{File, OpenOptions};
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WalRecordType {
+    Begin,
+    Commit,
+    Abort,
+    Insert {
+        table: String,
+        data: Vec<u8>,
+    },
+    Checkpoint,
+    Update {
+        table: String,
+        page_id: u64,
+        slot_id: u16,
+        before: Vec<u8>,
+        after: Vec<u8>,
+    },
+    Delete {
+        table: String,
+        page_id: u64,
+        slot_id: u16,
+        before: Vec<u8>,
+    },
+    CreateTable {
+        table: String,
+    },
+    DropTable {
+        table: String,
+    },
+    Savepoint {
+        name: String,
+    },
+    RollbackTo {
+        name: String,
+    },
+    Clr {
+        undo_lsn: u64,
+        table: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WalRecord {
+    pub lsn: u64,
+    pub txn_id: u64,
+    pub rtype: WalRecordType,
+}
+
+#[derive(Debug, Clone)]
+pub struct WalReadResult {
+    pub records: Vec<WalRecord>,
+    pub corrupted_tail_count: usize,
+    pub valid_bytes_len: u64,
+}
+
+// PERF: buffer de escrita do log (antes 8 KB com flush por registro = 1 syscall por linha).
+const WAL_BUF_BYTES: usize = 64 * 1024;
+
+fn open_append(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new().create(true).append(true).open(path)
+}
+
+pub struct WalManager {
+    path: PathBuf,
+    next_lsn: u64,
+    writer: BufWriter<File>,
+    // PERF: tamanho aproximado do arquivo (bytes).
+    approx_len: u64,
+    // PERF: ha bytes anexados que ainda nao passaram por fsync (flush() sem novidade nao paga fsync).
+    unsynced: bool,
+}
+
+impl WalManager {
+    pub fn open(path: PathBuf) -> CasResult<Self> {
+        if !path.exists() {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            File::create(&path)?;
+        }
+
+        let scan = Self::scan_file(&path)?;
+        let next = scan
+            .records
+            .iter()
+            .map(|r| r.lsn)
+            .max()
+            .map_or(1, |m| m + 1);
+
+        let file = open_append(&path)?;
+        let approx_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let writer = BufWriter::with_capacity(WAL_BUF_BYTES, file);
+        Ok(Self {
+            path,
+            next_lsn: next,
+            writer,
+            approx_len,
+            unsynced: false,
+        })
+    }
+
+    fn scan_file(path: &Path) -> CasResult<WalReadResult> {
+        let f = File::open(path)?;
+        let mut r = BufReader::new(f);
+        let mut buf = Vec::new();
+        r.read_to_end(&mut buf)?;
+        Ok(Self::parse_frames(&buf))
+    }
+
+    fn parse_frames(buf: &[u8]) -> WalReadResult {
+        let mut records = Vec::new();
+        let mut corrupted_tail_count = 0usize;
+        let mut pos = 0usize;
+
+        while pos < buf.len() {
+            // Standard CRC32 frame: [len: u32 LE][crc32: u32 LE][payload: len bytes]
+            if pos + 8 <= buf.len() {
+                let len = u32::from_le_bytes([
+                    buf[pos],
+                    buf[pos + 1],
+                    buf[pos + 2],
+                    buf[pos + 3],
+                ]) as usize;
+                let stored_crc = u32::from_le_bytes([
+                    buf[pos + 4],
+                    buf[pos + 5],
+                    buf[pos + 6],
+                    buf[pos + 7],
+                ]);
+
+                if len > 0 {
+                    if let Some(end) = pos.checked_add(8).and_then(|p| p.checked_add(len)) {
+                        if end <= buf.len() {
+                            let payload = &buf[pos + 8..end];
+                            if crc32fast::hash(payload) == stored_crc {
+                                if let Ok(rec) = serde_json::from_slice::<WalRecord>(payload) {
+                                    records.push(rec);
+                                    pos = end;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+
+                    // Backward-tolerant fallback for legacy pre-CRC frames: [len: u32 LE][json]
+                    if buf[pos + 4] == b'{' {
+                        if let Some(legacy_end) =
+                            pos.checked_add(4).and_then(|p| p.checked_add(len))
+                        {
+                            if legacy_end <= buf.len() {
+                                let payload = &buf[pos + 4..legacy_end];
+                                if let Ok(rec) = serde_json::from_slice::<WalRecord>(payload) {
+                                    records.push(rec);
+                                    pos = legacy_end;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Truncated or corrupted tail frame
+            corrupted_tail_count += 1;
+            break;
+        }
+
+        WalReadResult {
+            records,
+            corrupted_tail_count,
+            valid_bytes_len: pos as u64,
+        }
+    }
+
+    pub fn append(&mut self, txn_id: u64, rtype: WalRecordType) -> CasResult<u64> {
+        let lsn = self.next_lsn;
+        self.next_lsn += 1;
+        let rec = WalRecord { lsn, txn_id, rtype };
+        let bytes = serde_json::to_vec(&rec).map_err(|e| CasError::Serde(e.to_string()))?;
+        let crc = crc32fast::hash(&bytes);
+        self.writer.write_all(&(bytes.len() as u32).to_le_bytes())?;
+        self.writer.write_all(&crc.to_le_bytes())?;
+        self.writer.write_all(&bytes)?;
+        // PERF: sem flush por registro. O buffer vai ao SO em `flush_buffer()` (antes de uma pagina suja ser
+        // evictada do buffer pool) e ao disco em `flush()` (commit).
+        self.approx_len += 8 + bytes.len() as u64;
+        self.unsynced = true;
+        Ok(lsn)
+    }
+
+    /// PERF: entrega o buffer ao SO (sem fsync). Protocolo WAL: chamado antes de uma pagina suja ir ao arquivo de
+    /// dados, para que o undo de transacoes nao confirmadas exista mesmo se o processo morrer.
+    pub fn flush_buffer(&mut self) -> CasResult<()> {
+        self.writer.flush()?;
+        Ok(())
+    }
+
+    /// PERF: tamanho aproximado do arquivo de log em bytes (zera em `truncate`).
+    pub fn len_bytes(&self) -> u64 {
+        self.approx_len
+    }
+
+    pub fn flush(&mut self) -> CasResult<()> {
+        self.writer.flush()?;
+        // PERF: sem bytes novos desde o ultimo fsync nao ha o que sincronizar.
+        if self.unsynced {
+            self.writer.get_ref().sync_all()?;
+            self.unsynced = false;
+        }
+        Ok(())
+    }
+
+    pub fn read_all(&self) -> CasResult<Vec<WalRecord>> {
+        Ok(self.read_all_with_stats()?.records)
+    }
+
+    pub fn read_all_with_stats(&self) -> CasResult<WalReadResult> {
+        Self::scan_file(&self.path)
+    }
+
+    pub fn repair_tail(&mut self) -> CasResult<u64> {
+        self.flush()?;
+        let file_len = std::fs::metadata(&self.path)?.len();
+        let scan = Self::scan_file(&self.path)?;
+        if scan.valid_bytes_len < file_len {
+            let f = OpenOptions::new().write(true).open(&self.path)?;
+            f.set_len(scan.valid_bytes_len)?;
+            f.sync_all()?;
+            let append_file = open_append(&self.path)?;
+            self.writer = BufWriter::with_capacity(WAL_BUF_BYTES, append_file);
+            self.approx_len = scan.valid_bytes_len;
+            return Ok(file_len - scan.valid_bytes_len);
+        }
+        Ok(0)
+    }
+
+    pub fn truncate(&mut self) -> CasResult<()> {
+        let f = OpenOptions::new().write(true).truncate(true).open(&self.path)?;
+        f.sync_all()?;
+        let append_file = open_append(&self.path)?;
+        self.writer = BufWriter::with_capacity(WAL_BUF_BYTES, append_file);
+        self.next_lsn = 1;
+        self.approx_len = 0;
+        Ok(())
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn next_lsn(&self) -> u64 {
+        self.next_lsn
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_wal(name: &str) -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "cassql_wal_{}_{}_{}.log",
+            name,
+            std::process::id(),
+            n
+        ))
+    }
+
+    #[test]
+    fn test_wal_crc32_roundtrip_and_flush() {
+        let path = temp_wal("roundtrip");
+        {
+            let mut wal = WalManager::open(path.clone()).unwrap();
+            assert_eq!(wal.append(1, WalRecordType::Begin).unwrap(), 1);
+            assert_eq!(
+                wal.append(1, WalRecordType::CreateTable { table: "t".into() })
+                    .unwrap(),
+                2
+            );
+            assert_eq!(
+                wal.append(
+                    1,
+                    WalRecordType::Insert {
+                        table: "t".into(),
+                        data: b"abc".to_vec(),
+                    },
+                )
+                .unwrap(),
+                3
+            );
+            assert_eq!(
+                wal.append(
+                    1,
+                    WalRecordType::Savepoint { name: "sp1".into() },
+                )
+                .unwrap(),
+                4
+            );
+            assert_eq!(
+                wal.append(
+                    1,
+                    WalRecordType::Update {
+                        table: "t".into(),
+                        page_id: 0,
+                        slot_id: 0,
+                        before: b"abc".to_vec(),
+                        after: b"xyz".to_vec(),
+                    },
+                )
+                .unwrap(),
+                5
+            );
+            assert_eq!(
+                wal.append(
+                    1,
+                    WalRecordType::RollbackTo { name: "sp1".into() },
+                )
+                .unwrap(),
+                6
+            );
+            assert_eq!(
+                wal.append(
+                    1,
+                    WalRecordType::Clr {
+                        undo_lsn: 5,
+                        table: "t".into(),
+                    },
+                )
+                .unwrap(),
+                7
+            );
+            assert_eq!(
+                wal.append(
+                    1,
+                    WalRecordType::Delete {
+                        table: "t".into(),
+                        page_id: 0,
+                        slot_id: 0,
+                        before: b"abc".to_vec(),
+                    },
+                )
+                .unwrap(),
+                8
+            );
+            assert_eq!(wal.append(1, WalRecordType::Commit).unwrap(), 9);
+            assert_eq!(wal.append(0, WalRecordType::Checkpoint).unwrap(), 10);
+            assert_eq!(
+                wal.append(2, WalRecordType::DropTable { table: "t".into() })
+                    .unwrap(),
+                11
+            );
+            assert_eq!(wal.append(2, WalRecordType::Abort).unwrap(), 12);
+            wal.flush().unwrap();
+        }
+
+        let wal = WalManager::open(path.clone()).unwrap();
+        assert_eq!(wal.next_lsn(), 13);
+        let res = wal.read_all_with_stats().unwrap();
+        assert_eq!(res.records.len(), 12);
+        assert_eq!(res.corrupted_tail_count, 0);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_wal_truncated_tail_and_crc_corruption() {
+        let path = temp_wal("corrupt_tail");
+        let mut wal = WalManager::open(path.clone()).unwrap();
+        wal.append(1, WalRecordType::Begin).unwrap();
+        wal.append(
+            1,
+            WalRecordType::Insert {
+                table: "orders".into(),
+                data: b"order1".to_vec(),
+            },
+        )
+        .unwrap();
+        wal.flush().unwrap();
+
+        let valid_len = std::fs::metadata(&path).unwrap().len();
+
+        // Append a valid 3rd record, then corrupt its payload
+        wal.append(1, WalRecordType::Commit).unwrap();
+        wal.flush().unwrap();
+        {
+            let mut bytes = std::fs::read(&path).unwrap();
+            let last = bytes.len() - 2;
+            bytes[last] ^= 0xFF;
+            std::fs::write(&path, &bytes).unwrap();
+        }
+
+        let res = wal.read_all_with_stats().unwrap();
+        assert_eq!(res.records.len(), 2);
+        assert_eq!(res.corrupted_tail_count, 1);
+        assert_eq!(res.valid_bytes_len, valid_len);
+
+        // Repair tail and verify subsequent writes succeed cleanly
+        let removed = wal.repair_tail().unwrap();
+        assert!(removed > 0);
+        assert_eq!(wal.read_all_with_stats().unwrap().corrupted_tail_count, 0);
+
+        // Append truncated partial frame bytes
+        {
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(&[100, 0, 0, 0, 0xAA, 0xBB]).unwrap();
+            f.sync_all().unwrap();
+        }
+        let res2 = wal.read_all_with_stats().unwrap();
+        assert_eq!(res2.records.len(), 2);
+        assert_eq!(res2.corrupted_tail_count, 1);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn commit_txn(wal: &mut WalManager, txn: u64) {
+        wal.append(txn, WalRecordType::Begin).unwrap();
+        wal.append(txn, WalRecordType::Insert { table: "t".into(), data: vec![txn as u8] }).unwrap();
+        wal.append(txn, WalRecordType::Commit).unwrap();
+        wal.flush().unwrap();
+    }
+
+    fn committed(path: &Path) -> Vec<u64> {
+        let wal = WalManager::open(path.to_path_buf()).unwrap();
+        let recs = wal.read_all().unwrap();
+        recs.iter().filter(|r| r.rtype == WalRecordType::Commit).map(|r| r.txn_id).collect()
+    }
+
+    // Regressao: cauda truncada / CRC ruim no fim preserva commits anteriores; commits gravados apos a
+    // recuperacao (open + repair_tail, como Engine::open) sobrevivem a reabertura seguinte.
+    #[test]
+    fn test_wal_corrupt_tail_then_new_commits_survive() {
+        for mode in 0..2 {
+            let path = temp_wal("tail_survive");
+            {
+                let mut wal = WalManager::open(path.clone()).unwrap();
+                commit_txn(&mut wal, 1);
+                commit_txn(&mut wal, 2);
+                commit_txn(&mut wal, 3);
+            }
+            let mut bytes = std::fs::read(&path).unwrap();
+            if mode == 0 {
+                bytes.truncate(bytes.len() - 3); // frame do Commit de txn 3 cortado
+            } else {
+                let n = bytes.len() - 2;
+                bytes[n] ^= 0xFF; // CRC do ultimo frame nao bate
+            }
+            std::fs::write(&path, &bytes).unwrap();
+            assert_eq!(committed(&path), vec![1, 2]);
+
+            {
+                let mut wal = WalManager::open(path.clone()).unwrap();
+                assert!(wal.repair_tail().unwrap() > 0);
+                commit_txn(&mut wal, 4);
+            }
+            assert_eq!(committed(&path), vec![1, 2, 4]);
+            let res = WalManager::open(path.clone()).unwrap().read_all_with_stats().unwrap();
+            assert_eq!(res.corrupted_tail_count, 0);
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    // Regressao: WAL que comeca com lixo. A recuperacao descarta o lixo (nada valido antes dele) e os commits
+    // gravados depois NAO podem ficar atras do lixo (o prototipo anexava ao fim e perdia tudo depois).
+    #[test]
+    fn test_wal_garbage_head_then_new_commits_survive() {
+        let path = temp_wal("garbage_head");
+        std::fs::write(&path, b"\xDE\xAD\xBE\xEF garbage garbage garbage").unwrap();
+        {
+            let mut wal = WalManager::open(path.clone()).unwrap();
+            assert_eq!(wal.read_all().unwrap().len(), 0);
+            assert!(wal.repair_tail().unwrap() > 0);
+            commit_txn(&mut wal, 10);
+            commit_txn(&mut wal, 11);
+        }
+        assert_eq!(committed(&path), vec![10, 11]);
+        {
+            let mut wal = WalManager::open(path.clone()).unwrap();
+            assert_eq!(wal.repair_tail().unwrap(), 0);
+            commit_txn(&mut wal, 12);
+        }
+        assert_eq!(committed(&path), vec![10, 11, 12]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_wal_legacy_pre_crc_frame_tolerance() {
+        let path = temp_wal("legacy");
+        let rec = WalRecord {
+            lsn: 1,
+            txn_id: 7,
+            rtype: WalRecordType::Begin,
+        };
+        let payload = serde_json::to_vec(&rec).unwrap();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&payload);
+        std::fs::write(&path, &raw).unwrap();
+
+        let wal = WalManager::open(path.clone()).unwrap();
+        assert_eq!(wal.next_lsn(), 2);
+        let recs = wal.read_all().unwrap();
+        assert_eq!(recs, vec![rec]);
+
+        let _ = std::fs::remove_file(&path);
+    }
+}

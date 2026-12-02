@@ -1,0 +1,110 @@
+/* ADMIN-SRV: propriedades do servidor, Monitor de Atividades, Visualizador de Log, relatórios, XEvent Profiler. Só variáveis do tema. */
+.adm-note { display: flex; gap: 6px; align-items: flex-start; padding: 6px 8px; background: var(--bg-panel); border: 1px solid var(--border); color: var(--fg-dim); }
+.adm-note.warn { border-color: var(--warn); color: var(--fg); }
+.adm-note .ic { flex: 0 0 16px; margin-top: 1px; }
+.adm-dim { color: var(--fg-dim); }
+.adm-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.adm-inline { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.adm-inline .inp.num { width: 120px; }
+.adm-changed { background: var(--null-bg) !important; }
+.adm-bits { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 4px 12px; }
+.adm-kv { border-collapse: collapse; }
+.adm-kv td { padding: 2px 10px 2px 0; vertical-align: top; }
+.adm-kv td.k { color: var(--fg-dim); white-space: nowrap; }
+.adm-dlg .dlg-page { overflow: auto; }
+.adm-cfg-table { font-size: 12px; }
+.adm-cfg-table td { padding: 0 4px; }
+.adm-cfg-table td .inp { width: 100%; height: 20px; }
+.adm-grow { flex: 1 1 auto; min-height: 0; }
+.adm-perm-body { flex: 1 1 auto; min-height: 0; overflow: auto; }
+.adm-perm-table td { padding: 0 6px; }
+
+/* barra e rolagem dos documentos */
+.adm-mon, .adm-log, .adm-prof, .adm-rep { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; min-width: 0; background: var(--bg); }
+.adm-mon-bar { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; padding: 4px 8px; background: var(--toolbar-bg); border-bottom: 1px solid var(--border); flex: 0 0 auto; }
+.adm-mon-bar .inp { height: 22px; }
+.adm-mon-scroll, .adm-rep-scroll { flex: 1 1 auto; overflow: auto; min-height: 0; padding: 8px; display: flex; flex-direction: column; gap: 8px; }
+
+/* gráficos do Monitor */
+.adm-charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 8px; padding: 6px 4px; }
+.adm-chart { border: 1px solid var(--border); background: var(--bg); display: flex; flex-direction: column; min-width: 0; }
+.adm-chart-head { display: flex; justify-content: space-between; gap: 6px; padding: 3px 6px; background: var(--bg-alt); border-bottom: 1px solid var(--border); }
+.adm-chart-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.adm-chart-val { font-family: var(--font-mono); white-space: nowrap; }
+.adm-chart-canvas { width: 100%; height: 90px; display: block; }
+.adm-chart-note { padding: 2px 6px 4px; color: var(--fg-dim); font-size: 11px; min-height: 15px; }
+
+/* seções recolhíveis */
+.adm-sec { border: 1px solid var(--border); }
+.adm-sec-head { display: flex; align-items: center; gap: 4px; padding: 3px 6px; background: var(--panel-title-bg); cursor: default; user-select: none; }
+.adm-sec-head:hover { background: var(--bg-hover); }
+.adm-sec-head:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.adm-sec-title { font-weight: 600; }
+.adm-sec-sum { color: var(--fg-dim); }
+.adm-sec-chev { display: inline-flex; }
+.adm-sec-body { background: var(--bg); }
+
+/* grade com filtros nos cabeçalhos */
+.adm-grid-wrap { max-height: 320px; overflow: auto; position: relative; }
+.adm-grid { width: 100%; border-collapse: collapse; table-layout: fixed; }
+.adm-grid th { position: sticky; top: 0; z-index: 1; background: var(--bg-alt); text-align: left; font-weight: 600; padding: 2px 4px; border-bottom: 1px solid var(--border); border-right: 1px solid var(--grid-line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.adm-grid th.r, .adm-grid td.r { text-align: right; }
+.adm-th-t { cursor: default; }
+.adm-th-sort { color: var(--accent); }
+.adm-th-f { border: 0; background: transparent; padding: 0 2px; margin-left: 2px; cursor: default; color: var(--fg-dim); vertical-align: middle; }
+.adm-th-f:hover { color: var(--fg); background: var(--bg-hover); }
+.adm-th-f.on { color: var(--accent); background: var(--null-bg); }
+.adm-grid td { padding: 1px 4px; border-bottom: 1px solid var(--grid-line); border-right: 1px solid var(--grid-line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; height: 20px; }
+.adm-grid tr:hover td { background: var(--bg-hover); }
+.adm-grid tr.sel td { background: var(--bg-sel-inactive); }
+.adm-grid-empty { padding: 10px; color: var(--fg-dim); }
+
+/* Visualizador de log */
+.adm-log-main { display: flex; flex: 1 1 auto; min-height: 0; }
+.adm-log-left { flex: 0 0 240px; display: flex; flex-direction: column; border-right: 1px solid var(--border); background: var(--bg-panel); min-height: 0; }
+.adm-log-left-head { padding: 4px 8px; font-weight: 600; background: var(--panel-title-bg); }
+.adm-log-tree { overflow: auto; flex: 1 1 auto; padding: 4px 0; }
+.adm-log-group { display: flex; gap: 4px; align-items: center; padding: 4px 8px 2px; color: var(--fg-dim); font-weight: 600; }
+.adm-log-item { display: flex; gap: 5px; align-items: center; padding: 2px 8px 2px 22px; cursor: default; white-space: nowrap; }
+.adm-log-item:hover { background: var(--bg-hover); }
+.adm-log-item.sel { background: var(--bg-sel); color: var(--fg-sel); }
+.adm-log-right { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; min-height: 0; }
+.adm-log-grid, .adm-prof-grid { flex: 1 1 auto; min-height: 120px; overflow: hidden; display: flex; flex-direction: column; }
+.adm-log-grid .adm-grid-wrap, .adm-prof-grid .adm-grid-wrap { max-height: none; flex: 1 1 auto; }
+.adm-log-detail-head, .adm-prof-detail-head { padding: 2px 8px; background: var(--bg-alt); border-top: 1px solid var(--border); color: var(--fg-dim); min-height: 18px; }
+.adm-log-detail, .adm-prof-detail { flex: 0 0 110px; height: 110px; font-family: var(--font-mono); resize: vertical; border-width: 1px 0 0; }
+.adm-log-status { padding: 2px 8px; border-top: 1px solid var(--border); background: var(--bg-panel); }
+.adm-prof .adm-note { margin: 4px 8px 0; }
+
+/* relatórios */
+.adm-rep-head { display: flex; gap: 10px; align-items: center; padding: 6px 4px 10px; border-bottom: 2px solid var(--accent); }
+.adm-rep-title { font-size: 18px; font-weight: 600; }
+.adm-rep-stamp { color: var(--fg-dim); }
+.adm-rep-desc { margin-top: 2px; }
+.adm-rep-content { display: flex; flex-direction: column; gap: 10px; }
+.adm-rep-sec { border: 1px solid var(--border); }
+.adm-rep-sec-head { padding: 3px 8px; background: var(--panel-title-bg); font-weight: 600; cursor: default; user-select: none; }
+.adm-rep-sec-body { padding: 8px; overflow: auto; }
+.adm-rep-tablewrap { overflow: auto; }
+.adm-rep-table { border-collapse: collapse; min-width: 60%; }
+.adm-rep-table th { text-align: left; background: var(--bg-alt); padding: 2px 8px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+.adm-rep-table td { padding: 2px 8px; border-bottom: 1px solid var(--grid-line); max-width: 520px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.adm-rep-table th.r, .adm-rep-table td.r { text-align: right; }
+.adm-rep-exp { cursor: default; color: var(--accent); user-select: none; width: 20px; }
+.adm-rep-sub > td { background: var(--bg-panel); padding-left: 24px; }
+.adm-rep-empty { color: var(--fg-dim); padding: 4px; }
+.adm-pie { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
+.adm-pie-legend { display: flex; flex-direction: column; gap: 3px; }
+.adm-pie-row { display: flex; gap: 6px; align-items: center; }
+.adm-sw { width: 12px; height: 12px; display: inline-block; border: 1px solid var(--border); }
+.adm-bars { display: flex; flex-direction: column; gap: 4px; }
+.adm-bar-row { display: grid; grid-template-columns: minmax(120px, 220px) 1fr 100px; gap: 8px; align-items: center; }
+.adm-bar-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.adm-bar-track { height: 12px; background: var(--bg-alt); border: 1px solid var(--grid-line); display: block; }
+.adm-bar-fill { display: block; height: 100%; background: var(--accent); }
+.adm-bar-val { text-align: right; font-family: var(--font-mono); }
+
+@media print {
+  .adm-mon-bar { display: none; }
+  .adm-rep-scroll { overflow: visible; }
+}

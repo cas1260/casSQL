@@ -1,0 +1,264 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build Release (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive_ext: tar.gz
+            bin_ext: ""
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive_ext: tar.gz
+            bin_ext: ""
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            archive_ext: tar.gz
+            bin_ext: ""
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive_ext: zip
+            bin_ext: ".exe"
+
+    steps:
+      - name: Checkout do código-fonte
+        uses: actions/checkout@v4
+
+      - name: Instalar toolchain Rust estável e target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Compilar binários cassql, cassql-cli, cassql-installer e casstudio (release)
+        run: cargo build --release --locked --target ${{ matrix.target }} -p cassql-server -p cassql-cli -p cassql-installer -p casstudio
+
+      - name: Empacotar artefatos (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          PKG_NAME="cassql-${TAG}-${{ matrix.target }}"
+          STAGE_DIR="dist/${PKG_NAME}"
+          mkdir -p "${STAGE_DIR}"
+          cp "target/${{ matrix.target }}/release/cassql" "${STAGE_DIR}/cassql"
+          cp "target/${{ matrix.target }}/release/cassql-cli" "${STAGE_DIR}/cassql-cli"
+          cp "target/${{ matrix.target }}/release/cassql-installer" "${STAGE_DIR}/cassql-installer"
+          cp "target/${{ matrix.target }}/release/casstudio" "${STAGE_DIR}/casstudio"
+          cp LICENSE README.md config.example.json .env.example "${STAGE_DIR}/"
+          cp install/README.md "${STAGE_DIR}/README-installer.md"
+          cp casStudio/README.md "${STAGE_DIR}/README-casStudio.md"
+          chmod +x "${STAGE_DIR}/cassql" "${STAGE_DIR}/cassql-cli" "${STAGE_DIR}/cassql-installer" "${STAGE_DIR}/casstudio"
+          tar -C dist -czf "dist/${PKG_NAME}.tar.gz" "${PKG_NAME}"
+          (
+            cd dist
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "${PKG_NAME}.tar.gz" > "${PKG_NAME}.tar.gz.sha256"
+            else
+              shasum -a 256 "${PKG_NAME}.tar.gz" > "${PKG_NAME}.tar.gz.sha256"
+            fi
+          )
+
+      - name: Empacotar artefatos (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Tag = $env:GITHUB_REF_NAME
+          $PkgName = "cassql-$Tag-${{ matrix.target }}"
+          $StageDir = Join-Path "dist" $PkgName
+          New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\cassql.exe" (Join-Path $StageDir "cassql.exe")
+          Copy-Item "target\${{ matrix.target }}\release\cassql-cli.exe" (Join-Path $StageDir "cassql-cli.exe")
+          Copy-Item "target\${{ matrix.target }}\release\cassql-installer.exe" (Join-Path $StageDir "cassql-installer.exe")
+          Copy-Item "target\${{ matrix.target }}\release\casstudio.exe" (Join-Path $StageDir "casstudio.exe")
+          Copy-Item "LICENSE", "README.md", "config.example.json", ".env.example" $StageDir
+          Copy-Item "install\README.md" (Join-Path $StageDir "README-installer.md")
+          Copy-Item "casStudio\README.md" (Join-Path $StageDir "README-casStudio.md")
+          $ZipPath = Join-Path "dist" "$PkgName.zip"
+          Compress-Archive -Path $StageDir -DestinationPath $ZipPath -Force
+          $Hash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$Hash  $PkgName.zip" | Out-File -FilePath "$ZipPath.sha256" -Encoding ascii -NoNewline
+          "`n" | Out-File -FilePath "$ZipPath.sha256" -Encoding ascii -Append -NoNewline
+
+      - name: Enviar artefatos de build
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            dist/cassql-*.tar.gz
+            dist/cassql-*.zip
+            dist/cassql-*.sha256
+          if-no-files-found: error
+
+  installers:
+    name: Instaladores nativos (${{ matrix.kind }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kind: windows-exe
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - kind: macos-dmg
+            os: macos-latest
+            target: universal
+          - kind: linux-deb
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+
+    steps:
+      - name: Checkout do código-fonte
+        uses: actions/checkout@v4
+
+      - name: Instalar toolchain Rust estável
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: installers-${{ matrix.kind }}
+
+      - name: Instalar Inno Setup (instalador .exe nativo)
+        if: matrix.kind == 'windows-exe'
+        run: choco install innosetup --no-progress -y
+
+      - name: Gerar instalador .exe (Windows)
+        if: matrix.kind == 'windows-exe'
+        shell: pwsh
+        run: |
+          $Tag = $env:GITHUB_REF_NAME -replace '^v',''
+          .\install\packaging\build-windows.ps1 -Version $Tag
+
+      - name: Gerar .dmg e .pkg (macOS universal)
+        if: matrix.kind == 'macos-dmg'
+        shell: bash
+        env:
+          # Defina o secret para assinar e habilitar a notarização manual depois.
+          CASSQL_CODESIGN_ID: ${{ secrets.CASSQL_CODESIGN_ID }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME#v}"
+          chmod +x install/packaging/build-macos.sh
+          install/packaging/build-macos.sh --version "${TAG}" --arch universal
+
+      - name: Verificar a imagem .dmg (estrutura HFS+)
+        if: matrix.kind == 'macos-dmg'
+        shell: bash
+        run: |
+          set -euo pipefail
+          DMG="$(ls dist/casSQL-*.dmg | head -1)"
+          hdiutil verify "${DMG}"
+          # A imagem tem de montar e conter o app bundle.
+          MNT="$(mktemp -d)"
+          hdiutil attach "${DMG}" -mountpoint "${MNT}" -nobrowse -quiet
+          test -x "${MNT}/casSQL Setup.app/Contents/MacOS/casSQL Setup"
+          test -x "${MNT}/casSQL Setup.app/Contents/Resources/cassql"
+          test -x "${MNT}/cas Management Studio.app/Contents/MacOS/casstudio"
+          hdiutil detach "${MNT}" -quiet
+
+      - name: Gerar .deb, .rpm e .tar.gz (Linux)
+        if: matrix.kind == 'linux-deb'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake rpm
+          TAG="${GITHUB_REF_NAME#v}"
+          chmod +x install/packaging/build-linux.sh
+          install/packaging/build-linux.sh --version "${TAG}" --arch amd64
+
+      - name: Enviar instaladores
+        uses: actions/upload-artifact@v4
+        with:
+          name: installers-${{ matrix.kind }}
+          path: |
+            dist/*.exe
+            dist/*.dmg
+            dist/*.pkg
+            dist/*.deb
+            dist/*.rpm
+            dist/*.zip
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+
+  publish:
+    name: Publicar GitHub Release
+    needs: [build, installers]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Baixar todos os artefatos de release
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          pattern: "{release,installers}-*"
+          merge-multiple: true
+
+      - name: Consolidar arquivo SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          cat *.sha256 | sort -k2 > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Publicar release no GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          PRERELEASE_FLAG=""
+          if [[ "${TAG}" == *-* ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+          shopt -s nullglob
+          ASSETS=(
+            release-assets/*.tar.gz
+            release-assets/*.zip
+            release-assets/*.exe
+            release-assets/*.dmg
+            release-assets/*.pkg
+            release-assets/*.deb
+            release-assets/*.rpm
+            release-assets/*.sha256
+            release-assets/SHA256SUMS.txt
+          )
+          # Release criada à mão antes (notas próprias): só anexa os arquivos.
+          if gh release view "${TAG}" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${ASSETS[@]}" -R "${GITHUB_REPOSITORY}" --clobber
+            exit 0
+          fi
+          gh release create "${TAG}" \
+            "${ASSETS[@]}" \
+            -R "${GITHUB_REPOSITORY}" \
+            --title "casSQL ${TAG}" \
+            --generate-notes \
+            ${PRERELEASE_FLAG}

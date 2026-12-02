@@ -1,0 +1,27 @@
+[package]
+name = "cassql-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Administrative and MS-TDS query CLI for casSQL"
+
+[[bin]]
+name = "cassql-cli"
+path = "src/main.rs"
+
+[dependencies]
+cassql-core = { path = "../../crates/cassql-core" }
+cassql-crypto = { path = "../../crates/cassql-crypto" }
+cassql-backup = { path = "../../crates/cassql-backup" }
+cassql-platform = { path = "../../crates/cassql-platform" }
+cassql-admin = { path = "../../crates/cassql-admin" }
+cassql-catalog = { path = "../../crates/cassql-catalog" }
+cassql-tds = { path = "../../crates/cassql-tds" }
+clap.workspace = true
+rustls.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
