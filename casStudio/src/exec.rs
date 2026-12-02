@@ -104,8 +104,7 @@ impl Job {
         self.with(|s| {
             let mut results = Vec::new();
             let (mut nr, mut nrow, mut nc, mut nt) = (r0, row0, cols_sent, trunc_sent);
-            for i in r0..s.results.len() {
-                let res = &s.results[i];
+            for (i, res) in s.results.iter().enumerate().skip(r0) {
                 let (start, sent_c, sent_t) = if i == r0 { (row0.min(res.rows.len()), cols_sent, trunc_sent) } else { (0, false, false) };
                 let rows = &res.rows[start..];
                 let send_t = res.truncated && !sent_t;

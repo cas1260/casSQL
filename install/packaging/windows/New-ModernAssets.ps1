@@ -178,7 +178,7 @@ function New-StepMarker([int]$index, [string]$state, [string]$path) {
             $p = New-Object System.Drawing.Pen($Pal.White, 2)
             $p.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
             $p.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
-            $g.DrawLines($p, @(
+            $g.DrawLines($p, [System.Drawing.PointF[]]@(
                 (New-Object System.Drawing.PointF(6, 10)),
                 (New-Object System.Drawing.PointF(8.6, 13)),
                 (New-Object System.Drawing.PointF(13.5, 6.5))))

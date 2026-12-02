@@ -223,7 +223,7 @@ pub fn decode_text(b: &[u8]) -> String {
         return String::from_utf8_lossy(r).into_owned();
     }
     let utf16 = |r: &[u8], le: bool| {
-        let u: Vec<u16> = r.chunks_exact(2).map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) }).collect();
+        let u: Vec<u16> = r.as_chunks::<2>().0.iter().map(|c| if le { u16::from_le_bytes(*c) } else { u16::from_be_bytes(*c) }).collect();
         String::from_utf16_lossy(&u)
     };
     if let Some(r) = b.strip_prefix(&[0xFF, 0xFE]) {
