@@ -165,7 +165,7 @@ impl PageFile {
     }
 
     /// Reads every PFS page into one byte per file page.
-    /// ponytail: a PFS page that fails its checksum is still trusted; verify it if that ever bites.
+    /// NOTE: a PFS page that fails its checksum is still trusted; verify it if that ever bites.
     fn load_pfs(&mut self) -> CasResult<()> {
         let mut pfs = vec![0u8; self.pages as usize];
         let mut buf = vec![0u8; SQL_PAGE_SIZE];
@@ -389,7 +389,7 @@ fn parse_identity(b: &[u8]) -> Option<MdfIdentity> {
             4 => i32::from_le_bytes(v.try_into().ok()?) as i64,
             8 => i64::from_le_bytes(v.try_into().ok()?),
             // decimal / numeric: length, precision, scale, sign (1 = positive), 16-byte magnitude
-            // ponytail: sign 0 = negative as in a data record; no negative decimal identity was captured.
+            // NOTE: sign 0 = negative as in a data record; no negative decimal identity was captured.
             _ => {
                 let mag = i64::try_from(u128::from_le_bytes(v[4..].try_into().ok()?)).ok()?;
                 if v[3] == 0 { -mag } else { mag }

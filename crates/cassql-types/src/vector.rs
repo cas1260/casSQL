@@ -2,7 +2,7 @@
 //!
 //! Text form: `[1.0000000e+000,2.5000000e+000]`. Binary form (TDS 0xF5 payload, MS-TDS 2.2.5.5.7):
 //! `A9 01 <n u16 LE> 00 00 00 00` followed by `n` little-endian float32.
-//! ponytail: float32 only; float16 (element type 0x01) needs VECTORSUPPORT version 2, which is not acknowledged.
+//! NOTE: float32 only; float16 (element type 0x01) needs VECTORSUPPORT version 2, which is not acknowledged.
 
 pub const HEADER_LEN: usize = 8;
 
