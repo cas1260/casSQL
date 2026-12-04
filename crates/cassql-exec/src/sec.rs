@@ -1370,8 +1370,8 @@ pub(crate) fn view(engine: &Engine, session: &SessionState, db: &str, name: &str
                     text("S"),
                     text("SQL_LOGIN"),
                     SqlValue::Bool(l.is_disabled),
-                    SqlValue::DateTime(l.created_at.timestamp_micros()),
-                    SqlValue::DateTime(l.modified_at.timestamp_micros()),
+                    SqlValue::datetime_micros(l.created_at.timestamp_micros()),
+                    SqlValue::datetime_micros(l.modified_at.timestamp_micros()),
                     text(&l.default_database),
                     text("us_english"),
                     SqlValue::Null,
@@ -1396,8 +1396,8 @@ pub(crate) fn view(engine: &Engine, session: &SessionState, db: &str, name: &str
                         text("R"),
                         text("SERVER_ROLE"),
                         SqlValue::Bool(false),
-                        SqlValue::DateTime(p.create_date.timestamp_micros()),
-                        SqlValue::DateTime(p.modify_date.timestamp_micros()),
+                        SqlValue::datetime_micros(p.create_date.timestamp_micros()),
+                        SqlValue::datetime_micros(p.modify_date.timestamp_micros()),
                         SqlValue::Null,
                         SqlValue::Null,
                         SqlValue::Null,
@@ -1442,8 +1442,8 @@ pub(crate) fn view(engine: &Engine, session: &SessionState, db: &str, name: &str
                         text(p.type_code),
                         text(p.type_desc),
                         p.default_schema.map(SqlValue::String).unwrap_or(SqlValue::Null),
-                        SqlValue::DateTime(p.created_at.timestamp_micros()),
-                        SqlValue::DateTime(p.modified_at.timestamp_micros()),
+                        SqlValue::datetime_micros(p.created_at.timestamp_micros()),
+                        SqlValue::datetime_micros(p.modified_at.timestamp_micros()),
                         p.owning_principal_id.map(SqlValue::I32).unwrap_or(SqlValue::Null),
                         p.sid.map(SqlValue::Bytes).unwrap_or(SqlValue::Null),
                         SqlValue::Bool(p.fixed),
@@ -1502,7 +1502,7 @@ pub(crate) fn view(engine: &Engine, session: &SessionState, db: &str, name: &str
                 .into_iter()
                 .filter_map(|(n, at)| {
                     let id = cat.get_database(&n)?.database_id;
-                    let ts = SqlValue::DateTime(at.timestamp_micros());
+                    let ts = SqlValue::datetime_micros(at.timestamp_micros());
                     Some(vec![
                         SqlValue::I32(id),
                         SqlValue::I32(3),

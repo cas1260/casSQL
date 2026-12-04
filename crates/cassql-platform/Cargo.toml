@@ -13,4 +13,7 @@ tokio.workspace = true
 tracing.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-# Windows-specific APIs are accessed via std/conditional code; avoid heavy deps in v0.
+
+# Ja presente no Cargo.lock via tokio; usado so para o protocolo SCM (servico nativo do Windows).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Services"] }

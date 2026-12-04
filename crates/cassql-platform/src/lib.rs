@@ -406,10 +406,8 @@ WantedBy=multi-user.target
 
 /// Windows Service installation specification (`sc.exe` + WinSW/NSSM XML + JSON).
 ///
-/// Important: `cassql.exe` is a console binary and does not implement the Windows Service Control
-/// Manager (SCM) `StartServiceCtrlDispatcher` protocol. Use `xml_config` with a service wrapper
-/// such as WinSW or NSSM to run casSQL as a Windows service; invoking raw `sc.exe start` directly
-/// on `cassql.exe` without a service wrapper will time out with Error 1053.
+/// `cassql.exe` implements the Windows Service Control Manager (SCM) protocol natively, so the
+/// `sc_*` commands work without a wrapper. `xml_config` stays available for WinSW/NSSM setups.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowsServiceSpec {
     pub service_name: String,
@@ -433,10 +431,6 @@ pub struct WindowsServiceSpec {
 }
 
 /// Generates Windows Service registration commands (`sc.exe create`) and WinSW/NSSM XML/JSON specs.
-///
-/// Note that `cassql.exe` is a console binary (it does not implement Windows SCM
-/// `StartServiceCtrlDispatcher`), so `xml_config` is intended for WinSW/NSSM wrappers; starting
-/// the binary directly via raw `sc.exe start` without a wrapper will fail with Error 1053.
 pub fn generate_windows_service_spec(
     binary_path: &Path,
     data_dir: &Path,
@@ -448,7 +442,7 @@ pub fn generate_windows_service_spec(
     let description =
         "casSQL SQL Server-compatible relational database engine service".to_string();
     let start_type = "auto".to_string();
-    let notes = "Note: cassql.exe is a console binary and does not implement the Windows Service Control Manager (SCM) StartServiceCtrlDispatcher protocol. Use xml_config with a service wrapper such as WinSW or NSSM to run casSQL as a Windows service; invoking raw `sc.exe start` directly on cassql.exe without a service wrapper will time out with Error 1053.".to_string();
+    let notes = "cassql.exe is a native Windows service (it implements the Service Control Manager protocol): the sc.exe commands work without a wrapper. xml_config remains available for WinSW/NSSM setups that want wrapper-managed logs or environment variables such as CASSQL_SA_PASSWORD.".to_string();
 
     let bin_str = binary_path.to_string_lossy().to_string();
     let data_str = data_dir.to_string_lossy().to_string();
@@ -476,7 +470,7 @@ pub fn generate_windows_service_spec(
 
     let xml_config = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
-<!-- WinSW/NSSM service wrapper configuration. cassql.exe is a console binary (no Windows SCM StartServiceCtrlDispatcher); raw sc.exe start without a wrapper will time out with Error 1053. -->
+<!-- Optional WinSW/NSSM wrapper configuration. cassql.exe is also a native Windows service: sc.exe create/start work without a wrapper. -->
 <service>
     <id>{id}</id>
     <name>{name}</name>
@@ -560,8 +554,127 @@ pub async fn wait_for_shutdown_signal() -> std::io::Result<ShutdownSignal> {
     }
     #[cfg(not(unix))]
     {
-        tokio::signal::ctrl_c().await?;
-        Ok(ShutdownSignal::CtrlC)
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => {
+                res?;
+                Ok(ShutdownSignal::CtrlC)
+            }
+            _ = service_stop_requested() => {
+                Ok(ShutdownSignal::Terminate)
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+async fn service_stop_requested() {
+    #[cfg(windows)]
+    winsvc::STOP.notified().await;
+    #[cfg(not(windows))]
+    std::future::pending::<()>().await;
+}
+
+/// Tells the Windows SCM the service is up (`SERVICE_RUNNING`). No-op outside a Windows service.
+pub fn notify_service_ready() {
+    #[cfg(windows)]
+    winsvc::report(windows_sys::Win32::System::Services::SERVICE_RUNNING, 0);
+}
+
+#[cfg(windows)]
+pub use winsvc::run_as_service as run_as_windows_service;
+
+/// Native Windows Service Control Manager (SCM) protocol: lets `sc.exe start` run `cassql.exe` directly.
+#[cfg(windows)]
+mod winsvc {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicPtr, Ordering};
+    use std::sync::OnceLock;
+    use windows_sys::Win32::Foundation::{
+        ERROR_CALL_NOT_IMPLEMENTED, ERROR_FAILED_SERVICE_CONTROLLER_CONNECT,
+        ERROR_SERVICE_SPECIFIC_ERROR, NO_ERROR,
+    };
+    use windows_sys::Win32::System::Services::{
+        RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW,
+        SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_CONTROL_INTERROGATE,
+        SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_RUNNING, SERVICE_START_PENDING,
+        SERVICE_STATUS, SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW,
+        SERVICE_WIN32_OWN_PROCESS,
+    };
+
+    pub(crate) static STOP: tokio::sync::Notify = tokio::sync::Notify::const_new();
+    static HANDLE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+    static BODY: OnceLock<fn() -> u32> = OnceLock::new();
+
+    pub(crate) fn report(state: u32, exit_code: u32) {
+        let handle = HANDLE.load(Ordering::SeqCst);
+        if handle.is_null() {
+            return;
+        }
+        let pending = state == SERVICE_START_PENDING || state == SERVICE_STOP_PENDING;
+        let status = SERVICE_STATUS {
+            dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+            dwCurrentState: state,
+            dwControlsAccepted: if state == SERVICE_RUNNING {
+                SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
+            } else {
+                0
+            },
+            dwWin32ExitCode: if exit_code == 0 { NO_ERROR } else { ERROR_SERVICE_SPECIFIC_ERROR },
+            dwServiceSpecificExitCode: exit_code,
+            dwCheckPoint: pending as u32,
+            // NOTE: dica fixa de 60 s; se o recovery do WAL passar disso, incrementar dwCheckPoint durante a abertura.
+            dwWaitHint: if pending { 60_000 } else { 0 },
+        };
+        // SAFETY: `handle` veio de RegisterServiceCtrlHandlerExW e `status` vive ate o fim da chamada.
+        unsafe { SetServiceStatus(handle, &status) };
+    }
+
+    unsafe extern "system" fn handler(control: u32, _: u32, _: *mut c_void, _: *mut c_void) -> u32 {
+        match control {
+            SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+                report(SERVICE_STOP_PENDING, 0);
+                STOP.notify_one();
+                NO_ERROR
+            }
+            SERVICE_CONTROL_INTERROGATE => NO_ERROR,
+            _ => ERROR_CALL_NOT_IMPLEMENTED,
+        }
+    }
+
+    unsafe extern "system" fn service_main(argc: u32, argv: *mut *mut u16) {
+        let empty = [0u16];
+        // argv[0] e o nome do servico, fornecido pelo SCM.
+        let name = if argc > 0 && !argv.is_null() { *argv as *const u16 } else { empty.as_ptr() };
+        let handle = RegisterServiceCtrlHandlerExW(name, Some(handler), std::ptr::null());
+        if handle.is_null() {
+            return;
+        }
+        HANDLE.store(handle, Ordering::SeqCst);
+        report(SERVICE_START_PENDING, 0);
+        let code = BODY.get().map_or(1, |body| std::panic::catch_unwind(body).unwrap_or(1));
+        report(SERVICE_STOPPED, code);
+    }
+
+    /// Runs `body` under the SCM and returns `Ok(true)` once the service stopped. Returns `Ok(false)`
+    /// right away when the process was not started by the SCM (console, WinSW/NSSM): the caller
+    /// then runs normally. `body` returns the service exit code (0 = success).
+    pub fn run_as_service(body: fn() -> u32) -> std::io::Result<bool> {
+        let _ = BODY.set(body);
+        let mut name = [0u16];
+        let table = [
+            SERVICE_TABLE_ENTRYW { lpServiceName: name.as_mut_ptr(), lpServiceProc: Some(service_main) },
+            SERVICE_TABLE_ENTRYW { lpServiceName: std::ptr::null_mut(), lpServiceProc: None },
+        ];
+        // SAFETY: `table` termina com entrada nula e vive ate o retorno do dispatcher.
+        if unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) } != 0 {
+            return Ok(true);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(ERROR_FAILED_SERVICE_CONTROLLER_CONNECT as i32) {
+            Ok(false)
+        } else {
+            Err(err)
+        }
     }
 }
 
@@ -707,20 +820,21 @@ mod tests {
         assert!(spec.sc_delete_command.contains("sc.exe delete casSQL"));
         assert!(spec.xml_config.contains("<id>casSQL</id>"));
         assert!(spec.xml_config.contains("<startmode>Automatic</startmode>"));
-        assert!(spec.xml_config.contains("StartServiceCtrlDispatcher"));
-        assert!(spec.xml_config.contains("1053"));
-        assert!(spec.notes.contains("StartServiceCtrlDispatcher"));
+        assert!(spec.notes.contains("native Windows service"));
         assert!(spec.notes.contains("WinSW"));
-        assert!(spec.notes.contains("NSSM"));
-        assert!(spec.notes.contains("1053"));
 
         let parsed: serde_json::Value = serde_json::from_str(&spec.json_config).unwrap();
         assert_eq!(parsed["service_name"], "casSQL");
         assert_eq!(parsed["port"], 1433);
-        assert!(parsed["notes"]
-            .as_str()
-            .unwrap()
-            .contains("StartServiceCtrlDispatcher"));
+        assert!(parsed["notes"].as_str().unwrap().contains("sc.exe"));
+    }
+
+    // Fora do SCM (console, cargo test) o dispatcher recusa a conexao e o servidor segue em modo console.
+    #[cfg(windows)]
+    #[test]
+    fn test_run_as_windows_service_falls_back_outside_scm() {
+        assert!(!run_as_windows_service(|| 0).unwrap());
+        notify_service_ready();
     }
 
     #[test]

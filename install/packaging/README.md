@@ -98,8 +98,8 @@ Com `/GENERATEPASSWORD` em modo silencioso, a senha gerada fica em
 `<destino>\sa-password.txt`. Guarde-a e apague o arquivo.
 
 O `cassql-service.exe` é o WinSW, baixado por `windows\Get-WinSW.ps1` e aceito só se o
-SHA256 bater com o valor fixado no script. `cassql.exe` é um binário de console e não
-implementa o `StartServiceCtrlDispatcher` do SCM, então o wrapper é necessário.
+SHA256 bater com o valor fixado no script. `cassql.exe` já é um serviço nativo do Windows
+(`sc.exe start` funciona direto); o instalador ainda usa o wrapper para registrar o serviço.
 
 ### Fallback sem Inno Setup
 
@@ -208,10 +208,10 @@ Para assinar os artefatos macOS no CI, defina o secret `CASSQL_CODESIGN_ID`.
 ## Verificação
 
 ```bash
-sha256sum -c dist/cassql_0.1.0_amd64.deb.sha256   # Linux / macOS (shasum -a 256 -c)
+sha256sum -c dist/cassql_0.1.1_amd64.deb.sha256   # Linux / macOS (shasum -a 256 -c)
 ```
 
 ```powershell
-(Get-FileHash dist\casSQL-0.1.0-x86_64-setup.exe -Algorithm SHA256).Hash
-Get-Content dist\casSQL-0.1.0-x86_64-setup.exe.sha256
+(Get-FileHash dist\casSQL-0.1.1-x86_64-setup.exe -Algorithm SHA256).Hash
+Get-Content dist\casSQL-0.1.1-x86_64-setup.exe.sha256
 ```

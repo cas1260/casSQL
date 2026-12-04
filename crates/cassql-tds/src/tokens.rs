@@ -53,14 +53,17 @@ pub const TYPE_BIGCHAR: u8 = 0xAF;
 pub const TYPE_NVARCHAR: u8 = 0xE7;
 pub const TYPE_NCHAR: u8 = 0xEF;
 pub const TYPE_XML: u8 = 0xF1;
+/// SQL Server 2025 native types (need FeatureExt JSONSUPPORT / VECTORSUPPORT acknowledged).
+pub const TYPE_JSON: u8 = 0xF4;
+pub const TYPE_VECTOR: u8 = 0xF5;
 pub const TYPE_SSVARIANT: u8 = 0x62;
 
 /// Days between `0001-01-01` and Unix epoch `1970-01-01` (proleptic Gregorian).
 pub const DAYS_0001_TO_1970: i64 = 719_162;
 /// Days between `1900-01-01` and Unix epoch `1970-01-01`.
 pub const DAYS_1900_TO_1970: i64 = 25_567;
-/// Microseconds in one 24-hour day.
-pub const MICROS_PER_DAY: i64 = 86_400_000_000;
+/// 100 ns ticks in one 24-hour day (the unit of `SqlValue::Time`/`DateTime`/`DateTimeOffset`).
+pub const TICKS_PER_DAY: i64 = cassql_types::datetime::TICKS_PER_DAY;
 
 /// Column metadata specification for typed TDS result sets.
 #[derive(Debug, Clone, PartialEq)]
@@ -284,10 +287,11 @@ pub fn infer_sql_type(value: &SqlValue) -> SqlType {
         SqlValue::String(_) => SqlType::NVarChar { max: Some(4000) },
         SqlValue::Bytes(_) => SqlType::VarBinary { max: Some(8000) },
         SqlValue::Date(_) => SqlType::Date,
-        SqlValue::Time(_) => SqlType::Time { scale: 6 },
-        SqlValue::DateTime(_) => SqlType::DateTime2 { scale: 6 },
-        SqlValue::DateTimeOffset(_, _) => SqlType::DateTimeOffset { scale: 6 },
+        SqlValue::Time(_) => SqlType::Time { scale: 7 },
+        SqlValue::DateTime(_) => SqlType::DateTime2 { scale: 7 },
+        SqlValue::DateTimeOffset(_, _) => SqlType::DateTimeOffset { scale: 7 },
         SqlValue::Guid(_) => SqlType::UniqueIdentifier,
+        SqlValue::Vector(v) => SqlType::Vector { dims: v.len() as u16 },
     }
 }
 
@@ -305,7 +309,8 @@ pub fn encode_returnvalue_typed(
     buf.extend_from_slice(&ordinal.to_le_bytes());
     push_b_varchar(&mut buf, param_name);
     buf.push(status);
-    buf.extend_from_slice(&0u32.to_le_bytes()); // UserType
+    let user_type: u32 = if matches!(sql_type, SqlType::Vector { .. }) { 255 } else { 0 };
+    buf.extend_from_slice(&user_type.to_le_bytes()); // UserType
     buf.extend_from_slice(&0x0001u16.to_le_bytes()); // Flags: nullable
     encode_type_info(&mut buf, sql_type);
     encode_typed_value(&mut buf, sql_type, value);
@@ -469,7 +474,22 @@ pub fn encode_type_info(buf: &mut Vec<u8>, sql_type: &SqlType) {
             buf.push(TYPE_SSVARIANT);
             buf.extend_from_slice(&8009u32.to_le_bytes());
         }
+        // JSONTYPE: o byte do tipo e mais nada (MS-TDS 2.2.5.6).
+        SqlType::Json => buf.push(TYPE_JSON),
+        // VECTORTYPE: tamanho maximo (8 de cabecalho + 4 por float32) e o tipo do elemento (0 = float32).
+        SqlType::Vector { dims } => {
+            buf.push(TYPE_VECTOR);
+            buf.extend_from_slice(&((cassql_types::vector::HEADER_LEN + 4 * *dims as usize) as u16).to_le_bytes());
+            buf.push(0);
+        }
     }
+}
+
+fn variant_nvarchar(s: &str) -> (u8, Vec<u8>, Vec<u8>) {
+    let utf16: Vec<u8> = s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    let mut p = DEFAULT_COLLATION.to_vec();
+    p.extend_from_slice(&(utf16.len().clamp(2, 8000) as u16).to_le_bytes());
+    (TYPE_NVARCHAR, p, utf16[..utf16.len().min(8000)].to_vec())
 }
 
 /// Encodes a `sql_variant` value body: `[u32 total][base type][prop len][props][data]` (0 total = NULL).
@@ -494,12 +514,9 @@ fn encode_variant_value(buf: &mut Vec<u8>, value: &SqlValue) {
             d.extend_from_slice(&v.unsigned_abs().to_le_bytes());
             (TYPE_NUMERICN, vec![p, *scale], d)
         }
-        SqlValue::String(s) => {
-            let utf16: Vec<u8> = s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
-            let mut p = DEFAULT_COLLATION.to_vec();
-            p.extend_from_slice(&(utf16.len().clamp(2, 8000) as u16).to_le_bytes());
-            (TYPE_NVARCHAR, p, utf16[..utf16.len().min(8000)].to_vec())
-        }
+        SqlValue::String(s) => variant_nvarchar(s),
+        // sql_variant nao guarda vector: vai o texto.
+        SqlValue::Vector(v) => variant_nvarchar(&cassql_types::vector::format_text(v)),
         SqlValue::Bytes(b) => {
             let b = &b[..b.len().min(8000)];
             (TYPE_BIGVARBIN, (b.len().max(1) as u16).to_le_bytes().to_vec(), b.to_vec())
@@ -513,21 +530,21 @@ fn encode_variant_value(buf: &mut Vec<u8>, value: &SqlValue) {
         }
         SqlValue::Time(us) => {
             let mut d = Vec::new();
-            encode_time_units(*us, 6, &mut d);
-            (TYPE_TIME, vec![6], d)
+            encode_time_units(*us, 7, &mut d);
+            (TYPE_TIME, vec![7], d)
         }
         SqlValue::DateTime(us) => {
             let mut d = Vec::new();
-            encode_time_units(us.rem_euclid(MICROS_PER_DAY), 6, &mut d);
-            encode_date_days_u24(us.div_euclid(MICROS_PER_DAY), &mut d);
-            (TYPE_DATETIME2, vec![6], d)
+            encode_time_units(us.rem_euclid(TICKS_PER_DAY), 7, &mut d);
+            encode_date_days_u24(us.div_euclid(TICKS_PER_DAY), &mut d);
+            (TYPE_DATETIME2, vec![7], d)
         }
         SqlValue::DateTimeOffset(us, tz) => {
             let mut d = Vec::new();
-            encode_time_units(us.rem_euclid(MICROS_PER_DAY), 6, &mut d);
-            encode_date_days_u24(us.div_euclid(MICROS_PER_DAY), &mut d);
+            encode_time_units(us.rem_euclid(TICKS_PER_DAY), 7, &mut d);
+            encode_date_days_u24(us.div_euclid(TICKS_PER_DAY), &mut d);
             d.extend_from_slice(&((tz / 60) as i16).to_le_bytes());
-            (TYPE_DATETIMEOFFSET, vec![6], d)
+            (TYPE_DATETIMEOFFSET, vec![7], d)
         }
         SqlValue::Guid(g) => (TYPE_GUID, vec![], cassql_types::guid_swap(*g).to_vec()),
     };
@@ -542,6 +559,16 @@ fn encode_plp_null(buf: &mut Vec<u8>) {
     buf.extend_from_slice(&0xFFFF_FFFF_FFFF_FFFFu64.to_le_bytes());
 }
 
+/// PLP com tamanho total desconhecido (`UNKNOWN_PLP_LEN`), a forma que o SQL Server usa para `json`.
+fn encode_plp_unknown_len(buf: &mut Vec<u8>, bytes: &[u8]) {
+    buf.extend_from_slice(&0xFFFF_FFFF_FFFF_FFFEu64.to_le_bytes());
+    if !bytes.is_empty() {
+        buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        buf.extend_from_slice(bytes);
+    }
+    buf.extend_from_slice(&0u32.to_le_bytes());
+}
+
 fn encode_plp_bytes(buf: &mut Vec<u8>, bytes: &[u8]) {
     buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
     if !bytes.is_empty() {
@@ -551,15 +578,9 @@ fn encode_plp_bytes(buf: &mut Vec<u8>, bytes: &[u8]) {
     buf.extend_from_slice(&0u32.to_le_bytes()); // PLP terminator chunk
 }
 
-fn encode_time_units(micros_since_midnight: i64, scale: u8, buf: &mut Vec<u8>) {
+fn encode_time_units(ticks_since_midnight: i64, scale: u8, buf: &mut Vec<u8>) {
     let s = scale.min(7);
-    let m = micros_since_midnight.max(0) as u64;
-    let units: u64 = if s == 7 {
-        m.saturating_mul(10)
-    } else {
-        let divisor = 10u64.pow((6 - s) as u32);
-        m / divisor
-    };
+    let units = ticks_since_midnight.max(0) as u64 / 10u64.pow((7 - s) as u32);
     let len = tds_time_byte_len(s);
     let le = units.to_le_bytes();
     buf.extend_from_slice(&le[..len]);
@@ -642,7 +663,8 @@ pub fn encode_typed_value(buf: &mut Vec<u8>, sql_type: &SqlType, value: &SqlValu
             | SqlType::RowVersion => {
                 buf.extend_from_slice(&0xFFFFu16.to_le_bytes());
             }
-            SqlType::Xml => encode_plp_null(buf),
+            SqlType::Xml | SqlType::Json => encode_plp_null(buf),
+            SqlType::Vector { .. } => buf.extend_from_slice(&0xFFFFu16.to_le_bytes()),
             SqlType::SqlVariant => buf.extend_from_slice(&0u32.to_le_bytes()),
             SqlType::VarChar { .. } | SqlType::NVarChar { .. } | SqlType::VarBinary { .. } => {
                 if is_plp_type(sql_type) {
@@ -749,6 +771,27 @@ pub fn encode_typed_value(buf: &mut Vec<u8>, sql_type: &SqlType, value: &SqlValu
             }
         }
         SqlType::SqlVariant => encode_variant_value(buf, value),
+        // json: PLP em UTF-8, sem BOM (MS-TDS 2.2.5.5.6).
+        SqlType::Json => {
+            let owned;
+            let s: &str = match value {
+                SqlValue::String(st) => st,
+                other => {
+                    owned = other.to_string_repr();
+                    &owned
+                }
+            };
+            encode_plp_unknown_len(buf, s.as_bytes());
+        }
+        // vector: tamanho (u16) + cabecalho de 8 bytes + float32 LE. Linhas antigas guardam o texto `[..]`.
+        SqlType::Vector { .. } => match cassql_types::convert::convert_to_vector(value, None) {
+            Ok(SqlValue::Vector(v)) => {
+                let wire = cassql_types::vector::to_wire(&v);
+                buf.extend_from_slice(&(wire.len() as u16).to_le_bytes());
+                buf.extend_from_slice(&wire);
+            }
+            _ => buf.extend_from_slice(&0xFFFFu16.to_le_bytes()),
+        },
         SqlType::Xml => {
             let s = match value {
                 SqlValue::String(st) => st.clone(),
@@ -795,8 +838,8 @@ pub fn encode_typed_value(buf: &mut Vec<u8>, sql_type: &SqlType, value: &SqlValu
         SqlType::Date => {
             let days_epoch = match value {
                 SqlValue::Date(d) => *d as i64,
-                SqlValue::DateTime(us) => us.div_euclid(MICROS_PER_DAY),
-                SqlValue::DateTimeOffset(us, _) => us.div_euclid(MICROS_PER_DAY),
+                SqlValue::DateTime(us) => us.div_euclid(TICKS_PER_DAY),
+                SqlValue::DateTimeOffset(us, _) => us.div_euclid(TICKS_PER_DAY),
                 _ => 0,
             };
             buf.push(3);
@@ -804,59 +847,59 @@ pub fn encode_typed_value(buf: &mut Vec<u8>, sql_type: &SqlType, value: &SqlValu
         }
         SqlType::Time { scale } => {
             let s = (*scale).min(7);
-            let micros = match value {
+            let ticks = match value {
                 SqlValue::Time(us) => *us,
-                SqlValue::DateTime(us) => us.rem_euclid(MICROS_PER_DAY),
-                SqlValue::DateTimeOffset(us, _) => us.rem_euclid(MICROS_PER_DAY),
+                SqlValue::DateTime(us) => us.rem_euclid(TICKS_PER_DAY),
+                SqlValue::DateTimeOffset(us, _) => us.rem_euclid(TICKS_PER_DAY),
                 _ => 0,
             };
             let len = tds_time_byte_len(s) as u8;
             buf.push(len);
-            encode_time_units(micros, s, buf);
+            encode_time_units(ticks, s, buf);
         }
         SqlType::DateTime2 { scale } => {
             let s = (*scale).min(7);
-            let micros = match value {
+            let ticks = match value {
                 SqlValue::DateTime(us) => *us,
                 SqlValue::DateTimeOffset(us, _) => *us,
-                SqlValue::Date(d) => (*d as i64) * MICROS_PER_DAY,
+                SqlValue::Date(d) => (*d as i64) * TICKS_PER_DAY,
                 _ => 0,
             };
-            let days_epoch = micros.div_euclid(MICROS_PER_DAY);
-            let time_micros = micros.rem_euclid(MICROS_PER_DAY);
+            let days_epoch = ticks.div_euclid(TICKS_PER_DAY);
+            let time_ticks = ticks.rem_euclid(TICKS_PER_DAY);
             let time_len = tds_time_byte_len(s);
             buf.push((time_len + 3) as u8);
-            encode_time_units(time_micros, s, buf);
+            encode_time_units(time_ticks, s, buf);
             encode_date_days_u24(days_epoch, buf);
         }
         SqlType::DateTimeOffset { scale } => {
             let s = (*scale).min(7);
-            let (micros, tz_secs) = match value {
+            let (ticks, tz_secs) = match value {
                 SqlValue::DateTimeOffset(us, tz) => (*us, *tz),
                 SqlValue::DateTime(us) => (*us, 0),
-                SqlValue::Date(d) => ((*d as i64) * MICROS_PER_DAY, 0),
+                SqlValue::Date(d) => ((*d as i64) * TICKS_PER_DAY, 0),
                 _ => (0, 0),
             };
-            let days_epoch = micros.div_euclid(MICROS_PER_DAY);
-            let time_micros = micros.rem_euclid(MICROS_PER_DAY);
+            let days_epoch = ticks.div_euclid(TICKS_PER_DAY);
+            let time_ticks = ticks.rem_euclid(TICKS_PER_DAY);
             let tz_minutes = (tz_secs / 60) as i16;
             let time_len = tds_time_byte_len(s);
             buf.push((time_len + 5) as u8);
-            encode_time_units(time_micros, s, buf);
+            encode_time_units(time_ticks, s, buf);
             encode_date_days_u24(days_epoch, buf);
             buf.extend_from_slice(&tz_minutes.to_le_bytes());
         }
         SqlType::DateTime => {
-            let micros = match value {
+            let ticks = match value {
                 SqlValue::DateTime(us) => *us,
                 SqlValue::DateTimeOffset(us, _) => *us,
-                SqlValue::Date(d) => (*d as i64) * MICROS_PER_DAY,
+                SqlValue::Date(d) => (*d as i64) * TICKS_PER_DAY,
                 _ => 0,
             };
-            let mut days_epoch = micros.div_euclid(MICROS_PER_DAY);
-            let time_micros = micros.rem_euclid(MICROS_PER_DAY);
+            let mut days_epoch = ticks.div_euclid(TICKS_PER_DAY);
+            let time_ticks = ticks.rem_euclid(TICKS_PER_DAY);
             // datetime tem resolucao de 1/300 s: arredonda (nao trunca) e propaga o dia ao fim de 24h.
-            let mut ticks_300hz = ((time_micros * 3 + 5_000) / 10_000) as u32;
+            let mut ticks_300hz = ((time_ticks * 3 + 50_000) / 100_000) as u32;
             if ticks_300hz >= 25_920_000 {
                 ticks_300hz = 0;
                 days_epoch += 1;
@@ -867,16 +910,16 @@ pub fn encode_typed_value(buf: &mut Vec<u8>, sql_type: &SqlType, value: &SqlValu
             buf.extend_from_slice(&ticks_300hz.to_le_bytes());
         }
         SqlType::SmallDateTime => {
-            let micros = match value {
+            let ticks = match value {
                 SqlValue::DateTime(us) => *us,
                 SqlValue::DateTimeOffset(us, _) => *us,
-                SqlValue::Date(d) => (*d as i64) * MICROS_PER_DAY,
+                SqlValue::Date(d) => (*d as i64) * TICKS_PER_DAY,
                 _ => 0,
             };
-            let days_epoch = micros.div_euclid(MICROS_PER_DAY);
-            let time_micros = micros.rem_euclid(MICROS_PER_DAY);
+            let days_epoch = ticks.div_euclid(TICKS_PER_DAY);
+            let time_ticks = ticks.rem_euclid(TICKS_PER_DAY);
             let days_1900 = (days_epoch + DAYS_1900_TO_1970).clamp(0, u16::MAX as i64) as u16;
-            let minutes = (time_micros / 60_000_000) as u16;
+            let minutes = (time_ticks / 600_000_000) as u16;
             buf.push(4);
             buf.extend_from_slice(&days_1900.to_le_bytes());
             buf.extend_from_slice(&minutes.to_le_bytes());
@@ -908,7 +951,12 @@ pub fn encode_typed_colmetadata(cols: &[ColumnSpec]) -> Vec<u8> {
     buf.extend_from_slice(&(cols.len() as u16).to_le_bytes());
     for col in cols {
         // TYP: UserType 80 = timestamp/rowversion (SqlClient reporta "timestamp").
-        let user_type: u32 = if matches!(col.sql_type, SqlType::RowVersion) { 80 } else { 0 };
+        // vector: UserType 255, como o SQL Server 2025 envia.
+        let user_type: u32 = match col.sql_type {
+            SqlType::RowVersion => 80,
+            SqlType::Vector { .. } => 255,
+            _ => 0,
+        };
         buf.extend_from_slice(&user_type.to_le_bytes()); // UserType
         // NOTE: tipos *N (INTN/BITN/FLTN/MONEYN/DATETIMN/GUID) exigem flag nullable; sem ele o SqlClient lê como tipo fixo sem o byte de tamanho (SELECT * corrompido).
         let nullable_wire = matches!(

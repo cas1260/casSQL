@@ -82,7 +82,7 @@ gravação em disco (`cassql_auth::PasswordPolicy`).
 | :--- | :--- | :--- |
 | **Linux** | `cassql.service`, `cassql.env`, `config.json` | `systemd` (`systemctl enable --now`) |
 | **macOS** | `com.cassql.server.plist`, `config.json` | `launchd` (LaunchAgent, ou LaunchDaemon com `--system-wide`) |
-| **Windows** | `cassql-service.xml`, `config.json` | WinSW/NSSM + `sc.exe` |
+| **Windows** | `cassql-service.xml`, `config.json` | Serviço nativo (`sc.exe create` / `sc.exe start`); XML opcional para WinSW/NSSM |
 
 A senha é gravada em `<data-dir>/security.json` (PBKDF2-HMAC-SHA256, 100.000 iterações).
 
@@ -92,9 +92,9 @@ No Linux a senha também vai para `cassql.env` com permissão `0600`, lido pela 
 O instalador **não executa** os comandos privilegiados: ele grava os arquivos e imprime os
 comandos para você revisar e rodar com `sudo` / como administrador.
 
-> **Windows:** `cassql.exe` é um binário de console e não implementa o protocolo
-> `StartServiceCtrlDispatcher` do SCM. Use o `cassql-service.xml` com um wrapper
-> (WinSW ou NSSM); `sc.exe start` direto no `cassql.exe` falha com erro 1053.
+> **Windows:** `cassql.exe` é um serviço nativo do Windows (implementa o protocolo do
+> SCM), então `sc.exe create` + `sc.exe start` funcionam sem wrapper. O
+> `cassql-service.xml` continua sendo gerado para quem prefere WinSW ou NSSM.
 
 ---
 

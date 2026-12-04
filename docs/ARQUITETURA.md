@@ -1,6 +1,6 @@
 # Arquitetura do casSQL
 
-Este documento descreve a arquitetura técnica real do **casSQL** (`v0.1.0`, Rust Edition 2021, licença MIT), um sistema gerenciador de banco de dados relacional (SGBD) nativo em Rust projetado com compatibilidade de protocolo, sintaxe T-SQL, semântica transacional e formato de contêiner de backup voltados ao ecossistema Microsoft SQL Server, com suporte multiplataforma para **Windows x64 (MSVC)**, **macOS (Apple Silicon e Intel)** e **Linux (Docker / `systemd`)**.
+Este documento descreve a arquitetura técnica real do **casSQL** (`v0.1.1`, Rust Edition 2021, licença MIT), um sistema gerenciador de banco de dados relacional (SGBD) nativo em Rust projetado com compatibilidade de protocolo, sintaxe T-SQL, semântica transacional e formato de contêiner de backup voltados ao ecossistema Microsoft SQL Server, com suporte multiplataforma para **Windows x64 (MSVC)**, **macOS (Apple Silicon e Intel)** e **Linux (Docker / `systemd`)**.
 
 Todas as afirmações, métricas, estruturas e contratos públicos listados neste documento correspondem diretamente ao código-fonte presente em `crates/` e `tools/`, auditado em **2026-11-30** (**67 arquivos `.rs`**, **107.209 LOC**, **336 testes passando**, **0 warnings de compilação**, **0 warnings de Clippy** e apenas **2 blocos `unsafe`** no workspace inteiro).
 
@@ -132,8 +132,8 @@ flowchart TD
     Types --> Core
 ```
 
-> **Observações Arquiteturais e de Escalabilidade (Transparência `v0.1.0`):**
-> - **Pipeline de Linguagem (`cassql-sql-bind` e `cassql-plan`):** ambos os crates são compilados, mantidos alinhados às evoluções da AST e cobertos por testes unitários dedicados no workspace, permanecendo prontos para evolução do otimizador baseado em custo. Na `v0.1.0`, o `cassql-exec` executa avaliação direta sobre a AST do `cassql-sql-parser` com resolução integrada ao `CatalogManager`.
+> **Observações Arquiteturais e de Escalabilidade (Transparência `v0.1.1`):**
+> - **Pipeline de Linguagem (`cassql-sql-bind` e `cassql-plan`):** ambos os crates são compilados, mantidos alinhados às evoluções da AST e cobertos por testes unitários dedicados no workspace, permanecendo prontos para evolução do otimizador baseado em custo. Na `v0.1.1`, o `cassql-exec` executa avaliação direta sobre a AST do `cassql-sql-parser` com resolução integrada ao `CatalogManager`.
 > - **Escalabilidade de Índices e Catálogo:** índices B-Tree auxiliares (`indexes.json`) operam em memória com persistência em JSON, e o catálogo multi-database utiliza coordenação via `Mutex<CatalogManager>`. Essa arquitetura entrega excelente desempenho para desenvolvimento, homologação e cargas leves/médias, sendo um ponto mapeado para evolução pós-Alpha em cargas de altíssima concorrência.
 
 ---
@@ -215,7 +215,7 @@ Abaixo estão descritos os objetivos, dependências internas e contratos públic
 - **Contratos públicos principais:**
   - `SqlValue` (16 variantes) e `SqlType` (27 tipos SQL Server + `sysname`), erros SQL `8115` (overflow) e `8134` (divisão por zero).
   - `SqlDecimal` (`i128` até precisão 38, limites `MONEY`/`SMALLMONEY`).
-  - `DatePart`, `dateadd`, `datediff`, `datepart`, `datename`, `eomonth`; armazenamento de `DateTime`/`Time`/`DateTimeOffset` em microssegundos (`i64`, 6 casas decimais).
+  - `DatePart`, `dateadd`, `datediff`, `datepart`, `datename`, `eomonth`; armazenamento de `DateTime`/`Time`/`DateTimeOffset` em ticks de 100 ns (`i64`, 7 casas decimais; linhas antigas em microssegundos são convertidas na leitura por `StoredValue`).
   - `cast`, `convert`, `try_cast`, `try_convert`, `CAST(datetime AS float/real)` e inverso (dias desde `1900-01-01 00:00:00`, com guarda de faixa erro `242`), `parse`/`try_parse` com suporte rigoroso a culturas (`pt-BR`, `de-DE`, `fr-FR`, `es-ES`, `it-IT`, `en-GB`, `en-US`, símbolos monetários e datas DMY/MDY, erro SQL `9819`).
 
 #### 3. `cassql-funcs` (`crates/cassql-funcs`)
@@ -306,7 +306,7 @@ Abaixo estão descritos os objetivos, dependências internas e contratos públic
 #### 17. `cassql-backup` (`crates/cassql-backup`)
 - **Dependências internas:** `cassql-core`, `cassql-types`, `cassql-crypto`, `cassql-storage`, `cassql-catalog`.
 - **Módulos:** `lib`, `mtf`, `sql_page`, `engine`.
-- **Responsabilidade:** leitor/escritor binário MTF 1.0 (`.bak`), motor de `BACKUP`/`RESTORE` com `BackupOptions::default().checksum = false` (SQL Server `NO_CHECKSUM` padrão; `HasBackupChecksums` refletindo `WITH CHECKSUM` real) e decodificador `sql_page.rs` validado contra páginas reais de 8 KB (`.mdf` de sistema, com restauração de torn bits por setor e boot page).
+- **Responsabilidade:** leitor/escritor binário MTF 1.0 (`.bak`), motor de `BACKUP`/`RESTORE` com `BackupOptions::default().checksum = false` (SQL Server `NO_CHECKSUM` padrão; `HasBackupChecksums` refletindo `WITH CHECKSUM` real) e decodificador `sql_page.rs` validado contra páginas reais de 8 KB (`.mdf` de sistema, com restauração de torn bits por setor e boot page). `msbak.rs` lê o contêiner dos backups gravados pelo Microsoft SQL Server (completos, sem compressão nem criptografia) e entrega as páginas ao `mdf_reader.rs`, o mesmo leitor de catálogo e linhas usado por `CREATE DATABASE ... FOR ATTACH`; `cassql-exec/src/attach.rs` importa o resultado como tabelas do motor.
 
 #### 18. `cassql-agent` (`crates/cassql-agent`)
 - **Dependências internas:** `cassql-core`, `cassql-types`.
@@ -322,7 +322,7 @@ Abaixo estão descritos os objetivos, dependências internas e contratos públic
 - **Responsabilidade:** `PlatformInfo`, `durable_sync`, sinais de encerramento e geradores nativos de serviço para:
   - **macOS (`launchd`):** `generate_launchd_plist`, `launchd_install_helper`;
   - **Linux (`systemd`):** `SystemdServiceSpec`, `generate_systemd_unit` (`User=cassql`, `Restart=on-failure`, `LimitNOFILE=16384`, `EnvironmentFile=-/etc/cassql/cassql.env`, comandos `systemctl`);
-  - **Windows:** `WindowsServiceSpec` (com campo `notes` e comentários XML explícitos informando que `cassql.exe` é binário de console sem SCM `StartServiceCtrlDispatcher`, pronto para uso com wrapper WinSW/NSSM).
+  - **Windows:** serviço nativo via `run_as_windows_service` / `notify_service_ready` (protocolo SCM `StartServiceCtrlDispatcherW`, com `windows-sys`; fora do SCM o binário segue em modo console) e `WindowsServiceSpec` (comandos `sc.exe` e XML opcional para WinSW/NSSM).
 
 #### 21. `cassql-diag` (`crates/cassql-diag`)
 - **Dependências internas:** `cassql-core`.

@@ -177,13 +177,27 @@ fn parse_csmd(bytes: &[u8]) -> CasResult<CasSqlBackupMetadata> {
     } else {
         bytes
     };
-    serde_json::from_slice(data).map_err(|e| {
+    let meta: CasSqlBackupMetadata = serde_json::from_slice(data).map_err(|e| {
         CasError::Storage(format!(
             "corrupted CSMD metadata stream: backup metadata could not be parsed ({})",
             e
         ))
-    })
+    })?;
+    // Um backup de versao mais nova pode trazer valores que este binario nao sabe ler: recusa em vez de perder linhas.
+    if meta.format_version > BACKUP_FORMAT_VERSION {
+        return Err(sql_err(
+            3169,
+            format!(
+                "The database was backed up on a server running a newer casSQL backup format (version {}). This server supports version {} or earlier.",
+                meta.format_version, BACKUP_FORMAT_VERSION
+            ),
+        ));
+    }
+    Ok(meta)
 }
+
+/// 2 = linhas com valores temporais em ticks de 100 ns (tags `*7`); 1 = microssegundos (ainda aceito).
+const BACKUP_FORMAT_VERSION: u32 = 2;
 
 /// Byte offset (inside the `EOTM` block) of the casSQL whole-file CRC32.
 const EOTM_FILE_CRC_OFFSET: u64 = 60;
@@ -581,6 +595,9 @@ pub struct BackupHeaderInfo {
     pub expiration_date: Option<String>,
     #[serde(default)]
     pub stripe_count: u32,
+    /// Internal database version (`DatabaseVersion`); 0 in records written before this field existed.
+    #[serde(default)]
+    pub database_version: u16,
 }
 
 /// Row returned by `RESTORE FILELISTONLY`.
@@ -1027,7 +1044,7 @@ pub fn backup_database_with_objects(
     ];
 
     let metadata = CasSqlBackupMetadata {
-        format_version: 1,
+        format_version: BACKUP_FORMAT_VERSION,
         backup_set_guid: backup_set_guid.clone(),
         db_name: db_name.to_string(),
         backup_name: backup_name.clone(),
@@ -1065,7 +1082,7 @@ pub fn backup_database_with_objects(
 
     let csmd_bytes = serde_json::to_vec(&metadata)?;
     let csmd_crc32 = crc32fast::hash(&csmd_bytes);
-    let csql_marker = br#"{"engine":"casSQL","format_version":1}"#;
+    let csql_marker = br#"{"engine":"casSQL","format_version":2}"#;
     let csck_bytes = CasSqlChecksums {
         csmd_crc32,
         cspg_stream_crc32: stream_cspg_crc32,
@@ -1262,6 +1279,7 @@ pub fn backup_database_with_objects(
         recovery_model: metadata.recovery_model,
         expiration_date: metadata.expiration_date.clone(),
         stripe_count: metadata.stripe_count,
+        database_version: 957,
     };
 
     if opts.record_history {
@@ -1315,6 +1333,9 @@ pub fn backup_database_with_objects(
 
 /// `RESTORE HEADERONLY`: inspect all backup sets in an MTF `.bak` file (both casSQL & MSSQL).
 pub fn restore_headeronly(backup_path: &Path) -> CasResult<Vec<BackupHeaderInfo>> {
+    if let Some(ms) = crate::msbak::MsBackup::open(backup_path)? {
+        return Ok(ms.headers());
+    }
     let mut f = open_backup_file(backup_path)?;
     let container = open_container(&mut f, backup_path)?;
     let mut headers = Vec::with_capacity(container.sets.len());
@@ -1330,6 +1351,9 @@ pub fn restore_filelistonly(
     backup_path: &Path,
     file_number: usize,
 ) -> CasResult<Vec<BackupFileEntry>> {
+    if let Some(ms) = crate::msbak::MsBackup::open(backup_path)? {
+        return ms.file_list(file_number);
+    }
     let mut f = open_backup_file(backup_path)?;
     let container = open_container(&mut f, backup_path)?;
     let set = container.get_set(file_number.max(1))?;
@@ -1392,6 +1416,9 @@ pub fn restore_filelistonly(
 
 /// `RESTORE LABELONLY`: read the MTF `TAPE` media label block.
 pub fn restore_labelonly(backup_path: &Path) -> CasResult<BackupLabelInfo> {
+    if let Some(ms) = crate::msbak::MsBackup::open(backup_path)? {
+        return Ok(ms.label());
+    }
     let mut f = open_backup_file(backup_path)?;
     let container = open_container(&mut f, backup_path)?;
     Ok(BackupLabelInfo {
@@ -1423,6 +1450,9 @@ pub fn restore_verifyonly_opts(
     file_number: usize,
     require_checksum: bool,
 ) -> CasResult<VerifyResult> {
+    if let Some(ms) = crate::msbak::MsBackup::open(backup_path)? {
+        return ms.verify(file_number, require_checksum);
+    }
     let mut f = open_backup_file(backup_path)?;
     let container = open_container(&mut f, backup_path)?;
     let checked_file_number = file_number.max(1);
@@ -1674,6 +1704,12 @@ pub fn restore_database_full(
     opts: &RestoreOptions,
 ) -> CasResult<RestoreReport> {
     let started = Instant::now();
+    if crate::msbak::MsBackup::open(backup_path)?.is_some() {
+        // the rows go through the SQL engine, not this file-level path: see `cassql-exec::attach`
+        return Err(CasError::NotImplemented(
+            "Microsoft SQL Server backups are restored with the RESTORE DATABASE statement".into(),
+        ));
+    }
     let mut f = open_backup_file(backup_path)?;
     let container = open_container(&mut f, backup_path)?;
     let file_num = opts.file_number.max(1);
@@ -2371,6 +2407,7 @@ fn build_header_info(
             recovery_model: meta.recovery_model,
             expiration_date: meta.expiration_date,
             stripe_count: meta.stripe_count,
+            database_version: 957,
         });
     }
 
@@ -2451,6 +2488,7 @@ fn build_header_info(
         recovery_model: 1,
         expiration_date: None,
         stripe_count: 1,
+        database_version: 0,
     })
 }
 

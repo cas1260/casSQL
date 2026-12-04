@@ -468,9 +468,11 @@ pub fn parse_sql_type_str(type_name: &str) -> SqlType {
         "uniqueidentifier" => SqlType::UniqueIdentifier,
         "xml" => SqlType::Xml,
         "rowversion" | "timestamp" => SqlType::RowVersion,
-        // P3: fallback documentado do SQL Server 2025 p/ cliente sem JSONSUPPORT/VECTORSUPPORT.
-        "json" => SqlType::NVarChar { max: None },
-        "vector" => SqlType::VarChar { max: None },
+        // SQL Server 2025: tipos nativos; a camada de rede troca por texto para quem nao negociou o recurso.
+        "json" => SqlType::Json,
+        "vector" => SqlType::Vector {
+            dims: params.and_then(|p| p.split(',').next()).and_then(|p| p.trim().parse().ok()).unwrap_or(0),
+        },
         _ => SqlType::from_name(base).unwrap_or(SqlType::NVarChar { max: None }),
     }
 }
@@ -490,42 +492,15 @@ pub(crate) fn check_native_type(type_name: &str, v: SqlValue) -> CasResult<SqlVa
             _ => Err(CasError::Sql { number: 13609, message: "JSON text is not properly formatted.".into() }),
         };
     }
-    let n: usize = t[7..].trim_end_matches(')').trim().parse().unwrap_or(0);
-    let vals = parse_vector_text(&v.to_string_repr())?;
-    if vals.len() != n {
-        return Err(CasError::Sql {
-            number: 42204,
-            message: format!("The vector dimensions {} and {} do not match.", vals.len(), n),
-        });
-    }
-    Ok(SqlValue::String(format_vector(&vals)))
+    let n: usize = t[7..].trim_end_matches(')').split(',').next().unwrap_or("").trim().parse().unwrap_or(0);
+    cassql_types::convert::convert_to_vector(&v, Some(n))
 }
 
-fn parse_vector_text(s: &str) -> CasResult<Vec<f32>> {
-    let bad = || CasError::Sql {
-        number: 13670,
-        message: "Error converting value to vector: the input must be a JSON array of numbers.".into(),
-    };
-    match serde_json::from_str::<serde_json::Value>(s.trim()) {
-        Ok(serde_json::Value::Array(a)) if !a.is_empty() => {
-            a.iter().map(|x| x.as_f64().map(|f| f as f32).ok_or_else(bad)).collect()
-        }
-        _ => Err(bad()),
+fn parse_vector_text(v: &SqlValue) -> CasResult<Vec<f32>> {
+    match cassql_types::convert::convert_to_vector(v, None)? {
+        SqlValue::Vector(vals) => Ok(vals),
+        _ => Ok(Vec::new()),
     }
-}
-
-/// `[1.0000000e+000,2.5000000e+000]` (formato de vector -> string documentado pelo SQL Server).
-fn format_vector(vals: &[f32]) -> String {
-    let items: Vec<String> = vals
-        .iter()
-        .map(|x| {
-            let s = format!("{:.7e}", x);
-            let (m, e) = s.split_once('e').unwrap_or((&s, "0"));
-            let e: i32 = e.parse().unwrap_or(0);
-            format!("{}e{}{:03}", m, if e < 0 { '-' } else { '+' }, e.abs())
-        })
-        .collect();
-    format!("[{}]", items.join(","))
 }
 
 /// P3: `VECTOR_DISTANCE('cosine'|'euclidean'|'dot', a, b)` sobre a representacao JSON do vector.
@@ -536,8 +511,8 @@ fn vector_distance(args: &[SqlValue]) -> CasResult<SqlValue> {
     if args.iter().any(|a| a.is_null()) {
         return Ok(SqlValue::Null);
     }
-    let a = parse_vector_text(&args[1].to_string_repr())?;
-    let b = parse_vector_text(&args[2].to_string_repr())?;
+    let a = parse_vector_text(&args[1])?;
+    let b = parse_vector_text(&args[2])?;
     if a.len() != b.len() {
         return Err(CasError::Sql {
             number: 42204,
@@ -545,10 +520,10 @@ fn vector_distance(args: &[SqlValue]) -> CasResult<SqlValue> {
         });
     }
     let dot: f64 = a.iter().zip(&b).map(|(x, y)| *x as f64 * *y as f64).sum();
-    let norm = |v: &[f32]| v.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
+    let sq = |v: &[f32]| v.iter().map(|x| *x as f64 * *x as f64).sum::<f64>();
     let metric = args[0].to_string_repr().trim().to_ascii_lowercase();
     let d = match metric.as_str() {
-        "cosine" => 1.0 - dot / (norm(&a) * norm(&b)),
+        "cosine" => (1.0 - dot / (sq(&a) * sq(&b)).sqrt()).max(0.0),
         "euclidean" => a.iter().zip(&b).map(|(x, y)| (*x as f64 - *y as f64).powi(2)).sum::<f64>().sqrt(),
         "dot" => -dot,
         _ => {
@@ -605,6 +580,8 @@ pub fn sql_type_to_string(st: &SqlType) -> String {
         SqlType::Xml => "xml".into(),
         SqlType::SqlVariant => "sql_variant".into(),
         SqlType::RowVersion => "rowversion".into(),
+        SqlType::Json => "json".into(),
+        SqlType::Vector { dims } => format!("vector({})", dims),
     }
 }
 
@@ -1258,7 +1235,7 @@ pub fn build_func_context(engine: &Engine, session: &SessionState) -> FuncContex
         host_name: session.host_name.clone(),
         app_name: session.app_name.clone(),
         server_name: "CASSQL".to_string(),
-        version: "Microsoft SQL Server 2022 (RTM) - 16.0.1000.6 (X64) \n\tcasSQL compatible engine (0.1.0)".to_string(),
+        version: concat!("Microsoft SQL Server 2022 (RTM) - 16.0.1000.6 (X64) \n\tcasSQL compatible engine (", env!("CARGO_PKG_VERSION"), ")").to_string(),
         collation: session.collation,
         ident_current,
         date_first: session.date_first, // TYP:
@@ -2541,6 +2518,7 @@ fn eval_function_expr(
                             SqlType::DateTimeOffset { .. } => 10,
                             SqlType::UniqueIdentifier => 16,
                             SqlType::RowVersion => 8,
+                            SqlType::Vector { dims } => (cassql_types::vector::HEADER_LEN + 4 * dims as usize) as i32,
                             _ => -1,
                         };
                         SqlValue::I16(len as i16)
@@ -2684,7 +2662,7 @@ fn eval_function_expr(
                     "defaultdatabase" => SqlValue::String(info.default_database),
                     "defaultlanguage" => SqlValue::String("us_english".into()),
                     "lockouttime" => match info.locked_until {
-                        Some(until) if until > now => SqlValue::DateTime(until.timestamp_micros()),
+                        Some(until) if until > now => SqlValue::datetime_micros(until.timestamp_micros()),
                         _ => SqlValue::Null,
                     },
                     _ => SqlValue::I32(0),

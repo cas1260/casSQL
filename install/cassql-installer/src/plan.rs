@@ -168,24 +168,12 @@ pub fn run(req: &InstallRequest) -> Result<InstallPlan> {
             (
                 spec.service_name,
                 vec![
-                    format!(
-                        "Copie WinSW.exe para \"{}\\cassql-service.exe\" (ao lado de cassql-service.xml)",
-                        req.output_dir.display()
-                    ),
-                    format!(
-                        "\"{}\\cassql-service.exe\" install",
-                        req.output_dir.display()
-                    ),
+                    spec.sc_create_command.clone(),
+                    spec.sc_description_command.clone(),
                     spec.sc_failure_command.clone(),
                     spec.sc_start_command.clone(),
                 ],
-                vec![
-                    spec.sc_stop_command.clone(),
-                    format!(
-                        "\"{}\\cassql-service.exe\" uninstall",
-                        req.output_dir.display()
-                    ),
-                ],
+                vec![spec.sc_stop_command.clone(), spec.sc_delete_command.clone()],
             )
         }
     };

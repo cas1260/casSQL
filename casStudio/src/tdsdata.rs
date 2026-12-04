@@ -698,7 +698,7 @@ mod tests {
         let g = [0x09, 0xC5, 0xB6, 0x50, 0x06, 0xCE, 0x0C, 0x47, 0xB7, 0x52, 0x97, 0xD4, 0x26, 0x53, 0x7F, 0x3F];
         // 2026-12-01 18:21:41.123456 UTC
         let days = chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap().signed_duration_since(chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap()).num_days();
-        let us = days * 86_400_000_000 + (18 * 3600 + 21 * 60 + 41) * 1_000_000 + 123_456;
+        let us = (days * 86_400_000_000 + (18 * 3600 + 21 * 60 + 41) * 1_000_000 + 123_456) * 10; // ticks de 100 ns
         let (x9000, e5000) = ("x".repeat(9000), "é".repeat(5000));
         let cases: Vec<(SqlType, SqlValue, &str, &str)> = vec![
             (SqlType::Bit, SqlValue::Bool(true), "1", "bit"),
@@ -723,7 +723,7 @@ mod tests {
             (SqlType::VarBinary { max: None }, SqlValue::Bytes(vec![]), "0x", "varbinary(max)"),
             (SqlType::RowVersion, SqlValue::Bytes(vec![0, 0, 0, 0, 0, 0, 1, 2]), "0x0000000000000102", "timestamp"),
             (SqlType::Date, SqlValue::Date(days as i32), "2026-12-01", "date"),
-            (SqlType::Time { scale: 3 }, SqlValue::Time(45_701_123_456), "12:41:41.123", "time(3)"),
+            (SqlType::Time { scale: 3 }, SqlValue::Time(457_011_234_560), "12:41:41.123", "time(3)"),
             (SqlType::DateTime, SqlValue::DateTime(us), "2026-12-01 18:21:41.123", "datetime"),
             (SqlType::SmallDateTime, SqlValue::DateTime(us), "2026-12-01 18:21:00", "smalldatetime"),
             (SqlType::DateTime2 { scale: 7 }, SqlValue::DateTime(us), "2026-12-01 18:21:41.1234560", "datetime2(7)"),
@@ -735,7 +735,7 @@ mod tests {
             (SqlType::SqlVariant, SqlValue::String("olá".into()), "olá", "sql_variant"),
             (SqlType::SqlVariant, SqlValue::Decimal { value: -1250, scale: 2 }, "-12.50", "sql_variant"),
             (SqlType::SqlVariant, SqlValue::Guid(g), "09C5B650-06CE-0C47-B752-97D426537F3F", "sql_variant"),
-            (SqlType::SqlVariant, SqlValue::DateTime(us), "2026-12-01 18:21:41.123456", "sql_variant"),
+            (SqlType::SqlVariant, SqlValue::DateTime(us), "2026-12-01 18:21:41.1234560", "sql_variant"),
             (SqlType::SqlVariant, SqlValue::Bytes(vec![0xCA, 0xFE]), "0xCAFE", "sql_variant"),
         ];
         for (ty, val, want, disp) in cases {

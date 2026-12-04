@@ -29,7 +29,7 @@ Cole aqui o erro ou log relevante
 ```
 
 ## Ambiente
-- **Versão do casSQL:** (ex.: `0.1.0` ou saída de `cassql --version`)
+- **Versão do casSQL:** (ex.: `0.1.1` ou saída de `cassql --version`)
 - **Sistema Operacional e Arquitetura:** (ex.: Windows 11 x64, macOS ARM64, Ubuntu 24.04 x64, Docker)
 - **Cliente / Driver utilizado:** (ex.: `cassql-cli`, `sqlcmd`/ODBC 17, SSMS 20, DBeaver `mssql-jdbc`, `Microsoft.Data.SqlClient`, FreeTDS)
 - **TLS habilitado?** (Não / TDS 7.4 / TDS 8.0 Strict)

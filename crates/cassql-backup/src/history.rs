@@ -268,7 +268,7 @@ fn lsn(v: u64) -> SqlValue {
 }
 
 fn dt(v: &str) -> SqlValue {
-    rfc3339_to_micros(v).map(SqlValue::DateTime).unwrap_or(SqlValue::Null)
+    rfc3339_to_micros(v).map(SqlValue::datetime_micros).unwrap_or(SqlValue::Null)
 }
 
 fn guid(v: &str) -> SqlValue {
@@ -400,7 +400,7 @@ pub fn msdb_view(data_dir: &Path, view: &str) -> Option<MsdbView> {
                         lsn(b.last_lsn),
                         lsn(b.checkpoint_lsn),
                         lsn(b.database_backup_lsn),
-                        SqlValue::DateTime(b.database_creation_ms.saturating_mul(1000)),
+                        SqlValue::datetime_micros(b.database_creation_ms.saturating_mul(1000)),
                         dt(&b.backup_start_date),
                         dt(&b.backup_finish_date),
                         s(&b.backup_type),
@@ -683,7 +683,7 @@ pub fn msdb_view(data_dir: &Path, view: &str) -> Option<MsdbView> {
                         r.stop_at
                             .as_deref()
                             .and_then(parse_any_date)
-                            .map(SqlValue::DateTime)
+                            .map(SqlValue::datetime_micros)
                             .unwrap_or(SqlValue::Null),
                         SqlValue::I8(1),
                         SqlValue::Null,

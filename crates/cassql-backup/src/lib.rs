@@ -1,9 +1,11 @@
 //! Native Backup (.bak / MTF 1.0) & Restore Engine for casSQL.
 
+mod codepage;
 pub mod engine;
 pub mod history;
 pub mod mdf_reader;
 pub mod mdf_types;
+pub mod msbak;
 pub mod mtf;
 pub mod sql_page;
 
@@ -69,6 +71,37 @@ pub fn inspect_backup(path: &Path) -> CasResult<BackupInfo> {
     let mut head = [0u8; 64];
     let n = f.read(&mut head)?;
     let sig = String::from_utf8_lossy(&head[..4.min(n)]).to_string();
+
+    // Backups written by Microsoft SQL Server have their own container reader.
+    let ms = msbak::MsBackup::open(path);
+    if let Ok(Some(ms)) = &ms {
+        let sets: Vec<String> = ms.sets.iter().map(|s| format!("{} '{}'", s.kind, s.db_name)).collect();
+        return Ok(BackupInfo {
+            path: path.display().to_string(),
+            size_bytes,
+            signature: sig,
+            is_mtf_like: true,
+            note: format!(
+                "Microsoft SQL Server backup: {} backup set(s) [{}], media family {} of {}",
+                sets.len(),
+                sets.join(", "),
+                ms.family_sequence,
+                ms.family_count
+            ),
+            software_name: Some(ms.tape.software_name.clone()),
+            media_name: Some(ms.tape.media_name.clone()),
+            mtf_major_version: Some(ms.tape.mtf_major_version),
+            block_size: Some(ms.tape.block_size()),
+            backup_set_count: ms.sets.len(),
+            stream_types: Vec::new(),
+            sql_server_version: ms.sets.first().map(|s| {
+                format!("{}.{} (internal version {}, compat {})", s.software_major, s.software_minor, s.db_version, s.compat_level)
+            }),
+            is_compressed: false,
+            is_encrypted: false,
+            source_format: Some(BackupSourceFormat::MicrosoftSqlServerMtf),
+        });
+    }
 
     match parse_mtf_container(&mut f) {
         Ok(container) => {
@@ -144,6 +177,8 @@ pub fn inspect_backup(path: &Path) -> CasResult<BackupInfo> {
             })
         }
         Err(err) => {
+            // a Microsoft backup this build cannot read (compressed, damaged) explains itself better
+            let err = ms.err().unwrap_or(err);
             let is_mtf_like = n >= 4 && (&head[..4] == b"TAPE" || &head[..4] == b"MSSQ");
             Ok(BackupInfo {
                 path: path.display().to_string(),

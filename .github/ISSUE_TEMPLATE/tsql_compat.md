@@ -26,7 +26,7 @@ Cole aqui a saída obtida no casSQL
 
 ## Driver / Ferramenta Cliente
 - **Driver / Ferramenta:** (ex.: SSMS 19/20, DBeaver `mssql-jdbc`, `sqlcmd`/ODBC 17/18, `Microsoft.Data.SqlClient`, EF Core, Dapper, `cassql-cli`)
-- **Versão do casSQL:** (ex.: `0.1.0`)
+- **Versão do casSQL:** (ex.: `0.1.1`)
 - **Sistema Operacional:** (ex.: Windows x64, macOS ARM64, Linux x64)
 
 ## Impacto

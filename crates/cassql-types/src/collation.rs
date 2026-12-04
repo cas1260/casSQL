@@ -442,11 +442,11 @@ pub fn sql_cmp(a: &SqlValue, b: &SqlValue, collation: Collation) -> CasResult<Op
         (SqlValue::DateTime(dta), SqlValue::DateTime(dtb)) => dta.cmp(dtb),
         (SqlValue::DateTimeOffset(ua, _), SqlValue::DateTimeOffset(ub, _)) => ua.cmp(ub),
         (SqlValue::Date(d), SqlValue::DateTime(dt)) => {
-            let d_us = (*d as i64) * 86_400_000_000;
+            let d_us = (*d as i64) * crate::datetime::TICKS_PER_DAY;
             d_us.cmp(dt)
         }
         (SqlValue::DateTime(dt), SqlValue::Date(d)) => {
-            let d_us = (*d as i64) * 86_400_000_000;
+            let d_us = (*d as i64) * crate::datetime::TICKS_PER_DAY;
             dt.cmp(&d_us)
         }
         // Numeric comparisons (exact decimal or float)
@@ -527,9 +527,9 @@ fn temporal_target(v: &SqlValue) -> Option<crate::SqlType> {
     use crate::SqlType;
     match v {
         SqlValue::Date(_) => Some(SqlType::Date),
-        SqlValue::Time(_) => Some(SqlType::Time { scale: 6 }),
-        SqlValue::DateTime(_) => Some(SqlType::DateTime2 { scale: 6 }),
-        SqlValue::DateTimeOffset(_, _) => Some(SqlType::DateTimeOffset { scale: 6 }),
+        SqlValue::Time(_) => Some(SqlType::Time { scale: 7 }),
+        SqlValue::DateTime(_) => Some(SqlType::DateTime2 { scale: 7 }),
+        SqlValue::DateTimeOffset(_, _) => Some(SqlType::DateTimeOffset { scale: 7 }),
         SqlValue::Guid(_) => Some(SqlType::UniqueIdentifier),
         _ => None,
     }

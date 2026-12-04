@@ -197,6 +197,13 @@ pub fn encode_sql_value(val: &SqlValue, out: &mut Vec<u8>) {
             out.push(0x0B);
             out.extend_from_slice(g);
         }
+        SqlValue::Vector(v) => {
+            out.push(0x0C);
+            out.extend_from_slice(&(v.len() as u16).to_be_bytes());
+            for x in v {
+                out.extend_from_slice(&encode_f64_sortable(*x as f64));
+            }
+        }
     }
 }
 

@@ -274,6 +274,7 @@ fn fn_datalength(args: &[SqlValue]) -> CasResult<SqlValue> {
         SqlValue::Time(_) => 5,
         SqlValue::DateTimeOffset(_, _) => 10,
         SqlValue::Guid(_) => 16,
+        SqlValue::Vector(v) => (cassql_types::vector::HEADER_LEN + 4 * v.len()) as i64,
         SqlValue::Decimal { value, scale } => {
             let p = SqlDecimal::from_value_scale(*value, *scale)
                 .map(|d| d.precision)

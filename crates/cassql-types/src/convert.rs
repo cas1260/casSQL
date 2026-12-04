@@ -5,7 +5,7 @@ use uuid::Uuid;
 use crate::datetime::{
     apply_time_scale, days_to_naive_date, dto_to_fixed_datetime, fixed_datetime_to_dto,
     format_date, format_datetime, format_datetime_with_style, format_datetimeoffset, format_time,
-    micros_to_naive_datetime, naive_date_to_days, naive_datetime_to_micros, naive_time_to_micros,
+    ticks_to_naive_datetime, naive_date_to_days, naive_datetime_to_ticks, naive_time_to_ticks,
     parse_date, parse_datetime, parse_datetime_with_style, parse_datetimeoffset, parse_time,
     to_smalldatetime, validate_datetime_range,
 };
@@ -15,6 +15,7 @@ use crate::{SqlType, SqlValue};
 /// Returns the SQL Server data type precedence rank (higher value = higher precedence).
 pub fn type_precedence(ty: &SqlType) -> u8 {
     match ty {
+        SqlType::Json => 110,
         SqlType::SqlVariant => 100,
         SqlType::Xml => 95,
         SqlType::DateTimeOffset { .. } => 90,
@@ -38,6 +39,7 @@ pub fn type_precedence(ty: &SqlType) -> u8 {
         SqlType::NChar { .. } => 9,
         SqlType::VarChar { .. } => 8,
         SqlType::Char { .. } => 7,
+        SqlType::Vector { .. } => 6,
         SqlType::VarBinary { .. } => 5,
         SqlType::Binary { .. } => 4,
         SqlType::RowVersion => 3,
@@ -139,6 +141,9 @@ pub fn convert(val: &SqlValue, target: &SqlType, style: Option<i32>) -> CasResul
         SqlType::DateTimeOffset { scale } => convert_to_datetimeoffset(val, *scale, style),
         SqlType::UniqueIdentifier => convert_to_guid(val),
         SqlType::Xml => convert_to_xml(val),
+        // json: o texto e validado por quem conhece o tipo declarado (INSERT/CAST/DECLARE no executor).
+        SqlType::Json => Ok(SqlValue::String(convert_to_string(val, style)?)),
+        SqlType::Vector { dims } => convert_to_vector(val, (*dims > 0).then_some(*dims as usize)),
     }
 }
 
@@ -672,7 +677,7 @@ fn convert_to_string(val: &SqlValue, style: Option<i32>) -> CasResult<String> {
         SqlValue::Time(us) => {
             if let Some(st) = style {
                 let base = chrono::NaiveDate::from_ymd_opt(1900, 1, 1).unwrap();
-                let t = crate::datetime::micros_to_naive_time(*us)?;
+                let t = crate::datetime::ticks_to_naive_time(*us)?;
                 format_datetime_with_style(base.and_time(t), st, None)
             } else {
                 Ok(format_time(*us, None))
@@ -680,12 +685,12 @@ fn convert_to_string(val: &SqlValue, style: Option<i32>) -> CasResult<String> {
         }
         SqlValue::DateTime(us) => {
             if let Some(st) = style {
-                let dt = micros_to_naive_datetime(*us)?;
+                let dt = ticks_to_naive_datetime(*us)?;
                 format_datetime_with_style(dt, st, None)
-            } else if us % 1000 == 0 {
+            } else if us % 10_000 == 0 {
                 // NOTE: o valor nao distingue datetime de datetime2; resolucao de ms => datetime
                 // ('Nov 25 2026  7:50AM'); sub-ms => datetime2 (ISO).
-                let dt = micros_to_naive_datetime(*us)?;
+                let dt = ticks_to_naive_datetime(*us)?;
                 format_datetime_with_style(dt, 100, None)
             } else {
                 Ok(format_datetime(*us, None))
@@ -700,6 +705,29 @@ fn convert_to_string(val: &SqlValue, style: Option<i32>) -> CasResult<String> {
             }
         }
         SqlValue::Guid(g) => Ok(Uuid::from_bytes(*g).to_string().to_uppercase()),
+        SqlValue::Vector(v) => Ok(crate::vector::format_text(v)),
+    }
+}
+
+/// Value -> `vector`: a vector, its JSON-array text or its binary form. `dims = None` accepts any size.
+pub fn convert_to_vector(val: &SqlValue, dims: Option<usize>) -> CasResult<SqlValue> {
+    let bad = || CasError::Sql {
+        number: 13670,
+        message: "Error converting value to vector: the input must be a JSON array of numbers.".into(),
+    };
+    let vals = match val {
+        SqlValue::Null => return Ok(SqlValue::Null),
+        SqlValue::Vector(v) => v.clone(),
+        SqlValue::String(s) => crate::vector::parse_text(s).ok_or_else(bad)?,
+        SqlValue::Bytes(b) => crate::vector::from_wire(b).ok_or_else(bad)?,
+        _ => return Err(bad()),
+    };
+    match dims {
+        Some(n) if vals.len() != n => Err(CasError::Sql {
+            number: 42204,
+            message: format!("The vector dimensions {} and {} do not match.", vals.len(), n),
+        }),
+        _ => Ok(SqlValue::Vector(vals)),
     }
 }
 
@@ -806,7 +834,7 @@ fn convert_to_date(val: &SqlValue, style: Option<i32>) -> CasResult<SqlValue> {
     match val {
         SqlValue::Date(d) => Ok(SqlValue::Date(*d)),
         SqlValue::DateTime(us) => {
-            let dt = micros_to_naive_datetime(*us)?;
+            let dt = ticks_to_naive_datetime(*us)?;
             Ok(SqlValue::Date(naive_date_to_days(dt.date())))
         }
         SqlValue::DateTimeOffset(us, off) => {
@@ -829,27 +857,27 @@ fn convert_to_time(val: &SqlValue, scale: u8) -> CasResult<SqlValue> {
     let us = match val {
         SqlValue::Time(t) => *t,
         SqlValue::DateTime(dt_us) => {
-            let dt = micros_to_naive_datetime(*dt_us)?;
-            naive_time_to_micros(dt.time())
+            let dt = ticks_to_naive_datetime(*dt_us)?;
+            naive_time_to_ticks(dt.time())
         }
         SqlValue::DateTimeOffset(dt_us, off) => {
             let dto = dto_to_fixed_datetime(*dt_us, *off)?;
-            naive_time_to_micros(dto.time())
+            naive_time_to_ticks(dto.time())
         }
-        SqlValue::String(s) => naive_time_to_micros(parse_time(s)?),
+        SqlValue::String(s) => naive_time_to_ticks(parse_time(s)?),
         _ => return Err(conversion_error("Cannot convert value to TIME")),
     };
-    let scaled = apply_time_scale(us, scale) % (86_400 * 1_000_000);
+    let scaled = apply_time_scale(us, scale) % crate::datetime::TICKS_PER_DAY;
     Ok(SqlValue::Time(scaled))
 }
 
 fn convert_to_datetime(val: &SqlValue, style: Option<i32>) -> CasResult<SqlValue> {
     let dt = match val {
-        SqlValue::DateTime(us) => micros_to_naive_datetime(*us)?,
+        SqlValue::DateTime(us) => ticks_to_naive_datetime(*us)?,
         SqlValue::Date(d) => days_to_naive_date(*d)?.and_hms_opt(0, 0, 0).unwrap(),
         SqlValue::Time(t) => {
             let base = chrono::NaiveDate::from_ymd_opt(1900, 1, 1).unwrap();
-            base.and_time(crate::datetime::micros_to_naive_time(*t)?)
+            base.and_time(crate::datetime::ticks_to_naive_time(*t)?)
         }
         SqlValue::DateTimeOffset(us, off) => dto_to_fixed_datetime(*us, *off)?.naive_local(),
         SqlValue::String(s) => match style {
@@ -890,12 +918,12 @@ fn convert_to_datetime(val: &SqlValue, style: Option<i32>) -> CasResult<SqlValue
         _ => return Err(conversion_error("Cannot convert value to DATETIME")),
     };
     validate_datetime_range(dt)?;
-    Ok(SqlValue::DateTime(naive_datetime_to_micros(dt)))
+    Ok(SqlValue::DateTime(naive_datetime_to_ticks(dt)))
 }
 
 fn convert_to_smalldatetime(val: &SqlValue, style: Option<i32>) -> CasResult<SqlValue> {
     let dt = match val {
-        SqlValue::DateTime(us) => micros_to_naive_datetime(*us)?,
+        SqlValue::DateTime(us) => ticks_to_naive_datetime(*us)?,
         SqlValue::Date(d) => days_to_naive_date(*d)?.and_hms_opt(0, 0, 0).unwrap(),
         SqlValue::DateTimeOffset(us, off) => dto_to_fixed_datetime(*us, *off)?.naive_local(),
         SqlValue::String(s) => match style {
@@ -933,16 +961,16 @@ fn convert_to_smalldatetime(val: &SqlValue, style: Option<i32>) -> CasResult<Sql
         _ => return Err(conversion_error("Cannot convert value to SMALLDATETIME")),
     };
     let rounded = to_smalldatetime(dt)?;
-    Ok(SqlValue::DateTime(naive_datetime_to_micros(rounded)))
+    Ok(SqlValue::DateTime(naive_datetime_to_ticks(rounded)))
 }
 
 fn convert_to_datetime2(val: &SqlValue, scale: u8, style: Option<i32>) -> CasResult<SqlValue> {
     let dt = match val {
-        SqlValue::DateTime(us) => micros_to_naive_datetime(*us)?,
+        SqlValue::DateTime(us) => ticks_to_naive_datetime(*us)?,
         SqlValue::Date(d) => days_to_naive_date(*d)?.and_hms_opt(0, 0, 0).unwrap(),
         SqlValue::Time(t) => {
             let base = chrono::NaiveDate::from_ymd_opt(1900, 1, 1).unwrap();
-            base.and_time(crate::datetime::micros_to_naive_time(*t)?)
+            base.and_time(crate::datetime::ticks_to_naive_time(*t)?)
         }
         SqlValue::DateTimeOffset(us, off) => dto_to_fixed_datetime(*us, *off)?.naive_local(),
         SqlValue::String(s) => match style {
@@ -951,7 +979,7 @@ fn convert_to_datetime2(val: &SqlValue, scale: u8, style: Option<i32>) -> CasRes
         },
         _ => return Err(conversion_error("Cannot convert value to DATETIME2")),
     };
-    let us = apply_time_scale(naive_datetime_to_micros(dt), scale);
+    let us = apply_time_scale(naive_datetime_to_ticks(dt), scale);
     Ok(SqlValue::DateTime(us))
 }
 
@@ -961,7 +989,7 @@ fn convert_to_datetimeoffset(val: &SqlValue, scale: u8, style: Option<i32>) -> C
         SqlValue::DateTime(us) => (*us, 0),
         SqlValue::Date(d) => {
             let dt = days_to_naive_date(*d)?.and_hms_opt(0, 0, 0).unwrap();
-            (naive_datetime_to_micros(dt), 0)
+            (naive_datetime_to_ticks(dt), 0)
         }
         SqlValue::String(s) => {
             if let Some(st) = style {

@@ -394,7 +394,7 @@ fn fn_serverproperty(args: &[SqlValue], ctx: &FuncContext) -> CasResult<SqlValue
         "productbuildtype" | "productupdatelevel" | "productupdatereference" => SqlValue::Null,
         "productlevel" => SqlValue::String("RTM".to_string()),
         "resourceversion" => SqlValue::String("16.00.1000".to_string()),
-        "resourcelastupdatedatetime" => SqlValue::DateTime(1_665_187_200_000_000),
+        "resourcelastupdatedatetime" => SqlValue::datetime_micros(1_665_187_200_000_000),
         "pathseparator" => SqlValue::String("/".to_string()),
         "hadrmanagerstatus" => SqlValue::I32(0),
         "edition" => SqlValue::String("Developer Edition (64-bit)".to_string()),
@@ -688,6 +688,7 @@ fn fn_sql_variant_property(args: &[SqlValue]) -> CasResult<SqlValue> {
         SqlValue::DateTime(_) => ("datetime2", 27, 7, 8),
         SqlValue::DateTimeOffset(_, _) => ("datetimeoffset", 34, 7, 10),
         SqlValue::Guid(_) => ("uniqueidentifier", 0, 0, 16),
+        SqlValue::Vector(v) => ("vector", 0, 0, (cassql_types::vector::HEADER_LEN + 4 * v.len()) as i32),
         SqlValue::Null => return Ok(SqlValue::Null),
     };
     Ok(match prop.as_str() {

@@ -3,8 +3,8 @@
   Baixa o WinSW, o wrapper que roda o casSQL como servico do Windows.
 
 .DESCRIPTION
-  `cassql.exe` e um binario de console e nao implementa o protocolo
-  StartServiceCtrlDispatcher do Service Control Manager. O WinSW faz essa ponte.
+  `cassql.exe` ja e um servico nativo do Windows (sc.exe start funciona direto).
+  O instalador ainda registra o servico pelo WinSW.
 
   O download vem do release oficial em github.com/winsw/winsw e so e aceito se o
   SHA256 bater com o valor fixado abaixo. Atualize as duas constantes juntas ao

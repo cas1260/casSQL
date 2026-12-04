@@ -6,6 +6,38 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o 
 
 ---
 
+## [Não lançado]
+
+---
+
+## [0.1.1] - 2026-12-04
+
+### Adicionado
+
+- **Serviço nativo do Windows:** `cassql.exe` implementa o protocolo do Service Control Manager (`StartServiceCtrlDispatcherW`). `sc.exe create` + `sc.exe start` funcionam sem wrapper e `sc.exe stop` encerra com checkpoint e flush do WAL. Console e WinSW/NSSM seguem funcionando com o mesmo binário. Remove a limitação do erro 1053 da `v0.1.0`.
+- **Precisão de 100 ns em `datetime2(7)`, `time(7)` e `datetimeoffset(7)`:** os valores temporais passam a ser guardados em ticks de 100 ns (antes: microssegundos). A 7ª casa decimal é preservada em armazenamento, índices, backup, TDS, `DATEPART(nanosecond)`, `DATEADD` e `DATEDIFF`.
+- **Tipos `json` e `vector(n)` nativos no TDS (SQL Server 2025):** o servidor confirma `JSONSUPPORT` (0x0D) e `VECTORSUPPORT` (0x0E, versão 1) no `FEATUREEXTACK` e passa a enviar e receber `JSONTYPE 0xF4` e `VECTORTYPE 0xF5` em colunas, parâmetros RPC e `RETURNVALUE`. Os bytes foram conferidos contra um SQL Server 2025 (17.0.4025.3) real com o `Microsoft.Data.SqlClient` 8.0.0. Clientes que não negociam o recurso (`sqlcmd`/ODBC 17, SSMS, drivers antigos) continuam recebendo texto. `sys.columns` e `sys.types` reportam `json` (244) e `vector` (165, `user_type_id` 255).
+- **`RESTORE DATABASE` de `.bak` do Microsoft SQL Server (parcial):** backups completos em um único arquivo, sem compressão e sem criptografia, são lidos direto das páginas do backup (`msbak.rs`) e importados como tabelas, colunas, linhas e `IDENTITY` (semente, incremento e último valor). Aceita `FILE = n` e `REPLACE` (o banco existente só é trocado depois que o novo está completo). `RESTORE HEADERONLY`, `FILELISTONLY`, `LABELONLY` e `VERIFYONLY` leem os metadados reais do backup, assim como `cassql-cli inspect-backup`, `header-only`, `file-list` e `verify-backup` (o `cassql-cli restore` continua restrito a `.bak` do casSQL). Conferido valor a valor contra exportações de SQL Server 2019 (15.0.4382) e 2025 (17.0.4025), e por contagem de linhas contra as amostras `AdventureWorksLT` 2012 a 2022. São recusados com mensagem própria: backups comprimidos (`MSSQLBAK`), diferenciais, de log, de arquivo/filegroup, em stripe e os tirados com transações em andamento (o log não é reaplicado; `WITH CONTINUE_AFTER_ERROR` importa as páginas como estão). Não são importados: índices, constraints, views, procedures, functions, triggers, tabelas com compressão `ROW`/`PAGE` e colunas `sql_variant`, `hierarchyid`, sparse ou computadas não persistidas; cada item ignorado é listado na mensagem do `RESTORE`.
+
+### Alterado
+
+- **`CREATE DATABASE ... FOR ATTACH` usa o mesmo leitor do `RESTORE` de `.bak` Microsoft:** passa a ler o schema real das tabelas (antes: sempre `dbo`), a semente, o incremento e o último valor de `IDENTITY` (antes: sempre `(1,1)`), os valores guardados fora da linha (`text`/`ntext`/`image`, tipos `(max)`, `xml` e row-overflow; antes: `NULL`), os arquivos de dados secundários (`.ndf`), tabelas particionadas e valores vazios no fim da linha (antes: `NULL`). Colunas `char`/`varchar`/`text` com collation fora da code page 1252 são importadas como `nchar`/`nvarchar`/`ntext`. Tabelas com compressão `ROW`/`PAGE` deixam de ser importadas (antes: linhas erradas, sem aviso). Uma página lida com checksum inválido passa a abortar a operação com erro 824. O que não foi importado e as tabelas cuja contagem difere da registrada no catálogo de origem saem na mensagem do comando.
+
+- **Formato em disco dos valores temporais (migração de mão única):** linhas novas gravam as tags `Time7`/`DateTime7`/`DateTimeOffset7`. Dados gravados pela `v0.1.0` continuam legíveis sem conversão em lote: cada linha antiga é lida como o mesmo instante e passa ao formato novo quando é regravada. As chaves de índice de `indexes.json` são refeitas do heap uma única vez na primeira abertura (`"format": 2`). Backups novos saem com `format_version` 2; backups da `v0.1.0` continuam restauráveis.
+- **`vector(n)` armazenado em binário:** valores novos gravam a tag `Vector` com os bits de cada `float32`; linhas antigas (texto `[...]`) continuam legíveis e são convertidas na leitura. Para clientes sem `VECTORSUPPORT`, a coluna passa a ser anunciada como `nvarchar(max)` (antes: `varchar(max)`).
+- **`@@VERSION` e `sys.dm_os_host_info`** passam a mostrar a versão real do pacote (antes: `0.1.0` fixo no código).
+- **Sem volta para a `v0.1.0`:** um diretório de dados ou `.bak` gravado por esta versão não deve ser aberto pelo binário anterior, que não conhece as tags novas. A `v0.1.0` não recusa esses arquivos: abre a pasta sem erro e devolve `NULL` no lugar das linhas, e restaura o `.bak` sem avisar. Faça backup antes de atualizar.
+
+### Corrigido
+
+- **`FOR ATTACH` lia colunas trocadas** em tabelas cuja chave clustered não é a primeira coluna, com índice clustered não único ou com coluna computada: o layout físico (`sysrscols`) era casado com a coluna pela posição no registro, e não pelo identificador da coluna.
+
+### Problemas conhecidos
+
+- **Perda de linhas confirmadas após queda do processo** com uma transação aberta grande (maior que o buffer pool) que fez `UPDATE` aumentando as linhas. Existe também na `v0.1.0`; a `v0.1.1` é um pouco mais sensível. Detalhes e contorno no [README](README.md#problemas-conhecidos).
+
+---
+
 ## [0.1.0] - 2026-11-30
 
 Primeira versão pública (**Alpha / Beta**) do **casSQL**, motor de banco de dados relacional nativo em Rust compatível com protocolo MS-TDS e T-SQL do Microsoft SQL Server.

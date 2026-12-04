@@ -1898,11 +1898,26 @@ fn build_rel_table_from_raw(
         })
         .collect();
 
+    // Linhas gravadas antes do tipo nativo guardam vector como texto `[..]`.
+    let vector_cols: Vec<usize> = typed_cols
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| matches!(c.sql_type, SqlType::Vector { .. }))
+        .map(|(i, _)| i)
+        .collect();
+
     let mut rows = Vec::with_capacity(raw_rows.len());
     for raw in raw_rows {
         let mut vals: Vec<SqlValue> = serde_json::from_slice(&raw).unwrap_or_default();
         if vals.len() < meta.columns.len() {
             vals.resize(meta.columns.len(), SqlValue::Null);
+        }
+        for &i in &vector_cols {
+            if let Some(SqlValue::String(_)) = vals.get(i) {
+                if let Ok(v) = cassql_types::convert::convert_to_vector(&vals[i], None) {
+                    vals[i] = v;
+                }
+            }
         }
         if !computed_exprs.is_empty() {
             for (idx, cexpr) in &computed_exprs {
@@ -1935,7 +1950,7 @@ fn build_rel_table_from_raw(
 /// CAT: o catálogo guarda datas em UTC, mas o SQL Server expõe create_date/login_time na hora local do servidor
 /// (a mesma de GETDATE()). Soma o deslocamento local a todo DateTime de uma view de sistema.
 fn cat_shift_datetimes_to_local(rows: &mut [Vec<SqlValue>]) {
-    let off_us = chrono::Local::now().offset().local_minus_utc() as i64 * 1_000_000;
+    let off_us = chrono::Local::now().offset().local_minus_utc() as i64 * cassql_types::datetime::TICKS_PER_SECOND;
     if off_us == 0 {
         return;
     }
@@ -2043,7 +2058,7 @@ fn query_live_dmv_or_security_view(
                     vec![
                         SqlValue::I32(c.session_id),
                         SqlValue::I32(c.session_id),
-                        SqlValue::DateTime(ts),
+                        SqlValue::datetime_micros(ts),
                         SqlValue::String("TCP".into()),
                         SqlValue::String("TSQL".into()),
                         SqlValue::I32(0x7400_0004),
@@ -2053,8 +2068,8 @@ fn query_live_dmv_or_security_view(
                         SqlValue::I16(0),
                         SqlValue::I32(c.num_reads.min(i32::MAX as u64) as i32),
                         SqlValue::I32(c.num_writes.min(i32::MAX as u64) as i32),
-                        SqlValue::DateTime(ts),
-                        SqlValue::DateTime(ts),
+                        SqlValue::datetime_micros(ts),
+                        SqlValue::datetime_micros(ts),
                         SqlValue::I32(4096),
                         SqlValue::String(c.client_net_address),
                         SqlValue::I32(0),
@@ -2153,7 +2168,7 @@ fn query_live_dmv_or_security_view(
                     let last_req = s.last_request_start.timestamp_micros();
                     vec![
                         SqlValue::I16(s.session_id as i16),
-                        SqlValue::DateTime(s.login_time.timestamp_micros()),
+                        SqlValue::datetime_micros(s.login_time.timestamp_micros()),
                         SqlValue::String(s.host_name),
                         SqlValue::String(s.program_name),
                         SqlValue::I32(pid),
@@ -2170,8 +2185,8 @@ fn query_live_dmv_or_security_view(
                         SqlValue::I32(cpu),
                         SqlValue::I32(cpu),
                         SqlValue::I32(4),
-                        SqlValue::DateTime(last_req),
-                        SqlValue::DateTime(last_req),
+                        SqlValue::datetime_micros(last_req),
+                        SqlValue::datetime_micros(last_req),
                         SqlValue::I64(s.reads as i64),
                         SqlValue::I64(s.writes as i64),
                         SqlValue::I64(s.reads as i64),
@@ -2255,7 +2270,7 @@ fn query_live_dmv_or_security_view(
                     vec![
                         SqlValue::I16(r.session_id as i16),
                         SqlValue::I32(r.request_id.min(i32::MAX as u64) as i32),
-                        SqlValue::DateTime(r.start_time.timestamp_micros()),
+                        SqlValue::datetime_micros(r.start_time.timestamp_micros()),
                         SqlValue::String(r.status),
                         SqlValue::String(r.command),
                         SqlValue::Bytes(handle),
@@ -2384,8 +2399,8 @@ fn query_live_dmv_or_security_view(
                         SqlValue::String(p.principal_type.clone()),
                         SqlValue::String(p.type_desc),
                         SqlValue::Bool(p.is_disabled),
-                        SqlValue::DateTime(p.create_date.timestamp_micros()),
-                        SqlValue::DateTime(p.modify_date.timestamp_micros()),
+                        SqlValue::datetime_micros(p.create_date.timestamp_micros()),
+                        SqlValue::datetime_micros(p.modify_date.timestamp_micros()),
                         // CAT: login SQL sem banco padrão explícito = master (o SMO lê Login.DefaultDatabase).
                         p.default_database_name
                             .map(SqlValue::String)
@@ -2433,8 +2448,8 @@ fn query_live_dmv_or_security_view(
                         SqlValue::String(p.principal_type.clone()),
                         SqlValue::String(p.type_desc),
                         p.default_schema_name.map(SqlValue::String).unwrap_or(SqlValue::Null),
-                        SqlValue::DateTime(p.create_date.timestamp_micros()),
-                        SqlValue::DateTime(p.modify_date.timestamp_micros()),
+                        SqlValue::datetime_micros(p.create_date.timestamp_micros()),
+                        SqlValue::datetime_micros(p.modify_date.timestamp_micros()),
                         SqlValue::I32(1),
                         sid,
                         SqlValue::Bool(is_role),
@@ -2577,7 +2592,7 @@ fn query_live_dmv_or_security_view(
                 SqlValue::I32(1),
                 SqlValue::I64(8 * 1024 * 1024),
                 SqlValue::I64(16 * 1024 * 1024),
-                SqlValue::DateTime(chrono::Utc::now().timestamp_micros() - ms * 1000),
+                SqlValue::datetime_micros(chrono::Utc::now().timestamp_micros() - ms * 1000),
                 SqlValue::I64(ms * 2_000_000),
                 SqlValue::I64(ms),
                 SqlValue::I32(1024 * 1024),
@@ -2634,7 +2649,7 @@ fn query_live_dmv_or_security_view(
             let rows = vec![vec![
                 SqlValue::String(std::env::consts::OS.to_string()),
                 SqlValue::String(format!("casSQL ({})", std::env::consts::OS)),
-                SqlValue::String("0.1.0".to_string()),
+                SqlValue::String(env!("CARGO_PKG_VERSION").to_string()),
                 SqlValue::String(String::new()),
                 SqlValue::I32(0),
                 SqlValue::I32(1033),
@@ -2874,8 +2889,8 @@ fn query_live_dmv_or_security_view(
                         SqlValue::I32(s.cpu_time_ms.min(i32::MAX as u64) as i32),
                         SqlValue::I64((s.reads + s.writes) as i64),
                         SqlValue::I32(2),
-                        SqlValue::DateTime(s.login_time.timestamp_micros()),
-                        SqlValue::DateTime(s.last_request_start.timestamp_micros()),
+                        SqlValue::datetime_micros(s.login_time.timestamp_micros()),
+                        SqlValue::datetime_micros(s.last_request_start.timestamp_micros()),
                         SqlValue::I16(0),
                         SqlValue::I16(if is_cur { session.trancount as i16 } else { 0 }),
                         SqlValue::String(s.status),
@@ -3106,7 +3121,10 @@ fn execute_select(
                 let col_name = alias
                     .clone()
                     .unwrap_or_else(|| infer_expr_column_name(expr));
-                let known_type = infer_known_col_type(expr, &stage_bindings, &stage_typed);
+                let known_type = infer_known_col_type(expr, &stage_bindings, &stage_typed).or_else(|| match expr {
+                    Expr::Variable(v) => crate::procedural::declared_var_type(&session.variables, v),
+                    _ => None,
+                });
                 proj_names.push(col_name);
                 proj_types.push(known_type);
                 proj_nullables.push(true);

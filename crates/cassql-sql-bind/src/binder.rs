@@ -585,6 +585,9 @@ pub fn parse_sql_type(type_name: &str) -> SqlType {
         "xml" => SqlType::Xml,
         "rowversion" | "timestamp" => SqlType::RowVersion,
         "sql_variant" => SqlType::SqlVariant,
+        "vector" => SqlType::Vector {
+            dims: params.and_then(|p| p.split(',').next()).and_then(|p| p.trim().parse().ok()).unwrap_or(0),
+        },
         other => SqlType::from_name(other).unwrap_or(SqlType::NVarChar { max: None }),
     }
 }

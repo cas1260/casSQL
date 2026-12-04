@@ -2,6 +2,7 @@ pub mod collation;
 pub mod convert;
 pub mod datetime;
 pub mod decimal;
+pub mod vector;
 
 use cassql_core::{CasError, CasResult};
 use serde::{Deserialize, Serialize};
@@ -45,6 +46,7 @@ pub fn guid_swap(g: [u8; 16]) -> [u8; 16] {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "StoredValue")]
 pub enum SqlValue {
     Null,
     Bool(bool),
@@ -58,13 +60,92 @@ pub enum SqlValue {
     String(String),
     Bytes(Vec<u8>),
     Date(i32),                // days since 1970-01-01
-    Time(i64),                // microseconds since midnight
-    DateTime(i64),            // microseconds since 1970-01-01 00:00:00
-    DateTimeOffset(i64, i32), // UTC micros since epoch, tz offset seconds
+    // Temporal values hold 100 ns ticks (datetime2(7) resolution). On disk they use the `*7` tags; the
+    // untagged names are the pre-0.2 microsecond format, still read through `StoredValue`.
+    #[serde(rename = "Time7")]
+    Time(i64), // 100 ns ticks since midnight
+    #[serde(rename = "DateTime7")]
+    DateTime(i64), // 100 ns ticks since 1970-01-01 00:00:00
+    #[serde(rename = "DateTimeOffset7")]
+    DateTimeOffset(i64, i32), // UTC 100 ns ticks since epoch, tz offset seconds
     Guid([u8; 16]),
+    /// SQL Server 2025 `vector(n)`: float32 elements. Stored as the raw bits of each element, so the
+    /// value that goes back on the wire is bit-identical to the one received.
+    Vector(#[serde(with = "f32_bits")] Vec<f32>),
+}
+
+mod f32_bits {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(v: &[f32], s: S) -> Result<S::Ok, S::Error> {
+        v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>().serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<f32>, D::Error> {
+        Ok(Vec::<u32>::deserialize(d)?.into_iter().map(f32::from_bits).collect())
+    }
+}
+
+/// On-disk/wire-JSON shape of `SqlValue`: the current tags plus the legacy microsecond ones.
+/// NOTE: rows written before 0.2 are converted on read and never rewritten in bulk; add an
+/// offline rewrite only if the legacy tags ever need to be dropped.
+#[derive(Deserialize)]
+enum StoredValue {
+    Null,
+    Bool(bool),
+    I8(i8),
+    I16(i16),
+    I32(i32),
+    I64(i64),
+    F32(f32),
+    F64(f64),
+    Decimal { value: i128, scale: u8 },
+    String(String),
+    Bytes(Vec<u8>),
+    Date(i32),
+    Time(i64),
+    DateTime(i64),
+    DateTimeOffset(i64, i32),
+    Time7(i64),
+    DateTime7(i64),
+    DateTimeOffset7(i64, i32),
+    Guid([u8; 16]),
+    Vector(#[serde(with = "f32_bits")] Vec<f32>),
+}
+
+impl From<StoredValue> for SqlValue {
+    fn from(v: StoredValue) -> Self {
+        match v {
+            StoredValue::Null => SqlValue::Null,
+            StoredValue::Bool(b) => SqlValue::Bool(b),
+            StoredValue::I8(n) => SqlValue::I8(n),
+            StoredValue::I16(n) => SqlValue::I16(n),
+            StoredValue::I32(n) => SqlValue::I32(n),
+            StoredValue::I64(n) => SqlValue::I64(n),
+            StoredValue::F32(n) => SqlValue::F32(n),
+            StoredValue::F64(n) => SqlValue::F64(n),
+            StoredValue::Decimal { value, scale } => SqlValue::Decimal { value, scale },
+            StoredValue::String(s) => SqlValue::String(s),
+            StoredValue::Bytes(b) => SqlValue::Bytes(b),
+            StoredValue::Date(d) => SqlValue::Date(d),
+            StoredValue::Time(us) => SqlValue::Time(us.saturating_mul(10)),
+            StoredValue::DateTime(us) => SqlValue::datetime_micros(us),
+            StoredValue::DateTimeOffset(us, tz) => SqlValue::DateTimeOffset(us.saturating_mul(10), tz),
+            StoredValue::Time7(t) => SqlValue::Time(t),
+            StoredValue::DateTime7(t) => SqlValue::DateTime(t),
+            StoredValue::DateTimeOffset7(t, tz) => SqlValue::DateTimeOffset(t, tz),
+            StoredValue::Guid(g) => SqlValue::Guid(g),
+            StoredValue::Vector(v) => SqlValue::Vector(v),
+        }
+    }
 }
 
 impl SqlValue {
+    /// `DateTime` from microseconds since the Unix epoch (chrono `timestamp_micros`).
+    pub fn datetime_micros(micros: i64) -> Self {
+        SqlValue::DateTime(micros.saturating_mul(10))
+    }
+
     pub fn is_null(&self) -> bool {
         matches!(self, SqlValue::Null)
     }
@@ -96,10 +177,11 @@ impl SqlValue {
                 max: Some(b.len().max(1)),
             },
             SqlValue::Date(_) => SqlType::Date,
-            SqlValue::Time(_) => SqlType::Time { scale: 6 },
-            SqlValue::DateTime(_) => SqlType::DateTime2 { scale: 6 },
-            SqlValue::DateTimeOffset(_, _) => SqlType::DateTimeOffset { scale: 6 },
+            SqlValue::Time(_) => SqlType::Time { scale: 7 },
+            SqlValue::DateTime(_) => SqlType::DateTime2 { scale: 7 },
+            SqlValue::DateTimeOffset(_, _) => SqlType::DateTimeOffset { scale: 7 },
             SqlValue::Guid(_) => SqlType::UniqueIdentifier,
+            SqlValue::Vector(v) => SqlType::Vector { dims: v.len() as u16 },
         }
     }
 
@@ -202,7 +284,7 @@ impl SqlValue {
             }
             // datetime -> float: days since 1900-01-01 (SQL Server)
             SqlValue::DateTime(us) => {
-                Ok((*us as i128 + MICROS_1900_TO_1970 as i128) as f64 / 86_400_000_000.0)
+                Ok((*us as i128 + TICKS_1900_TO_1970 as i128) as f64 / datetime::TICKS_PER_DAY as f64)
             }
             SqlValue::Date(d) => Ok((*d as i64 + 25_567) as f64),
             _ => Err(CasError::Sql {
@@ -292,6 +374,7 @@ impl SqlValue {
             SqlValue::DateTime(dt) => datetime::format_datetime(*dt, None),
             SqlValue::DateTimeOffset(dt, tz) => datetime::format_datetimeoffset(*dt, *tz, None),
             SqlValue::Guid(g) => Uuid::from_bytes(*g).to_string().to_uppercase(),
+            SqlValue::Vector(v) => vector::format_text(v),
         }
     }
 
@@ -405,17 +488,17 @@ fn classify_numeric(v: &SqlValue) -> Option<NumKind> {
     }
 }
 
-/// Microseconds from 1900-01-01 to the Unix epoch (datetime day zero is 1900-01-01).
-const MICROS_1900_TO_1970: i64 = 25_567 * 86_400_000_000;
+/// Ticks from 1900-01-01 to the Unix epoch (datetime day zero is 1900-01-01).
+const TICKS_1900_TO_1970: i64 = 25_567 * datetime::TICKS_PER_DAY;
 
 /// datetime +/- number of days, datetime - datetime (result is a datetime offset from 1900-01-01).
 /// NOTE: `SqlValue::DateTime` nao distingue datetime de datetime2; a aritmetica segue a regra do datetime.
 fn datetime_arith(lhs: &SqlValue, rhs: &SqlValue, op: ArithOp) -> Option<CasResult<SqlValue>> {
-    const DAY: f64 = 86_400_000_000.0;
+    const DAY: f64 = datetime::TICKS_PER_DAY as f64;
     match (lhs, rhs, op) {
         (SqlValue::DateTime(a), SqlValue::DateTime(b), ArithOp::Sub) => {
             // difference as an interval measured from the 1900-01-01 datetime origin
-            Some(Ok(SqlValue::DateTime(a - b - MICROS_1900_TO_1970)))
+            Some(Ok(SqlValue::DateTime(a - b - TICKS_1900_TO_1970)))
         }
         (SqlValue::DateTime(a), n, ArithOp::Add | ArithOp::Sub)
             if classify_numeric(n).is_some() || matches!(n, SqlValue::String(_)) =>
@@ -615,6 +698,10 @@ pub enum SqlType {
     Xml,
     SqlVariant,
     RowVersion,
+    /// SQL Server 2025 `json`: values are JSON text held in `SqlValue::String`.
+    Json,
+    /// SQL Server 2025 `vector(n)` of float32.
+    Vector { dims: u16 },
 }
 
 impl SqlType {
@@ -653,6 +740,8 @@ impl SqlType {
             "datetimeoffset" => Some(SqlType::DateTimeOffset { scale: 7 }),
             "uniqueidentifier" => Some(SqlType::UniqueIdentifier),
             "xml" => Some(SqlType::Xml),
+            "json" => Some(SqlType::Json),
+            "vector" => Some(SqlType::Vector { dims: 0 }),
             "sql_variant" => Some(SqlType::SqlVariant),
             "rowversion" | "timestamp" => Some(SqlType::RowVersion),
             _ => None,
@@ -1143,6 +1232,102 @@ mod tests {
         assert!(cast(&SqlValue::String("abc".into()), &SqlType::Bit).is_err());
     }
 
+    // datetime2(7)/time(7)/datetimeoffset(7) keep the 100 ns digit end to end, and rows stored by
+    // builds that used microseconds (tags `Time`/`DateTime`/`DateTimeOffset`) still read as the same instant.
+    #[test]
+    fn test_temporal_100ns_precision_and_legacy_micros_rows() {
+        let s = |v: &str| SqlValue::String(v.into());
+        let dt2 = cast(&s("2026-01-02 03:04:05.1234567"), &SqlType::DateTime2 { scale: 7 }).unwrap();
+        assert_eq!(dt2.to_string_repr(), "2026-01-02 03:04:05.1234567");
+        let max = cast(&s("9999-12-31 23:59:59.9999999"), &SqlType::DateTime2 { scale: 7 }).unwrap();
+        assert_eq!(max.to_string_repr(), "9999-12-31 23:59:59.9999999");
+        let min = cast(&s("0001-01-01 00:00:00.0000001"), &SqlType::DateTime2 { scale: 7 }).unwrap();
+        assert_eq!(min.to_string_repr(), "0001-01-01 00:00:00.0000001");
+        let t7 = cast(&s("23:59:59.9999999"), &SqlType::Time { scale: 7 }).unwrap();
+        assert_eq!(t7.to_string_repr(), "23:59:59.9999999");
+        let dto = cast(&s("2026-01-02 03:04:05.1234567 -03:00"), &SqlType::DateTimeOffset { scale: 7 }).unwrap();
+        assert_eq!(dto.to_string_repr(), "2026-01-02 03:04:05.1234567 -03:00");
+
+        // lower scales round on the right digit (SQL Server rounds, it does not truncate)
+        let r6 = cast(&s("2026-01-02 03:04:05.1234567"), &SqlType::DateTime2 { scale: 6 }).unwrap();
+        assert_eq!(r6.to_string_repr(), "2026-01-02 03:04:05.123457");
+        let r3 = cast(&s("2026-01-02 03:04:05.1234567"), &SqlType::DateTime2 { scale: 3 }).unwrap();
+        assert_eq!(r3.to_string_repr(), "2026-01-02 03:04:05.123");
+        let r0 = cast(&s("2026-01-02 03:04:05.5000000"), &SqlType::DateTime2 { scale: 0 }).unwrap();
+        assert_eq!(r0.to_string_repr(), "2026-01-02 03:04:06");
+
+        // the 7th digit orders and subtracts
+        let a = cast(&s("2026-01-02 03:04:05.1234567"), &SqlType::DateTime2 { scale: 7 }).unwrap();
+        let b = cast(&s("2026-01-02 03:04:05.1234568"), &SqlType::DateTime2 { scale: 7 }).unwrap();
+        assert_eq!(sql_lt(&a, &b, Collation::default()).unwrap(), SqlBool::True);
+        assert_eq!(datetime::datediff(DatePart::Nanosecond, &a, &b).unwrap(), 100);
+        assert_eq!(datetime::datediff(DatePart::Microsecond, &a, &b).unwrap(), 0);
+        assert_eq!(datetime::dateadd(DatePart::Nanosecond, 100, &a).unwrap(), b);
+        assert_eq!(datetime::dateadd(DatePart::Microsecond, 1, &a).unwrap().to_string_repr(), "2026-01-02 03:04:05.1234577");
+        assert_eq!(datetime::datepart(DatePart::Nanosecond, &a).unwrap(), 123_456_700);
+
+        // on disk: new tags going out, both generations coming in
+        assert_eq!(serde_json::to_string(&SqlValue::DateTime(15)).unwrap(), r#"{"DateTime7":15}"#);
+        assert_eq!(serde_json::to_string(&SqlValue::Time(15)).unwrap(), r#"{"Time7":15}"#);
+        assert_eq!(serde_json::to_string(&SqlValue::DateTimeOffset(15, -60)).unwrap(), r#"{"DateTimeOffset7":[15,-60]}"#);
+        let legacy = r#"[{"DateTime":1767323045123456},{"Time":11045123456},{"DateTimeOffset":[1767323045123456,-10800]},{"Date":20455},"Null",{"I32":7},{"String":"x"}]"#;
+        let row: Vec<SqlValue> = serde_json::from_str(legacy).unwrap();
+        assert_eq!(row[0].to_string_repr(), "2026-01-02 03:04:05.123456");
+        assert_eq!(row[1].to_string_repr(), "03:04:05.123456");
+        assert_eq!(row[2].to_string_repr(), "2026-01-02 00:04:05.123456 -03:00");
+        assert_eq!(row[3], SqlValue::Date(20455));
+        assert_eq!(&row[4..], &[SqlValue::Null, SqlValue::I32(7), SqlValue::String("x".into())]);
+        // rewriting a legacy row keeps the instant and moves it to the new tags
+        let rewritten: Vec<SqlValue> = serde_json::from_str(&serde_json::to_string(&row).unwrap()).unwrap();
+        assert_eq!(rewritten, row);
+        assert_eq!(serde_json::to_string(&row[0]).unwrap(), r#"{"DateTime7":17673230451234560}"#);
+    }
+    #[test]
+    fn test_vector_text_binary_and_storage_roundtrip() {
+        let v = SqlValue::Vector(vec![1.0, 2.5, -3.25]);
+        // texto no formato do SQL Server
+        assert_eq!(v.to_string_repr(), "[1.0000000e+000,2.5000000e+000,-3.2500000e+000]");
+        assert_eq!(cast(&v, &SqlType::VarChar { max: None }).unwrap(), SqlValue::String("[1.0000000e+000,2.5000000e+000,-3.2500000e+000]".into()));
+        // texto -> vector(n), com as formas que o SQL Server aceita
+        let t3 = SqlType::Vector { dims: 3 };
+        for s in ["[1.0,2.5,-3.25]", " [1, 2.5 ,-3.25e0] ", "[1.0000000e+000,2.5000000e+000,-3.2500000e+000]"] {
+            assert_eq!(cast(&SqlValue::String(s.into()), &t3).unwrap(), v, "{s}");
+        }
+        // dimensao errada e texto invalido
+        assert!(matches!(cast(&SqlValue::String("[1,2]".into()), &t3), Err(CasError::Sql { number: 42204, .. })));
+        for bad in ["", "[]", "1,2,3", "[1,,3]", "[1,a,3]", "[1,2,inf]", "[nan,1,2]", "{\"a\":1}"] {
+            assert!(matches!(cast(&SqlValue::String(bad.into()), &t3), Err(CasError::Sql { number: 13670, .. })), "{bad}");
+        }
+        assert!(cast(&SqlValue::I32(1), &t3).is_err());
+        assert_eq!(cast(&SqlValue::Null, &t3).unwrap(), SqlValue::Null);
+        // vector(0) = dimensao livre (parametro sem tamanho declarado)
+        assert_eq!(cast(&SqlValue::String("[7]".into()), &SqlType::Vector { dims: 0 }).unwrap(), SqlValue::Vector(vec![7.0]));
+
+        // binario (payload do TDS) ida e volta, e rejeicao de cabecalho invalido
+        let wire = vector::to_wire(&[1.0, 2.5, -3.25]);
+        assert_eq!(wire, [0xA9, 0x01, 0x03, 0, 0, 0, 0, 0, 0, 0, 0x80, 0x3F, 0, 0, 0x20, 0x40, 0, 0, 0x50, 0xC0]);
+        assert_eq!(vector::from_wire(&wire), Some(vec![1.0, 2.5, -3.25]));
+        for (i, b) in [(0usize, 0xAAu8), (1, 2), (2, 4), (4, 1)] {
+            let mut w = wire.clone();
+            w[i] = b;
+            assert_eq!(vector::from_wire(&w), None, "byte {i}");
+        }
+        assert_eq!(vector::from_wire(&wire[..19]), None);
+
+        // em disco: bits exatos de cada elemento (0.1f32 nao sobrevive a 8 digitos decimais em todo caso)
+        let odd = SqlValue::Vector(vec![0.1, f32::MIN_POSITIVE, 16_777_217.0, -0.0]);
+        let json = serde_json::to_string(&odd).unwrap();
+        assert_eq!(json, r#"{"Vector":[1036831949,8388608,1266679808,2147483648]}"#);
+        let SqlValue::Vector(back) = serde_json::from_str::<SqlValue>(&json).unwrap() else { panic!() };
+        let SqlValue::Vector(orig) = &odd else { panic!() };
+        assert_eq!(back.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), orig.iter().map(|x| x.to_bits()).collect::<Vec<_>>());
+
+        // precedencia documentada: json acima de tudo; vector abaixo de char, acima de varbinary
+        assert!(type_precedence(&SqlType::Json) > type_precedence(&SqlType::SqlVariant));
+        assert!(type_precedence(&t3) < type_precedence(&SqlType::Char { len: 1 }));
+        assert!(type_precedence(&t3) > type_precedence(&SqlType::VarBinary { max: None }));
+        assert_eq!(v.sql_type(), t3);
+    }
     #[test]
     fn test_cast_datetime_float_real_roundtrip() {
         let f64_ty = SqlType::Float { n: 53 };

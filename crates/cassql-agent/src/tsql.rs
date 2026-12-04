@@ -67,7 +67,7 @@ fn vg(v: Uuid) -> SqlValue {
     SqlValue::Guid(*v.as_bytes())
 }
 fn vd(t: DateTime<Utc>) -> SqlValue {
-    SqlValue::DateTime(t.with_timezone(&chrono::Local).naive_local().and_utc().timestamp_micros())
+    SqlValue::datetime_micros(t.with_timezone(&chrono::Local).naive_local().and_utc().timestamp_micros())
 }
 fn vdo(t: Option<DateTime<Utc>>) -> SqlValue {
     t.map(vd).unwrap_or(SqlValue::Null)

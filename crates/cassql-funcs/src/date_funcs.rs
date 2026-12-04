@@ -1,7 +1,7 @@
 use cassql_core::{CasError, CasResult};
 use cassql_types::datetime::{
-    self, fixed_datetime_to_dto, naive_date_to_days, naive_datetime_to_micros,
-    naive_time_to_micros, sql_value_to_datetime_parts, validate_datetime_range, DatePart,
+    self, fixed_datetime_to_dto, naive_date_to_days, naive_datetime_to_ticks,
+    naive_time_to_ticks, sql_value_to_datetime_parts, validate_datetime_range, DatePart,
 };
 use cassql_types::SqlValue;
 use chrono::{FixedOffset, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
@@ -138,7 +138,7 @@ fn fn_smalldatetimefromparts(args: &[SqlValue]) -> CasResult<SqlValue> {
         number: 289,
         message: "Cannot construct data type smalldatetime, some of the arguments have values which are not valid.".into(),
     })?;
-    Ok(SqlValue::DateTime(naive_datetime_to_micros(NaiveDateTime::new(date, time))))
+    Ok(SqlValue::DateTime(naive_datetime_to_ticks(NaiveDateTime::new(date, time))))
 }
 
 /// `DATETIMEOFFSETFROMPARTS(y,m,d,h,mi,s,fractions,hour_offset,minute_offset,precision)`.
@@ -176,7 +176,7 @@ fn fn_datetimeoffsetfromparts(args: &[SqlValue]) -> CasResult<SqlValue> {
 fn rewrap_like(orig: &SqlValue, dt: NaiveDateTime) -> SqlValue {
     match orig {
         SqlValue::Date(_) => SqlValue::Date(naive_date_to_days(dt.date())),
-        _ => SqlValue::DateTime(naive_datetime_to_micros(dt)),
+        _ => SqlValue::DateTime(naive_datetime_to_ticks(dt)),
     }
 }
 
@@ -232,7 +232,7 @@ fn fn_date_bucket(args: &[SqlValue]) -> CasResult<SqlValue> {
     let origin = if args.len() == 4 {
         args[3].clone()
     } else {
-        SqlValue::DateTime(naive_datetime_to_micros(
+        SqlValue::DateTime(naive_datetime_to_ticks(
             NaiveDate::from_ymd_opt(1900, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap(),
         ))
     };
@@ -241,12 +241,12 @@ fn fn_date_bucket(args: &[SqlValue]) -> CasResult<SqlValue> {
     let buckets = diff.div_euclid(n);
     let mut res = datetime::dateadd(part, buckets * n, &origin)?;
     // DATEDIFF counts boundaries crossed, so the candidate may overshoot the value by one bucket
-    if datetime::datediff(DatePart::Microsecond, &res, &args[2]).unwrap_or(0) < 0 {
+    if sql_value_to_datetime_parts(&res)?.0 > sql_value_to_datetime_parts(&args[2])?.0 {
         res = datetime::dateadd(part, (buckets - 1) * n, &origin)?;
     }
     match (&args[2], res) {
         (SqlValue::Date(_), SqlValue::DateTime(us)) => {
-            Ok(SqlValue::Date(naive_date_to_days(datetime::micros_to_naive_datetime(us)?.date())))
+            Ok(SqlValue::Date(naive_date_to_days(datetime::ticks_to_naive_datetime(us)?.date())))
         }
         (_, r) => Ok(r),
     }
@@ -255,25 +255,25 @@ fn fn_date_bucket(args: &[SqlValue]) -> CasResult<SqlValue> {
 fn fn_getdate(args: &[SqlValue]) -> CasResult<SqlValue> {
     expect_args("GETDATE", args, 0)?;
     let now = Local::now().naive_local();
-    Ok(SqlValue::DateTime(naive_datetime_to_micros(now)))
+    Ok(SqlValue::DateTime(naive_datetime_to_ticks(now)))
 }
 
 fn fn_getutcdate(args: &[SqlValue]) -> CasResult<SqlValue> {
     expect_args("GETUTCDATE", args, 0)?;
     let now = Utc::now().naive_utc();
-    Ok(SqlValue::DateTime(naive_datetime_to_micros(now)))
+    Ok(SqlValue::DateTime(naive_datetime_to_ticks(now)))
 }
 
 fn fn_sysdatetime(args: &[SqlValue]) -> CasResult<SqlValue> {
     expect_args("SYSDATETIME", args, 0)?;
     let now = Local::now().naive_local();
-    Ok(SqlValue::DateTime(naive_datetime_to_micros(now)))
+    Ok(SqlValue::DateTime(naive_datetime_to_ticks(now)))
 }
 
 fn fn_sysutcdatetime(args: &[SqlValue]) -> CasResult<SqlValue> {
     expect_args("SYSUTCDATETIME", args, 0)?;
     let now = Utc::now().naive_utc();
-    Ok(SqlValue::DateTime(naive_datetime_to_micros(now)))
+    Ok(SqlValue::DateTime(naive_datetime_to_ticks(now)))
 }
 
 fn fn_sysdatetimeoffset(args: &[SqlValue]) -> CasResult<SqlValue> {
@@ -413,7 +413,7 @@ fn fn_datetimefromparts(args: &[SqlValue]) -> CasResult<SqlValue> {
     })?;
     let dt = NaiveDateTime::new(date, time);
     validate_datetime_range(dt)?;
-    Ok(SqlValue::DateTime(naive_datetime_to_micros(dt)))
+    Ok(SqlValue::DateTime(naive_datetime_to_ticks(dt)))
 }
 
 fn fn_datetime2fromparts(args: &[SqlValue]) -> CasResult<SqlValue> {
@@ -445,7 +445,7 @@ fn fn_datetime2fromparts(args: &[SqlValue]) -> CasResult<SqlValue> {
         message: "Invalid time arguments for DATETIME2FROMPARTS.".to_string(),
     })?;
     let dt = NaiveDateTime::new(date, time);
-    Ok(SqlValue::DateTime(naive_datetime_to_micros(dt)))
+    Ok(SqlValue::DateTime(naive_datetime_to_ticks(dt)))
 }
 
 fn fn_timefromparts(args: &[SqlValue]) -> CasResult<SqlValue> {
@@ -469,7 +469,7 @@ fn fn_timefromparts(args: &[SqlValue]) -> CasResult<SqlValue> {
         number: 289,
         message: "Invalid time arguments for TIMEFROMPARTS.".to_string(),
     })?;
-    Ok(SqlValue::Time(naive_time_to_micros(time)))
+    Ok(SqlValue::Time(naive_time_to_ticks(time)))
 }
 
 fn fractions_to_nanos(fractions: i64, precision: u32) -> CasResult<u32> {
@@ -578,7 +578,7 @@ fn fn_switchoffset(args: &[SqlValue]) -> CasResult<SqlValue> {
         }
         _ => {
             let (dt, _) = sql_value_to_datetime_parts(&args[0])?;
-            naive_datetime_to_micros(dt)
+            naive_datetime_to_ticks(dt)
         }
     };
     Ok(SqlValue::DateTimeOffset(utc_us, new_offset_secs))

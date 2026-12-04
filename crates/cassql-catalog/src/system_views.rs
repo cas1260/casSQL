@@ -46,6 +46,9 @@ pub const SYSTEM_TYPES: &[SystemTypeInfo] = &[
     SystemTypeInfo { name: "nvarchar",         system_type_id: 231, max_length: 4000, precision: 0,  scale: 0,  is_character: true  },
     SystemTypeInfo { name: "nchar",            system_type_id: 239, max_length: 4000, precision: 0,  scale: 0,  is_character: true  },
     SystemTypeInfo { name: "xml",              system_type_id: 241, max_length: -1,   precision: 0,  scale: 0,  is_character: false },
+    SystemTypeInfo { name: "json",             system_type_id: 244, max_length: -1,   precision: 0,  scale: 0,  is_character: false },
+    // SQL Server 2025: vector compartilha o system_type_id de varbinary (165) e tem user_type_id 255.
+    SystemTypeInfo { name: "vector",           system_type_id: 165, max_length: 8000, precision: 0,  scale: 0,  is_character: false },
 ];
 
 /// Resolves a SQL Server type name (e.g. `"nvarchar(100)"`, `"decimal(18, 2)"`, `"int"`)
@@ -67,6 +70,15 @@ pub fn system_type_id_for_name(type_name: &str) -> u8 {
             .find(|t| t.name == other)
             .map(|t| t.system_type_id)
             .unwrap_or(167),
+    }
+}
+
+/// `user_type_id` of a system type: equal to `system_type_id`, except `vector` (255).
+pub fn user_type_id_for_name(type_name: &str) -> i32 {
+    if base_type_name(type_name) == "vector" {
+        255
+    } else {
+        system_type_id_for_name(type_name) as i32
     }
 }
 
@@ -318,7 +330,7 @@ pub fn query_system_view(
             for &i in &date_cols {
                 if let Some(SqlValue::String(t)) = row.get(i) {
                     if let Some(us) = parse_ts_micros(t) {
-                        row[i] = SqlValue::DateTime(us);
+                        row[i] = SqlValue::datetime_micros(us);
                     }
                 }
             }
@@ -1477,7 +1489,7 @@ fn sys_columns(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec<SqlV
                 .as_deref()
                 .and_then(|u| catalog.list_user_types_in_db(db).into_iter().find(|x| x.name.eq_ignore_ascii_case(u)))
                 .map(|x| x.object_id)
-                .unwrap_or(type_id);
+                .unwrap_or_else(|| user_type_id_for_name(&col.type_name));
             rows.push(vec![
                 SqlValue::I32(t.object_id),
                 s(col.name.clone()),
@@ -1606,7 +1618,7 @@ fn sys_types(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec<SqlVal
             vec![
                 s(t.name),
                 SqlValue::I32(t.system_type_id as i32),
-                SqlValue::I32(t.system_type_id as i32),
+                SqlValue::I32(user_type_id_for_name(t.name)),
                 SqlValue::I32(4), // sys schema_id
                 SqlValue::Null,
                 SqlValue::I16(t.max_length),

@@ -18,7 +18,8 @@ use cassql_tds::{
     encode_login_ack_full, encode_prelogin_response_full, encode_returnstatus,
     encode_returnvalue_typed, encode_row, encode_typed_colmetadata, encode_typed_row,
     infer_sql_type, negotiate_tds_version, parse_attention, parse_login7,
-    parse_login7_feature_ext, parse_prelogin,
+    encode_feature_ext_ack, parse_login7_feature_ext, parse_prelogin, FEATURE_JSONSUPPORT,
+    FEATURE_VECTORSUPPORT,
     parse_rpc, parse_sql_batch, parse_sql_batch_full, parse_transaction_manager,
     read_packet_async, write_packet_with_options_async, ColumnSpec, EncryptionMode, Packet,
     PacketType, PreLoginVersion, TmRequestType, DEFAULT_COLLATION, DEFAULT_PACKET_SIZE,
@@ -570,9 +571,46 @@ where
     handle_connection_inner(stream, engine, ctx, shutdown_rx, None, false, None).await
 }
 
+/// Tipos nativos do SQL Server 2025 que o cliente negociou no LOGIN7 (FeatureExt).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct WireCaps {
+    json: bool,
+    vector: bool,
+}
+
+/// Tipo anunciado ao cliente: `json`/`vector` nativos (0xF4/0xF5) so para quem negociou o recurso; os demais
+/// recebem nvarchar(max), o fallback do SQL Server para clientes sem UTF8_SUPPORT.
+fn wire_type(t: &cassql_types::SqlType, caps: WireCaps) -> cassql_types::SqlType {
+    use cassql_types::SqlType;
+    match t {
+        SqlType::Json if !caps.json => SqlType::NVarChar { max: None },
+        SqlType::Vector { .. } if !caps.vector => SqlType::NVarChar { max: None },
+        other => other.clone(),
+    }
+}
+
+/// FeatureExt do LOGIN7 -> entradas do FEATUREEXTACK, na ordem pedida. So `json` (0x0D) e `vector` (0x0E)
+/// sao confirmados, sempre na versao 1; confirmar o que nao foi pedido ou uma versao maior derruba o cliente.
+/// NOTE: vector versao 2 (float16) so quando o motor guardar float16.
+fn negotiate_features(requested: &[(u8, Vec<u8>)]) -> (WireCaps, Vec<(u8, Vec<u8>)>) {
+    let mut caps = WireCaps::default();
+    let mut ack = Vec::new();
+    for (id, data) in requested {
+        let asked = matches!(data.as_slice(), [v] if *v >= 1);
+        match *id {
+            FEATURE_JSONSUPPORT if asked && !caps.json => caps.json = true,
+            FEATURE_VECTORSUPPORT if asked && !caps.vector => caps.vector = true,
+            _ => continue,
+        }
+        ack.push((*id, vec![1]));
+    }
+    (caps, ack)
+}
+
 struct ConnState {
     session: Option<SessionState>,
     authenticated: bool,
+    wire: WireCaps,
     negotiated_tds_version: u32,
     packet_size: usize,
     txn_descriptor: [u8; 8],
@@ -585,6 +623,7 @@ impl ConnState {
         Self {
             session: None,
             authenticated: false,
+            wire: WireCaps::default(),
             negotiated_tds_version: TDS_7_4,
             packet_size: DEFAULT_PACKET_SIZE,
             txn_descriptor: [0u8; 8],
@@ -922,13 +961,13 @@ where
         }
     };
 
-    // P3: FeatureExt (MS-TDS 2.2.6.4). Nada e confirmado (sem FEATUREEXTACK), o que a especificacao permite:
-    // o cliente desliga o recurso e o servidor usa o fallback (json -> nvarchar(max), vector -> varchar(max) JSON).
-    // NOTE: JSONTYPE (0xF4) / VECTORTYPE (0xF5) nativos so quando houver SqlType proprio; ai confirmar 0x0D/0x0E.
+    // FeatureExt (MS-TDS 2.2.6.4): JSONSUPPORT e VECTORSUPPORT sao confirmados; o resto e ignorado, o que a
+    // especificacao permite (o cliente desliga o recurso).
     let features = parse_login7_feature_ext(&pkt.data, &login.extension);
+    let (wire_caps, feature_ack) = negotiate_features(&features);
     if !features.is_empty() {
         let ids: Vec<String> = features.iter().map(|(id, _)| format!("0x{:02X}", id)).collect();
-        debug!(peer = %ctx.peer_addr, features = %ids.join(","), "LOGIN7 FeatureExt ignored (not acknowledged)");
+        debug!(peer = %ctx.peer_addr, features = %ids.join(","), json = wire_caps.json, vector = wire_caps.vector, "LOGIN7 FeatureExt");
     }
     let negotiated_ver = negotiate_tds_version(login.tds_version).unwrap_or(TDS_7_4);
     let requested_pkt_size = if login.packet_size == 0 {
@@ -1087,6 +1126,11 @@ where
         SERVER_MINOR,
         SERVER_BUILD,
     ));
+    // FEATUREEXTACK vem depois do LOGINACK e antes do DONE; sem recurso confirmado o token nao e enviado.
+    if !feature_ack.is_empty() {
+        tokens.extend_from_slice(&encode_feature_ext_ack(&feature_ack));
+    }
+    state.wire = wire_caps;
     tokens.extend_from_slice(&encode_done_with_status(DONE_FINAL, 0, 0));
 
     state.negotiated_tds_version = negotiated_ver;
@@ -1222,7 +1266,7 @@ where
                 ));
             }
             let inxact = if in_txn { DONE_INXACT } else { 0 };
-            encode_exec_events(&partial, false, inxact, None, &mut tokens);
+            encode_exec_events(&partial, false, inxact, None, state.wire, &mut tokens);
         }
     }
 
@@ -1260,7 +1304,7 @@ fn encode_batch_success_tokens(
 
     // RT: lote em ordem real de eventos (result sets, contagens de DML inclusive 0, erros nao fatais, mensagens).
     // SET/USE/DDL nao geram evento => DONE final sem DONE_COUNT (sqlcmd/ODBC morre se vier).
-    encode_exec_events(res, nocount, inxact_flag, None, tokens);
+    encode_exec_events(res, nocount, inxact_flag, None, state.wire, tokens);
 }
 
 /// BAK: BACKUP/RESTORE messages carry SQL Server's real message numbers (SMO fires `PercentComplete` on 3211
@@ -1292,6 +1336,7 @@ fn encode_exec_events(
     nocount: bool,
     inxact: u16,
     proc_name: Option<&str>,
+    caps: WireCaps,
     tokens: &mut Vec<u8>,
 ) {
     struct Seg {
@@ -1335,7 +1380,7 @@ fn encode_exec_events(
                     let specs: Vec<ColumnSpec> = rs
                         .columns
                         .iter()
-                        .map(|c| ColumnSpec::new(c.name.clone(), c.sql_type.clone(), c.nullable))
+                        .map(|c| ColumnSpec::new(c.name.clone(), wire_type(&c.sql_type, caps), c.nullable))
                         .collect();
                     cur.extend_from_slice(&encode_typed_colmetadata(&specs));
                     for row in &rs.rows {
@@ -1522,7 +1567,7 @@ where
             }
             emit_txn_envchange_if_changed(state, prev_txn, cur_txn, &res.message, &mut tokens);
 
-            encode_exec_events(&res, nocount, inxact_flag, Some(&proc_name), &mut tokens);
+            encode_exec_events(&res, nocount, inxact_flag, Some(&proc_name), state.wire, &mut tokens);
 
             tokens.extend_from_slice(&encode_returnstatus(res.return_status.unwrap_or(0)));
 
@@ -1532,7 +1577,7 @@ where
                     .iter()
                     .find(|p| p.name.eq_ignore_ascii_case(out_name))
                     .map(|p| p.sql_type.clone())
-                    .unwrap_or_else(|| infer_sql_type(out_val));
+                    .unwrap_or_else(|| wire_type(&infer_sql_type(out_val), state.wire));
                 tokens.extend_from_slice(&encode_returnvalue_typed(
                     ordinal as u16,
                     out_name,
@@ -1555,7 +1600,7 @@ where
                 let sess = state.session.as_mut().expect("session checked");
                 cassql_exec::finalize_error(sess, &err)
             };
-            encode_exec_events(&partial, false, inxact_flag, Some(&proc_name), &mut tokens);
+            encode_exec_events(&partial, false, inxact_flag, Some(&proc_name), state.wire, &mut tokens);
             tokens.extend_from_slice(&encode_doneproc(DONE_ERROR | inxact_flag, 0x00E0, 0));
         }
     }
@@ -2077,6 +2122,7 @@ mod tests {
     enum DecodedToken {
         EnvChange { env_type: u8, new_val_len: u8 },
         LoginAck,
+        FeatureExtAck(Vec<u8>),
         Error { number: i32, message: String },
         Info { number: i32, message: String },
         ColMeta { col_count: u16, first_type_id: Option<u8> },
@@ -2120,6 +2166,16 @@ mod tests {
                     let len = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
                     pos += 2 + len;
                     out.push(DecodedToken::LoginAck);
+                }
+                0xAE => {
+                    // FEATUREEXTACK: (id u8, len u32, dados)* ate 0xFF
+                    let start = pos;
+                    while data[pos] != 0xFF {
+                        let len = u32::from_le_bytes(data[pos + 1..pos + 5].try_into().unwrap()) as usize;
+                        pos += 5 + len;
+                    }
+                    pos += 1;
+                    out.push(DecodedToken::FeatureExtAck(data[start..pos].to_vec()));
                 }
                 TOKEN_ERROR | cassql_tds::TOKEN_INFO => {
                     let len = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
@@ -2260,9 +2316,32 @@ mod tests {
     }
 
     /// P3: 1o byte decide o modo (0x16 TLS strict / 0x12 PRELOGIN); strict sem certificado fecha a conexao;
-    /// LOGIN7 com FeatureExt (conhecidas e desconhecidas) loga normalmente sem FEATUREEXTACK.
+    #[test]
+    fn test_negotiate_features_rules() {
+        let f = |v: &[(u8, &[u8])]| -> Vec<(u8, Vec<u8>)> { v.iter().map(|(i, d)| (*i, d.to_vec())).collect() };
+        // ordem do cliente preservada; versao nunca acima de 1; desconhecidos fora
+        let (caps, ack) = negotiate_features(&f(&[(0x0E, &[2]), (0x04, &[3]), (0x0D, &[1])]));
+        assert_eq!((caps.json, caps.vector), (true, true));
+        assert_eq!(ack, vec![(0x0E, vec![1]), (0x0D, vec![1])]);
+        // versao 0, dado vazio ou tamanho errado: nao confirma (confirmar derrubaria o cliente)
+        let (caps, ack) = negotiate_features(&f(&[(0x0D, &[0]), (0x0E, &[]), (0x0E, &[1, 1])]));
+        assert_eq!((caps, ack.len()), (WireCaps::default(), 0));
+        // repetido: confirma uma vez
+        assert_eq!(negotiate_features(&f(&[(0x0D, &[1]), (0x0D, &[1])])).1.len(), 1);
+        // tipo anunciado: nativo so para quem negociou
+        use cassql_types::SqlType;
+        let none = WireCaps::default();
+        assert_eq!(wire_type(&SqlType::Json, none), SqlType::NVarChar { max: None });
+        assert_eq!(wire_type(&SqlType::Vector { dims: 3 }, none), SqlType::NVarChar { max: None });
+        assert_eq!(wire_type(&SqlType::Vector { dims: 3 }, WireCaps { json: true, vector: false }), SqlType::NVarChar { max: None });
+        assert_eq!(wire_type(&SqlType::Vector { dims: 3 }, WireCaps { json: false, vector: true }), SqlType::Vector { dims: 3 });
+        assert_eq!(wire_type(&SqlType::Json, WireCaps { json: true, vector: false }), SqlType::Json);
+        assert_eq!(wire_type(&SqlType::Int, none), SqlType::Int);
+    }
+    /// LOGIN7 com FeatureExt: json (0x0D) e vector (0x0E) sao confirmados na versao 1, na ordem pedida; o resto
+    /// e ignorado. Sem esses dois, nenhum FEATUREEXTACK e enviado.
     #[tokio::test]
-    async fn test_first_byte_strict_without_cert_and_feature_ext_ignored() {
+    async fn test_first_byte_strict_without_cert_and_feature_ext_ack() {
         assert_eq!(classify_first_byte(0x16), WireStart::TlsStrict);
         assert_eq!(classify_first_byte(PacketType::PreLogin as u8), WireStart::Tds);
         assert_eq!(TDS8_ALPN, b"tds/8.0");
@@ -2291,14 +2370,31 @@ mod tests {
                 ..Login7Request::default()
             });
             let off = wire.len() as u32;
-            wire.extend_from_slice(&[0x10, 2, 0, 0, 0, b'x', 0, 0x0D, 1, 0, 0, 0, 1, 0x0E, 1, 0, 0, 0, 1, 0x77, 0, 0, 0, 0, 0xFF]);
+            // vector pedido na versao 2 (padrao do SqlClient 8): a resposta fica na versao 1, como no SQL Server 2025.
+            wire.extend_from_slice(&[0x10, 2, 0, 0, 0, b'x', 0, 0x0D, 1, 0, 0, 0, 1, 0x0E, 1, 0, 0, 0, 2, 0x77, 0, 0, 0, 0, 0xFF]);
             let ib = u16::from_le_bytes([wire[56], wire[57]]) as usize;
             wire[ib..ib + 4].copy_from_slice(&off.to_le_bytes());
             let total = wire.len() as u32;
             wire[0..4].copy_from_slice(&total.to_le_bytes());
             write_packet_async(&mut s, PacketType::Login7 as u8, &wire).await.unwrap();
             let reply = read_packet_async(&mut s).await.unwrap();
-            assert!(scan_tokens(&reply.data).iter().any(|t| matches!(t, DecodedToken::LoginAck)), "{:?}", scan_tokens(&reply.data));
+            let toks = scan_tokens(&reply.data);
+            let ack_pos = toks.iter().position(|t| matches!(t, DecodedToken::LoginAck)).expect("LOGINACK");
+            // bytes capturados de um SQL Server 2025 real para as entradas 0x0D e 0x0E
+            let fe: Vec<&Vec<u8>> = toks.iter().filter_map(|t| if let DecodedToken::FeatureExtAck(b) = t { Some(b) } else { None }).collect();
+            assert_eq!(fe, vec![&vec![0x0D, 1, 0, 0, 0, 1, 0x0E, 1, 0, 0, 0, 1, 0xFF]], "{:?}", toks);
+            let fe_pos = toks.iter().position(|t| matches!(t, DecodedToken::FeatureExtAck(_))).unwrap();
+            assert!(ack_pos < fe_pos && matches!(toks.last(), Some(DecodedToken::Done { .. })), "{:?}", toks);
+        }
+
+        // Cliente que nao pede json/vector: login sem FEATUREEXTACK (comportamento anterior).
+        {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            do_prelogin(&mut s).await;
+            let reply = do_login7(&mut s, "sa", "StrongPass!123", "master").await;
+            let toks = scan_tokens(&reply.data);
+            assert!(toks.iter().any(|t| matches!(t, DecodedToken::LoginAck)), "{:?}", toks);
+            assert!(!toks.iter().any(|t| matches!(t, DecodedToken::FeatureExtAck(_))), "{:?}", toks);
         }
 
         let _ = shutdown_tx.send(true);

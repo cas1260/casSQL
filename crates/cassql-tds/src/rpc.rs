@@ -1,12 +1,12 @@
 use crate::packet::{Packet, PacketType};
 use crate::tokens::{
     encode_done_with_status, encode_type_info, encode_typed_value, DAYS_0001_TO_1970,
-    DAYS_1900_TO_1970, DONE_ATTN, MICROS_PER_DAY, TYPE_BIGBINARY, TYPE_BIGCHAR, TYPE_BIGVARBIN,
+    DAYS_1900_TO_1970, DONE_ATTN, TICKS_PER_DAY, TYPE_BIGBINARY, TYPE_BIGCHAR, TYPE_BIGVARBIN,
     TYPE_BIGVARCHAR, TYPE_BIT, TYPE_BITN, TYPE_DATE, TYPE_DATETIME, TYPE_DATETIME2,
     TYPE_DATETIMEOFFSET, TYPE_DATETIM4, TYPE_DATETIMN, TYPE_DECIMALN, TYPE_FLT4, TYPE_FLT8,
     TYPE_FLTN, TYPE_GUID, TYPE_INT1, TYPE_INT2, TYPE_INT4, TYPE_INT8, TYPE_INTN, TYPE_MONEY,
     TYPE_MONEY4, TYPE_MONEYN, TYPE_NCHAR, TYPE_NULL, TYPE_NUMERICN, TYPE_NVARCHAR, TYPE_SSVARIANT,
-    TYPE_TIME, TYPE_XML,
+    TYPE_JSON, TYPE_TIME, TYPE_VECTOR, TYPE_XML,
 };
 use cassql_core::{CasError, CasResult, IsolationLevel};
 use cassql_types::{SqlType, SqlValue};
@@ -368,17 +368,12 @@ impl<'a> WireReader<'a> {
     }
 }
 
-fn decode_time_units_to_micros(bytes: &[u8], scale: u8) -> i64 {
+fn decode_time_units_to_ticks(bytes: &[u8], scale: u8) -> i64 {
     let mut le = [0u8; 8];
     let n = bytes.len().min(8);
     le[..n].copy_from_slice(&bytes[..n]);
     let units = u64::from_le_bytes(le);
-    let s = scale.min(7);
-    if s == 7 {
-        (units / 10) as i64
-    } else {
-        (units * 10u64.pow((6 - s) as u32)) as i64
-    }
+    (units * 10u64.pow((7 - scale.min(7)) as u32)) as i64
 }
 
 fn decode_date_u24_to_epoch_days(bytes: &[u8]) -> i32 {
@@ -436,15 +431,15 @@ fn decode_datetime8(bytes: &[u8]) -> SqlValue {
     let ticks_300hz = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as i64;
     let days_epoch = days_1900 - DAYS_1900_TO_1970;
     // TYP: datetime = 1/300 s; SQL Server mostra o tick arredondado ao ms (ticks 37 -> .123, nao .123333).
-    let time_micros = ((ticks_300hz * 10 + 1) / 3) * 1000;
-    SqlValue::DateTime(days_epoch * MICROS_PER_DAY + time_micros)
+    let time_ticks = ((ticks_300hz * 10 + 1) / 3) * 10_000;
+    SqlValue::DateTime(days_epoch * TICKS_PER_DAY + time_ticks)
 }
 
 fn decode_datetime4(bytes: &[u8]) -> SqlValue {
     let days_1900 = u16::from_le_bytes([bytes[0], bytes[1]]) as i64;
     let minutes = u16::from_le_bytes([bytes[2], bytes[3]]) as i64;
     let days_epoch = days_1900 - DAYS_1900_TO_1970;
-    SqlValue::DateTime(days_epoch * MICROS_PER_DAY + minutes * 60_000_000)
+    SqlValue::DateTime(days_epoch * TICKS_PER_DAY + minutes * 600_000_000)
 }
 
 fn decode_typed_param(reader: &mut WireReader<'_>) -> CasResult<(SqlType, SqlValue)> {
@@ -662,7 +657,7 @@ fn decode_typed_param(reader: &mut WireReader<'_>) -> CasResult<(SqlType, SqlVal
                 let b = reader.read_bytes(len)?;
                 Ok((
                     SqlType::Time { scale },
-                    SqlValue::Time(decode_time_units_to_micros(b, scale)),
+                    SqlValue::Time(decode_time_units_to_ticks(b, scale)),
                 ))
             }
         }
@@ -674,11 +669,11 @@ fn decode_typed_param(reader: &mut WireReader<'_>) -> CasResult<(SqlType, SqlVal
             } else if len >= 6 {
                 let b = reader.read_bytes(len)?;
                 let time_len = len - 3;
-                let time_micros = decode_time_units_to_micros(&b[..time_len], scale);
+                let time_ticks = decode_time_units_to_ticks(&b[..time_len], scale);
                 let days_epoch = decode_date_u24_to_epoch_days(&b[time_len..]) as i64;
                 Ok((
                     SqlType::DateTime2 { scale },
-                    SqlValue::DateTime(days_epoch * MICROS_PER_DAY + time_micros),
+                    SqlValue::DateTime(days_epoch * TICKS_PER_DAY + time_ticks),
                 ))
             } else {
                 Err(CasError::Protocol(format!(
@@ -695,14 +690,14 @@ fn decode_typed_param(reader: &mut WireReader<'_>) -> CasResult<(SqlType, SqlVal
             } else if len >= 8 {
                 let b = reader.read_bytes(len)?;
                 let time_len = len - 5;
-                let time_micros = decode_time_units_to_micros(&b[..time_len], scale);
+                let time_ticks = decode_time_units_to_ticks(&b[..time_len], scale);
                 let days_epoch =
                     decode_date_u24_to_epoch_days(&b[time_len..time_len + 3]) as i64;
                 let tz_minutes =
                     i16::from_le_bytes([b[time_len + 3], b[time_len + 4]]) as i32;
                 Ok((
                     SqlType::DateTimeOffset { scale },
-                    SqlValue::DateTimeOffset(days_epoch * MICROS_PER_DAY + time_micros, tz_minutes * 60),
+                    SqlValue::DateTimeOffset(days_epoch * TICKS_PER_DAY + time_ticks, tz_minutes * 60),
                 ))
             } else {
                 Err(CasError::Protocol(format!(
@@ -879,6 +874,37 @@ fn decode_typed_param(reader: &mut WireReader<'_>) -> CasResult<(SqlType, SqlVal
                 Some(bytes) => SqlValue::String(decode_utf16le(&bytes).trim_start_matches('\u{feff}').to_string()),
             };
             Ok((SqlType::Xml, val))
+        }
+        // JSONTYPE (0xF4): sem bytes de TYPE_INFO; valor em PLP UTF-8.
+        TYPE_JSON => {
+            let val = match reader.read_plp()? {
+                None => SqlValue::Null,
+                Some(bytes) => SqlValue::String(String::from_utf8(bytes).map_err(|_| {
+                    CasError::Protocol("json parameter is not valid UTF-8".into())
+                })?),
+            };
+            Ok((SqlType::Json, val))
+        }
+        // VECTORTYPE (0xF5): tamanho maximo (u16) + tipo do elemento, depois tamanho (u16, 0xFFFF = NULL) + valor.
+        TYPE_VECTOR => {
+            let max_len = reader.read_u16_le()? as usize;
+            let elem = reader.read_u8()?;
+            if elem != 0 {
+                return Err(CasError::Protocol(format!(
+                    "unsupported vector element type 0x{:02X} (only float32 is supported)",
+                    elem
+                )));
+            }
+            let ty = SqlType::Vector {
+                dims: (max_len.saturating_sub(cassql_types::vector::HEADER_LEN) / 4) as u16,
+            };
+            let len = reader.read_u16_le()?;
+            if len == 0xFFFF {
+                return Ok((ty, SqlValue::Null));
+            }
+            let vals = cassql_types::vector::from_wire(reader.read_bytes(len as usize)?)
+                .ok_or_else(|| CasError::Protocol("malformed vector parameter value".into()))?;
+            Ok((ty, SqlValue::Vector(vals)))
         }
         // TYP: sql_variant (0x62): u32 max, then u32 length + base type + props + data (0 length = NULL).
         TYPE_SSVARIANT => {

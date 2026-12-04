@@ -9,7 +9,7 @@ use cassql_types::{guid_swap, SqlValue};
 
 const DAYS_0001_TO_1970: i64 = 719_162;
 const DAYS_1900_TO_1970: i64 = 25_567;
-const MICROS_PER_DAY: i64 = 86_400_000_000;
+const TICKS_PER_DAY: i64 = cassql_types::datetime::TICKS_PER_DAY;
 
 /// SQL Server type name (`sys.types.name` with length/precision/scale) or `None` if unsupported.
 /// `length` is `max_length` in bytes (`-1` = max); n(var)char halves it.
@@ -73,7 +73,7 @@ const CP1252_80_9F: [u16; 32] = [
     0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178,
 ];
 
-fn cp1252(bytes: &[u8]) -> String {
+pub(crate) fn cp1252(bytes: &[u8]) -> String {
     bytes
         .iter()
         .map(|&b| match b {
@@ -100,15 +100,11 @@ fn time_len(scale: u8) -> CasResult<usize> {
     }
 }
 
-fn time_micros(b: &[u8], scale: u8) -> i64 {
+fn time_ticks(b: &[u8], scale: u8) -> i64 {
     let mut le = [0u8; 8];
     le[..b.len()].copy_from_slice(b);
     let units = u64::from_le_bytes(le);
-    if scale == 7 {
-        (units / 10) as i64
-    } else {
-        (units * 10u64.pow(6 - scale as u32)) as i64
-    }
+    (units * 10u64.pow(7 - scale as u32)) as i64
 }
 
 fn date_days(b: &[u8]) -> i32 {
@@ -200,14 +196,14 @@ pub fn decode_value(xtype: u8, precision: u8, scale: u8, bytes: &[u8]) -> CasRes
             exact(bytes, 8, "datetime")?;
             let ticks = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as i64;
             let days = i32::from_le_bytes(bytes[4..8].try_into().unwrap()) as i64;
-            let micros = ((ticks * 10 + 1) / 3) * 1000;
-            Ok(SqlValue::DateTime((days - DAYS_1900_TO_1970) * MICROS_PER_DAY + micros))
+            let frac = ((ticks * 10 + 1) / 3) * 10_000;
+            Ok(SqlValue::DateTime((days - DAYS_1900_TO_1970) * TICKS_PER_DAY + frac))
         }
         58 => {
             exact(bytes, 4, "smalldatetime")?;
             let minutes = u16::from_le_bytes([bytes[0], bytes[1]]) as i64;
             let days = u16::from_le_bytes([bytes[2], bytes[3]]) as i64;
-            Ok(SqlValue::DateTime((days - DAYS_1900_TO_1970) * MICROS_PER_DAY + minutes * 60_000_000))
+            Ok(SqlValue::DateTime((days - DAYS_1900_TO_1970) * TICKS_PER_DAY + minutes * 600_000_000))
         }
         40 => {
             exact(bytes, 3, "date")?;
@@ -215,20 +211,20 @@ pub fn decode_value(xtype: u8, precision: u8, scale: u8, bytes: &[u8]) -> CasRes
         }
         41 => {
             exact(bytes, time_len(scale)?, "time")?;
-            Ok(SqlValue::Time(time_micros(bytes, scale)))
+            Ok(SqlValue::Time(time_ticks(bytes, scale)))
         }
         42 => {
             let tl = time_len(scale)?;
             exact(bytes, tl + 3, "datetime2")?;
             let days = date_days(&bytes[tl..]) as i64;
-            Ok(SqlValue::DateTime(days * MICROS_PER_DAY + time_micros(&bytes[..tl], scale)))
+            Ok(SqlValue::DateTime(days * TICKS_PER_DAY + time_ticks(&bytes[..tl], scale)))
         }
         43 => {
             let tl = time_len(scale)?;
             exact(bytes, tl + 5, "datetimeoffset")?;
             let days = date_days(&bytes[tl..tl + 3]) as i64;
             let tz = i16::from_le_bytes([bytes[tl + 3], bytes[tl + 4]]) as i32;
-            Ok(SqlValue::DateTimeOffset(days * MICROS_PER_DAY + time_micros(&bytes[..tl], scale), tz * 60))
+            Ok(SqlValue::DateTimeOffset(days * TICKS_PER_DAY + time_ticks(&bytes[..tl], scale), tz * 60))
         }
         36 => {
             exact(bytes, 16, "uniqueidentifier")?;
@@ -333,12 +329,12 @@ mod tests {
         d.extend_from_slice(&0i32.to_le_bytes());
         assert_eq!(
             decode_value(61, 23, 3, &d).unwrap(),
-            SqlValue::DateTime(-25_567 * MICROS_PER_DAY + 123_000)
+            SqlValue::DateTime(-25_567 * TICKS_PER_DAY + 1_230_000)
         );
         // smalldatetime 1970-01-01 01:30
         let mut s = 90u16.to_le_bytes().to_vec();
         s.extend_from_slice(&25_567u16.to_le_bytes());
-        assert_eq!(decode_value(58, 16, 0, &s).unwrap(), SqlValue::DateTime(90 * 60_000_000));
+        assert_eq!(decode_value(58, 16, 0, &s).unwrap(), SqlValue::DateTime(90 * 600_000_000));
         assert!(decode_value(61, 23, 3, &[0; 4]).is_err());
         assert!(decode_value(58, 16, 0, &[0; 8]).is_err());
     }
@@ -349,20 +345,20 @@ mod tests {
         assert_eq!(decode_value(40, 10, 0, &[0x3A, 0xF9, 0x0A]).unwrap(), SqlValue::Date(0));
         assert_eq!(decode_value(40, 10, 0, &[1, 0, 0]).unwrap(), SqlValue::Date(-719_161));
         // time(0) 00:01:01, time(7) 00:00:01, time(3) 1.5 s, time(5)
-        assert_eq!(decode_value(41, 8, 0, &[61, 0, 0]).unwrap(), SqlValue::Time(61_000_000));
-        assert_eq!(decode_value(41, 16, 7, &[0x80, 0x96, 0x98, 0, 0]).unwrap(), SqlValue::Time(1_000_000));
-        assert_eq!(decode_value(41, 12, 3, &1500u32.to_le_bytes()).unwrap(), SqlValue::Time(1_500_000));
-        assert_eq!(decode_value(41, 14, 5, &[0x10, 0x27, 0, 0, 0]).unwrap(), SqlValue::Time(100_000));
+        assert_eq!(decode_value(41, 8, 0, &[61, 0, 0]).unwrap(), SqlValue::Time(610_000_000));
+        assert_eq!(decode_value(41, 16, 7, &[0x80, 0x96, 0x98, 0, 0]).unwrap(), SqlValue::Time(10_000_000));
+        assert_eq!(decode_value(41, 12, 3, &1500u32.to_le_bytes()).unwrap(), SqlValue::Time(15_000_000));
+        assert_eq!(decode_value(41, 14, 5, &[0x10, 0x27, 0, 0, 0]).unwrap(), SqlValue::Time(1_000_000));
         assert!(decode_value(41, 16, 7, &[0; 3]).is_err());
         assert!(decode_value(41, 16, 8, &[0; 5]).is_err());
         // datetime2(0) epoch and datetime2(3) epoch + 1.5 s
         assert_eq!(decode_value(42, 19, 0, &[0, 0, 0, 0x3A, 0xF9, 0x0A]).unwrap(), SqlValue::DateTime(0));
         let mut d2 = 1500u32.to_le_bytes().to_vec();
         d2.extend_from_slice(&[0x3A, 0xF9, 0x0A]);
-        assert_eq!(decode_value(42, 23, 3, &d2).unwrap(), SqlValue::DateTime(1_500_000));
+        assert_eq!(decode_value(42, 23, 3, &d2).unwrap(), SqlValue::DateTime(15_000_000));
         let mut d7 = vec![0x80, 0x96, 0x98, 0, 0];
         d7.extend_from_slice(&[0x3A, 0xF9, 0x0A]);
-        assert_eq!(decode_value(42, 27, 7, &d7).unwrap(), SqlValue::DateTime(1_000_000));
+        assert_eq!(decode_value(42, 27, 7, &d7).unwrap(), SqlValue::DateTime(10_000_000));
         assert!(decode_value(42, 19, 0, &[0; 5]).is_err());
         // datetimeoffset(0) epoch with -03:00
         let mut o = vec![0, 0, 0, 0x3A, 0xF9, 0x0A];

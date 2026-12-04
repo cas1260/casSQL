@@ -22,3 +22,10 @@ bytes.workspace = true
 crc32fast.workspace = true
 chrono.workspace = true
 uuid.workspace = true
+
+# Ja presente no Cargo.lock; usado so para decodificar varchar em code pages fora de 1252/UTF-8.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Globalization"] }
+
+[dev-dependencies]
+sha2.workspace = true

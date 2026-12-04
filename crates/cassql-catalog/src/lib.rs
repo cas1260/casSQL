@@ -201,6 +201,12 @@ pub fn parse_type_attributes(type_name: &str) -> (i16, u8, u8) {
         }
         "uniqueidentifier" => (16, 0, 0),
         "xml" => (-1, 0, 0),
+        "json" => (-1, 0, 0),
+        // vector(n): cabecalho de 8 bytes + 4 por float32.
+        "vector" => {
+            let n: i16 = params.and_then(|p| p.split(',').next()).and_then(|p| p.trim().parse().ok()).unwrap_or(0);
+            (8 + 4 * n, 0, 0)
+        }
         "timestamp" | "rowversion" => (8, 0, 0),
         "image" | "text" | "ntext" => (16, 0, 0),
         _ => (0, 0, 0),

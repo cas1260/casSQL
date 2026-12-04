@@ -69,14 +69,21 @@ impl From<ColumnDefSer> for ColumnDef {
     }
 }
 
+/// Version of the encoded index keys. 2 = temporal values keyed in 100 ns ticks (before: microseconds).
+const INDEX_KEY_FORMAT: u32 = 2;
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct IndexStore {
+    /// Absent (0) in files written before the tick format: the keys are rebuilt from the heap on open.
+    #[serde(default)]
+    format: u32,
     indexes: HashMap<String, BTreeIndex>,
 }
 
 // PERF: serializa os indices por referencia (antes: clone do mapa inteiro a cada save).
 #[derive(Serialize)]
 struct IndexStoreRef<'a> {
+    format: u32,
     indexes: &'a HashMap<String, BTreeIndex>,
 }
 
@@ -136,7 +143,9 @@ impl StorageManager {
         } else {
             IndexStore::default()
         };
-        let needs_rebuild = data_dir.join("indexes.dirty").exists();
+        // Indices gravados com chaves no formato antigo (microssegundos) sao refeitos do heap uma unica vez.
+        let old_keys = !index_store.indexes.is_empty() && index_store.format < INDEX_KEY_FORMAT;
+        let needs_rebuild = old_keys || data_dir.join("indexes.dirty").exists();
         let mut sm = Self {
             data_dir,
             bp: Arc::new(Mutex::new(bp)),
@@ -191,6 +200,7 @@ impl StorageManager {
 
     fn save_indexes(&self) -> CasResult<()> {
         let store = IndexStoreRef {
+            format: INDEX_KEY_FORMAT,
             indexes: &self.indexes,
         };
         atomic_write_json(&self.data_dir.join("indexes.json"), &store)
@@ -1077,6 +1087,48 @@ mod tests {
             assert_eq!(sm.list_indexes().len(), 1);
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Diretorio gravado por um binario anterior (linhas e chaves de indice em microssegundos): a abertura
+    // refaz as chaves em ticks de 100 ns a partir do heap, uma unica vez.
+    #[test]
+    fn test_legacy_micros_index_keys_are_rebuilt_on_open() {
+        let dir = temp_dir("legacy_idx");
+        let micros: i64 = 1_767_323_045_123_456; // 2026-01-02 03:04:05.123456
+        let rid = {
+            let mut sm = StorageManager::open(dir.clone()).unwrap();
+            sm.create_table(TableDef {
+                name: "ev".into(),
+                columns: vec![ColumnDef { name: "at".into(), type_name: "datetime2(7)".into(), nullable: false }],
+                pages: vec![],
+            })
+            .unwrap();
+            sm.create_index(IndexMeta::new("ix_at", "ev", vec!["at".into()], vec![0], IndexKind::Nonclustered))
+                .unwrap();
+            let legacy_row = format!(r#"[{{"DateTime":{micros}}}]"#).into_bytes();
+            let rid = sm.insert_row_returning_id("ev", legacy_row).unwrap();
+            // a chave antiga era o proprio numero de microssegundos
+            sm.maintain_indexes_on_insert("ev", &[SqlValue::DateTime(micros)], rid).unwrap();
+            sm.checkpoint().unwrap();
+            rid
+        };
+        let path = dir.join("indexes.json");
+        let old = std::fs::read_to_string(&path).unwrap();
+        assert!(old.contains(r#""format":2"#));
+        std::fs::write(&path, old.replace(r#""format":2,"#, "")).unwrap();
+
+        {
+            let sm = StorageManager::open(dir.clone()).unwrap();
+            assert_eq!(sm.index_seek("ix_at", &[SqlValue::DateTime(micros * 10)]).unwrap(), vec![rid]);
+            assert!(sm.index_seek("ix_at", &[SqlValue::DateTime(micros)]).unwrap().is_empty());
+        }
+        // o fechamento regravou o arquivo no formato atual: a proxima abertura nao reconstroi de novo
+        assert!(std::fs::read_to_string(&path).unwrap().contains(r#""format":2"#));
+        assert!(!dir.join("indexes.dirty").exists());
+        let sm = StorageManager::open(dir.clone()).unwrap();
+        assert_eq!(sm.index_seek("ix_at", &[SqlValue::DateTime(micros * 10)]).unwrap(), vec![rid]);
+        drop(sm);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

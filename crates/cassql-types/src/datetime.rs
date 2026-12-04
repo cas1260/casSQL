@@ -8,8 +8,9 @@ use crate::SqlValue;
 
 /// Unix epoch date (1970-01-01).
 const EPOCH_DAYS_CE: i32 = 719_163; // NaiveDate::from_ymd_opt(1970, 1, 1).unwrap().num_days_from_ce()
-const MICROS_PER_SECOND: i64 = 1_000_000;
-const MICROS_PER_DAY: i64 = 86_400 * MICROS_PER_SECOND;
+/// `Time`/`DateTime`/`DateTimeOffset` hold 100 ns ticks (the resolution of `datetime2(7)`).
+pub const TICKS_PER_SECOND: i64 = 10_000_000;
+pub const TICKS_PER_DAY: i64 = 86_400 * TICKS_PER_SECOND;
 const MAX_TZ_OFFSET_SECS: i32 = 14 * 3600;
 
 /// SQL Server DATEPART / DATEADD / DATEDIFF / DATENAME part specifier.
@@ -72,48 +73,48 @@ pub fn days_to_naive_date(days: i32) -> CasResult<NaiveDate> {
         .ok_or_else(|| conversion_date_error("Date value out of range"))
 }
 
-/// Converts a chrono `NaiveTime` into microseconds since midnight (`SqlValue::Time` representation).
-pub fn naive_time_to_micros(t: NaiveTime) -> i64 {
-    (t.num_seconds_from_midnight() as i64) * MICROS_PER_SECOND + (t.nanosecond() / 1000) as i64
+/// Converts a chrono `NaiveTime` into 100 ns ticks since midnight (`SqlValue::Time` representation).
+pub fn naive_time_to_ticks(t: NaiveTime) -> i64 {
+    (t.num_seconds_from_midnight() as i64) * TICKS_PER_SECOND + (t.nanosecond() / 100) as i64
 }
 
-/// Converts microseconds since midnight into a chrono `NaiveTime`.
-pub fn micros_to_naive_time(micros: i64) -> CasResult<NaiveTime> {
-    if !(0..MICROS_PER_DAY).contains(&micros) {
+/// Converts 100 ns ticks since midnight into a chrono `NaiveTime`.
+pub fn ticks_to_naive_time(ticks: i64) -> CasResult<NaiveTime> {
+    if !(0..TICKS_PER_DAY).contains(&ticks) {
         return Err(conversion_date_error("Time value out of range"));
     }
-    let secs = (micros / MICROS_PER_SECOND) as u32;
-    let nanos = ((micros % MICROS_PER_SECOND) * 1000) as u32;
+    let secs = (ticks / TICKS_PER_SECOND) as u32;
+    let nanos = ((ticks % TICKS_PER_SECOND) * 100) as u32;
     NaiveTime::from_num_seconds_from_midnight_opt(secs, nanos)
         .ok_or_else(|| conversion_date_error("Time value out of range"))
 }
 
-/// Converts a chrono `NaiveDateTime` into microseconds since 1970-01-01 00:00:00.
-pub fn naive_datetime_to_micros(dt: NaiveDateTime) -> i64 {
+/// Converts a chrono `NaiveDateTime` into 100 ns ticks since 1970-01-01 00:00:00.
+pub fn naive_datetime_to_ticks(dt: NaiveDateTime) -> i64 {
     let days = naive_date_to_days(dt.date()) as i64;
-    let time_us = naive_time_to_micros(dt.time());
-    days * MICROS_PER_DAY + time_us
+    let time_us = naive_time_to_ticks(dt.time());
+    days * TICKS_PER_DAY + time_us
 }
 
-/// Converts microseconds since 1970-01-01 00:00:00 into a chrono `NaiveDateTime`.
-pub fn micros_to_naive_datetime(micros: i64) -> CasResult<NaiveDateTime> {
-    let days = micros.div_euclid(MICROS_PER_DAY);
-    let rem_us = micros.rem_euclid(MICROS_PER_DAY);
+/// Converts 100 ns ticks since 1970-01-01 00:00:00 into a chrono `NaiveDateTime`.
+pub fn ticks_to_naive_datetime(ticks: i64) -> CasResult<NaiveDateTime> {
+    let days = ticks.div_euclid(TICKS_PER_DAY);
+    let rem_us = ticks.rem_euclid(TICKS_PER_DAY);
     let date = days_to_naive_date(
         i32::try_from(days).map_err(|_| conversion_date_error("DateTime out of range"))?,
     )?;
-    let time = micros_to_naive_time(rem_us)?;
+    let time = ticks_to_naive_time(rem_us)?;
     Ok(NaiveDateTime::new(date, time))
 }
 
-/// Converts a `DateTime<FixedOffset>` into `(utc_micros, offset_seconds)`.
+/// Converts a `DateTime<FixedOffset>` into `(utc_ticks, offset_seconds)`.
 pub fn fixed_datetime_to_dto(dt: DateTime<FixedOffset>) -> (i64, i32) {
     let utc = dt.naive_utc();
-    (naive_datetime_to_micros(utc), dt.offset().local_minus_utc())
+    (naive_datetime_to_ticks(utc), dt.offset().local_minus_utc())
 }
 
-/// Converts `(utc_micros, offset_seconds)` into `DateTime<FixedOffset>`.
-pub fn dto_to_fixed_datetime(utc_micros: i64, offset_secs: i32) -> CasResult<DateTime<FixedOffset>> {
+/// Converts `(utc_ticks, offset_seconds)` into `DateTime<FixedOffset>`.
+pub fn dto_to_fixed_datetime(utc_ticks: i64, offset_secs: i32) -> CasResult<DateTime<FixedOffset>> {
     if !(-MAX_TZ_OFFSET_SECS..=MAX_TZ_OFFSET_SECS).contains(&offset_secs) {
         return Err(conversion_date_error(
             "Timezone offset must be between -14:00 and +14:00",
@@ -121,20 +122,20 @@ pub fn dto_to_fixed_datetime(utc_micros: i64, offset_secs: i32) -> CasResult<Dat
     }
     let offset = FixedOffset::east_opt(offset_secs)
         .ok_or_else(|| conversion_date_error("Invalid timezone offset"))?;
-    let utc_naive = micros_to_naive_datetime(utc_micros)?;
+    let utc_naive = ticks_to_naive_datetime(utc_ticks)?;
     let utc_dt = Utc.from_utc_datetime(&utc_naive);
     Ok(utc_dt.with_timezone(&offset))
 }
 
-/// Truncates/rounds time microseconds to the requested fractional second scale (0..=7).
-pub fn apply_time_scale(micros: i64, scale: u8) -> i64 {
-    let s = scale.min(6);
-    let step = 10_i64.pow((6 - s) as u32);
+/// Truncates/rounds time ticks to the requested fractional second scale (0..=7).
+pub fn apply_time_scale(ticks: i64, scale: u8) -> i64 {
+    let s = scale.min(7);
+    let step = 10_i64.pow((7 - s) as u32);
     if step <= 1 {
-        return micros;
+        return ticks;
     }
-    let rem = micros.rem_euclid(step);
-    let base = micros - rem;
+    let rem = ticks.rem_euclid(step);
+    let base = ticks - rem;
     if rem * 2 >= step {
         base + step
     } else {
@@ -192,55 +193,46 @@ pub fn format_date(days: i32) -> String {
     }
 }
 
-/// Formats `SqlValue::Time(micros)` with optional fractional seconds scale (0..=7).
-pub fn format_time(micros: i64, scale: Option<u8>) -> String {
-    match micros_to_naive_time(micros) {
+/// Formats `SqlValue::Time(ticks)` with optional fractional seconds scale (0..=7).
+pub fn format_time(ticks: i64, scale: Option<u8>) -> String {
+    match ticks_to_naive_time(ticks) {
         Ok(t) => format_naive_time(t, scale),
-        Err(_) => micros.to_string(),
+        Err(_) => ticks.to_string(),
     }
 }
 
 fn format_naive_time(t: NaiveTime, scale: Option<u8>) -> String {
     let base = t.format("%H:%M:%S").to_string();
-    let us = t.nanosecond() / 1000;
+    let frac = format!("{:07}", t.nanosecond() / 100);
     match scale {
         Some(0) => base,
-        Some(s) => {
-            let frac = format!("{:06}", us);
-            let s_usize = (s as usize).min(7);
-            if s_usize <= 6 {
-                format!("{}.{}", base, &frac[..s_usize])
-            } else {
-                format!("{}.{}0", base, frac)
-            }
-        }
+        Some(s) => format!("{}.{}", base, &frac[..(s as usize).min(7)]),
         None => {
-            if us == 0 {
+            let trimmed = frac.trim_end_matches('0');
+            if trimmed.is_empty() {
                 base
             } else {
-                let frac = format!("{:06}", us);
-                let trimmed = frac.trim_end_matches('0');
                 format!("{}.{}", base, trimmed)
             }
         }
     }
 }
 
-/// Formats `SqlValue::DateTime(micros)` as `YYYY-MM-DD HH:MM:SS[.fff]`.
-pub fn format_datetime(micros: i64, scale: Option<u8>) -> String {
-    match micros_to_naive_datetime(micros) {
+/// Formats `SqlValue::DateTime(ticks)` as `YYYY-MM-DD HH:MM:SS[.fff]`.
+pub fn format_datetime(ticks: i64, scale: Option<u8>) -> String {
+    match ticks_to_naive_datetime(ticks) {
         Ok(dt) => {
             let d = dt.date().format("%Y-%m-%d").to_string();
             let t = format_naive_time(dt.time(), scale);
             format!("{} {}", d, t)
         }
-        Err(_) => micros.to_string(),
+        Err(_) => ticks.to_string(),
     }
 }
 
-/// Formats `SqlValue::DateTimeOffset(utc_micros, offset_secs)` as `YYYY-MM-DD HH:MM:SS[.fff] +HH:MM`.
-pub fn format_datetimeoffset(utc_micros: i64, offset_secs: i32, scale: Option<u8>) -> String {
-    match dto_to_fixed_datetime(utc_micros, offset_secs) {
+/// Formats `SqlValue::DateTimeOffset(utc_ticks, offset_secs)` as `YYYY-MM-DD HH:MM:SS[.fff] +HH:MM`.
+pub fn format_datetimeoffset(utc_ticks: i64, offset_secs: i32, scale: Option<u8>) -> String {
+    match dto_to_fixed_datetime(utc_ticks, offset_secs) {
         Ok(dt) => {
             let local = dt.naive_local();
             let d = local.date().format("%Y-%m-%d").to_string();
@@ -248,7 +240,7 @@ pub fn format_datetimeoffset(utc_micros: i64, offset_secs: i32, scale: Option<u8
             let tz = format_tz_offset(offset_secs);
             format!("{} {} {}", d, t, tz)
         }
-        Err(_) => format!("{}+{}", utc_micros, offset_secs),
+        Err(_) => format!("{}+{}", utc_ticks, offset_secs),
     }
 }
 
@@ -661,9 +653,9 @@ pub fn sql_value_to_datetime_parts(val: &SqlValue) -> CasResult<(NaiveDateTime, 
         SqlValue::Date(d) => Ok((days_to_naive_date(*d)?.and_hms_opt(0, 0, 0).unwrap(), None)),
         SqlValue::Time(t) => {
             let base = NaiveDate::from_ymd_opt(1900, 1, 1).unwrap();
-            Ok((base.and_time(micros_to_naive_time(*t)?), None))
+            Ok((base.and_time(ticks_to_naive_time(*t)?), None))
         }
-        SqlValue::DateTime(us) => Ok((micros_to_naive_datetime(*us)?, None)),
+        SqlValue::DateTime(us) => Ok((ticks_to_naive_datetime(*us)?, None)),
         SqlValue::DateTimeOffset(us, off) => {
             let dt = dto_to_fixed_datetime(*us, *off)?;
             Ok((dt.naive_local(), Some(*off)))
@@ -736,6 +728,11 @@ pub fn days_in_month(year: i32, month: u32) -> u32 {
     }
 }
 
+/// DATEADD(nanosecond): the engine resolution is 100 ns; 1..=49 rounds down and 50..=99 rounds up.
+fn ns_to_ticks(nanos: i64) -> i64 {
+    nanos.saturating_add(50).div_euclid(100)
+}
+
 /// SQL Server `DATEADD(datepart, number, date)`.
 pub fn dateadd(part: DatePart, number: i64, val: &SqlValue) -> CasResult<SqlValue> {
     if val.is_null() {
@@ -744,12 +741,12 @@ pub fn dateadd(part: DatePart, number: i64, val: &SqlValue) -> CasResult<SqlValu
     match val {
         SqlValue::Time(us) => {
             let delta_us: i128 = match part {
-                DatePart::Hour => (number as i128) * (3600 * MICROS_PER_SECOND as i128),
-                DatePart::Minute => (number as i128) * (60 * MICROS_PER_SECOND as i128),
-                DatePart::Second => (number as i128) * (MICROS_PER_SECOND as i128),
-                DatePart::Millisecond => (number as i128) * 1_000,
-                DatePart::Microsecond => number as i128,
-                DatePart::Nanosecond => (number as i128) / 1_000,
+                DatePart::Hour => (number as i128) * (3600 * TICKS_PER_SECOND as i128),
+                DatePart::Minute => (number as i128) * (60 * TICKS_PER_SECOND as i128),
+                DatePart::Second => (number as i128) * (TICKS_PER_SECOND as i128),
+                DatePart::Millisecond => (number as i128) * 10_000,
+                DatePart::Microsecond => (number as i128) * 10,
+                DatePart::Nanosecond => ns_to_ticks(number) as i128,
                 _ => {
                     return Err(CasError::Sql {
                         number: 9810,
@@ -757,7 +754,7 @@ pub fn dateadd(part: DatePart, number: i64, val: &SqlValue) -> CasResult<SqlValu
                     });
                 }
             };
-            let new_us = ((*us as i128) + delta_us).rem_euclid(MICROS_PER_DAY as i128) as i64;
+            let new_us = ((*us as i128) + delta_us).rem_euclid(TICKS_PER_DAY as i128) as i64;
             Ok(SqlValue::Time(new_us))
         }
         SqlValue::Date(days) => {
@@ -809,9 +806,9 @@ pub fn dateadd(part: DatePart, number: i64, val: &SqlValue) -> CasResult<SqlValu
             Ok(SqlValue::DateTimeOffset(new_utc_us, off))
         }
         SqlValue::DateTime(us) => {
-            let dt = micros_to_naive_datetime(*us)?;
+            let dt = ticks_to_naive_datetime(*us)?;
             let new_dt = add_part_to_naive_dt(dt, part, number)?;
-            Ok(SqlValue::DateTime(naive_datetime_to_micros(new_dt)))
+            Ok(SqlValue::DateTime(naive_datetime_to_ticks(new_dt)))
         }
         SqlValue::String(_) => {
             let (dt, off) = sql_value_to_datetime_parts(val)?;
@@ -822,7 +819,7 @@ pub fn dateadd(part: DatePart, number: i64, val: &SqlValue) -> CasResult<SqlValu
                 let (new_utc_us, o) = fixed_datetime_to_dto(new_dto);
                 Ok(SqlValue::DateTimeOffset(new_utc_us, o))
             } else {
-                Ok(SqlValue::DateTime(naive_datetime_to_micros(new_dt)))
+                Ok(SqlValue::DateTime(naive_datetime_to_ticks(new_dt)))
             }
         }
         _ => Err(conversion_date_error("DATEADD requires a date/time argument")),
@@ -858,7 +855,7 @@ fn add_part_to_naive_dt(dt: NaiveDateTime, part: DatePart, number: i64) -> CasRe
         DatePart::Second => checked_add(Duration::try_seconds(number))?,
         DatePart::Millisecond => checked_add(Duration::try_milliseconds(number))?,
         DatePart::Microsecond => checked_add(Some(Duration::microseconds(number)))?,
-        DatePart::Nanosecond => checked_add(Some(Duration::nanoseconds(number)))?,
+        DatePart::Nanosecond => checked_add(Some(Duration::nanoseconds(ns_to_ticks(number) * 100)))?,
         DatePart::TzOffset => {
             return Err(CasError::Sql {
                 number: 9810,
@@ -916,13 +913,15 @@ pub fn datediff(part: DatePart, start: &SqlValue, end: &SqlValue) -> CasResult<i
             es - ss
         }
         DatePart::Millisecond => {
-            let s_ms = naive_datetime_to_micros(s_dt).div_euclid(1_000);
-            let e_ms = naive_datetime_to_micros(e_dt).div_euclid(1_000);
+            let s_ms = naive_datetime_to_ticks(s_dt).div_euclid(10_000);
+            let e_ms = naive_datetime_to_ticks(e_dt).div_euclid(10_000);
             e_ms - s_ms
         }
-        DatePart::Microsecond => naive_datetime_to_micros(e_dt) - naive_datetime_to_micros(s_dt),
-        DatePart::Nanosecond => (naive_datetime_to_micros(e_dt) - naive_datetime_to_micros(s_dt))
-            .checked_mul(1_000)
+        DatePart::Microsecond => {
+            naive_datetime_to_ticks(e_dt).div_euclid(10) - naive_datetime_to_ticks(s_dt).div_euclid(10)
+        }
+        DatePart::Nanosecond => (naive_datetime_to_ticks(e_dt) - naive_datetime_to_ticks(s_dt))
+            .checked_mul(100)
             .ok_or_else(|| conversion_date_error("DATEDIFF overflow"))?,
         DatePart::TzOffset => {
             return Err(CasError::Sql {

@@ -1,6 +1,6 @@
 # Matriz de Compatibilidade — casSQL vs. Microsoft SQL Server
 
-Este documento estabelece a matriz oficial de compatibilidade técnica do **casSQL (`v0.1.0`)** frente às versões do **Microsoft SQL Server (2008 / 2008 R2 até 2025)**, aos drivers clientes reais e às plataformas-alvo (**Windows x64**, **macOS** e **Linux / Docker**).
+Este documento estabelece a matriz oficial de compatibilidade técnica do **casSQL (`v0.1.1`)** frente às versões do **Microsoft SQL Server (2008 / 2008 R2 até 2025)**, aos drivers clientes reais e às plataformas-alvo (**Windows x64**, **macOS** e **Linux / Docker**).
 
 > **Declaração de Transparência Técnica:** O casSQL **NÃO** declara 100% de compatibilidade com o Microsoft SQL Server enquanto existirem recursos classificados como `PARCIAL`, `NÃO SUPORTADO`, `NÃO VALIDADO` ou `BLOQUEADO`. Nenhuma linha desta matriz utiliza suposições ou resultados simulados: todas as classificações refletem evidências objetivas medidas em **2026-11-30** — suíte automatizada de **336 testes (336 passed, 0 failed, 1 ignored, 0 warnings de compilação, 0 warnings de Clippy)**, testes ao vivo com **5 drivers externos reais** e a **auditoria completa de 462 comandos T-SQL** (**247 PASS, 76 PARTIAL, 0 FAIL, 131 UNSUPPORTED, 8 DEPRECATED, 0 BLOCKED**).
 
@@ -12,7 +12,7 @@ Este documento estabelece a matriz oficial de compatibilidade técnica do **casS
 | :--- | :--- |
 | **`COMPATÍVEL`** | Funcionalidade implementada de forma real no código-fonte e comprovada por testes automatizados, drivers reais e/ou auditoria T-SQL ao vivo no escopo descrito. |
 | **`PARCIAL`** | Subconjunto funcional implementado e testado, com lacunas conhecidas em relação à totalidade do recurso no Microsoft SQL Server. |
-| **`NÃO SUPORTADO`** | Recurso não implementado na versão atual (`v0.1.0`). |
+| **`NÃO SUPORTADO`** | Recurso não implementado na versão atual (`v0.1.1`). |
 | **`NÃO VALIDADO`** | Interface/protocolo implementado conforme especificação pública, porém ainda não executado em runtime contra o alvo/cliente específico. |
 | **`BLOQUEADO`** | Validação impedida por ausência de insumo ou ambiente externo autorizado (ex.: arquivo `.bak` oficial produzido por instância licenciada do Microsoft SQL Server). |
 
@@ -24,7 +24,7 @@ Validada em **2026-11-30** (Windows x64 MSVC `rustc 1.97.1` / `cargo 1.97.1`) e 
 
 | Plataforma / Target Rust | Checagem / Compilação | Serviço Nativo | Status | Evidência / Motivo |
 | :--- | :--- | :--- | :--- | :--- |
-| **Windows x64 MSVC (`x86_64-pc-windows-msvc`)** | `RUSTFLAGS="-D warnings" cargo build --release --workspace --locked` + `cargo test --workspace --locked` | Windows Service via wrapper **WinSW / NSSM** (`cassql-cli service-config --os windows`) | **`COMPATÍVEL`** | **B1 resolvido (2026-11-30):** build release nativo OK (0 warnings): `cassql.exe` (14.755.328 B) e `cassql-cli.exe` (6.565.888 B); **336/336 testes aprovados**; 0 warnings Clippy; 10/10 smoke tests e 462 comandos T-SQL auditados ao vivo. Nota: binário de console sem SCM nativo (`StartServiceCtrlDispatcher`), usar WinSW/NSSM. |
+| **Windows x64 MSVC (`x86_64-pc-windows-msvc`)** | `RUSTFLAGS="-D warnings" cargo build --release --workspace --locked` + `cargo test --workspace --locked` | Windows Service nativo (`sc.exe`; WinSW / NSSM opcionais, `cassql-cli service-config --os windows`) | **`COMPATÍVEL`** | **B1 resolvido (2026-11-30):** build release nativo OK (0 warnings): `cassql.exe` (14.755.328 B) e `cassql-cli.exe` (6.565.888 B); **336/336 testes aprovados**; 0 warnings Clippy; 10/10 smoke tests e 462 comandos T-SQL auditados ao vivo. `cassql.exe` implementa o SCM (`StartServiceCtrlDispatcher`): `sc.exe start`/`stop` validados ao vivo em 2026-12-03. |
 | **macOS Apple Silicon (`aarch64-apple-darwin`)** | `cargo build --release --workspace` + `cargo test --workspace` | `launchd` (`LaunchAgent` / `LaunchDaemon`) | **`COMPATÍVEL`** | Build release validado nativamente com 0 warnings; `launchd` plist/helper testado em `cassql-platform`; drivers DBeaver `mssql-jdbc`, SMO/SqlClient, unixODBC e FreeTDS validados em macOS ARM64. |
 | **macOS Intel (`x86_64-apple-darwin`)** | `cargo check --workspace --target x86_64-apple-darwin` + workflow CI/Release | `launchd` (`LaunchAgent` / `LaunchDaemon`) | **`PARCIAL`** | `cargo check` aprovado com 0 warnings e empacotamento automatizado em `.github/workflows/release.yml`; execução local em hardware Intel x86_64 não realizada. |
 | **Linux x64 (`x86_64-unknown-linux-gnu`) / Docker** | `Dockerfile` multi-stage + `docker-compose.yml` + CI `ubuntu-latest` | `systemd` (`cassql-cli service-config --os linux`) | **`PARCIAL`** | Gerador `SystemdServiceSpec` implementado e testado em `cassql-platform`/`cassql-cli`, imagem multi-stage non-root `cassql` e CI Ubuntu em `.github/workflows/ci.yml`; validação em runtime Linux depende de execução no CI/Docker. |
@@ -45,7 +45,7 @@ O catálogo do casSQL adota `compatibility_level = 160` (SQL Server 2022) por pa
 | **SQL Server 2017** | `140` | TDS 7.4 | `CONCAT_WS`, `TRIM`, `TRANSLATE`, suporte multiplataforma (Windows/macOS/Linux); **sem** Graph Tables | **`PARCIAL`** |
 | **SQL Server 2019** | `150` | TDS 7.4 | UTF-8 nativo, núcleo relacional/procedural; **sem** PolyBase / Big Data Clusters / Enclaves | **`PARCIAL`** |
 | **SQL Server 2022** | `160` (padrão) | TDS 7.4 / 8.0 | Alvo principal (`PreLoginVersion::SQL_SERVER_2022`, `compat 160`, **TDS 8.0 Strict TLS** ALPN `tds/8.0`, **`IS [NOT] DISTINCT FROM`**); **sem** Ledger / S3 / Azure Synapse Link | **`PARCIAL`** |
-| **SQL Server 2025** | `170` | TDS 8.0 | Negociação TDS 8.0 Strict + validação inicial de `json`, `vector(n)` e `VECTOR_DISTANCE` (fallback textual no fio, sem tokens wire `0xF4`/`0xF5` nem `float16`) | **`PARCIAL`** |
+| **SQL Server 2025** | `170` | TDS 8.0 | Negociação TDS 8.0 Strict + `json`, `vector(n)` float32 e `VECTOR_DISTANCE`, com `JSONTYPE 0xF4`/`VECTORTYPE 0xF5` nativos no fio para clientes que negociam `FeatureExt` (sem `float16`) | **`PARCIAL`** |
 
 ---
 
@@ -109,11 +109,11 @@ Em **2026-11-30**, o inventário normalizado de **462 comandos T-SQL** do Micros
 | Inteiros e booleanos (`BIT`, `TINYINT`, `SMALLINT`, `INT`, `BIGINT`) com overflow (`8115`) e divisão por zero (`8134`) | **`COMPATÍVEL`** | Validado em `cassql-types` (14 testes). |
 | Exatos (`DECIMAL(p,s)`/`NUMERIC(p,s)` até precisão 38, `MONEY`, `SMALLMONEY`) e flutuantes (`REAL`, `FLOAT`) | **`COMPATÍVEL`** | Aritmética exata `i128` validada em `cassql-types`. |
 | Texto e binário (`CHAR`, `VARCHAR`, `NCHAR`, `NVARCHAR`, `MAX`/PLP, `BINARY`, `VARBINARY`, `UNIQUEIDENTIFIER`) | **`COMPATÍVEL`** | Validado em `cassql-types`, `cassql-tds` e `cassql-storage` (incluindo LOB > 7.000 bytes). |
-| Data e hora (`DATE`, `TIME`, `DATETIME`, `DATETIME2`, `SMALLDATETIME`, `DATETIMEOFFSET`) e `CAST(datetime AS float/real)` bidirecional | **`PARCIAL`** | Aritmética de datas e conversão `CAST(datetime AS float/real)` (epoch `1900-01-01`, erro `242` fora de faixa) validadas; **limitação documentada:** `datetime2(7)` armazena internamente em microssegundos (`i64`, 6 casas decimais — a 7ª casa de 100 ns é truncada na leitura e emitida como `0`). |
+| Data e hora (`DATE`, `TIME`, `DATETIME`, `DATETIME2`, `SMALLDATETIME`, `DATETIMEOFFSET`) e `CAST(datetime AS float/real)` bidirecional | **`COMPATÍVEL`** | Aritmética de datas e conversão `CAST(datetime AS float/real)` (epoch `1900-01-01`, erro `242` fora de faixa) validadas; `datetime2(7)`, `time(7)` e `datetimeoffset(7)` guardam ticks de 100 ns (`i64`), com a 7ª casa preservada em armazenamento, índices, backup e TDS (validado ao vivo com `sqlcmd` em 2026-12-03, incluindo dados gravados pela `v0.1.0`). |
 | Conversões (`CAST`, `CONVERT` com estilos SQL Server, `TRY_CAST`, `TRY_CONVERT`, **`PARSE` / `TRY_PARSE` com cultura `USING '<cultura>'`**) | **`COMPATÍVEL`** | Validado com culturas `pt-BR`, `de-DE`, `en-US`, etc. (`'1.234,56'`, `'25/12/2026'`, erro `9819` e `NULL` em `TRY_PARSE`). |
-| Tipos `json` e `vector(n)` + `VECTOR_DISTANCE` (SQL Server 2025) | **`PARCIAL`** | Validação de sintaxe/dimensão e `VECTOR_DISTANCE` funcionais no motor; tráfego no fio usa fallback `NVARCHAR`/`VARCHAR` (tokens nativos `JSONTYPE 0xF4`/`VECTORTYPE 0xF5` e `float16` ainda não implementados). |
+| Tipos `json` e `vector(n)` + `VECTOR_DISTANCE` (SQL Server 2025) | **`PARCIAL`** | Tipos nativos no motor e no fio: `FEATUREEXTACK` para `JSONSUPPORT`/`VECTORSUPPORT` (versão 1) e `JSONTYPE 0xF4`/`VECTORTYPE 0xF5` em colunas, parâmetros RPC e `RETURNVALUE`, conferidos em 2026-12-03 contra um SQL Server 2025 real com `Microsoft.Data.SqlClient` 8.0.0 (0 diferenças de metadados e de valores). Fallback em texto para clientes sem a negociação. Pendente: `vector` `float16`, `sp_describe_first_result_set` e `DATALENGTH` como `int`. |
 | Collations (`SQL_Latin1_General_CP1_CI_AS`, `CS_AS`, `Latin1_General_BIN2`), lógica 3VL e `LIKE` | **`PARCIAL`** | 3 collations principais validadas; catálogo completo de centenas de collations Windows/SQL não implementado. |
-| Tipos `GEOGRAPHY`, `GEOMETRY`, `HIERARCHYID` | **`NÃO SUPORTADO`** | Fora de escopo na `v0.1.0`. |
+| Tipos `GEOGRAPHY`, `GEOMETRY`, `HIERARCHYID` | **`NÃO SUPORTADO`** | Fora de escopo na `v0.1.1`. |
 
 ### 5.3. Armazenamento, Índices, WAL, ACID e MVCC
 
@@ -123,7 +123,7 @@ Em **2026-11-30**, o inventário normalizado de **462 comandos T-SQL** do Micros
 | Índices B-Tree (seek, range scan, unique, clustered/nonclustered, composto) | **`PARCIAL`** | Funcionais e persistidos via `indexes.json`; mantidos em memória (escalabilidade limitada para datasets muito grandes) e `ALTER INDEX DISABLE` ainda parcial. |
 | Write-Ahead Log (WAL) com CRC32, `repair_tail()` e Crash Recovery ARIES (DML + DDL `CREATE/DROP TABLE`) | **`COMPATÍVEL`** | Validado em `cassql-wal` (6 testes), `cassql-exec` e `integration_e2e`. |
 | 6 níveis de isolamento, 12 modos de lock, escalonamento, detector de deadlock (`1205`) e MVCC (`3960`) | **`COMPATÍVEL`** | Validado em `cassql-txn` (23 testes). |
-| Índices Columnstore físicos, Full-Text Search, Indexed Views materializadas, Particionamento físico de filegroups | **`NÃO SUPORTADO`** | Não implementados na `v0.1.0` (`CREATE COLUMNSTORE INDEX` / `SWITCH` aceitos apenas como stub parcial). |
+| Índices Columnstore físicos, Full-Text Search, Indexed Views materializadas, Particionamento físico de filegroups | **`NÃO SUPORTADO`** | Não implementados na `v0.1.1` (`CREATE COLUMNSTORE INDEX` / `SWITCH` aceitos apenas como stub parcial). |
 
 ### 5.4. Protocolo MS-TDS 7.4/8.0, TLS e Drivers Externos
 
@@ -144,8 +144,8 @@ Em **2026-11-30**, o inventário normalizado de **462 comandos T-SQL** do Micros
 | :--- | :--- | :--- |
 | `BACKUP DATABASE` / `BACKUP LOG` (`Full`, `Differential`, `TransactionLog`, `CopyOnly`, `COMPRESSION`, `CHECKSUM`/`NO_CHECKSUM` padrão, `INIT`/`NOINIT`, AES-256-GCM) | **`COMPATÍVEL`** | Validado em `cassql-backup` (23 testes), `cassql-cli`, `integration_e2e` e auditoria `BACKUP_RESTORE` (**8/9 PASS**; apenas `RESTORE REWINDONLY` de fita não suportado). `HasBackupChecksums` no `HEADERONLY` reflete fielmente `WITH CHECKSUM`. |
 | `RESTORE DATABASE` / `LOG` / `HEADERONLY` / `FILELISTONLY` / `LABELONLY` / `VERIFYONLY` (`FILE`, `MOVE`, `REPLACE`, `RECOVERY`, `NORECOVERY`, `STANDBY`, `CHECKSUM`, `STOPAT`) em `.bak` nativos casSQL | **`COMPATÍVEL`** | Ciclo completo validado com detecção de corrupção/truncamento e cadeias `NORECOVERY -> RECOVERY`. |
-| Parser binário MTF 1.0 + decodificador `sql_page.rs` de páginas SQL Server de 8 KB | **`PARCIAL`** | Validado contra páginas reais dos `.mdf` de sistema (`master`: 26.673, `model`: 19.723, `msdb`: 56.950 registros, 0 falhos, checksums 100% válidos, via teste `#[ignore]` `report_real_mdf_pages` + `CASSQL_MDF_FIXTURES`), além de vetores sintéticos; PFS/GAM/IAM/LOB externos ainda não interpretados. |
-| Restauração ponta a ponta de arquivos `.bak` externos produzidos por instância oficial do Microsoft SQL Server | **`BLOQUEADO`** | Nenhum arquivo `.bak` oficial autorizado disponível no repositório/ambiente; streams `MQDA` com compressão proprietária ou criptografia SQL Server retornam erro explícito em `cassql-backup/src/engine.rs`. |
+| Parser binário MTF 1.0 + decodificador `sql_page.rs` de páginas SQL Server de 8 KB | **`PARCIAL`** | Validado contra páginas reais dos `.mdf` de sistema (`master`: 26.673, `model`: 19.723, `msdb`: 56.950 registros, 0 falhos, checksums 100% válidos, via teste `#[ignore]` `report_real_mdf_pages` + `CASSQL_MDF_FIXTURES`), além de vetores sintéticos; PFS e LOB fora da linha são lidos pelo `mdf_reader.rs`; GAM/IAM não são interpretados. |
+| `RESTORE DATABASE` de arquivos `.bak` produzidos por instância oficial do Microsoft SQL Server | **`PARCIAL`** | Backup completo em um único arquivo, sem compressão e sem criptografia (`cassql-backup/src/msbak.rs`): tabelas, colunas, linhas e `IDENTITY`. Conferido em 2026-12-03 valor a valor contra SQL Server 2019 e 2025 e por contagem nas amostras `AdventureWorksLT` 2012 a 2022 (teste `#[ignore]` `ms_bak_fixtures` + `CASSQL_BAK_FIXTURES`; os `.bak` não ficam no repositório). Recusados com erro próprio: comprimidos, diferenciais, de log, de filegroup, em stripe e os tirados com transações em andamento (log não reaplicado). Não importados: índices, constraints, módulos, tabelas com compressão `ROW`/`PAGE`, `sql_variant`, `hierarchyid`, colunas sparse. Criptografados: não testado. |
 
 ### 5.6. Segurança, Catálogos, DMVs, SQL Agent e Recursos Enterprise
 
@@ -156,4 +156,4 @@ Em **2026-11-30**, o inventário normalizado de **462 comandos T-SQL** do Micros
 | 80+ views `sys.*` / `INFORMATION_SCHEMA.*` + 5 DMVs vivas (`sys.dm_exec_*`, `sys.dm_tran_locks`) + `@@CONNECTIONS` ao vivo | **`COMPATÍVEL`** | Validado em `cassql-catalog` (12 testes), `cassql-diag` (4 testes), SMO e DBeaver. |
 | `DBCC CHECKDB`, `DBCC USEROPTIONS`, `sp_configure`, `sp_who`/`sp_who2`, `sp_help*`, `sp_spaceused`, `sp_rename` atômico, `sp_getapplock`/`sp_releaseapplock` | **`COMPATÍVEL`** | Validado em `cassql-admin` (6 testes), `cassql-exec` e `cassql-cli` (outros `DBCC` auxiliares atuam como delegados/stub parciais). |
 | SQL Agent (`AgentManager` + despacho T-SQL `msdb.dbo.sp_*` e views `sysjobs*`) | **`COMPATÍVEL`** | Validado em `cassql-agent` (8 testes) e integrado ao loop de 5 s em `cassql-server`. |
-| TDE transparente de páginas em disco, Always Encrypted, RLS, Dynamic Data Masking, SQL CLR, Availability Groups, Database Mirroring, Log Shipping, Replication, Service Broker, Linked Servers, MSDTC, Filestream | **`NÃO SUPORTADO`** | Fora do escopo implementado na `v0.1.0`. |
+| TDE transparente de páginas em disco, Always Encrypted, RLS, Dynamic Data Masking, SQL CLR, Availability Groups, Database Mirroring, Log Shipping, Replication, Service Broker, Linked Servers, MSDTC, Filestream | **`NÃO SUPORTADO`** | Fora do escopo implementado na `v0.1.1`. |

@@ -40,13 +40,14 @@ pub use tokens::{
     encode_returnvalue, encode_returnvalue_typed, encode_row, encode_type_info,
     encode_typed_colmetadata, encode_typed_row, encode_typed_value, infer_sql_type, ColumnSpec,
     DAYS_0001_TO_1970, DAYS_1900_TO_1970, DONE_ATTN, DONE_COUNT, DONE_ERROR, DONE_FINAL,
-    DONE_INXACT, DONE_MORE, DONE_SRVERROR, MICROS_PER_DAY, TOKEN_COLMETADATA, TOKEN_DONE,
+    DONE_INXACT, DONE_MORE, DONE_SRVERROR, TICKS_PER_DAY, TOKEN_COLMETADATA, TOKEN_DONE,
     TOKEN_DONEINPROC, TOKEN_DONEPROC, TOKEN_ERROR, TOKEN_INFO, TOKEN_RETURNSTATUS,
     TOKEN_RETURNVALUE, TOKEN_ROW, TYPE_BIGBINARY, TYPE_BIGCHAR, TYPE_BIGVARBIN, TYPE_BIGVARCHAR,
     TYPE_BIT, TYPE_BITN, TYPE_DATE, TYPE_DATETIME, TYPE_DATETIME2, TYPE_DATETIMEOFFSET,
     TYPE_DATETIM4, TYPE_DATETIMN, TYPE_DECIMALN, TYPE_FLT4, TYPE_FLT8, TYPE_FLTN, TYPE_GUID,
     TYPE_INT1, TYPE_INT2, TYPE_INT4, TYPE_INT8, TYPE_INTN, TYPE_MONEY, TYPE_MONEY4, TYPE_MONEYN,
-    TYPE_NCHAR, TYPE_NULL, TYPE_NUMERICN, TYPE_NVARCHAR, TYPE_SSVARIANT, TYPE_TIME, TYPE_XML,
+    TYPE_JSON, TYPE_NCHAR, TYPE_NULL, TYPE_NUMERICN, TYPE_NVARCHAR, TYPE_SSVARIANT, TYPE_TIME,
+    TYPE_VECTOR, TYPE_XML,
 };
 
 #[cfg(test)]
@@ -571,7 +572,7 @@ mod tests {
         assert_eq!(u16::from_le_bytes([meta[1], meta[2]]) as usize, cols.len());
 
         // Non-null values row
-        let dt_2025_01_01_noon_us: i64 = 20089 * MICROS_PER_DAY + 12 * 3600 * 1_000_000;
+        let dt_2025_01_01_noon_us: i64 = 20089 * TICKS_PER_DAY + 12 * 3600 * 10_000_000;
         let vals = vec![
             SqlValue::Bool(true),
             SqlValue::I8(7),
@@ -593,7 +594,7 @@ mod tests {
             SqlValue::String("plp_text".into()),
             SqlValue::Bytes(vec![0xCA, 0xFE, 0xBA, 0xBE]),
             SqlValue::Date(20089), // 2025-01-01
-            SqlValue::Time(43_200_123_456), // 12:00:00.123456
+            SqlValue::Time(432_001_234_560), // 12:00:00.123456
             SqlValue::DateTime(dt_2025_01_01_noon_us),
             SqlValue::DateTimeOffset(dt_2025_01_01_noon_us, -3 * 3600), // UTC-03:00
             SqlValue::DateTime(dt_2025_01_01_noon_us),
@@ -801,7 +802,7 @@ mod tests {
                     status_flags: 0,
                     sql_type: SqlType::DateTimeOffset { scale: 6 },
                     value: SqlValue::DateTimeOffset(
-                        20089 * MICROS_PER_DAY + 3_600_000_000,
+                        20089 * TICKS_PER_DAY + 36_000_000_000,
                         -180 * 60,
                     ),
                 },
@@ -834,7 +835,7 @@ mod tests {
         assert_eq!(parsed.params[6].value, SqlValue::Guid(guid));
         assert_eq!(
             parsed.params[7].value,
-            SqlValue::DateTimeOffset(20089 * MICROS_PER_DAY + 3_600_000_000, -180 * 60)
+            SqlValue::DateTimeOffset(20089 * TICKS_PER_DAY + 36_000_000_000, -180 * 60)
         );
     }
 
@@ -1103,26 +1104,26 @@ mod tests {
                 RpcParam {
                     name: "@tm".into(),
                     status_flags: 0,
-                    sql_type: SqlType::Time { scale: 6 },
+                    sql_type: SqlType::Time { scale: 7 },
                     value: SqlValue::Time(12_345_678),
                 },
                 RpcParam {
                     name: "@dt2".into(),
                     status_flags: 0,
-                    sql_type: SqlType::DateTime2 { scale: 6 },
-                    value: SqlValue::DateTime(20089 * MICROS_PER_DAY + 12_345_678),
+                    sql_type: SqlType::DateTime2 { scale: 7 },
+                    value: SqlValue::DateTime(20089 * TICKS_PER_DAY + 12_345_678),
                 },
                 RpcParam {
                     name: "@dt".into(),
                     status_flags: 0,
                     sql_type: SqlType::DateTime,
-                    value: SqlValue::DateTime(20089 * MICROS_PER_DAY + 3_000_000),
+                    value: SqlValue::DateTime(20089 * TICKS_PER_DAY + 30_000_000),
                 },
                 RpcParam {
                     name: "@sdt".into(),
                     status_flags: 0,
                     sql_type: SqlType::SmallDateTime,
-                    value: SqlValue::DateTime(20089 * MICROS_PER_DAY + 120_000_000),
+                    value: SqlValue::DateTime(20089 * TICKS_PER_DAY + 1_200_000_000),
                 },
             ],
         };
@@ -1132,6 +1133,108 @@ mod tests {
         assert_eq!(parsed.params, req.params);
     }
 
+    /// json (0xF4) e vector (0xF5) nativos: os bytes esperados aqui foram capturados de um SQL Server 2025
+    /// (17.0.4025.3) real falando com o Microsoft.Data.SqlClient 8.0.0.
+    #[test]
+    fn test_json_vector_native_wire_matches_sql_server_2025() {
+        let ti = |t: &SqlType| {
+            let mut b = Vec::new();
+            encode_type_info(&mut b, t);
+            b
+        };
+        let val = |t: &SqlType, v: &SqlValue| {
+            let mut b = Vec::new();
+            encode_typed_value(&mut b, t, v);
+            b
+        };
+        let json = SqlType::Json;
+        let vec3 = SqlType::Vector { dims: 3 };
+
+        // TYPE_INFO
+        assert_eq!(ti(&json), vec![0xF4]);
+        assert_eq!(ti(&vec3), vec![0xF5, 0x14, 0x00, 0x00]);
+
+        // valores
+        let doc = r#"{"a":1,"b":[true,null,"x"]}"#;
+        let mut want = vec![0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x1B, 0, 0, 0];
+        want.extend_from_slice(doc.as_bytes());
+        want.extend_from_slice(&[0, 0, 0, 0]);
+        assert_eq!(val(&json, &SqlValue::String(doc.into())), want);
+        // UTF-8 sem BOM
+        assert_eq!(
+            &val(&json, &SqlValue::String("{\"k\":\"é😀\"}".into()))[12..26],
+            &[0x7B, 0x22, 0x6B, 0x22, 0x3A, 0x22, 0xC3, 0xA9, 0xF0, 0x9F, 0x98, 0x80, 0x22, 0x7D]
+        );
+        assert_eq!(val(&json, &SqlValue::Null), vec![0xFF; 8]);
+
+        let v_bytes = [
+            0x14, 0x00, 0xA9, 0x01, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3F, 0x00, 0x00, 0x20, 0x40,
+            0x00, 0x00, 0x50, 0xC0,
+        ];
+        assert_eq!(val(&vec3, &SqlValue::Vector(vec![1.0, 2.5, -3.25])), v_bytes);
+        // linha gravada antes do tipo nativo (texto) sai com os mesmos bytes
+        assert_eq!(
+            val(&vec3, &SqlValue::String("[1.0000000e+000,2.5000000e+000,-3.2500000e+000]".into())),
+            v_bytes
+        );
+        assert_eq!(val(&vec3, &SqlValue::Null), vec![0xFF, 0xFF]);
+
+        // COLMETADATA: UserType 0 para json, 255 para vector; sem a contagem de CekTable (so vai com o recurso 0x04)
+        let meta = encode_typed_colmetadata(&[ColumnSpec::new("j", json.clone(), true), ColumnSpec::new("v", vec3.clone(), true)]);
+        assert_eq!(
+            meta,
+            vec![
+                0x81, 0x02, 0x00, // token, 2 colunas
+                0, 0, 0, 0, 0x01, 0x00, 0xF4, 0x01, 0x6A, 0x00, // j
+                0xFF, 0, 0, 0, 0x01, 0x00, 0xF5, 0x14, 0x00, 0x00, 0x01, 0x76, 0x00, // v
+            ]
+        );
+
+        // parametros RPC como o SqlClient os envia
+        let mut wire = encode_all_headers([0u8; 8], 1);
+        wire.extend_from_slice(&[0xFF, 0xFF, 0x0A, 0x00, 0x00, 0x00]); // sp_executesql, sem opcoes
+        wire.extend_from_slice(&[0x02, 0x40, 0x00, 0x6A, 0x00, 0x00, 0xF4]); // @j json
+        wire.extend_from_slice(&[0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x07, 0, 0, 0]);
+        wire.extend_from_slice(br#"{"p":1}"#);
+        wire.extend_from_slice(&[0, 0, 0, 0]);
+        wire.extend_from_slice(&[0x02, 0x40, 0x00, 0x76, 0x00, 0x00, 0xF5, 0x14, 0x00, 0x00, 0x14, 0x00]); // @v vector(3)
+        wire.extend_from_slice(&[
+            0xA9, 0x01, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x3F, 0x00, 0x00, 0x10, 0xC0, 0xCD, 0xCC,
+            0xCC, 0x3D,
+        ]);
+        wire.extend_from_slice(&[0x02, 0x40, 0x00, 0x6E, 0x00, 0x00, 0xF4]); // @n json NULL
+        wire.extend_from_slice(&[0xFF; 8]);
+        wire.extend_from_slice(&[0x02, 0x40, 0x00, 0x6F, 0x00, 0x01, 0xF5, 0x14, 0x00, 0x00, 0xFF, 0xFF]); // @o vector(3) OUTPUT NULL
+        let rpc = parse_rpc(&wire).expect("parse_rpc");
+        assert_eq!(rpc.params.len(), 4);
+        assert_eq!((&rpc.params[0].sql_type, &rpc.params[0].value), (&json, &SqlValue::String(r#"{"p":1}"#.into())));
+        assert_eq!((&rpc.params[1].sql_type, &rpc.params[1].value), (&vec3, &SqlValue::Vector(vec![1.5, -2.25, 0.1])));
+        assert_eq!((&rpc.params[2].sql_type, &rpc.params[2].value), (&json, &SqlValue::Null));
+        assert_eq!((&rpc.params[3].sql_type, &rpc.params[3].value), (&vec3, &SqlValue::Null));
+        assert!(rpc.params[3].is_output());
+        // ida e volta pelo proprio codificador
+        assert_eq!(parse_rpc(&encode_rpc_request(&rpc)).unwrap().params, rpc.params);
+
+        // float16 (tipo de elemento 1) nao e suportado: erro de protocolo em vez de ler lixo
+        let mut f16 = encode_all_headers([0u8; 8], 1);
+        f16.extend_from_slice(&[0xFF, 0xFF, 0x0A, 0x00, 0x00, 0x00, 0x02, 0x40, 0x00, 0x76, 0x00, 0x00, 0xF5, 0x0E, 0x00, 0x01, 0xFF, 0xFF]);
+        assert!(parse_rpc(&f16).is_err());
+
+        // RETURNVALUE: UserType 255 para vector, mesmo TYPE_INFO e mesmo valor
+        let rv = encode_returnvalue_typed(3, "@o", 0x01, &vec3, &SqlValue::Vector(vec![1.5, -2.25, 0.1]));
+        assert_eq!(&rv[..9], &[0xAC, 0x03, 0x00, 0x02, 0x40, 0x00, 0x6F, 0x00, 0x01]);
+        assert_eq!(&rv[9..13], &[0xFF, 0x00, 0x00, 0x00]);
+        assert_eq!(
+            &rv[15..],
+            &[
+                0xF5, 0x14, 0x00, 0x00, 0x14, 0x00, 0xA9, 0x01, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x3F,
+                0x00, 0x00, 0x10, 0xC0, 0xCD, 0xCC, 0xCC, 0x3D
+            ]
+        );
+        let rj = encode_returnvalue_typed(3, "@o", 0x01, &json, &SqlValue::String(r#"{"p":1}"#.into()));
+        assert_eq!(&rj[9..13], &[0, 0, 0, 0]);
+        assert_eq!(&rj[15..28], &[0xF4, 0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x07, 0, 0, 0]);
+    }
     #[tokio::test]
     async fn test_read_packet_rejects_oversized_reassembled_message() {
         // 1. Multi-packet message exceeding limit (no EOM on first chunks)

@@ -355,6 +355,21 @@ fn flush_engine_on_shutdown(engine: &Engine) {
 // PAR: o motor (parser/binder/executor) é recursivo; a pilha padrão de 2 MB dos workers pode estourar em
 // consultas profundas. Runtime com pilha de 16 MB (combinado aos limites de recursão do executor).
 fn main() -> CasResult<()> {
+    // Iniciado pelo SCM (`sc.exe start`): roda como servico nativo. Console e WinSW seguem direto.
+    #[cfg(windows)]
+    if cassql_platform::run_as_windows_service(|| match run() {
+        Ok(()) => 0,
+        Err(e) => {
+            error!(error = %e, "casSQL service terminated with error");
+            1
+        }
+    })? {
+        return Ok(());
+    }
+    run()
+}
+
+fn run() -> CasResult<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(16 * 1024 * 1024)
@@ -455,6 +470,7 @@ async fn async_main() -> CasResult<()> {
         tls = tls_enabled,
         "casSQL Server is ready to accept MS-TDS 7.4/8.0 connections"
     );
+    cassql_platform::notify_service_ready();
 
     match wait_for_shutdown_signal().await {
         Ok(sig) => {

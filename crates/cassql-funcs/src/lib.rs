@@ -53,7 +53,7 @@ impl Default for FuncContext {
             host_name: "localhost".to_string(),
             app_name: "casSQL".to_string(),
             server_name: "CASSQL".to_string(),
-            version: "Microsoft SQL Server 2022 (RTM) - 16.0.1000.6 (X64) \n\tcasSQL compatible engine (0.1.0)".to_string(),
+            version: concat!("Microsoft SQL Server 2022 (RTM) - 16.0.1000.6 (X64) \n\tcasSQL compatible engine (", env!("CARGO_PKG_VERSION"), ")").to_string(),
             collation: Collation::default(),
             ident_current: HashMap::new(),
             date_first: 7,

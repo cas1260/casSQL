@@ -210,6 +210,7 @@ pub fn exec_single_statement(
                             None => SqlValue::Null,
                         };
                         session.variables.insert(name.to_ascii_lowercase(), val);
+                        note_var_type(&mut session.variables, name, &target_ty);
                     }
                     DeclareItem::TableVar {
                         name,
@@ -1735,7 +1736,7 @@ pub fn execute_procedure_call(
                     varchar_col("Text", 4000),
                 ],
                 vec![vec![
-                    SqlValue::DateTime(chrono::Utc::now().timestamp_micros()),
+                    SqlValue::datetime_micros(chrono::Utc::now().timestamp_micros()),
                     SqlValue::String("Server".into()),
                     SqlValue::String("casSQL is ready for client connections.".into()),
                 ]],
@@ -2225,6 +2226,8 @@ fn exec_user_procedure(
             });
         };
 
+        note_var_type(&mut local_vars, &pdef.name, &ptype);
+
         local_vars.insert(pkey, val);
     }
 
@@ -2308,6 +2311,25 @@ fn exec_user_procedure(
 // ============================================================================
 // Built-in System Stored Procedures
 // ============================================================================
+
+/// Variaveis guardam so o valor. Para `json`/`vector` o tipo declarado fica ao lado, na chave `type:@nome` do
+/// mesmo mapa (assim acompanha as trocas de escopo), porque o valor nao o revela (texto ou NULL).
+/// NOTE: so json/vector; registrar os demais quando `SELECT @var` precisar do tipo declarado exato.
+pub(crate) fn note_var_type(vars: &mut HashMap<String, SqlValue>, name: &str, ty: &SqlType) {
+    let key = format!("type:{}", name.to_ascii_lowercase());
+    if matches!(ty, SqlType::Json | SqlType::Vector { .. }) {
+        vars.insert(key, SqlValue::String(crate::eval::sql_type_to_string(ty)));
+    } else {
+        vars.remove(&key);
+    }
+}
+
+pub(crate) fn declared_var_type(vars: &HashMap<String, SqlValue>, name: &str) -> Option<SqlType> {
+    match vars.get(&format!("type:{}", name.to_ascii_lowercase())) {
+        Some(SqlValue::String(t)) => Some(parse_sql_type_str(t)),
+        _ => None,
+    }
+}
 
 fn parse_param_decl_list(decl: &str) -> Vec<(String, SqlType, bool)> {
     let mut out = Vec::new();
@@ -2448,6 +2470,7 @@ fn exec_sp_executesql(
             _ => SqlValue::Null,
         };
         session.variables.insert(pname.to_ascii_lowercase(), val);
+        note_var_type(&mut session.variables, pname, ptype);
     }
 
     // Also bind any explicitly named extra params not listed in @params
@@ -2669,7 +2692,7 @@ fn exec_sp_help(
                     SqlValue::String(n),
                     SqlValue::String(schema),
                     SqlValue::String(ty),
-                    SqlValue::DateTime(micros),
+                    SqlValue::datetime_micros(micros),
                 ]],
             ));
         }

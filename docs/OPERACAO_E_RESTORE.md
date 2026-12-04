@@ -1,6 +1,6 @@
 # Guia de Operação, Segurança, Monitoramento e Backup/Restore — casSQL
 
-Este manual reúne os procedimentos operacionais reais do **casSQL** (`v0.1.0`), cobrindo compilação multiplataforma (**Windows x64 MSVC**, **macOS** e **Linux**), execução via **Docker / Docker Compose**, configuração segura do servidor `cassql`, uso completo do `cassql-cli` (incluindo TLS 8.0, `--file` e `CASSQL_PASSWORD`), instalação como serviço nativo (**macOS `launchd`**, **Linux `systemd`** e **Windows via WinSW/NSSM**), operações de Backup e Restore (`.bak` / MTF 1.0), segurança, monitoramento via DMVs/`DBCC CHECKDB` e resolução de problemas.
+Este manual reúne os procedimentos operacionais reais do **casSQL** (`v0.1.1`), cobrindo compilação multiplataforma (**Windows x64 MSVC**, **macOS** e **Linux**), execução via **Docker / Docker Compose**, configuração segura do servidor `cassql`, uso completo do `cassql-cli` (incluindo TLS 8.0, `--file` e `CASSQL_PASSWORD`), instalação como serviço nativo (**macOS `launchd`**, **Linux `systemd`** e **Windows via WinSW/NSSM**), operações de Backup e Restore (`.bak` / MTF 1.0), segurança, monitoramento via DMVs/`DBCC CHECKDB` e resolução de problemas.
 
 Todos os comandos, flags, arquivos e comportamentos documentados aqui foram verificados diretamente no código-fonte e em testes ao vivo em **2026-11-30**.
 
@@ -325,14 +325,15 @@ sudo launchctl bootstrap system "/Library/LaunchDaemons/com.cassql.server.plist"
 sudo launchctl enable system/com.cassql.server
 ```
 
-### 5.3. Windows (Wrapper WinSW / NSSM — Nota Importante sobre SCM)
+### 5.3. Windows (serviço nativo)
 
-> **Nota Técnica Honesta sobre Serviço Windows:** `cassql.exe` é um executável de console multiplataforma e **não implementa** o despachante nativo do Windows Service Control Manager (`StartServiceCtrlDispatcher`). Por esse motivo, tentar iniciar o binário diretamente via `sc.exe create` + `sc.exe start` sem um wrapper resultará em **Erro 1053** (*O serviço não respondeu à requisição de início ou controle em tempo hábil*).
+`cassql.exe` implementa o protocolo do Windows Service Control Manager (`StartServiceCtrlDispatcher`): o mesmo executável roda no console e como serviço, sem wrapper.
 
-Para executar o `cassql.exe` como Serviço Windows de forma confiável:
-1. Execute `cassql-cli service-config --os windows` e extraia o campo `xml_config` (pronto para **WinSW**) ou use **NSSM**.
-2. Defina `CASSQL_SA_PASSWORD` nas variáveis de ambiente do serviço (ou configure previamente o `security.json` em `C:\ProgramData\casSQL\data`).
-3. Instale com **WinSW** (ex.: `cassql-service.exe install` e `cassql-service.exe start`) ou **NSSM** (`nssm install casSQL "C:\Program Files\casSQL\cassql.exe" "--data-dir \"C:\ProgramData\casSQL\data\" --log-dir \"C:\ProgramData\casSQL\logs\" --listen 127.0.0.1 --port 1433"`).
+1. Execute `cassql-cli service-config --os windows` e rode, como administrador, os campos `sc_create_command`, `sc_description_command`, `sc_failure_command` e `sc_start_command`.
+2. Configure antes a senha do `sa` no `security.json` em `C:\ProgramData\casSQL\data` (o `cassql-installer` faz isso). O `sc.exe` não define variáveis de ambiente do serviço.
+3. `sc.exe stop casSQL` encerra com checkpoint e flush do WAL; `sc.exe delete casSQL` remove o serviço.
+
+O campo `xml_config` continua disponível para quem prefere **WinSW** ou **NSSM** (logs e variáveis de ambiente como `CASSQL_SA_PASSWORD` geridos pelo wrapper).
 
 ---
 
@@ -389,7 +390,29 @@ RESTORE LOG      AppDB FROM DISK = '/backups/AppDB_log.bak' WITH RECOVERY;
 | :--- | :--- | :--- |
 | Ciclo completo `casSQL <-> casSQL` (`Full`, `Differential`, `Log`, `CopyOnly`, `NOINIT`/`FILE = n`, `COMPRESSION`, `CHECKSUM`/`NO_CHECKSUM`, AES-256-GCM, `MOVE`, `REPLACE`, `NORECOVERY` → `RECOVERY`) | **Validado nativamente** | Coberto por 23 testes em `cassql-backup`, `integration_e2e`, `cassql-cli` e auditoria T-SQL. |
 | Decodificador `sql_page.rs` de páginas SQL Server de 8 KB | **Validado contra `.mdf` de sistema** | Validado em páginas reais (`master`/`model`/`msdb` com restauração de torn bits e boot page) via teste `#[ignore]` `report_real_mdf_pages`. |
-| Restauração ponta a ponta de `.bak` externos oficiais do Microsoft SQL Server | **Não suportado / BLOQUEADO** | Streams `MQDA` com compressão proprietária ou criptografia SQL Server retornam erro explícito; reconstrução automática de metadados `sys.sysschobjs` de `.bak` externo permanece fora da `v0.1.0`. |
+| `RESTORE DATABASE` de `.bak` gravado pelo Microsoft SQL Server | **Parcial** | Backup completo, em um único arquivo, sem compressão e sem criptografia. Veja 6.5. |
+
+### 6.5. Restaurando um `.bak` do Microsoft SQL Server
+
+```sql
+-- No SQL Server de origem: backup completo, sem compressão, com o banco parado
+BACKUP DATABASE Vendas TO DISK = 'C:\bak\Vendas.bak' WITH INIT, NO_COMPRESSION;
+
+-- No casSQL
+RESTORE HEADERONLY FROM DISK = 'C:\bak\Vendas.bak';
+RESTORE DATABASE Vendas FROM DISK = 'C:\bak\Vendas.bak';                 -- banco novo
+RESTORE DATABASE Vendas FROM DISK = 'C:\bak\Vendas.bak' WITH FILE = 2, REPLACE;
+```
+
+- **O que é importado:** tabelas (com o schema), colunas, linhas e `IDENTITY` (semente, incremento e último valor), inclusive valores fora da linha (`text`/`ntext`/`image`, tipos `(max)`, row-overflow), arquivos de dados secundários e tabelas particionadas.
+- **O que não é importado:** índices, chaves primárias e estrangeiras, `DEFAULT`/`CHECK`, views, procedures, functions e triggers; tabelas com compressão `ROW`/`PAGE`; colunas `sql_variant`, `hierarchyid`, sparse e computadas não persistidas. A mensagem do `RESTORE` lista cada item ignorado e cada tabela cuja contagem de linhas difere da registrada no catálogo de origem. Recrie os objetos com um script gerado na origem.
+- **Conversões:** coluna computada `PERSISTED` vira coluna comum com o valor gravado; `char`/`varchar`/`text` com collation fora da code page 1252 viram `nchar`/`nvarchar`/`ntext` (fora do Windows, só 1252 e UTF-8 são decodificadas: os demais valores não ASCII entram como `NULL` e são contados na mensagem); `xml` no formato binário do SQL Server entra como bytes, não como texto.
+- **Backups recusados:** comprimidos (o arquivo começa com `MSSQLBAK`), diferenciais, de log, de arquivo/filegroup e em stripe (vários arquivos). Backup criptografado não foi testado, por falta de amostra.
+- **Transações em andamento:** o log contido no backup não é reaplicado. Um backup tirado enquanto o banco era alterado é recusado; `WITH CONTINUE_AFTER_ERROR` importa as páginas como estão, e linhas de transações não confirmadas podem aparecer.
+- **Só `WITH RECOVERY`:** `NORECOVERY`, `STANDBY` e `RESTORE LOG` não se aplicam a backups da Microsoft. `MOVE` é aceito e ignorado (o casSQL não cria os arquivos `.mdf`/`.ldf`).
+- **`REPLACE`:** o banco existente só é substituído depois que o novo foi importado por inteiro; se o `RESTORE` falhar, o banco anterior fica como estava.
+- **Integridade:** uma página lida com checksum inválido aborta o `RESTORE` (erro 824). `RESTORE VERIFYONLY` confere o checksum de todas as páginas do backup, inclusive as que o `RESTORE` não lê.
+- **Versões conferidas:** valores comparados um a um com exportações do SQL Server 2019 (15.0.4382) e 2025 (17.0.4025); contagem de linhas conferida nas amostras `AdventureWorksLT` 2012, 2014, 2016, 2017, 2019 e 2022. O maior banco testado tem 160 MB.
 
 ---
 
@@ -407,7 +430,7 @@ RESTORE LOG      AppDB FROM DISK = '/backups/AppDB_log.bak' WITH RECOVERY;
 | :--- | :--- | :--- |
 | Servidor recusa iniciar em `0.0.0.0` (ou interface não-loopback) | Tentativa de expor rede utilizando a senha padrão de bootstrap do login `sa`. | Defina uma senha forte em `CASSQL_SA_PASSWORD`, altere a senha via `ALTER LOGIN sa WITH PASSWORD = '...'` ou mantenha `--listen 127.0.0.1`. |
 | Erro `CasError::Invalid` ao usar `--config` | Arquivo JSON de configuração malformado ou com campos inválidos. | Valide a sintaxe JSON comparando com `config.example.json`. |
-| Erro `1053` ao iniciar serviço Windows via `sc.exe start` | `cassql.exe` é binário de console sem SCM nativo (`StartServiceCtrlDispatcher`). | Instale o serviço usando um wrapper como **WinSW** (XML gerado por `cassql-cli service-config --os windows`) ou **NSSM**. |
+| Erro `1053` ao iniciar serviço Windows via `sc.exe start` | Binário anterior ao suporte nativo a SCM, ou o servidor falhou antes de abrir a porta (senha padrão do `sa` em interface externa, diretório de dados sem permissão). | Atualize o `cassql.exe` e consulte `<log_dir>\cassql.log`. |
 | `Msg 18456` (State 1 ou State 38) | Senha incorreta, conta bloqueada por lockout (5 falhas / 300 s) ou banco em modo `RESTRICTED_USER` (State 38) para login sem `sysadmin`/`db_owner`. | Consulte `<data_dir>/security_audit.log`, verifique `LOGINPROPERTY('<login>', 'IsLocked')` ou ajuste permissões/estado do banco. |
 | `Msg 4060`: Cannot open database | Banco inicial informado na conexão não existe ou está indisponível. | Conecte-se em `master` e consulte `SELECT name, state_desc FROM sys.databases`. |
 | `Msg 15118`: Password validation failed | Senha não atende à `PasswordPolicy` ativa. | Utilize senha com 8+ caracteres combinando maiúsculas, minúsculas, dígitos e símbolos. |

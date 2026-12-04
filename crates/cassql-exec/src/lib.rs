@@ -7216,7 +7216,7 @@ fn cassql_exec_backup_cert_key(engine: &Engine, cert: &str) -> CasResult<Vec<u8>
 
 fn bak_iso_to_dt(s: &str) -> SqlValue {
     chrono::DateTime::parse_from_rfc3339(s)
-        .map(|d| SqlValue::DateTime(d.with_timezone(&Utc).timestamp_micros()))
+        .map(|d| SqlValue::datetime_micros(d.with_timezone(&Utc).timestamp_micros()))
         .unwrap_or(SqlValue::Null)
 }
 
@@ -7369,8 +7369,8 @@ fn exec_restore(
                         SqlValue::String(h.user_name),
                         SqlValue::String(h.server_name.clone()),
                         SqlValue::String(h.database_name),
-                        SqlValue::I32(957),
-                        SqlValue::DateTime(h.database_creation_ms.saturating_mul(1000)),
+                        SqlValue::I32(if h.database_version == 0 { 957 } else { h.database_version as i32 }),
+                        SqlValue::datetime_micros(h.database_creation_ms.saturating_mul(1000)),
                         bak_lsn(h.backup_size_bytes),
                         bak_lsn(h.first_lsn),
                         bak_lsn(h.last_lsn),
@@ -7383,7 +7383,8 @@ fn exec_restore(
                         SqlValue::I32(1033),
                         SqlValue::I32(196609),
                         SqlValue::I8(h.compatibility_level as i8),
-                        SqlValue::I32(0xCA55),
+                        // 4608 = Microsoft (value of RESTORE HEADERONLY on a real server)
+                        SqlValue::I32(if h.source_format == cassql_backup::BackupSourceFormat::MicrosoftSqlServerMtf { 4608 } else { 0xCA55 }),
                         SqlValue::I32(h.software_version_major as i32),
                         SqlValue::I32(h.software_version_minor as i32),
                         SqlValue::I32(1000),
@@ -7503,9 +7504,12 @@ fn exec_restore(
                 b[..4].copy_from_slice(&lbl.media_family_id.to_le_bytes());
                 SqlValue::Guid(b)
             };
+            let media_set = uuid::Uuid::parse_str(&lbl.media_set_id)
+                .map(|u| SqlValue::Guid(*u.as_bytes()))
+                .unwrap_or_else(|_| fam.clone());
             let rows = vec![vec![
                 SqlValue::String(lbl.media_name),
-                fam.clone(),
+                media_set,
                 SqlValue::I32(lbl.family_count as i32),
                 SqlValue::I32(lbl.family_sequence_number as i32),
                 fam,
@@ -7515,7 +7519,7 @@ fn exec_restore(
                 SqlValue::String(lbl.software_name),
                 SqlValue::I32(lbl.software_vendor_id as i32),
                 chrono::DateTime::parse_from_rfc3339(&lbl.media_date)
-                    .map(|d| SqlValue::DateTime(d.with_timezone(&Utc).timestamp_micros()))
+                    .map(|d| SqlValue::datetime_micros(d.with_timezone(&Utc).timestamp_micros()))
                     .unwrap_or(SqlValue::Null),
                 SqlValue::I32(1),
                 SqlValue::Bool(false),
@@ -7598,6 +7602,19 @@ fn exec_restore(
                         ),
                     });
                 }
+            }
+
+            // BAK: a backup written by Microsoft SQL Server is imported table by table through the page reader.
+            if let Some(ms) = cassql_backup::msbak::MsBackup::open(path)? {
+                if kind == RestoreKind::Log || opts.recovery_mode != RecoveryMode::Recovery {
+                    return Err(CasError::NotImplemented(
+                        "a Microsoft SQL Server backup can only be restored as a full database WITH RECOVERY (no RESTORE LOG, NORECOVERY or STANDBY)".into(),
+                    ));
+                }
+                let allow_fuzzy = options
+                    .iter()
+                    .any(|o| matches!(o, RestoreOption::Custom(k, _) if k.eq_ignore_ascii_case("CONTINUE_AFTER_ERROR")));
+                return attach::exec_restore_ms(engine, session, &ms, &opts, allow_fuzzy, out);
             }
 
             // Hold catalog lock during restore & reload live CatalogManager immediately after!
@@ -8030,6 +8047,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// json e vector(n) sao tipos nativos no motor: a coluna sai tipada (a rede decide 0xF4/0xF5 ou texto) e o
+    /// valor de vector e binario, inclusive para linhas gravadas como texto antes do tipo nativo.
+    #[test]
+    fn test_json_vector_native_types_end_to_end() {
+        let dir = temp_engine_dir("json_vector");
+        let mut eng = Engine::open(dir.clone()).unwrap();
+        eng.execute("CREATE TABLE nv (id INT PRIMARY KEY, j json NULL, v vector(3) NULL)").unwrap();
+        eng.execute("INSERT INTO nv VALUES (1, '{\"a\":1}', '[1.0,2.5,-3.25]'), (2, NULL, NULL)").unwrap();
+        // linha no formato antigo (vector como texto), gravada direto no storage
+        {
+            let mut cat = eng.catalog.lock().unwrap();
+            let sk = cat.storage_key_for("master", "dbo", "nv").unwrap();
+            let old = br#"[{"I32":3},{"String":"[7]"},{"String":"[1.0000000e-001,0.0000000e+000,2.0000000e+000]"}]"#;
+            cat.storage().insert_row(&sk, old.to_vec()).unwrap();
+        }
+
+        let r = eng.execute("SELECT j, v FROM nv ORDER BY id").unwrap();
+        let rs = &r.result_sets[0];
+        assert_eq!(rs.columns[0].sql_type, SqlType::Json);
+        assert_eq!(rs.columns[1].sql_type, SqlType::Vector { dims: 3 });
+        assert_eq!(rs.rows[0], vec![SqlValue::String("{\"a\":1}".into()), SqlValue::Vector(vec![1.0, 2.5, -3.25])]);
+        assert_eq!(rs.rows[1], vec![SqlValue::Null, SqlValue::Null]);
+        assert_eq!(rs.rows[2][1], SqlValue::Vector(vec![0.1, 0.0, 2.0]));
+        // texto no formato do SQL Server, tamanho binario e distancia exata
+        let r = eng
+            .execute("SELECT CAST(v AS varchar(max)), DATALENGTH(v), VECTOR_DISTANCE('cosine', v, v), VECTOR_DISTANCE('euclidean', v, '[1,2.5,0.75]') FROM nv WHERE id = 1")
+            .unwrap();
+        assert_eq!(r.rows[0], vec!["[1.0000000e+000,2.5000000e+000,-3.2500000e+000]", "20", "0", "4"]);
+        // validacao na escrita
+        assert!(matches!(eng.execute("INSERT INTO nv VALUES (9, NULL, '[1,2]')"), Err(CasError::Sql { number: 42204, .. })));
+        assert!(matches!(eng.execute("INSERT INTO nv VALUES (9, NULL, 'x')"), Err(CasError::Sql { number: 13670, .. })));
+        assert!(matches!(eng.execute("INSERT INTO nv VALUES (9, 'x', NULL)"), Err(CasError::Sql { number: 13609, .. })));
+        // variavel declarada como json/vector mantem o tipo no SELECT, mesmo com valor texto ou NULL
+        let r = eng.execute("DECLARE @j json = '[1]', @v vector(2), @s varchar(10) = 'a'; SELECT @j, @v, @s").unwrap();
+        let cols = &r.result_sets[0].columns;
+        assert_eq!((&cols[0].sql_type, &cols[1].sql_type), (&SqlType::Json, &SqlType::Vector { dims: 2 }));
+        assert!(matches!(cols[2].sql_type, SqlType::NVarChar { .. } | SqlType::VarChar { .. }), "{:?}", cols[2].sql_type);
+        // catalogo como o SQL Server 2025
+        let r = eng
+            .execute("SELECT name, system_type_id, user_type_id, max_length FROM sys.columns WHERE object_id = OBJECT_ID('dbo.nv') AND name <> 'id' ORDER BY column_id")
+            .unwrap();
+        assert_eq!(r.rows, vec![vec!["j", "244", "244", "-1"], vec!["v", "165", "255", "20"]]);
+        let r = eng.execute("SELECT name, system_type_id, user_type_id, max_length FROM sys.types WHERE name IN ('json', 'vector')").unwrap();
+        assert_eq!(r.rows, vec![vec!["json", "244", "244", "-1"], vec!["vector", "165", "255", "8000"]]);
+        drop(eng);
+
+        // reabre: o vector gravado volta bit a bit
+        let mut eng = Engine::open(dir.clone()).unwrap();
+        let r = eng.execute("SELECT v FROM nv WHERE id = 1").unwrap();
+        assert_eq!(r.result_sets[0].rows[0][0], SqlValue::Vector(vec![1.0, 2.5, -3.25]));
+        drop(eng);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     #[test]
     fn test_real_acid_rollback_savepoint_undo_and_wal_recovery() {
         let dir = temp_engine_dir("acid_wal");
