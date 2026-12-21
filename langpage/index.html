@@ -223,6 +223,37 @@ section{padding:clamp(56px,9vw,88px) 0}
 .shot span{color:var(--muted);font-size:.95rem}
 img{max-width:100%;height:auto}
 
+/* cluster em destaque */
+.cluster{background:linear-gradient(180deg,#0e1726,#132a4d);color:#c9d5e6}
+.cluster .head h2,.cluster .eyebrow{color:#fff}
+.cluster .lead{color:#c9d5e6}
+.cluster .eyebrow{display:inline-block;background:#d8956b;color:#0e1726;padding:4px 10px;border-radius:999px}
+.cl{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,6fr);gap:clamp(28px,5vw,56px);align-items:center}
+@media (max-width:960px){.cl{grid-template-columns:minmax(0,1fr)}}
+.cl figure{margin:0;justify-self:center;width:100%;max-width:460px}
+.cl img{display:block;width:100%;height:auto;border-radius:16px;box-shadow:0 24px 48px -16px rgba(0,0,0,.5)}
+.cluster code{background:rgba(255,255,255,.12);color:#fff}
+.cl figcaption{margin-top:12px;font-size:.85rem;color:#93a3bb}
+.cl .checks li{color:#e3eaf4}
+.cl .checks li::before{background-color:#d8956b}
+.cl .note{margin-top:20px;padding:14px 16px;border-radius:12px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.12);font-size:.92rem}
+.cl .note strong{color:#fff}
+.cluster .btn.sec{background:transparent;color:#fff;border-color:#fff}
+.cluster .btn.sec:hover{background:rgba(255,255,255,.1)}
+
+/* novidades 0.2.0: 4 cards uniformes com check verde */
+.nov{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));grid-auto-flow:row dense;gap:18px;margin-top:18px}
+.nov .tsql{grid-column:2;grid-row:1/span 3}
+@media (max-width:860px){.nov{grid-template-columns:minmax(0,1fr)}.nov .tsql{grid-column:auto;grid-row:auto}}
+.nov .card,.nov-topo{gap:16px}
+.ck.ck2{display:block;columns:2 300px;column-gap:36px}
+.ck.ck2 li{break-inside:avoid;margin-bottom:9px}
+.nov h3{font-size:1.25rem;display:flex;align-items:baseline;justify-content:space-between;gap:12px}
+.nov h3 small{flex:none;font:600 .78rem var(--font);color:#0b6a2b;background:#e3f4e8;padding:3px 10px;border-radius:999px;letter-spacing:0}
+.ck{list-style:none;padding:0;margin:0;display:grid;gap:9px;font-size:.95rem}
+.ck li{position:relative;padding-left:30px;color:var(--text)}
+.ck li::before{content:"";position:absolute;left:0;top:.08em;width:20px;height:20px;background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Cpath d='M3.6 10.6c1.4 1 2.6 2.4 3.6 4 .4-.9 2.6-6 9.4-10.8' fill='none' stroke='%231a8f3c' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center/20px no-repeat}
+
 /* downloads */
 .dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr));gap:18px}
 .dl .card{gap:8px}
@@ -298,11 +329,13 @@ footer a:hover{text-decoration:underline;color:#262626}
     <a class="brand" href="./" aria-label="casSQL, início"><svg aria-hidden="true"><use href="#logo"/></svg>casSQL</a>
     <nav class="links" aria-label="Nesta página">
       <a href="#visao-geral">Visão geral</a>
+      <a href="#cluster">Cluster</a>
       <a href="#recursos">Recursos</a>
       <a href="#seguranca">Segurança</a>
       <a href="#migracao">Migração</a>
       <a href="#compatibilidade">Compatibilidade</a>
       <a href="#studio">Studio</a>
+      <a href="#novidades">Novidades</a>
       <a href="#perguntas">Perguntas</a>
     </nav>
     <div class="ctas">
@@ -315,11 +348,13 @@ footer a:hover{text-decoration:underline;color:#262626}
         <div>
           <span class="mh">Nesta página</span>
           <a href="#visao-geral">Visão geral</a>
+          <a href="#cluster">Cluster</a>
           <a href="#recursos">Recursos</a>
           <a href="#seguranca">Segurança</a>
           <a href="#migracao">Migração</a>
           <a href="#compatibilidade">Compatibilidade</a>
           <a href="#studio">Studio</a>
+          <a href="#novidades">Novidades da 0.2.0</a>
           <a href="#download">Download</a>
           <a href="#perguntas">Perguntas frequentes</a>
         </div>
@@ -427,6 +462,35 @@ Bruno    <span class="n"> 80.00</span>  <span class="n">2</span>
 
 <span class="s">(2 rows affected)</span></pre>
         </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="cluster" class="cluster" aria-labelledby="t-cluster">
+  <div class="wrap">
+    <div class="head">
+      <span class="eyebrow">Novo na 0.2.0 · Experimental</span>
+      <h2 id="t-cluster">Alta disponibilidade com cluster Raft</h2>
+      <p class="lead">Rode o casSQL em três nós. As aplicações continuam falando TDS com um único endereço, e o Raft mantém as réplicas em consenso: se um nó cai, outro assume.</p>
+    </div>
+    <div class="cl">
+      <figure>
+        <img src="img/cluster-raft-arquitetura.svg" width="1192" height="1222" loading="lazy" decoding="async" alt="Aplicações ADO.NET, ODBC, JDBC e SSMS chegam por TDS ao gateway casSQL, que encaminha as conexões a três nós; a camada Raft coordena a replicação e o consenso.">
+        <figcaption>Diagrama conceitual. O gateway encaminha conexões pelas portas <code>rw</code> e <code>ro</code>, sem rotear consultas individuais; os nós são réplicas.</figcaption>
+      </figure>
+      <div>
+        <ul class="checks">
+          <li>Gateway com porta <code>rw</code> para o líder e <code>ro</code> para as réplicas</li>
+          <li>Escrita confirmada só depois do quórum e da aplicação local</li>
+          <li>Failover entre nós ativos: o cliente reconecta e segue</li>
+          <li>Snapshots, compactação do log e recuperação após queda</li>
+          <li>Logins, usuários, permissões e jobs do SQL Agent replicados</li>
+          <li>Routing TDS opcional (<code>ENVCHANGE</code> tipo 20) com destino TLS verificado</li>
+          <li>Sharding experimental por chave <code>INT</code>, com grupos Raft separados</li>
+        </ul>
+        <p class="note"><strong>Opcional e experimental.</strong> O modo padrão continua standalone. Use o cluster em homologação antes de depender dele.</p>
+        <div class="ctas" style="margin-top:24px"><a class="btn sec" href="https://github.com/cas1260/casSQL#cluster-raft-experimental" rel="noopener">Como configurar o cluster</a></div>
       </div>
     </div>
   </div>
@@ -595,6 +659,124 @@ Bruno    <span class="n"> 80.00</span>  <span class="n">2</span>
   </div>
 </section>
 
+<section id="novidades" aria-labelledby="t-nov">
+  <div class="wrap">
+    <div class="head">
+      <span class="eyebrow">Novidades da 0.2.0</span>
+      <h2 id="t-nov">Compatibilidade com SQL Server 2025</h2>
+      <p class="lead">Tudo o que mudou desde a 0.1.1, conferido item a item.</p>
+    </div>
+    <div class="card nov-topo">
+          <ul class="ck ck2">
+            <li>Identifica&#231;&#227;o do servidor como SQL Server 2025 RTM</li>
+            <li>N&#237;vel de compatibilidade 170 em bancos novos</li>
+            <li>Migra&#231;&#227;o do cat&#225;logo com preserva&#231;&#227;o do n&#237;vel dos bancos de usu&#225;rio</li>
+            <li>Vers&#227;o interna de banco 998 e compatibilidade com backups da <code>0.1.1</code></li>
+            <li>Valida&#231;&#227;o das bibliotecas SMO do SSMS 19, 20, 21 e 22</li>
+            <li>Metadados de vetores e bloqueio otimizado no cat&#225;logo</li>
+            <li>Reconhecimento de tipos adicionais em <code>TYPE_ID</code> e <code>TYPE_NAME</code></li>
+            <li>Suporte a <code>SERVERPROPERTY('IsExternalAuthenticationOnly')</code></li>
+          </ul>
+    </div>
+    <div class="nov">
+        <article class="card">
+          <h3>Backup, restauração e integridade <small>11 itens</small></h3>
+          <ul class="ck">
+            <li>Importa&#231;&#227;o de bancos SQL Server com m&#250;ltiplos arquivos e filegroups</li>
+            <li>Restaura&#231;&#227;o de backups parciais <code>READ_WRITE_FILEGROUPS</code></li>
+            <li>Localiza&#231;&#227;o autom&#225;tica de arquivos <code>.ndf</code> no <code>FOR ATTACH</code></li>
+            <li>Leitura de backups com filegroup memory-optimized</li>
+            <li>Corre&#231;&#227;o dos metadados em <code>RESTORE FILELISTONLY</code></li>
+            <li>Corre&#231;&#227;o da lista de arquivos em <code>DBCC CHECKPRIMARYFILE</code></li>
+            <li>Restaura&#231;&#227;o nativa com valida&#231;&#227;o pr&#233;via e revers&#227;o em caso de interrup&#231;&#227;o</li>
+            <li><code>COMMIT</code> dur&#225;vel com bloqueios mantidos at&#233; a grava&#231;&#227;o</li>
+            <li>Recupera&#231;&#227;o WAL de linhas realocadas e preserva&#231;&#227;o do log em falhas de checkpoint</li>
+            <li>Corre&#231;&#245;es de recupera&#231;&#227;o, rollback e chaves estrangeiras no <code>MERGE</code></li>
+            <li>Corre&#231;&#227;o da visibilidade de linhas em <code>READ COMMITTED</code></li>
+          </ul>
+        </article>
+        <article class="card tsql">
+          <h3>T-SQL e desempenho <small>36 itens</small></h3>
+          <ul class="ck">
+            <li>Fun&#231;&#245;es de express&#245;es regulares <code>REGEXP_*</code></li>
+            <li>Codifica&#231;&#227;o e decodifica&#231;&#227;o Base64</li>
+            <li>Convers&#227;o de escapes Unicode com <code>UNISTR</code></li>
+            <li>Fun&#231;&#245;es de compara&#231;&#227;o aproximada de texto</li>
+            <li><code>SUBSTRING</code> com comprimento opcional</li>
+            <li><code>DATEADD</code> com <code>bigint</code> e valida&#231;&#227;o de overflow</li>
+            <li>Fun&#231;&#245;es de norma, normaliza&#231;&#227;o e propriedades de vetores</li>
+            <li>Concatena&#231;&#227;o ANSI <code>||</code> e atribui&#231;&#227;o composta <code>||=</code></li>
+            <li>Fun&#231;&#227;o <code>CURRENT_DATE</code></li>
+            <li>Agregado <code>PRODUCT</code></li>
+            <li>Agregados <code>JSON_OBJECTAGG</code> e <code>JSON_ARRAYAGG</code></li>
+            <li>Preserva&#231;&#227;o da precis&#227;o de decimais calculados no TDS e no <code>SELECT INTO</code></li>
+            <li>Corre&#231;&#227;o de tipos, convers&#245;es e overflow em <code>ISNULL</code></li>
+            <li>Infer&#234;ncia de tipos em <code>VALUES</code> com valores mistos</li>
+            <li>Corre&#231;&#227;o do <code>SELECT INTO</code> com <code>UNION</code>, <code>EXCEPT</code> e <code>INTERSECT</code></li>
+            <li>Corre&#231;&#227;o de tipos, tamanhos e convers&#245;es em opera&#231;&#245;es de conjunto</li>
+            <li>Comprimento padr&#227;o de 30 em <code>CAST</code> e <code>CONVERT</code></li>
+            <li>Preserva&#231;&#227;o do comprimento padr&#227;o em <code>DEFAULT</code> e colunas computadas</li>
+            <li>Fun&#231;&#245;es de tabela inline com <code>RETURN SELECT</code> sem par&#234;nteses</li>
+            <li>Execu&#231;&#227;o mais r&#225;pida de fun&#231;&#245;es embutidas</li>
+            <li>Limite de mensagens longas no protocolo TDS</li>
+            <li>Prote&#231;&#227;o contra estouro de pilha em express&#245;es longas</li>
+            <li>Corre&#231;&#227;o da preced&#234;ncia de operadores bit a bit</li>
+            <li>Valida&#231;&#227;o de <code>DISTINCT</code> em fun&#231;&#245;es de janela</li>
+            <li>Corre&#231;&#227;o de <code>SUM</code> para <code>tinyint</code> e <code>smallint</code></li>
+            <li>Corre&#231;&#227;o da precis&#227;o de <code>AVG</code> com <code>decimal</code></li>
+            <li>Preserva&#231;&#227;o exata de valores <code>float</code> gravados</li>
+            <li>Corre&#231;&#227;o de <code>UPDATE</code> com atribui&#231;&#227;o simult&#226;nea a coluna e vari&#225;vel</li>
+            <li>Corre&#231;&#227;o de sintaxe de procedures e triggers com op&#231;&#245;es de execu&#231;&#227;o</li>
+            <li>Rejei&#231;&#227;o de subconsultas em <code>DEFAULT</code>, <code>CHECK</code> e colunas computadas</li>
+            <li><code>ALTER TABLE</code> em tabelas tempor&#225;rias</li>
+            <li>Corre&#231;&#227;o do mapeamento e das convers&#245;es em <code>OUTPUT INTO</code></li>
+            <li>CTEs como alvo de <code>UPDATE</code> e <code>DELETE</code></li>
+            <li>Corre&#231;&#227;o de fuso hor&#225;rio em <code>DATEDIFF</code> e <code>DATEDIFF_BIG</code></li>
+            <li>Preserva&#231;&#227;o do tipo de retorno de <code>POWER</code> para bases inteiras</li>
+            <li>Tratamento de overflow na aritm&#233;tica <code>datetime</code></li>
+          </ul>
+        </article>
+        <article class="card">
+          <h3>Segurança e autenticação <small>15 itens</small></h3>
+          <ul class="ck">
+            <li>Valida&#231;&#227;o de permiss&#245;es em comandos procedurais, subconsultas e fun&#231;&#245;es</li>
+            <li>Valida&#231;&#227;o de permiss&#245;es em <code>DBCC</code>, <code>KILL</code> e comandos administrativos</li>
+            <li>Corre&#231;&#227;o de permiss&#245;es por coluna e por alias em <code>ORDER BY</code></li>
+            <li>Encadeamento de propriedade em triggers</li>
+            <li>Isolamento de procedures tempor&#225;rias por sess&#227;o</li>
+            <li>Restri&#231;&#227;o da visibilidade de metadados e sess&#245;es</li>
+            <li>Prote&#231;&#227;o contra reutiliza&#231;&#227;o de SPID ativo</li>
+            <li>Autentica&#231;&#227;o do Windows via SSPI sobre TLS</li>
+            <li>Logins Windows vinculados por SID</li>
+            <li>Elimina&#231;&#227;o de senha impl&#237;cita em <code>CREATE LOGIN</code></li>
+            <li>Rejei&#231;&#227;o de m&#233;todos de autentica&#231;&#227;o indispon&#237;veis</li>
+            <li>Bloqueio da remo&#231;&#227;o de logins conectados</li>
+            <li>Valida&#231;&#227;o de permiss&#245;es e mapeamentos em <code>ALTER USER ... WITH LOGIN</code></li>
+            <li>Identidade real do logon em DMVs e auditoria de falhas de autentica&#231;&#227;o Windows</li>
+            <li>Prote&#231;&#227;o da escuta externa com a senha persistida do <code>sa</code></li>
+          </ul>
+        </article>
+        <article class="card">
+          <h3>Ferramentas e operação <small>12 itens</small></h3>
+          <ul class="ck">
+            <li>Sele&#231;&#227;o segura do banco dos passos do SQL Agent</li>
+            <li>Consulta ao hist&#243;rico durante a execu&#231;&#227;o de jobs</li>
+            <li>Prote&#231;&#227;o contra reenvio autom&#225;tico de lotes no casStudio</li>
+            <li>Edi&#231;&#227;o da grade vinculada &#224; consulta original no casStudio</li>
+            <li>Confirma&#231;&#227;o de troca de conex&#227;o com transa&#231;&#227;o aberta no casStudio</li>
+            <li>Banco padr&#227;o do login e reutiliza&#231;&#227;o de conex&#227;o por m&#233;todo e CA no casStudio</li>
+            <li>Cria&#231;&#227;o de logins Windows pelo casStudio</li>
+            <li>C&#243;digo de sa&#237;da da CLI em caso de erro SQL</li>
+            <li>Corre&#231;&#227;o da instala&#231;&#227;o da unidade de servi&#231;o no Linux</li>
+            <li>Servi&#231;o macOS independente do DMG montado</li>
+            <li>Cluster Raft experimental com gateway de leitura e escrita, replica&#231;&#227;o e failover</li>
+            <li>Rein&#237;cio limpo de n&#243;s Raft e trava exclusiva do diret&#243;rio de dados</li>
+          </ul>
+        </article>
+    </div>
+    <div class="ctas" style="justify-content:center;margin-top:36px"><a class="btn pri" href="https://github.com/cas1260/casSQL/blob/main/CHANGELOG.md" rel="noopener">Leia o changelog completo</a></div>
+  </div>
+</section>
 <section id="download" aria-labelledby="t-dl">
   <div class="wrap">
     <div class="head">

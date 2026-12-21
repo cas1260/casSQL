@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1192 1222" width="1192" height="1222" role="img" aria-labelledby="titulo descricao">
+  <title id="titulo">Arquitetura conceitual do cluster casSQL</title>
+  <desc id="descricao">Aplicações ADO.NET, ODBC, JDBC e SSMS chegam por TDS ao gateway casSQL, que encaminha conexões a três nós. O Raft coordena a replicação e o consenso. O desenho inclui sharding como possibilidade conceitual; o modo experimental usa réplicas.</desc>
+  <rect width="1192" height="1222" fill="#1b1b1b"/>
+
+  <g fill="none" stroke="#95a8b2" stroke-width="5">
+    <path d="M589 166 V230 M589 348 V416 M589 598 V740 M195 740 V677 H983 V740"/>
+    <path d="M195 999 V1060 M589 999 V1060 M983 999 V1060" stroke="#697c87" stroke-dasharray="12 9"/>
+  </g>
+
+  <g fill="#222627" stroke="#657781" stroke-width="3.5">
+    <rect x="225" y="33" width="728" height="133" rx="22"/>
+    <rect x="225" y="230" width="728" height="118" rx="22"/>
+    <rect x="21" y="1060" width="1136" height="127" rx="22" stroke-dasharray="13 10"/>
+  </g>
+
+  <g fill="#302018" stroke="#b84f35" stroke-width="3.5">
+    <rect x="156" y="416" width="866" height="182" rx="22"/>
+    <rect x="21" y="740" width="347" height="259" rx="22"/>
+    <rect x="415" y="740" width="347" height="259" rx="22"/>
+    <rect x="809" y="740" width="348" height="259" rx="22"/>
+  </g>
+
+  <defs>
+    <g id="armazenamento" fill="#43291e" stroke="#b84f35" stroke-width="4">
+      <path d="M-63 0 V56 C-63 67 -35 76 0 76 S63 67 63 56 V0 Z"/>
+      <ellipse rx="63" ry="18" fill="#4c2b1e"/>
+    </g>
+  </defs>
+  <use href="#armazenamento" x="195" y="858"/>
+  <use href="#armazenamento" x="589" y="858"/>
+  <use href="#armazenamento" x="983" y="858"/>
+
+  <g text-anchor="middle" fill="#f1efea" font-family="system-ui, Segoe UI, sans-serif">
+    <text x="589" y="87" font-size="40" font-weight="700">Aplicações existentes</text>
+    <text x="589" y="134" font-size="31">ADO.NET · ODBC · JDBC · SSMS</text>
+    <text x="589" y="304" font-size="37">Protocolo TDS / T-SQL</text>
+    <text x="589" y="487" font-size="44" font-weight="700">casSQL Gateway</text>
+    <text x="589" y="543" font-size="35">Query Router + Load Balancer</text>
+    <g font-size="38" font-weight="700">
+      <text x="195" y="805">Node 1</text>
+      <text x="589" y="805">Node 2</text>
+      <text x="983" y="805">Node 3</text>
+    </g>
+    <g font-size="30">
+      <text x="195" y="975">Shard / Réplica</text>
+      <text x="589" y="975">Shard / Réplica</text>
+      <text x="983" y="975">Shard / Réplica</text>
+    </g>
+    <text x="589" y="1136" font-size="36">Raft · Replicação · Consenso distribuído</text>
+  </g>
+</svg>
