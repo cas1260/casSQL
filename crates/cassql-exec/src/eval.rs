@@ -17,7 +17,7 @@ use std::collections::HashMap;
 
 // QRY: cache de subconsultas NAO correlacionadas dentro de uma mesma consulta de nivel 0
 // (`x IN (SELECT ..)`, `(SELECT MAX(..))`, EXISTS sem referencia ao externo). Sem isso a subconsulta
-// roda uma vez por linha externa (O(n^2)). NOTE: vale so durante a consulta mais externa (a
+// roda uma vez por linha externa (O(n^2)). ponytail: vale so durante a consulta mais externa (a
 // guarda limpa no fim); mudar variaveis dentro da mesma consulta nao invalida o cache.
 #[derive(Clone, Copy, PartialEq)]
 enum SubqKind {
@@ -337,6 +337,21 @@ pub fn data_type_to_sql_type(dt: &DataType) -> SqlType {
     }
 }
 
+/// Tipo de destino de um `CAST`/`CONVERT` ao serializar a expressão (`DEFAULT`, `CHECK`, coluna computada): sem tamanho
+/// vale 30 no SQL Server (`varchar`/`nvarchar`/`char`/`nchar`/`binary`/`varbinary`). `data_type_to_string` escreve
+/// `varchar(max)` para `varchar` sem tamanho (a regra da coluna), e a expressão guardada passava a avaliar com `max`.
+fn cast_type_to_string(dt: &DataType) -> String {
+    match dt {
+        DataType::Varchar(None) => "varchar(30)".into(),
+        DataType::NVarchar(None) => "nvarchar(30)".into(),
+        DataType::Char(None) => "char(30)".into(),
+        DataType::NChar(None) => "nchar(30)".into(),
+        DataType::Binary(None) => "binary(30)".into(),
+        DataType::VarBinary(None) => "varbinary(30)".into(),
+        other => data_type_to_string(other),
+    }
+}
+
 /// Formats an AST `DataType` into its SQL declaration string for catalog storage.
 pub fn data_type_to_string(dt: &DataType) -> String {
     match dt {
@@ -536,6 +551,46 @@ fn vector_distance(args: &[SqlValue]) -> CasResult<SqlValue> {
     Ok(SqlValue::F64(d))
 }
 
+/// `VECTOR_NORM(v, norm)` / `VECTOR_NORMALIZE(v, norm)` / `VECTORPROPERTY(v, prop)` (SQL Server 2025).
+fn vector_scalar(upper: &str, args: &[SqlValue]) -> CasResult<SqlValue> {
+    if args.len() != 2 {
+        return Err(CasError::Sql { number: 174, message: format!("The {} function requires 2 argument(s).", upper.to_ascii_lowercase()) });
+    }
+    if args.iter().any(|a| a.is_null()) {
+        return Ok(SqlValue::Null);
+    }
+    let v = parse_vector_text(&args[0])?;
+    let opt = args[1].to_string_repr();
+    if upper == "VECTORPROPERTY" {
+        // ponytail: propriedade desconhecida devolve NULL, como os demais *PROPERTY.
+        return Ok(match opt.trim().to_ascii_lowercase().as_str() {
+            "dimensions" => SqlValue::I32(v.len() as i32),
+            "basetype" => SqlValue::String("float32".into()),
+            _ => SqlValue::Null,
+        });
+    }
+    let abs = v.iter().map(|x| (*x as f64).abs());
+    let norm = match opt.trim().to_ascii_lowercase().as_str() {
+        "norm1" => abs.sum(),
+        "norm2" => abs.map(|x| x * x).sum::<f64>().sqrt(),
+        "norminf" => abs.fold(0.0, f64::max),
+        _ => {
+            return Err(CasError::Sql {
+                number: 42210,
+                message: format!("The requested norm function '{}' is not supported by vector_norm/vector_normalize. Provide a valid norm function.", opt),
+            })
+        }
+    };
+    if upper == "VECTOR_NORM" {
+        return Ok(SqlValue::F64(norm));
+    }
+    // ponytail: vetor nulo (norma 0) não tem direção; a documentação é omissa, devolvemos NULL.
+    if norm == 0.0 {
+        return Ok(SqlValue::Null);
+    }
+    Ok(SqlValue::Vector(v.iter().map(|x| (*x as f64 / norm) as f32).collect()))
+}
+
 fn parse_ps(params: Option<&str>) -> (u8, u8) {
     if let Some(pstr) = params {
         let mut it = pstr.split(',');
@@ -634,6 +689,7 @@ pub fn expr_to_sql(expr: &Expr) -> String {
                 BinOp::BitAnd => "&",
                 BinOp::BitOr => "|",
                 BinOp::BitXor => "^",
+                BinOp::Concat => "||",
             };
             format!("({} {} {})", expr_to_sql(left), op_s, expr_to_sql(right))
         }
@@ -728,7 +784,7 @@ pub fn expr_to_sql(expr: &Expr) -> String {
                 "{}({} AS {})",
                 kw,
                 expr_to_sql(expr),
-                data_type_to_string(data_type)
+                cast_type_to_string(data_type)
             )
         }
         Expr::Convert {
@@ -742,7 +798,7 @@ pub fn expr_to_sql(expr: &Expr) -> String {
                 format!(
                     "{}({}, {}, {})",
                     kw,
-                    data_type_to_string(data_type),
+                    cast_type_to_string(data_type),
                     expr_to_sql(expr),
                     expr_to_sql(st)
                 )
@@ -750,7 +806,7 @@ pub fn expr_to_sql(expr: &Expr) -> String {
                 format!(
                     "{}({}, {})",
                     kw,
-                    data_type_to_string(data_type),
+                    cast_type_to_string(data_type),
                     expr_to_sql(expr)
                 )
             }
@@ -1203,19 +1259,31 @@ pub fn preprocess_sql_with_catalog(engine: &Engine, session: &SessionState, sql:
 }
 
 /// Builds a `cassql_funcs::FuncContext` populated from the live `Engine` and `SessionState`.
+/// O mapa `ident_current` (só o `IDENT_CURRENT` o lê) fica vazio: preenchê-lo clonava todas as tabelas do banco a cada
+/// chamada de função embutida, por linha (301 tabelas, 20 mil linhas com `ABS(n)`: 10 s). Use
+/// `build_func_context_for` com o nome da função.
 pub fn build_func_context(engine: &Engine, session: &SessionState) -> FuncContext {
+    build_func_context_for(engine, session, "")
+}
+
+/// Como `build_func_context`, e com o mapa `ident_current` preenchido quando `func` é `IDENT_CURRENT`.
+pub fn build_func_context_for(engine: &Engine, session: &SessionState, func: &str) -> FuncContext {
     let mut db_id = 1i32;
+    let mut compat_level = cassql_core::version::DEFAULT_COMPATIBILITY_LEVEL;
     let mut ident_current = HashMap::new();
     if let Ok(cat) = engine.catalog.lock() {
         if let Some(db) = cat.get_database(&session.current_db) {
             db_id = db.database_id;
+            compat_level = db.compatibility_level;
         }
-        for tbl in cat.list_tables_in_db(&session.current_db, None) {
-            if let Some(col) = tbl.columns.iter().find(|c| c.is_identity) {
-                if col.identity_has_generated {
-                    let full = format!("{}.{}", tbl.schema, tbl.name);
-                    ident_current.insert(full, col.identity_current);
-                    ident_current.insert(tbl.name.clone(), col.identity_current);
+        if func.eq_ignore_ascii_case("IDENT_CURRENT") {
+            for tbl in cat.list_tables_in_db(&session.current_db, None) {
+                if let Some(col) = tbl.columns.iter().find(|c| c.is_identity) {
+                    if col.identity_has_generated {
+                        let full = format!("{}.{}", tbl.schema, tbl.name);
+                        ident_current.insert(full, col.identity_current);
+                        ident_current.insert(tbl.name.clone(), col.identity_current);
+                    }
                 }
             }
         }
@@ -1235,12 +1303,13 @@ pub fn build_func_context(engine: &Engine, session: &SessionState) -> FuncContex
         host_name: session.host_name.clone(),
         app_name: session.app_name.clone(),
         server_name: "CASSQL".to_string(),
-        version: concat!("Microsoft SQL Server 2022 (RTM) - 16.0.1000.6 (X64) \n\tcasSQL compatible engine (", env!("CARGO_PKG_VERSION"), ")").to_string(),
+        version: cassql_core::version::banner(env!("CARGO_PKG_VERSION")),
         collation: session.collation,
         ident_current,
         date_first: session.date_first, // TYP:
         date_format: session.date_format.clone(), // TYP:
         data_dir: engine.data_dir.display().to_string(),
+        compat_level,
     }
 }
 
@@ -1469,6 +1538,10 @@ fn eval_identifier_expr(
             let fctx = build_func_context(engine, session);
             eval_function("CURRENT_TIMESTAMP", &[], &fctx)
         }
+        "CURRENT_DATE" => {
+            let fctx = build_func_context(engine, session);
+            eval_function("CURRENT_DATE", &[], &fctx)
+        }
         "CURRENT_USER" | "SESSION_USER" | "USER" => {
             Ok(SqlValue::String(crate::sec::user_name(engine, session))) // SEC
         }
@@ -1621,7 +1694,48 @@ fn eval_binary_expr(
                 }
             }
         }
+        BinOp::Concat => eval_concat_pipes(&lv, &rv),
         BinOp::And | BinOp::Or => unreachable!(),
+    }
+}
+
+/// `a || b` (SQL Server 2025): NULL se qualquer lado for NULL, ignorando SET CONCAT_NULL_YIELDS_NULL.
+/// Binário só com binário; ao menos um lado precisa ser texto ou binário (senão erro 402).
+/// ponytail: sem o corte em 8000 bytes de tipos não-max (o valor não carrega o tipo declarado).
+fn eval_concat_pipes(lv: &SqlValue, rv: &SqlValue) -> CasResult<SqlValue> {
+    if lv.is_null() || rv.is_null() {
+        return Ok(SqlValue::Null);
+    }
+    let is_bin = |v: &SqlValue| matches!(v, SqlValue::Bytes(_));
+    let is_str = |v: &SqlValue| matches!(v, SqlValue::String(_));
+    match (lv, rv) {
+        (SqlValue::Bytes(a), SqlValue::Bytes(b)) => Ok(SqlValue::Bytes([a.as_slice(), b.as_slice()].concat())),
+        _ if !is_bin(lv) && !is_bin(rv) && (is_str(lv) || is_str(rv)) => {
+            // o lado que não é texto vira texto pela conversão implícita do SQL Server (a mesma do `CAST` sem estilo):
+            // `datetime || 'a'` = `Jul 29 2025  8:33PMa` e `1e20 || 'a'` = `1e+20a`, não o formato interno
+            let texto = |v: &SqlValue| -> CasResult<String> {
+                match v {
+                    SqlValue::String(s) => Ok(s.clone()),
+                    other => Ok(cassql_types::cast(other, &SqlType::NVarChar { max: None })?.to_string_repr()),
+                }
+            };
+            Ok(SqlValue::String(texto(lv)? + &texto(rv)?))
+        }
+        _ => {
+            // ponytail: o valor texto não distingue varchar de nvarchar; a mensagem diz varchar (literal comum).
+            let base = |v: &SqlValue| match v {
+                SqlValue::String(_) => "varchar".to_string(),
+                _ => sql_type_to_string(&v.sql_type()).split('(').next().unwrap_or_default().to_string(),
+            };
+            Err(CasError::Sql {
+                number: 402,
+                message: format!(
+                    "The data types {} and {} are incompatible in the concat operator.",
+                    base(lv),
+                    base(rv)
+                ),
+            })
+        }
     }
 }
 
@@ -2040,14 +2154,16 @@ fn eval_quantified_compare(
     }
 }
 
-/// Target type of CAST/CONVERT: a char/varchar/nchar/nvarchar without length means 30 here
-/// (in a DECLARE or column definition it means 1).
-fn cast_target_type(dt: &DataType) -> SqlType {
+/// Target type of CAST/CONVERT: a char/varchar/nchar/nvarchar/binary/varbinary without length means 30 here
+/// (in a DECLARE or column definition it means 1). Também é o tipo ANUNCIADO da coluna (`SELECT INTO` cria com ele).
+pub(crate) fn cast_target_type(dt: &DataType) -> SqlType {
     match dt {
         DataType::Varchar(None) => SqlType::VarChar { max: Some(30) },
         DataType::NVarchar(None) => SqlType::NVarChar { max: Some(30) },
         DataType::Char(None) => SqlType::Char { len: 30 },
         DataType::NChar(None) => SqlType::NChar { len: 30 },
+        DataType::Binary(None) => SqlType::Binary { len: 30 },
+        DataType::VarBinary(None) => SqlType::VarBinary { max: Some(30) },
         other => data_type_to_sql_type(other),
     }
 }
@@ -2084,7 +2200,7 @@ fn branch_numeric_type(e: &Expr) -> Option<SqlType> {
     }
 }
 
-/// NOTE: promocao de tipo de CASE/COALESCE/IIF so quando TODOS os ramos sao literais/CAST numericos
+/// ponytail: promocao de tipo de CASE/COALESCE/IIF so quando TODOS os ramos sao literais/CAST numericos
 /// (ex.: `CASE WHEN .. THEN 1 ELSE 2.5 END` -> decimal). Ramos com colunas/variaveis mantem o valor como esta.
 fn promote_branches(branches: &[&Expr], v: SqlValue) -> CasResult<SqlValue> {
     if v.is_null() || branches.len() < 2 {
@@ -2141,7 +2257,7 @@ fn eval_function_expr(
     let upper = fname.to_ascii_uppercase();
 
     // CAT2: `WHERE CURRENT OF c` (parser => CURRENT_OF('c')): verdadeiro só na linha da tabela alvo que casa com a linha
-    // corrente do cursor. NOTE: identidade por valores das colunas em comum (sem chave física); com linhas duplicadas
+    // corrente do cursor. ponytail: identidade por valores das colunas em comum (sem chave física); com linhas duplicadas
     // idênticas todas casam. Erro 16929/16930 se o cursor está fechado / sem linha corrente.
     if name.parts.len() == 1 && upper == "CURRENT_OF" {
         let cname = match args.first() {
@@ -2227,7 +2343,7 @@ fn eval_function_expr(
                 return Ok(SqlValue::Bool(on));
             }
             "COLUMNS_UPDATED" => {
-                // NOTE: so os 8 primeiros bits (1 byte); varbinary maior fica para depois.
+                // ponytail: so os 8 primeiros bits (1 byte); varbinary maior fica para depois.
                 let mut mask: u8 = 0;
                 if let Some((meta, _)) = session.temp_tables.get("inserted") {
                     for (i, c) in meta.columns.iter().take(8).enumerate() {
@@ -2542,6 +2658,10 @@ fn eval_function_expr(
                         return Ok(SqlValue::Null);
                     };
                     let db = &session.current_db;
+                    // sem permissão no objeto: NULL, como no SQL Server
+                    if !crate::sec::metadata_visible(engine, session, db, &sch, &nm) {
+                        return Ok(SqlValue::Null);
+                    }
                     let def = if let Some(v) = cat.get_view_in_db(db, &sch, &nm) {
                         Some(if v.definition_sql.trim_start().to_ascii_lowercase().starts_with("create") {
                             v.definition_sql.clone()
@@ -2626,7 +2746,7 @@ fn eval_function_expr(
                         "useraccess" => Some(SqlValue::String(ua)),
                         "recovery" => Some(SqlValue::String(rec)),
                         "collation" => Some(SqlValue::String(coll)),
-                        "version" => Some(SqlValue::I32(957)),
+                        "version" => Some(SqlValue::I32(cassql_core::version::DATABASE_INTERNAL_VERSION as i32)),
                         "compatibilitylevel" => Some(SqlValue::I32(compat as i32)),
                         "isreadonly" => Some(SqlValue::I32(ro as i32)),
                         _ => None,
@@ -2652,7 +2772,7 @@ fn eval_function_expr(
                 let Some(info) = engine.auth.get_login(&login_name) else {
                     return Ok(SqlValue::Null);
                 };
-                let now = chrono::Utc::now();
+                let now = cassql_core::det::now_utc();
                 let is_locked = info.locked_until.is_some_and(|until| until > now);
                 let val = match prop.as_str() {
                     "islocked" => SqlValue::I32(i32::from(is_locked)),
@@ -2709,6 +2829,12 @@ fn eval_function_expr(
                 let eval_args = eval_func_args(engine, session, args, row, ctes, overrides)?;
                 if let Some(r) = crate::sec::function(engine, session, &upper, &eval_args) {
                     return r;
+                }
+            }
+            "CONNECTIONPROPERTY" if name.parts.len() == 1 => {
+                let eval_args = eval_func_args(engine, session, args, row, ctes, overrides)?;
+                if eval_args.first().is_some_and(|v| !v.is_null() && v.to_string_repr().trim().eq_ignore_ascii_case("auth_scheme")) {
+                    return Ok(SqlValue::String(session.auth_scheme.clone()));
                 }
             }
             // SEC: criptografia (chave simetrica aberta na sessao / frase-senha)
@@ -2792,7 +2918,7 @@ fn eval_function_expr(
                 let exists = engine.catalog.lock().unwrap().database_exists(&db_name);
                 return Ok(SqlValue::I32(if exists { 1 } else { 0 }));
             }
-            // NOTE: o valor nao carrega o tipo SQL; so literais N'..' e REPLICATE de literal sao
+            // ponytail: o valor nao carrega o tipo SQL; so literais N'..' e REPLICATE de literal sao
             // tratados aqui (DATALENGTH em bytes UTF-16; REPLICATE limitado a 8000/4000 sem tipo max).
             "DATALENGTH" if args.len() == 1 && matches!(&args[0], FunctionArg::Expr(Expr::Literal(Literal::NString(_)))) => {
                 if let FunctionArg::Expr(Expr::Literal(Literal::NString(s))) = &args[0] {
@@ -2859,9 +2985,36 @@ fn eval_function_expr(
     if upper == "VECTOR_DISTANCE" {
         return vector_distance(&eval_args);
     }
+    if matches!(upper.as_str(), "VECTOR_NORM" | "VECTOR_NORMALIZE" | "VECTORPROPERTY") {
+        return vector_scalar(&upper, &eval_args);
+    }
 
     // 5. Dispatch to cassql-funcs built-in library
-    let fctx = build_func_context(engine, session);
+    let mut fctx = build_func_context_for(engine, session, &upper);
+    // fuzzy do SQL Server 2025: `COLLATE` num argumento escolhe a collation da comparação (a página indica esse caminho);
+    // antes valia sempre a da sessão e `EDIT_DISTANCE('ABC' COLLATE Latin1_General_BIN2, 'abc')` dava 0
+    if upper.starts_with("EDIT_DISTANCE") || upper.starts_with("JARO_WINKLER_") {
+        let explicitas: Vec<(Collation, &str)> = args
+            .iter()
+            .filter_map(|a| match a {
+                FunctionArg::Expr(Expr::Collate { collation, .. }) => Collation::from_name(collation).map(|c| (c, collation.as_str())),
+                _ => None,
+            })
+            .collect();
+        if let Some(&(c, nome)) = explicitas.first() {
+            // dois `COLLATE` explícitos diferentes: conflito, como no SQL Server (Neo r14).
+            // ponytail: o texto do 468 cita a operação; aqui vai o nome da função.
+            // por NOME: `SQL_Latin1_General_CP1_CI_AS` e `Latin1_General_CI_AS` caem na mesma regra aqui, mas são collations
+            // diferentes para o SQL Server (Neo r15)
+            if let Some(&(_, outro)) = explicitas.iter().find(|(_, n)| !n.eq_ignore_ascii_case(nome)) {
+                return Err(CasError::Sql {
+                    number: 468,
+                    message: format!("Cannot resolve the collation conflict between \"{outro}\" and \"{nome}\" in the {upper} operation."),
+                });
+            }
+            fctx.collation = c;
+        }
+    }
     eval_function(&upper, &eval_args, &fctx)
 }
 
@@ -2917,6 +3070,8 @@ pub fn apply_assign_op(cur: &SqlValue, op: AssignOp, rhs: &SqlValue) -> CasResul
                 Ok(SqlValue::I64(cur.to_i64()? ^ rhs.to_i64()?))
             }
         }
+        // SQL Server 2025 `||=`: mesma regra do `||` (NULL de qualquer lado = NULL, ignora CONCAT_NULL_YIELDS_NULL)
+        AssignOp::ConcatEq => eval_concat_pipes(cur, rhs),
     }
 }
 

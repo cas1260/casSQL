@@ -205,7 +205,7 @@ fn resolve_password(flag: Option<String>, generate: bool, allow_prompt: bool) ->
             cassql_auth::ENV_SA_PASSWORD
         );
     }
-    // NOTE: prompt sem ocultar os caracteres (sem dependência de TTY tipo `rpassword`).
+    // ponytail: prompt sem ocultar os caracteres (sem dependência de TTY tipo `rpassword`).
     // Teto: a senha aparece na tela. Para digitação oculta, use --generate-password,
     // CASSQL_SA_PASSWORD ou a interface gráfica.
     print!("Senha do login `sa` (mínimo 12 caracteres, maiúscula+minúscula+dígito+símbolo): ");

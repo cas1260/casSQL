@@ -1,4 +1,4 @@
-// Importar Arquivo Simples e Importação/Exportação de Dados. Área: ADMIN-DB.
+// Importar Arquivo Simples e Importação/Exportação de Dados. Dono: agente ADMIN-DB.
 import { studio } from '../studio.js';
 import { api } from '../api.js';
 import { qs, qn, q2 } from '../sql.js';

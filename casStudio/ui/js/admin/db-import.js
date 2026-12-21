@@ -1,5 +1,5 @@
 // Importar Arquivo Simples / Exportar Dados: parser CSV, inferência de tipos, conversão e serialização (sem DOM).
-// Área: ADMIN-DB.
+// Dono: agente ADMIN-DB.
 import { qn, qs, q2 } from '../sql.js';
 
 /** "decimal(18,2)" → "[decimal](18, 2)" (como o SSMS escreve). */

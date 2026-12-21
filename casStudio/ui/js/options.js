@@ -1,5 +1,5 @@
 // Ferramentas > Opções: árvore à esquerda, página à direita. Edita general, editor, query e explorer.
-// Área: SHELL. As páginas trabalham sobre uma cópia; OK grava (studio.applySettings) e emite settings-changed.
+// Dono: agente SHELL. As páginas trabalham sobre uma cópia; OK grava (studio.applySettings) e emite settings-changed.
 import { studio } from './studio.js';
 import { h, icon, clear, showDialog, field, input, numberInput, select, checkbox, groupBox, toast, errText } from './ui.js';
 import { clone, mergeSettings, DEFAULT_QUERY_SHORTCUTS, parseShortcut } from './shell/pure.js';

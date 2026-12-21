@@ -147,25 +147,9 @@ cp "${REPO_ROOT}/install/README.md" "${DMG_ROOT}/README-installer.md"
 
 cat > "${DMG_ROOT}/Instalar casSQL.command" <<'EOF'
 #!/bin/bash
-# Abre o casSQL Setup (o mesmo visual do instalador do Windows) a partir
-# do .dmg montado. O volume e somente leitura, entao o binario e copiado para uma
-# pasta temporaria antes de rodar.
-set -u
+set -eu
 here="$(cd "$(dirname "$0")" && pwd)"
-
-if [ ! -x "${here}/cassql-installer" ]; then
-  echo "cassql-installer nao encontrado ao lado deste script." >&2
-  read -r -p "Pressione Enter para fechar..." _
-  exit 1
-fi
-
-work="$(mktemp -d /tmp/cassql-setup.XXXXXX)"
-trap 'rm -rf "${work}"' EXIT
-cp "${here}/cassql-installer" "${here}/cassql" "${here}/cassql-cli" "${work}/" 2>/dev/null
-chmod +x "${work}/cassql-installer" "${work}/cassql" "${work}/cassql-cli" 2>/dev/null
-
-echo "Abrindo o casSQL Setup no seu navegador..."
-"${work}/cassql-installer" gui
+exec "${here}/casSQL Setup.app/Contents/MacOS/casSQL Setup"
 EOF
 chmod 0755 "${DMG_ROOT}/Instalar casSQL.command"
 
@@ -230,7 +214,8 @@ Tres formas de instalar:
 1. casSQL Setup.app (recomendado)
    Duplo clique em "casSQL Setup.app". Abre o mesmo assistente grafico do
    instalador do Windows: define a senha do login \`sa\`, escolhe a porta e as
-   pastas, e registra o servico launchd.
+   pastas e mostra os comandos para registrar o servico launchd.
+   Execute os comandos antes de ejetar a imagem.
 
 2. Instalador nativo da Apple
    Abra casSQL-${VERSION}.pkg e siga o assistente. Os binarios vao para

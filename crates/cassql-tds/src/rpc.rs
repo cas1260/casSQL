@@ -966,7 +966,7 @@ fn decode_typed_param(reader: &mut WireReader<'_>) -> CasResult<(SqlType, SqlVal
 const TYPE_TVP: u8 = 0xF3;
 /// CAT2: prefix of the byte blob that carries decoded TVP rows to the executor.
 /// Layout: magic, u16 ncols (LE), then per row `0x01` + ncols cells, `0x00` end; cell = flag(0 null/1 value) + u32 len + UTF-8 text.
-/// NOTE: cells travel as text (`to_string_repr`); the executor converts them to the table type column types.
+/// ponytail: cells travel as text (`to_string_repr`); the executor converts them to the table type column types.
 pub const TVP_MAGIC: &[u8] = b"\x01CASTVP\x01";
 
 fn tvp_type_info_len(type_id: u8) -> CasResult<usize> {

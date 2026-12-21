@@ -1,21 +1,29 @@
 use std::io;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cassql_core::{CasError, CasResult, ServerConfig};
+use cassql_core::config::{EntraConfig, EntraIdentity};
 use cassql_crypto::TlsConfigBuilder;
 use cassql_diag::{ConnectionInfo, SessionInfo};
-use cassql_exec::{Engine, ExecEvent, ExecResult, SessionState};
+use cassql_exec::{Engine, ExecEvent, ExecResult, PreparedStmt, SessionState};
+use cassql_exec::procedural::ScalarRpcArg;
+use cassql_tds::login::{decode_entra_access_token, encode_fedauth_info, parse_fedauth_feature, parse_fedauth_packet,
+    validate_login7_feature_ext, FedAuthFeature, FedAuthInfo, Login7Request, FEATURE_FEDAUTH, LOGIN7_INTEGRATED_SECURITY, LOGIN7_MAX_LEN};
+#[cfg(windows)]
+use cassql_tds::login::{encode_sspi_token, windows_auth};
+use cassql_tds::packet::encode_prelogin_with_fedauth;
 use cassql_tds::{
     encode_attention_ack, encode_colmetadata, encode_done_with_status, encode_doneinproc,
     encode_doneproc, encode_envchange_begin_tran, encode_envchange_collation,
     encode_envchange_commit_tran, encode_envchange_database, encode_envchange_packet_size,
-    encode_envchange_rollback_tran, encode_error_full, encode_info_full,
-    encode_login_ack_full, encode_prelogin_response_full, encode_returnstatus,
+    encode_envchange_rollback_tran, encode_envchange_routing, encode_error_full, encode_info_full,
+    encode_login_ack_full, encode_returnstatus,
     encode_returnvalue_typed, encode_row, encode_typed_colmetadata, encode_typed_row,
     infer_sql_type, negotiate_tds_version, parse_attention, parse_login7,
     encode_feature_ext_ack, parse_login7_feature_ext, parse_prelogin, FEATURE_JSONSUPPORT,
@@ -26,18 +34,21 @@ use cassql_tds::{
     DONE_COUNT, DONE_ERROR, DONE_FINAL, DONE_INXACT, DONE_MORE, PACKET_HEADER_SIZE, STATUS_EOM,
     TDS_7_1, TDS_7_1_REV1, TDS_7_2, TDS_7_3A, TDS_7_3B, TDS_7_4, TDS_8_0,
 };
-use cassql_types::SqlValue;
+use cassql_types::{SqlType, SqlValue};
+#[cfg(test)]
+use cassql_tds::encode_prelogin_response_full;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{watch, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, Semaphore};
 use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
+use uuid::Uuid;
 
 const SERVER_NAME: &str = "casSQL";
-const SERVER_MAJOR: u8 = 16;
-const SERVER_MINOR: u8 = 0;
-const SERVER_BUILD: u16 = 1000;
+const SERVER_MAJOR: u8 = cassql_core::version::PRODUCT_MAJOR;
+const SERVER_MINOR: u8 = cassql_core::version::PRODUCT_MINOR;
+const SERVER_BUILD: u16 = cassql_core::version::PRODUCT_BUILD;
 const MIN_NEGOTIATED_PACKET_SIZE: usize = 512;
 const MAX_NEGOTIATED_PACKET_SIZE: usize = 32767;
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -45,6 +56,12 @@ const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default idle read timeout for authenticated connections waiting for the next client packet.
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+pub const CLUSTER_MAX_SQL_BYTES: usize = 64 * 1024;
+const CLUSTER_MAX_ALL_HEADERS: usize = 4096;
+const CLUSTER_MAX_PREPARED: usize = 64;
+pub const CLUSTER_MAX_RPC_ARGS: usize = 2098;
+// SQL ASCII de 64 KiB ocupa 128 KiB em UTF-16LE, além de ALL_HEADERS.
+const CLUSTER_MAX_MESSAGE: usize = 2 * CLUSTER_MAX_SQL_BYTES + CLUSTER_MAX_ALL_HEADERS;
 
 /// Configuration for the asynchronous MS-TDS 7.4/8.0 network server.
 #[derive(Debug, Clone)]
@@ -57,6 +74,7 @@ pub struct TdsServerConfig {
     pub require_auth: bool,
     pub handshake_timeout: Duration,
     pub idle_timeout: Option<Duration>,
+    pub entra: Option<EntraConfig>,
 }
 
 impl Default for TdsServerConfig {
@@ -70,6 +88,7 @@ impl Default for TdsServerConfig {
             require_auth: true,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             idle_timeout: Some(DEFAULT_IDLE_TIMEOUT),
+            entra: None,
         }
     }
 }
@@ -86,6 +105,7 @@ impl TdsServerConfig {
             require_auth: true,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             idle_timeout: Some(DEFAULT_IDLE_TIMEOUT),
+            entra: cfg.entra.clone(),
         }
     }
 }
@@ -100,6 +120,9 @@ pub struct ConnectionContext {
     pub tls_supported: bool,
     pub handshake_timeout: Duration,
     pub idle_timeout: Option<Duration>,
+    pub entra: Option<EntraConfig>,
+    #[cfg(windows)]
+    pub tls_leaf_certificate: Option<Arc<[u8]>>,
 }
 
 impl Default for ConnectionContext {
@@ -112,6 +135,9 @@ impl Default for ConnectionContext {
             tls_supported: false,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             idle_timeout: Some(DEFAULT_IDLE_TIMEOUT),
+            entra: None,
+            #[cfg(windows)]
+            tls_leaf_certificate: None,
         }
     }
 }
@@ -123,6 +149,8 @@ pub const TDS8_ALPN: &[u8] = b"tds/8.0";
 struct TlsAcceptors {
     strict: TlsAcceptor,
     prelogin: TlsAcceptor,
+    #[cfg(windows)]
+    leaf: Arc<[u8]>,
 }
 
 /// P3: how a connection starts, from its first byte (TLS record type 22 = handshake vs TDS PRELOGIN).
@@ -143,27 +171,196 @@ fn classify_first_byte(b: u8) -> WireStart {
 /// Asynchronous MS-TDS 7.4 / 8.0 network server supporting concurrent client sessions,
 /// optional TLS encryption, connection limiting, and graceful shutdown.
 pub struct TdsServer {
-    engine: Arc<Engine>,
+    engine: Option<Arc<Engine>>,
     config: TdsServerConfig,
     listener: TcpListener,
     local_addr: SocketAddr,
     tls_acceptor: Option<TlsAcceptors>,
     conn_semaphore: Arc<Semaphore>,
     shutdown_tx: watch::Sender<bool>,
+    cluster: Option<ClusterTds>,
+}
+
+/// Listener reservado e TLS carregado, ainda sem motor nem tarefas de aceite.
+pub struct PreparedTdsListener {
+    config: TdsServerConfig,
+    listener: TcpListener,
+    local_addr: SocketAddr,
+    tls_acceptor: Option<TlsAcceptors>,
+}
+
+/// Admissão compartilhada pelos listeners rw/ro. Cada conexão pertence a uma única geração.
+pub struct ClusterConnections {
+    generation: Mutex<Option<watch::Sender<bool>>>,
+    live: Arc<RwLock<()>>,
+}
+
+type ManagedEngine<'a> = (&'a ClusterConnections, &'a (dyn Fn() -> CasResult<Arc<Engine>> + Send + Sync));
+
+impl ClusterConnections {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self { generation: Mutex::new(Some(watch::channel(false).0)), live: Arc::default() })
+    }
+
+    fn admit(&self) -> Option<(OwnedRwLockReadGuard<()>, watch::Receiver<bool>)> {
+        let generation = self.generation.lock().ok()?;
+        Some((self.live.clone().try_read_owned().ok()?, generation.as_ref()?.subscribe()))
+    }
+
+    fn close_current(&self) {
+        if let Ok(mut generation) = self.generation.lock() {
+            if let Some(generation) = generation.take() { generation.send_replace(true); }
+        }
+    }
+
+    pub async fn pause(self: &Arc<Self>) -> CasResult<PausedClusterConnections> {
+        let previous = self.generation.lock().map_err(|_| CasError::Storage("Geração TDS indisponível.".into()))?
+            .take().ok_or_else(|| CasError::Storage("Geração TDS já está pausada.".into()))?;
+        let mut pause = PausedClusterConnections { connections: self.clone(), resume: true, drained: None };
+        previous.send_replace(true);
+        pause.drained = Some(self.live.clone().write_owned().await);
+        Ok(pause)
+    }
+}
+
+pub struct PausedClusterConnections {
+    connections: Arc<ClusterConnections>,
+    resume: bool,
+    drained: Option<OwnedRwLockWriteGuard<()>>,
+}
+
+impl PausedClusterConnections {
+    pub fn fail_closed(&mut self) { self.resume = false; }
+    pub fn resume_on_drop(&mut self) { self.resume = true; }
+}
+
+impl Drop for PausedClusterConnections {
+    fn drop(&mut self) {
+        drop(self.drained.take());
+        if self.resume {
+            if let Ok(mut generation) = self.connections.generation.lock() {
+                *generation = Some(watch::channel(false).0);
+            }
+        }
+    }
+}
+
+pub type ClusterBatch<'a> = Pin<Box<dyn Future<Output = CasResult<ExecResult>> + Send + 'a>>;
+pub type ClusterReset<'a> = Pin<Box<dyn Future<Output = CasResult<()>> + Send + 'a>>;
+pub type ClusterLogin<'a> = Pin<Box<dyn Future<Output = CasResult<cassql_auth::AuthSession>> + Send + 'a>>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ClusterResetMode {
+    Rollback,
+    PreserveTransaction,
+}
+
+pub struct ClusterRpc {
+    pub sql: String,
+    pub declarations: String,
+    pub args: Vec<ScalarRpcArg>,
+}
+
+/// Destino selecionado pela política do listener, nunca por dados fornecidos no LOGIN7.
+/// O coordenador deve garantir destino autorizado, TLS válido e ausência de ciclos entre listeners.
+pub struct ClusterRoutingTarget {
+    pub server: String,
+    pub port: u16,
+}
+
+/// Recebe apenas o login autenticado e a instrução decodificada do TDS.
+pub trait ClusterSql: Send + Sync + 'static {
+    fn batch<'a>(&'a self, connection: &'a Arc<Uuid>, session: &'a mut SessionState, sql: String, read_only: bool) -> ClusterBatch<'a>;
+    fn rpc<'a>(&'a self, connection: &'a Arc<Uuid>, session: &'a mut SessionState, rpc: ClusterRpc, read_only: bool) -> ClusterBatch<'a>;
+    fn prepare(&self, sql: &str, declarations: &str, read_only: bool) -> CasResult<()>;
+
+    /// Opt-in por listener para clientes cuja compatibilidade com Routing seja conhecida.
+    /// O implementador deve excluir o próprio listener e todos os ciclos da topologia,
+    /// validar destino e certificado TLS, e confirmar liderança/quórum quando necessários.
+    /// Não fazer I/O bloqueante neste método; falhas devem retornar erro, não um destino antigo.
+    /// `read_only` identifica o listener, não autoriza operações nem garante capacidade do cliente.
+    fn routing_target(&self, _read_only: bool) -> CasResult<Option<ClusterRoutingTarget>> { Ok(None) }
+
+    fn routing_target_verified<'a>(
+        &'a self,
+        read_only: bool,
+    ) -> Pin<Box<dyn Future<Output = CasResult<Option<ClusterRoutingTarget>>> + Send + 'a>> {
+        Box::pin(async move { self.routing_target(read_only) })
+    }
+
+    fn login<'a>(&'a self, _name: &'a str, _password: &'a str) -> ClusterLogin<'a> {
+        Box::pin(async { Err(CasError::Sql { number: 18456, message: "Logon Raft indisponível.".into() }) })
+    }
+
+    fn authorize_session<'a>(&'a self, _session: &'a SessionState, _read_only: bool) -> ClusterReset<'a> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Confirma o reset no motor antes de alterar o estado TDS. Em PT-02, o rollback
+    /// de transação ativa deve ser ordenado no Raft antes de confirmar o reset.
+    fn reset<'a>(&'a self, _connection: Uuid, session: &'a SessionState, txn_descriptor: [u8; 8], mode: ClusterResetMode) -> ClusterReset<'a> {
+        Box::pin(async move {
+            if mode == ClusterResetMode::Rollback && (txn_descriptor != [0; 8] || session.current_txn.is_some()) {
+                return Err(CasError::Storage("reset Raft sem confirmação de rollback".into()));
+            }
+            Ok(())
+        })
+    }
+
+    fn disconnect(&self, _connection: Uuid, _login: String) -> ClusterReset<'_> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[derive(Clone)]
+pub struct ClusterTds {
+    pub sql: Arc<dyn ClusterSql>,
+    pub read_only: bool,
 }
 
 impl TdsServer {
     /// Binds a new `TdsServer` to `config.listen_addr:config.port` (supports port `0` for ephemeral test binding).
     pub async fn bind(engine: Arc<Engine>, config: TdsServerConfig) -> CasResult<(Self, SocketAddr)> {
+        Ok(PreparedTdsListener::bind(config).await?.activate(Some(engine), None))
+    }
+
+    pub async fn bind_cluster(
+        engine: Arc<Engine>, config: TdsServerConfig, cluster: ClusterTds,
+    ) -> CasResult<(Self, SocketAddr)> {
+        Ok(Self::prepare_cluster(config).await?.activate(Some(engine), Some(cluster)))
+    }
+
+    pub async fn prepare_cluster(config: TdsServerConfig) -> CasResult<PreparedTdsListener> {
+        if !config.require_auth {
+            return Err(CasError::Invalid("TDS Raft exige autenticação".into()));
+        }
+        if config.entra.is_some() {
+            return Err(CasError::Invalid("FEDAUTH Microsoft Entra está disponível somente no modo standalone.".into()));
+        }
+        PreparedTdsListener::bind(config).await
+    }
+}
+
+impl PreparedTdsListener {
+    async fn bind(config: TdsServerConfig) -> CasResult<Self> {
         let tls_acceptor = match (&config.tls_cert_path, &config.tls_key_path) {
             (Some(cert), Some(key)) => {
                 // P3: TDS 8.0 strict = TLS direto com ALPN "tds/8.0" (MS-TDS 2.1/3.3.5.1);
                 // TDS 7.x = TLS 1.2 dentro do PRELOGIN.
-                let strict = TlsConfigBuilder::from_files(cert, key)?
+                let certs = cassql_crypto::load_certs_from_file(cert)?;
+                let key = cassql_crypto::load_private_key_from_file(key)?;
+                let strict = TlsConfigBuilder::from_der(certs.clone(), key.clone_key())?
                     .with_alpn_protocols(vec![TDS8_ALPN.to_vec()])
                     .build_acceptor()?;
-                let prelogin = TlsConfigBuilder::from_files(cert, key)?.with_tls12_only().build_acceptor()?;
-                Some(TlsAcceptors { strict, prelogin })
+                #[cfg(windows)]
+                let leaf = Arc::from(certs[0].as_ref());
+                let prelogin = TlsConfigBuilder::from_der(certs, key)?.with_tls12_only().build_acceptor()?;
+                Some(TlsAcceptors {
+                    strict,
+                    prelogin,
+                    #[cfg(windows)]
+                    leaf,
+                })
             }
             (None, None) => None,
             _ => {
@@ -173,10 +370,32 @@ impl TdsServer {
             }
         };
 
+        if let Some(entra) = &config.entra {
+            entra.validate()?;
+            if !config.require_auth || tls_acceptor.is_none() || !entra.helper.is_file() {
+                return Err(CasError::Invalid("Microsoft Entra exige TLS, autenticação ativa e auxiliar local.".into()));
+            }
+        }
         let listener = TcpListener::bind((config.listen_addr.as_str(), config.port))
             .await
             .map_err(CasError::Io)?;
         let local_addr = listener.local_addr().map_err(CasError::Io)?;
+        Ok(Self { config, listener, local_addr, tls_acceptor })
+    }
+
+    pub fn start_cluster(self, engine: Arc<Engine>, cluster: ClusterTds) -> TdsServer {
+        self.activate(Some(engine), Some(cluster)).0
+    }
+
+    pub async fn run_cluster(
+        self, cluster: ClusterTds, connections: Arc<ClusterConnections>,
+        engine: impl Fn() -> CasResult<Arc<Engine>> + Send + Sync, shutdown: watch::Receiver<bool>,
+    ) -> CasResult<()> {
+        self.activate(None, Some(cluster)).0.run_listener(shutdown, Some((&connections, &engine))).await
+    }
+
+    fn activate(self, engine: Option<Arc<Engine>>, cluster: Option<ClusterTds>) -> (TdsServer, SocketAddr) {
+        let Self { config, listener, local_addr, tls_acceptor } = self;
         let conn_semaphore = Arc::new(Semaphore::new(config.max_connections.max(1)));
         let (shutdown_tx, _rx) = watch::channel(false);
 
@@ -188,8 +407,8 @@ impl TdsServer {
             "casSQL TDS server bound"
         );
 
-        Ok((
-            Self {
+        (
+            TdsServer {
                 engine,
                 config,
                 listener,
@@ -197,11 +416,14 @@ impl TdsServer {
                 tls_acceptor,
                 conn_semaphore,
                 shutdown_tx,
+                cluster,
             },
             local_addr,
-        ))
+        )
     }
+}
 
+impl TdsServer {
     /// Returns the actual bound socket address (useful when binding on port `0`).
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
@@ -214,7 +436,7 @@ impl TdsServer {
 
     /// Returns a shared reference to the underlying `Engine`.
     pub fn engine(&self) -> &Arc<Engine> {
-        &self.engine
+        self.engine.as_ref().expect("motor fixo do servidor TDS")
     }
 
     /// Returns a clone of the internal shutdown watch sender.
@@ -231,7 +453,14 @@ impl TdsServer {
     /// `trigger_shutdown()` is called. Drains active connections cleanly before returning.
     pub async fn run_until_shutdown(
         self,
-        mut shutdown_rx: watch::Receiver<bool>,
+        shutdown_rx: watch::Receiver<bool>,
+    ) -> CasResult<()> {
+        self.run_listener(shutdown_rx, None).await
+    }
+
+    async fn run_listener(
+        self, mut shutdown_rx: watch::Receiver<bool>,
+        managed: Option<ManagedEngine<'_>>,
     ) -> CasResult<()> {
         let mut internal_rx = self.shutdown_tx.subscribe();
         let mut tasks = JoinSet::new();
@@ -268,7 +497,19 @@ impl TdsServer {
                                 }
                             };
                             let _ = stream.set_nodelay(true);
-                            let engine = self.engine.clone();
+                            let (engine, generation) = if let Some((connections, engine)) = managed {
+                                let Some((live, closed)) = connections.admit() else { continue; };
+                                let Ok(engine) = engine() else {
+                                    // ponytail: o motor está em troca (snapshot) ou indisponível; uma mensagem TDS exigiria concluir
+                                    // PRELOGIN/TLS antes de recusar. Fazer isso se clientes reais precisarem distinguir o motivo.
+                                    warn!(peer = %peer_addr, "Conexão TDS Raft recusada: motor SQL em troca ou indisponível neste nó");
+                                    continue;
+                                };
+                                (engine, Some((live, closed)))
+                            } else {
+                                (self.engine().clone(), None)
+                            };
+                            let cluster = self.cluster.clone();
                             let tls_acceptor = self.tls_acceptor.clone();
                             let conn_ctx = ConnectionContext {
                                 peer_addr: peer_addr.to_string(),
@@ -278,11 +519,18 @@ impl TdsServer {
                                 tls_supported: tls_acceptor.is_some(),
                                 handshake_timeout: self.config.handshake_timeout,
                                 idle_timeout: self.config.idle_timeout,
+                                entra: self.config.entra.clone(),
+                                #[cfg(windows)]
+                                tls_leaf_certificate: tls_acceptor.as_ref().map(|tls| tls.leaf.clone()),
                             };
                             let conn_shutdown = self.shutdown_tx.subscribe();
 
                             tasks.spawn(async move {
                                 let _permit = permit;
+                                let (_generation, conn_shutdown) = match generation {
+                                    Some((live, closed)) => (Some(live), closed),
+                                    None => (None, conn_shutdown),
+                                };
                                 debug!(peer = %peer_addr, "Accepted TDS client connection");
                                 if let Err(e) = handle_tcp_connection(
                                     stream,
@@ -290,9 +538,8 @@ impl TdsServer {
                                     engine,
                                     tls_acceptor,
                                     conn_shutdown,
-                                )
-                                .await
-                                {
+                                    cluster,
+                                ).await {
                                     debug!(peer = %peer_addr, error = %e, "TDS client connection ended");
                                 }
                             });
@@ -308,6 +555,7 @@ impl TdsServer {
 
         // Notify all live connections to terminate cleanly.
         let _ = self.shutdown_tx.send(true);
+        if let Some((connections, _)) = managed { connections.close_current(); }
 
         if !tasks.is_empty() {
             let drain = async {
@@ -361,6 +609,7 @@ async fn handle_tcp_connection(
     engine: Arc<Engine>,
     tls_acceptor: Option<TlsAcceptors>,
     mut shutdown_rx: watch::Receiver<bool>,
+    cluster: Option<ClusterTds>,
 ) -> CasResult<()> {
     let deadline = tokio::time::Instant::now() + ctx.handshake_timeout;
 
@@ -398,7 +647,7 @@ async fn handle_tcp_connection(
             shutdown_rx,
             None,
             false,
-            Some(deadline),
+            (Some(deadline), cluster, false),
         )
         .await;
     };
@@ -425,7 +674,7 @@ async fn handle_tcp_connection(
             shutdown_rx,
             None,
             false,
-            Some(deadline),
+            (Some(deadline), cluster, false),
         )
         .await;
     }
@@ -433,7 +682,7 @@ async fn handle_tcp_connection(
     // Read first TDS packet on plaintext stream.
     let first_pkt = tokio::select! {
         _ = wait_for_shutdown_watch(&mut shutdown_rx) => return Ok(()),
-        res = tokio::time::timeout_at(deadline, read_packet_async(&mut stream)) => match res {
+        res = tokio::time::timeout_at(deadline, cassql_tds::read_packet_with_limit_async(&mut stream, LOGIN7_MAX_LEN)) => match res {
             Ok(Ok(p)) => p,
             Ok(Err(CasError::Io(e))) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
             Ok(Err(e)) => return Err(e),
@@ -449,14 +698,18 @@ async fn handle_tcp_connection(
             EncryptionMode::On | EncryptionMode::Req => EncryptionMode::On,
             // ENCRYPT_REQ: o cliente passa a cifrar a sessao inteira (nao so o login).
             EncryptionMode::Off => EncryptionMode::Req,
+            EncryptionMode::NotSup if cluster.is_some() => return Err(CasError::Protocol("TDS Raft exige TLS neste listener".into())),
             EncryptionMode::NotSup => EncryptionMode::NotSup,
         };
-        let resp = encode_prelogin_response_full(
-            PreLoginVersion::SQL_SERVER_2022,
+        let fedauth = req.fed_auth_required == Some(1) && ctx.entra.is_some()
+            && matches!(enc_mode, EncryptionMode::On | EncryptionMode::Req);
+        let resp = encode_prelogin_with_fedauth(
+            PreLoginVersion::SQL_SERVER_2025,
             enc_mode,
             "",
             0,
             false,
+            fedauth.then_some(true),
         );
         tokio::time::timeout_at(
             deadline,
@@ -502,8 +755,8 @@ async fn handle_tcp_connection(
                     ctx,
                     shutdown_rx,
                     None,
-                    false,
-                    Some(deadline),
+                    true,
+                    (Some(deadline), cluster, fedauth),
                 )
                 .await;
             } else {
@@ -525,8 +778,8 @@ async fn handle_tcp_connection(
                     ctx,
                     shutdown_rx,
                     None,
-                    false,
-                    Some(deadline),
+                    true,
+                    (Some(deadline), cluster, fedauth),
                 )
                 .await;
             }
@@ -540,11 +793,14 @@ async fn handle_tcp_connection(
             shutdown_rx,
             None,
             true,
-            Some(deadline),
+            (Some(deadline), cluster, false),
         )
         .await;
     }
 
+    if cluster.is_some() && ctx.tls_supported {
+        return Err(CasError::Protocol("TDS Raft exige negociação TLS antes do LOGIN7".into()));
+    }
     ctx.tls_enabled = false;
     handle_connection_inner(
         &mut stream,
@@ -553,7 +809,7 @@ async fn handle_tcp_connection(
         shutdown_rx,
         Some(first_pkt),
         false,
-        Some(deadline),
+        (Some(deadline), cluster, false),
     )
     .await
 }
@@ -568,7 +824,7 @@ pub async fn handle_connection<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    handle_connection_inner(stream, engine, ctx, shutdown_rx, None, false, None).await
+    handle_connection_inner(stream, engine, ctx, shutdown_rx, None, false, (None, None, false)).await
 }
 
 /// Tipos nativos do SQL Server 2025 que o cliente negociou no LOGIN7 (FeatureExt).
@@ -591,7 +847,7 @@ fn wire_type(t: &cassql_types::SqlType, caps: WireCaps) -> cassql_types::SqlType
 
 /// FeatureExt do LOGIN7 -> entradas do FEATUREEXTACK, na ordem pedida. So `json` (0x0D) e `vector` (0x0E)
 /// sao confirmados, sempre na versao 1; confirmar o que nao foi pedido ou uma versao maior derruba o cliente.
-/// NOTE: vector versao 2 (float16) so quando o motor guardar float16.
+/// ponytail: vector versao 2 (float16) so quando o motor guardar float16.
 fn negotiate_features(requested: &[(u8, Vec<u8>)]) -> (WireCaps, Vec<(u8, Vec<u8>)>) {
     let mut caps = WireCaps::default();
     let mut ack = Vec::new();
@@ -616,6 +872,12 @@ struct ConnState {
     txn_descriptor: [u8; 8],
     next_txn_seq: u64,
     prelogin_done: bool,
+    fedauth_echo: bool,
+    entra_session: Option<(String, i32, i64)>,
+    cluster: Option<ClusterTds>,
+    reset_tokens: Vec<u8>,
+    cluster_connection: Arc<Uuid>,
+    cluster_indeterminate: bool,
 }
 
 impl ConnState {
@@ -629,6 +891,12 @@ impl ConnState {
             txn_descriptor: [0u8; 8],
             next_txn_seq: 1,
             prelogin_done,
+            fedauth_echo: false,
+            entra_session: None,
+            cluster: None,
+            reset_tokens: Vec::new(),
+            cluster_connection: Arc::new(Uuid::nil()),
+            cluster_indeterminate: false,
         }
     }
 
@@ -644,15 +912,22 @@ async fn handle_connection_inner<S>(
     mut shutdown_rx: watch::Receiver<bool>,
     mut pending_packet: Option<Packet>,
     prelogin_done: bool,
-    handshake_deadline: Option<tokio::time::Instant>,
+    (handshake_deadline, cluster, fedauth_echo): (Option<tokio::time::Instant>, Option<ClusterTds>, bool),
 ) -> CasResult<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut state = ConnState::new(prelogin_done);
+    state.cluster = cluster;
+    state.fedauth_echo = fedauth_echo;
+    if state.cluster.is_some() {
+        state.cluster_connection = Arc::new(Uuid::new_v4());
+    }
     let deadline =
         handshake_deadline.unwrap_or_else(|| tokio::time::Instant::now() + ctx.handshake_timeout);
-    let outcome = run_packet_loop(
+    let mut interrupted = shutdown_rx.clone();
+    let clustered = state.cluster.is_some();
+    let work = run_packet_loop(
         stream,
         &engine,
         &ctx,
@@ -660,11 +935,24 @@ where
         &mut state,
         &mut pending_packet,
         deadline,
-    )
-    .await;
+    );
+    let outcome = if clustered {
+        // Cancela também um LOGIN ou lote em voo; a limpeza abaixo ainda roda.
+        tokio::select! {
+            biased;
+            _ = wait_for_shutdown_watch(&mut interrupted) => Ok(()),
+            result = work => result,
+        }
+    } else { work.await };
 
     // Guaranteed session & transaction cleanup on disconnect or error.
     if let Some(mut sess) = state.session.take() {
+        if let Some(cluster) = &state.cluster {
+            if !cluster.read_only && (sess.current_txn.is_some() || state.cluster_indeterminate) {
+                let _ = cluster.sql.disconnect(*state.cluster_connection, sess.login_name.clone()).await;
+            }
+            sess.current_txn = None;
+        }
         debug!(
             spid = sess.session_id,
             peer = %ctx.peer_addr,
@@ -674,6 +962,25 @@ where
     }
 
     outcome
+}
+
+/// Conexão ociosa cuja sessão foi encerrada por KILL ou `ROLLBACK IMMEDIATE`: termina aqui e a limpeza faz o rollback.
+async fn wait_for_kill(engine: &Engine, state: &ConnState, kills: &mut watch::Receiver<u64>) {
+    let Some(sid) = state.session.as_ref().map(|session| session.session_id as i32) else {
+        return std::future::pending().await;
+    };
+    loop {
+        if !engine.diag.has_session(sid) { return; }
+        if kills.changed().await.is_err() { return std::future::pending().await; }
+    }
+}
+
+async fn read_authenticated_packet<S: AsyncRead + Unpin>(stream: &mut S, cluster: bool) -> CasResult<Packet> {
+    if cluster {
+        cassql_tds::read_packet_with_limit_async(stream, CLUSTER_MAX_MESSAGE).await
+    } else {
+        read_packet_async(stream).await
+    }
 }
 
 async fn run_packet_loop<S>(
@@ -688,6 +995,7 @@ async fn run_packet_loop<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let mut kills = engine.diag.subscribe_kills();
     loop {
         let pkt = if let Some(first) = pending_packet.take() {
             first
@@ -698,7 +1006,7 @@ where
                         debug!(peer = %ctx.peer_addr, "Closing unauthenticated TDS connection due to server shutdown");
                         return Ok(());
                     }
-                    res = tokio::time::timeout_at(handshake_deadline, read_packet_async(stream)) => match res {
+                    res = tokio::time::timeout_at(handshake_deadline, cassql_tds::read_packet_with_limit_async(stream, LOGIN7_MAX_LEN)) => match res {
                         Ok(r) => r,
                         Err(_) => return Err(handshake_timeout_err(&ctx.peer_addr, "PreLogin/Login7 read")),
                     },
@@ -709,7 +1017,8 @@ where
                         debug!(peer = %ctx.peer_addr, "Closing idle TDS connection due to server shutdown");
                         return Ok(());
                     }
-                    res = tokio::time::timeout(idle, read_packet_async(stream)) => match res {
+                    _ = wait_for_kill(engine, state, &mut kills) => return Ok(()),
+                    res = tokio::time::timeout(idle, read_authenticated_packet(stream, state.cluster.is_some())) => match res {
                         Ok(r) => r,
                         Err(_) => {
                             debug!(
@@ -727,7 +1036,8 @@ where
                         debug!(peer = %ctx.peer_addr, "Closing idle TDS connection due to server shutdown");
                         return Ok(());
                     }
-                    res = read_packet_async(stream) => res,
+                    _ = wait_for_kill(engine, state, &mut kills) => return Ok(()),
+                    res = read_authenticated_packet(stream, state.cluster.is_some()) => res,
                 }
             };
             match read_res {
@@ -745,6 +1055,16 @@ where
                 Err(e) => return Err(e),
             }
         };
+
+        if let Some((login_name, principal_id, expiry)) = &state.entra_session {
+            let valid = entra_unexpired(*expiry) && engine.auth.authorize_entra_session(login_name, *principal_id, None).is_ok();
+            if !valid || matches!(pkt.packet_type(), Some(PacketType::Login7 | PacketType::PreLogin | PacketType::FedAuth)) {
+                let mut tokens = encode_error_full(18456, 1, 14, "Sessão Microsoft Entra encerrada. Reconecte.", SERVER_NAME, "", 0);
+                tokens.extend_from_slice(&encode_done_with_status(DONE_ERROR, 0, 0));
+                write_tabular_response(stream, engine, state, &tokens).await?;
+                return Ok(());
+            }
+        }
 
         if let Some(sess) = &state.session {
             // KILL <spid> remove a sessÃ£o do registro de diagnÃ³stico; aqui o socket Ã© fechado.
@@ -770,16 +1090,60 @@ where
             if !ensure_authenticated(stream, engine, ctx, state).await? {
                 return Ok(());
             }
-            handle_transaction_manager_packet(stream, engine, state, &pkt).await?;
-            continue;
+            if state.cluster.is_none() {
+                handle_transaction_manager_packet(stream, engine, state, &pkt).await?;
+                continue;
+            }
+        }
+
+        if (pkt.reset_connection() || pkt.reset_connection_skip_tran()) && state.cluster.is_some() {
+            let rpc = pkt.ptype == PacketType::Rpc as u8;
+            if !(rpc || pkt.ptype == PacketType::SqlBatch as u8 || PacketType::is_transaction_manager(pkt.ptype))
+                || (pkt.reset_connection() && pkt.reset_connection_skip_tran())
+                || pkt.status & cassql_tds::STATUS_IGNORE != 0
+            {
+                reject_cluster_packet(stream, engine, state, "Flags de reset incompatíveis no modo Raft.", rpc).await?;
+                return Ok(());
+            }
+            if !ensure_authenticated(stream, engine, ctx, state).await? {
+                return Ok(());
+            }
+            let mode = if pkt.reset_connection_skip_tran() {
+                ClusterResetMode::PreserveTransaction
+            } else {
+                ClusterResetMode::Rollback
+            };
+            if let Err(error) = reset_cluster_session(state, mode).await {
+                let (number, error_state, severity, message) = map_cas_error_to_sql(&error);
+                let mut tokens = encode_error_full(number, error_state, severity, &message, SERVER_NAME, "", 1);
+                if rpc {
+                    tokens.extend_from_slice(&encode_doneproc(DONE_ERROR, 0x00E0, 0));
+                } else {
+                    tokens.extend_from_slice(&encode_done_with_status(DONE_ERROR, 0, 0));
+                }
+                write_tabular_response(stream, engine, state, &tokens).await?;
+                return Ok(());
+            }
         }
 
         match pkt.ptype {
+            x if PacketType::is_transaction_manager(x) => {
+                handle_cluster_tm(stream, engine, state, &pkt).await?;
+            }
             x if x == PacketType::PreLogin as u8 => {
                 handle_prelogin_packet(stream, ctx, state, &pkt).await?;
             }
             x if x == PacketType::Login7 as u8 => {
-                let keep_open = handle_login7_packet(stream, engine, ctx, state, &pkt).await?;
+                let deadline = if state.authenticated {
+                    tokio::time::Instant::now() + ctx.handshake_timeout
+                } else {
+                    handshake_deadline
+                };
+                let keep_open = tokio::select! {
+                    _ = wait_for_shutdown_watch(shutdown_rx) => return Ok(()),
+                    result = tokio::time::timeout_at(deadline, handle_login7_packet(stream, engine, ctx, state, &pkt)) =>
+                        result.map_err(|_| handshake_timeout_err(&ctx.peer_addr, "LOGIN7 authentication"))??,
+                };
                 if !keep_open {
                     return Ok(());
                 }
@@ -820,7 +1184,23 @@ where
                 write_tabular_response(stream, engine, state, &tokens).await?;
             }
         }
+        state.reset_tokens.clear();
+        if state.cluster_indeterminate {
+            return Ok(());
+        }
     }
+}
+
+async fn reject_cluster_packet<S: AsyncWrite + Unpin>(
+    stream: &mut S, engine: &Arc<Engine>, state: &ConnState, message: &str, rpc: bool,
+) -> CasResult<()> {
+    let mut tokens = encode_error_full(40510, 1, 16, message, SERVER_NAME, "", 1);
+    if rpc {
+        tokens.extend_from_slice(&encode_doneproc(DONE_ERROR, 0x00E0, 0));
+    } else {
+        tokens.extend_from_slice(&encode_done_with_status(DONE_ERROR, 0, 0));
+    }
+    write_tabular_response(stream, engine, state, &tokens).await
 }
 
 async fn write_tabular_response<S>(
@@ -832,6 +1212,13 @@ async fn write_tabular_response<S>(
 where
     S: AsyncWrite + Unpin,
 {
+    let response;
+    let tokens = if state.reset_tokens.is_empty() {
+        tokens
+    } else {
+        response = [state.reset_tokens.as_slice(), tokens].concat();
+        &response
+    };
     write_packet_with_options_async(
         stream,
         PacketType::TabularResult as u8,
@@ -861,7 +1248,8 @@ where
         return Ok(true);
     }
     if !ctx.require_auth {
-        let sess = engine.new_session();
+        let mut sess = engine.new_session();
+        sess.auth_disabled = true;
         let now = engine.diag.health_snapshot().captured_at;
         engine.diag.register_connection(ConnectionInfo {
             session_id: sess.session_id as i32,
@@ -872,6 +1260,7 @@ where
             connect_time: now,
             num_reads: 1,
             num_writes: 0,
+            auth_scheme: "SQL".into(),
         });
         state.session = Some(sess);
         state.authenticated = true;
@@ -914,12 +1303,14 @@ where
         }
     };
 
-    let resp = encode_prelogin_response_full(
-        PreLoginVersion::SQL_SERVER_2022,
+    let fedauth = !state.authenticated && ctx.tls_enabled && ctx.entra.is_some() && req.fed_auth_required == Some(1);
+    let resp = encode_prelogin_with_fedauth(
+        PreLoginVersion::SQL_SERVER_2025,
         enc_mode,
         "",
         0,
         false,
+        fedauth.then_some(true),
     );
     write_packet_with_options_async(
         stream,
@@ -930,7 +1321,124 @@ where
     )
     .await?;
     state.prelogin_done = true;
+    state.fedauth_echo = fedauth;
     Ok(())
+}
+
+#[cfg(windows)]
+async fn authenticate_windows<S>(
+    stream: &mut S,
+    engine: &Arc<Engine>,
+    ctx: &ConnectionContext,
+    state: &ConnState,
+    login: &Login7Request,
+) -> CasResult<(cassql_auth::AuthSession, Vec<u8>, String)>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let failed = || CasError::Protocol("Não foi possível autenticar a conta do Windows.".into());
+    let leaf = ctx.tls_leaf_certificate.clone().filter(|_| ctx.tls_enabled).ok_or_else(failed)?;
+    if login.sspi.is_empty() || login.sspi.len() > u16::MAX as usize || !login.username.is_empty() || !login.password.is_empty() {
+        return Err(failed());
+    }
+    // A vaga permanece ocupada até o trabalho nativo terminar, mesmo após timeout da conexão.
+    static CAPACITY: std::sync::OnceLock<Arc<Semaphore>> = std::sync::OnceLock::new();
+    // ponytail: recusa imediata quando as 32 vagas estão ocupadas; fila com espera só se aparecer carga real de logons Windows.
+    let permit = Arc::new(CAPACITY.get_or_init(|| Arc::new(Semaphore::new(32))).clone()
+        .try_acquire_owned().map_err(|_| {
+            warn!(peer = %ctx.peer_addr, "Logon Windows recusado: 32 negociações SSPI simultâneas em andamento");
+            failed()
+        })?);
+    let mut context = None;
+    let mut input = login.sspi.clone();
+    for _ in 0..8 {
+        let (task_permit, leaf, auth_engine) = (permit.clone(), leaf.clone(), engine.clone());
+        let (next, output, session) = tokio::task::spawn_blocking(move || {
+            let _permit = task_permit;
+            let mut context = match context {
+                Some(context) => context,
+                None => windows_auth::Context::new(&leaf, None)?,
+            };
+            let output = context.step(Some(&input))?;
+            let session = if context.complete() {
+                Some((auth_engine.auth.authenticate_windows_sid(&context.peer_sid()?)?, context.package()))
+            } else {
+                None
+            };
+            Ok::<_, CasError>((context, output, session))
+        }).await.map_err(|_| failed())??;
+        context = Some(next);
+        if let Some((session, scheme)) = session {
+            let final_token = if output.is_empty() { Vec::new() } else { encode_sspi_token(&output)? };
+            return Ok((session, final_token, scheme));
+        }
+        write_tabular_response(stream, engine, state, &encode_sspi_token(&output)?).await?;
+        let packet = cassql_tds::read_packet_with_limit_async(stream, u16::MAX as usize).await?;
+        if packet.ptype != PacketType::Sspi as u8 || packet.status != STATUS_EOM || packet.data.is_empty() {
+            return Err(failed());
+        }
+        input = packet.data;
+    }
+    Err(failed())
+}
+
+fn entra_unexpired(expiry: i64) -> bool {
+    u64::try_from(expiry).is_ok_and(|expiry| {
+        SystemTime::now().duration_since(UNIX_EPOCH).is_ok_and(|now| expiry > now.as_secs())
+    })
+}
+
+async fn authenticate_entra<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S, engine: &Arc<Engine>, ctx: &ConnectionContext, state: &ConnState,
+    login: &Login7Request, feature: &[u8],
+) -> CasResult<(cassql_auth::AuthSession, i64)> {
+    let rejected = || CasError::Sql { number: 18456, message: "Falha no logon Microsoft Entra.".into() };
+    let config = ctx.entra.as_ref().filter(|_| ctx.require_auth && ctx.tls_enabled && state.prelogin_done && !state.authenticated)
+        .ok_or_else(rejected)?;
+    if !matches!(login.tds_version, TDS_7_4 | TDS_8_0) || !login.username.is_empty() || !login.password.is_empty()
+        || !login.change_password.is_empty() || login.option_flags3 & 1 != 0 || !login.attach_db_file.is_empty()
+    {
+        return Err(rejected());
+    }
+    let access_token = match parse_fedauth_feature(feature).map_err(|_| rejected())? {
+        FedAuthFeature::SecurityToken { echo, token, nonce: None } if echo == state.fedauth_echo =>
+            decode_entra_access_token(token).map_err(|_| rejected())?,
+        FedAuthFeature::Adal { echo: true, workflow: 1..=3 } if state.fedauth_echo => {
+            let info = FedAuthInfo { sts_url: config.authority(), spn: config.resource.clone() };
+            write_tabular_response(stream, engine, state, &encode_fedauth_info(&info)?).await?;
+            let packet = cassql_tds::read_packet_with_limit_async(stream, LOGIN7_MAX_LEN).await?;
+            if packet.ptype != PacketType::FedAuth as u8 || packet.status != STATUS_EOM {
+                return Err(rejected());
+            }
+            let (token, nonce) = parse_fedauth_packet(&packet.data).map_err(|_| rejected())?;
+            if nonce.is_some() { return Err(rejected()); }
+            decode_entra_access_token(token).map_err(|_| rejected())?
+        }
+        _ => return Err(rejected()),
+    };
+
+    #[derive(serde::Serialize)]
+    struct Validation<'a> { operation: &'static str, tenant: Uuid, audience: Uuid, token: &'a str, cache_dir: &'a std::path::Path }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Validated { tenant_id: Uuid, object_id: Uuid, expires_at: i64 }
+    static CAPACITY: Semaphore = Semaphore::const_new(16);
+    let _permit = CAPACITY.try_acquire().map_err(|_| rejected())?;
+    // Metadata OIDC (emissor e chaves públicas) guardado pelo auxiliar entre logons.
+    let cache_dir = std::path::absolute(engine.data_dir.join("entra-oidc-cache")).map_err(|_| rejected())?;
+    let result = cassql_platform::entra_helper::<Validated>(
+        &config.helper,
+        &Validation { operation: "validate", tenant: config.tenant_id, audience: config.audience, token: &access_token, cache_dir: &cache_dir },
+        ctx.handshake_timeout,
+    ).await;
+    access_token.into_bytes().fill(0);
+    let result = result.map_err(|_| rejected())?;
+    if result.tenant_id != config.tenant_id || result.object_id.is_nil() || !entra_unexpired(result.expires_at) {
+        return Err(rejected());
+    }
+    let identity = EntraIdentity { tenant_id: result.tenant_id, object_id: result.object_id };
+    let session = engine.auth.authenticate_entra(identity).map_err(|_| rejected())?;
+    Ok((session, result.expires_at))
 }
 
 async fn handle_login7_packet<S>(
@@ -941,9 +1449,12 @@ async fn handle_login7_packet<S>(
     pkt: &Packet,
 ) -> CasResult<bool>
 where
-    S: AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin,
 {
-    let login = match parse_login7(&pkt.data) {
+    let login = match parse_login7(&pkt.data).and_then(|login| {
+        validate_login7_feature_ext(&pkt.data, &login)?;
+        Ok(login)
+    }) {
         Ok(req) => req,
         Err(e) => {
             let mut tokens = encode_error_full(
@@ -961,10 +1472,32 @@ where
         }
     };
 
-    // FeatureExt (MS-TDS 2.2.6.4): JSONSUPPORT e VECTORSUPPORT sao confirmados; o resto e ignorado, o que a
-    // especificacao permite (o cliente desliga o recurso).
+    // FEDAUTH só é confirmado depois da validação do token e da autorização local.
     let features = parse_login7_feature_ext(&pkt.data, &login.extension);
-    let (wire_caps, feature_ack) = negotiate_features(&features);
+    let integrated = login.option_flags2 & LOGIN7_INTEGRATED_SECURITY != 0;
+    let federated = features.iter().find_map(|(id, data)| (*id == FEATURE_FEDAUTH).then_some(data.as_slice()));
+    if state.cluster.is_some() && (state.authenticated || integrated || federated.is_some()
+        || !login.change_password.is_empty() || login.option_flags3 & 1 != 0
+        || (!login.database.trim().is_empty() && !login.database.trim().eq_ignore_ascii_case("master")))
+    {
+        reject_cluster_packet(stream, engine, state, "Raft aceita somente um LOGIN7 SQL sem troca de senha, no banco master.", false).await?;
+        return Ok(false);
+    }
+    let windows_available = cfg!(windows) && ctx.require_auth && ctx.tls_enabled;
+    if (federated.is_some() && (integrated || !ctx.require_auth || !ctx.tls_enabled || ctx.entra.is_none()))
+        || (integrated && !windows_available) || (!integrated && !login.sspi.is_empty())
+    {
+        let message = if federated.is_some() {
+            "Autenticação Microsoft Entra não está configurada neste servidor."
+        } else {
+            "Autenticação Windows exige SSPI e uma conexão TLS em um servidor casSQL no Windows."
+        };
+        let mut tokens = encode_error_full(18456, 1, 14, message, SERVER_NAME, "", 0);
+        tokens.extend_from_slice(&encode_done_with_status(DONE_ERROR, 0, 0));
+        write_tabular_response(stream, engine, state, &tokens).await?;
+        return Ok(false);
+    }
+    let (wire_caps, mut feature_ack) = negotiate_features(&features);
     if !features.is_empty() {
         let ids: Vec<String> = features.iter().map(|(id, _)| format!("0x{:02X}", id)).collect();
         debug!(peer = %ctx.peer_addr, features = %ids.join(","), json = wire_caps.json, vector = wire_caps.vector, "LOGIN7 FeatureExt");
@@ -976,10 +1509,44 @@ where
         (login.packet_size as usize).clamp(MIN_NEGOTIATED_PACKET_SIZE, MAX_NEGOTIATED_PACKET_SIZE)
     };
 
-    // Authenticate against Engine's AuthManager when authentication is enabled.
-    let (auth_login_name, auth_default_db) = if ctx.require_auth {
-        match engine.auth.authenticate(&login.username, &login.password) {
-            Ok(auth_sess) => (auth_sess.login_name, auth_sess.default_database),
+    // Cada método usa apenas seu próprio verificador de identidade.
+    let (auth_login_name, auth_default_db, final_sspi, auth_scheme, cluster_principal_id) = if ctx.require_auth {
+        let sql_auth = || async {
+            let auth = if let Some(cluster) = &state.cluster {
+                // PBKDF2 por tentativa: limita o custo de CPU de logons simultâneos no nó.
+                static CLUSTER_LOGINS: Semaphore = Semaphore::const_new(32);
+                let _permit = CLUSTER_LOGINS.try_acquire().map_err(|_| CasError::Sql {
+                    number: 18456, message: "Falha no logon SQL do cluster.".into(),
+                })?;
+                cluster.sql.login(&login.username, &login.password).await
+            } else {
+                engine.auth.authenticate(&login.username, &login.password)
+            }?;
+            Ok((auth, Vec::new(), "SQL".to_string()))
+        };
+        let authenticated = if let Some(feature) = federated {
+            let validated = authenticate_entra(stream, engine, ctx, state, &login, feature).await;
+            validated.map(|(session, expiry)| {
+                state.entra_session = Some((session.login_name.clone(), session.principal_id, expiry));
+                feature_ack.push((FEATURE_FEDAUTH, Vec::new()));
+                (session, Vec::new(), "FEDAUTH".into())
+            })
+        } else {
+            #[cfg(windows)]
+            let result = if integrated {
+                authenticate_windows(stream, engine, ctx, state, &login).await.map_err(|_| CasError::Sql {
+                    number: 18456, message: "Falha na autenticação da conta do Windows.".into(),
+                })
+            } else {
+                sql_auth().await
+            };
+            #[cfg(not(windows))]
+            let result = sql_auth().await;
+            result
+        };
+        match authenticated {
+            Ok((auth_sess, final_sspi, scheme)) => (auth_sess.login_name, auth_sess.default_database, final_sspi, scheme,
+                state.cluster.as_ref().map(|_| auth_sess.principal_id)),
             Err(err) => {
                 let (err_num, err_state, err_sev, err_msg) = match &err {
                     // SEC: 18456 state 8 (senha errada), 18470 disabled, 18486 locked, 18488 must change...
@@ -988,7 +1555,7 @@ where
                 };
                 warn!(
                     peer = %ctx.peer_addr,
-                    login = %login.username,
+                    login = %(if federated.is_some() { "Microsoft Entra" } else { login.username.as_str() }),
                     error_number = err_num,
                     "TDS login authentication failed"
                 );
@@ -1012,21 +1579,51 @@ where
         } else {
             login.username.clone()
         };
-        (name, "master".to_string())
+        (name, "master".to_string(), Vec::new(), "SQL".to_string(), None)
     };
+
+    // Routing não cria sessão local; a política é opt-in e não depende de campos do cliente.
+    if ctx.require_auth && ctx.tls_enabled && matches!(login.tds_version, TDS_7_4 | TDS_8_0)
+        && matches!(negotiate_tds_version(login.tds_version), Ok(TDS_7_4 | TDS_8_0)) {
+        if let Some(cluster) = &state.cluster {
+            let target = cluster.sql.routing_target_verified(cluster.read_only).await;
+            let target = match target {
+                Ok(target) => target,
+                Err(_) => {
+                    reject_cluster_packet(stream, engine, state, "Política de redirecionamento indisponível.", false).await?;
+                    return Ok(false);
+                }
+            };
+            if let Some(target) = target {
+                let valid_name = !target.server.is_empty() && target.server.len() <= 253
+                    && target.server.split('.').all(|label| !label.is_empty() && label.len() <= 63
+                        && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                        && !label.starts_with('-') && !label.ends_with('-'));
+                let routing = if valid_name { encode_envchange_routing(&target.server, target.port) } else {
+                    Err(CasError::Invalid("Destino de redirecionamento inválido.".into()))
+                };
+                let Ok(routing) = routing else {
+                    reject_cluster_packet(stream, engine, state, "Destino de redirecionamento inválido.", false).await?;
+                    return Ok(false);
+                };
+                let authorization = SessionState { login_name: auth_login_name.clone(), cluster_principal_id, ..Default::default() };
+                if cluster.sql.authorize_session(&authorization, cluster.read_only).await.is_err() {
+                    reject_cluster_packet(stream, engine, state, "Autorização de redirecionamento indisponível.", false).await?;
+                    return Ok(false);
+                }
+                let mut tokens = encode_login_ack_full(negotiated_ver, SERVER_NAME, SERVER_MAJOR, SERVER_MINOR, SERVER_BUILD);
+                tokens.extend_from_slice(&routing);
+                if !feature_ack.is_empty() { tokens.extend_from_slice(&encode_feature_ext_ack(&feature_ack)); }
+                tokens.extend_from_slice(&encode_done_with_status(DONE_FINAL, 0, 0));
+                write_tabular_response(stream, engine, state, &tokens).await?;
+                return Ok(false);
+            }
+        }
+    }
 
     // Close any prior session if client re-issued LOGIN7 on same connection.
     if let Some(mut old_sess) = state.session.take() {
         engine.close_session(&mut old_sess);
-    }
-
-    let mut session = engine.new_session();
-    session.login_name = auth_login_name;
-    if !login.host_name.is_empty() {
-        session.host_name = login.host_name.clone();
-    }
-    if !login.app_name.is_empty() {
-        session.app_name = login.app_name.clone();
     }
 
     let target_db = if !login.database.trim().is_empty() {
@@ -1037,6 +1634,28 @@ where
         "master".to_string()
     };
 
+    if let Some((_, principal_id, expires_at)) = &state.entra_session {
+        if !entra_unexpired(*expires_at)
+            || engine.auth.authorize_entra_session(&auth_login_name, *principal_id, Some(&target_db)).is_err()
+        {
+            let mut tokens = encode_error_full(18456, 38, 14, "Login Microsoft Entra sem acesso ao banco inicial.", SERVER_NAME, "", 0);
+            tokens.extend_from_slice(&encode_done_with_status(DONE_ERROR, 0, 0));
+            write_tabular_response(stream, engine, state, &tokens).await?;
+            return Ok(false);
+        }
+    }
+
+    let mut session = engine.new_session();
+    session.login_name = auth_login_name;
+    session.cluster_principal_id = cluster_principal_id;
+    session.auth_disabled = !ctx.require_auth;
+    session.auth_scheme = auth_scheme;
+    if !login.host_name.is_empty() {
+        session.host_name = login.host_name.clone();
+    }
+    if !login.app_name.is_empty() {
+        session.app_name = login.app_name.clone();
+    }
     if !target_db.eq_ignore_ascii_case("master") {
         let use_sql = format!("USE [{}]", escape_bracket_ident(&target_db));
         if let Err(e) = engine.execute_in_session_strict(&mut session, &use_sql) {
@@ -1100,10 +1719,12 @@ where
         connect_time: now,
         num_reads: 1,
         num_writes: 0,
+        auth_scheme: session.auth_scheme.clone(),
     });
 
     let old_pkt_size = state.packet_size;
     let mut tokens = Vec::new();
+    tokens.extend_from_slice(&final_sspi);
     tokens.extend_from_slice(&encode_envchange_database(&session.current_db, "master"));
     tokens.extend_from_slice(&encode_info_full(
         5701,
@@ -1158,7 +1779,7 @@ where
 
 /// TYP: roda o lote fora do worker do tokio e continua lendo o socket; um ATTENTION (botao Cancelar do
 /// SSMS / SqlCommand.Cancel) marca o spid em `cassql_types::cancel`, que WAITFOR e laÃ§os longos consultam.
-/// Devolve a sessao, o resultado e se houve ATTENTION. NOTE: a leitura do pacote pode ser descartada se o
+/// Devolve a sessao, o resultado e se houve ATTENTION. ponytail: a leitura do pacote pode ser descartada se o
 /// lote terminar antes; so e seguro porque o cliente nao envia nada alem de ATTENTION durante a execucao.
 async fn run_cancelable<S>(
     stream: &mut S,
@@ -1206,16 +1827,29 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let sql = match parse_sql_batch_full(&pkt.data) {
+        Ok(batch) if state.cluster.is_some() && batch.headers.total_length > CLUSTER_MAX_ALL_HEADERS => {
+            return reject_cluster_packet(stream, engine, state, "ALL_HEADERS excede o limite do modo Raft.", false).await;
+        }
+        Ok(batch) if state.cluster.is_some() && !cluster_headers(&pkt.data[4..batch.headers.total_length], state.txn_descriptor) => {
+            return reject_cluster_packet(stream, engine, state, "Descritor de transação ou cabeçalho inválido no modo Raft.", false).await;
+        }
         Ok(batch) => batch.sql,
+        Err(_) if state.cluster.is_some() => {
+            return reject_cluster_packet(stream, engine, state, "Cabeçalho SQL Batch inválido para o modo Raft.", false).await;
+        }
         Err(_) => parse_sql_batch(&pkt.data),
     };
-    debug!(
-        spid = state.spid(),
-        sql = %sql,
-        "Executing TDS SQL batch"
-    );
+    if state.cluster.is_none() {
+        debug!(spid = state.spid(), sql = %sql, "Executing TDS SQL batch");
+    }
 
-    let (prev_db, prev_txn, exec_res, attn) = {
+    let (prev_db, prev_txn, exec_res, attn) = if let Some(cluster) = &state.cluster {
+        let sess = state.session.as_mut().expect("session checked");
+        let prev_txn = sess.current_txn;
+        let res = cluster.sql.batch(&state.cluster_connection, sess, sql, cluster.read_only).await;
+        state.cluster_indeterminate = closes_cluster_connection(&res);
+        (sess.current_db.clone(), prev_txn, res, false)
+    } else {
         let mut sess = state.session.take().expect("session checked");
         if pkt.reset_connection() {
             reset_session_for_pool(engine, &mut sess, pkt.reset_connection_skip_tran());
@@ -1240,7 +1874,9 @@ where
             encode_batch_success_tokens(state, &prev_db, prev_txn, &res, &mut tokens);
         }
         Err(err) => {
-            debug!(spid = state.spid(), error = %err, "TDS SQL batch failed");
+            if state.cluster.is_none() {
+                debug!(spid = state.spid(), error = %err, "TDS SQL batch failed");
+            }
             // Emit BeginTran (e.g. implicit txn) or RollbackTran (e.g. XACT_ABORT) if txn state changed.
             let cur_txn = state.session.as_ref().and_then(|s| s.current_txn);
             let in_txn = cur_txn.is_some();
@@ -1477,6 +2113,282 @@ fn encode_exec_events(
     }
 }
 
+fn parse_cluster_rpc(data: &[u8], descriptor: [u8; 8]) -> CasResult<cassql_tds::RpcRequest> {
+    let invalid = || CasError::Protocol("RPC Raft inválido".into());
+    let (headers, body) = cassql_tds::parse_all_headers(data).map_err(|_| invalid())?;
+    if headers.total_length > CLUSTER_MAX_ALL_HEADERS || !cluster_headers(&data[4..headers.total_length], descriptor) {
+        return Err(invalid());
+    }
+    scan_cluster_rpc(body).ok_or_else(invalid)?;
+    parse_rpc(data).map_err(|_| invalid())
+}
+
+fn cluster_headers(mut data: &[u8], descriptor: [u8; 8]) -> bool {
+    let mut transaction = false;
+    let mut activity = false;
+    // parse_all_headers já conferiu os limites; não permita descritores duplicados.
+    while !data.is_empty() {
+        let len = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
+        let kind = u16::from_le_bytes([data[4], data[5]]);
+        match kind {
+            cassql_tds::HEADER_TRANSACTION_DESCRIPTOR if !transaction && len == 18
+                && data[6..14] == descriptor && data[14..18] == 1u32.to_le_bytes() => transaction = true,
+            cassql_tds::HEADER_TRACE_ACTIVITY if !activity && len == 26 => activity = true,
+            _ => return false,
+        }
+        data = &data[len..];
+    }
+    transaction || descriptor == [0; 8]
+}
+
+fn take_rpc_bytes<'a>(data: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
+    let (part, rest) = data.split_at_checked(len)?;
+    *data = rest;
+    Some(part)
+}
+
+fn rpc_utf16_is_valid(bytes: &[u8]) -> bool {
+    let (units, rest) = bytes.as_chunks::<2>();
+    rest.is_empty() && char::decode_utf16(units.iter().copied().map(u16::from_le_bytes)).all(|ch| ch.is_ok())
+}
+
+// O decoder compartilhado é permissivo para standalone. Delimite integralmente o RPC Raft
+// antes de decodificar, sem aceitar outro RPC nem tipos que o decoder possa perder ou confundir.
+fn scan_cluster_rpc(mut body: &[u8]) -> Option<()> {
+    use cassql_tds::SpecialProcId::*;
+    use cassql_tds::tokens::*;
+    let proc_len = u16::from_le_bytes(take_rpc_bytes(&mut body, 2)?.try_into().ok()?);
+    let proc = if proc_len == u16::MAX {
+        let id = u16::from_le_bytes(take_rpc_bytes(&mut body, 2)?.try_into().ok()?);
+        cassql_tds::SpecialProcId::from_u16(id)?
+    } else {
+        let bytes = take_rpc_bytes(&mut body, usize::from(proc_len) * 2)?;
+        let units: Vec<_> = bytes.as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes).collect();
+        let name = String::from_utf16(&units).ok()?;
+        cluster_named_rpc(&name)?
+    };
+    if !matches!(proc, SpExecuteSql | SpPrepare | SpExecute | SpPrepExec | SpUnprepare) { return None; }
+    if take_rpc_bytes(&mut body, 2)? != [0, 0] {
+        return None;
+    }
+    let mut count = 0;
+    while !body.is_empty() {
+        count += 1;
+        let limit = match proc {
+            SpPrepare => 4,
+            SpUnprepare => 1,
+            SpPrepExec => CLUSTER_MAX_RPC_ARGS + 3,
+            SpExecute => CLUSTER_MAX_RPC_ARGS + 1,
+            _ => CLUSTER_MAX_RPC_ARGS + 2,
+        };
+        if count > limit { return None; }
+        let len = usize::from(take_rpc_bytes(&mut body, 1)?[0]);
+        // O decoder compartilhado reserva 0x80 como separador.
+        if len >= 128 || !rpc_utf16_is_valid(take_rpc_bytes(&mut body, len * 2)?) {
+            return None;
+        }
+        let output_handle = count == 1 && matches!(proc, SpPrepare | SpPrepExec);
+        let expected = if output_handle { cassql_tds::PARAM_STATUS_BY_REF } else { 0 };
+        if take_rpc_bytes(&mut body, 1)?[0] != expected {
+            return None;
+        }
+        let ty = take_rpc_bytes(&mut body, 1)?[0];
+        match ty {
+            TYPE_NVARCHAR | TYPE_BIGVARCHAR => scan_rpc_text(&mut body, ty == TYPE_NVARCHAR)?,
+            TYPE_BIT => { if take_rpc_bytes(&mut body, 1)?[0] > 1 { return None; } }
+            TYPE_INT1 | TYPE_INT2 | TYPE_INT4 | TYPE_INT8 | TYPE_FLT4 | TYPE_FLT8 => {
+                let width = match ty {
+                    TYPE_INT1 => 1,
+                    TYPE_INT2 => 2,
+                    TYPE_INT4 | TYPE_FLT4 => 4,
+                    _ => 8,
+                };
+                take_rpc_bytes(&mut body, width)?;
+            }
+            TYPE_INTN | TYPE_BITN | TYPE_FLTN | TYPE_GUID => {
+                let width = usize::from(take_rpc_bytes(&mut body, 1)?[0]);
+                let valid = match ty {
+                    TYPE_INTN => matches!(width, 1 | 2 | 4 | 8),
+                    TYPE_BITN => width == 1,
+                    TYPE_FLTN => matches!(width, 4 | 8),
+                    _ => width == 16,
+                };
+                if !valid { return None; }
+                let value = scan_rpc_fixed(&mut body, width)?;
+                if ty == TYPE_BITN && value.first().is_some_and(|&b| b > 1) { return None; }
+            }
+            TYPE_DECIMALN | TYPE_NUMERICN => {
+                let &[width, precision, scale] = take_rpc_bytes(&mut body, 3)? else { return None };
+                let expected = match precision { 1..=9 => 5, 10..=19 => 9, 20..=28 => 13, 29..=38 => 17, _ => return None };
+                if scale > precision || width != expected { return None; }
+                scan_rpc_fixed(&mut body, usize::from(width))?;
+            }
+            TYPE_DATETIME2 | TYPE_DATETIMEOFFSET => scan_rpc_datetime(&mut body, ty == TYPE_DATETIMEOFFSET)?,
+            _ => return None,
+        }
+    }
+    Some(())
+}
+
+fn cluster_named_rpc(name: &str) -> Option<cassql_tds::SpecialProcId> {
+    use cassql_tds::SpecialProcId::*;
+    let lower = name.to_ascii_lowercase();
+    match lower.strip_prefix("sys.").unwrap_or(&lower) {
+        "sp_executesql" => Some(SpExecuteSql),
+        "sp_prepare" => Some(SpPrepare),
+        "sp_execute" => Some(SpExecute),
+        "sp_prepexec" => Some(SpPrepExec),
+        "sp_unprepare" => Some(SpUnprepare),
+        _ => None,
+    }
+}
+
+fn scan_rpc_fixed<'a>(body: &mut &'a [u8], width: usize) -> Option<&'a [u8]> {
+    let len = usize::from(take_rpc_bytes(body, 1)?[0]);
+    if len != 0 && len != width { return None; }
+    take_rpc_bytes(body, len)
+}
+
+fn scan_rpc_datetime(body: &mut &[u8], with_offset: bool) -> Option<()> {
+    let scale = take_rpc_bytes(body, 1)?[0];
+    let width = match scale { 0..=2 => 3, 3..=4 => 4, 5..=7 => 5, _ => return None };
+    let value = scan_rpc_fixed(body, width + if with_offset { 5 } else { 3 })?;
+    if value.is_empty() { return Some(()); }
+    let mut time = [0; 8];
+    time[..width].copy_from_slice(&value[..width]);
+    let days = u32::from_le_bytes([value[width], value[width + 1], value[width + 2], 0]);
+    if days > 3_652_058 || u64::from_le_bytes(time) >= 86_400 * 10u64.pow(u32::from(scale)) {
+        return None;
+    }
+    Some(())
+}
+
+fn scan_rpc_text(body: &mut &[u8], unicode: bool) -> Option<()> {
+    let max_len = u16::from_le_bytes(take_rpc_bytes(body, 2)?.try_into().ok()?);
+    let collation = take_rpc_bytes(body, 5)?;
+    // O decoder interpreta VARCHAR como CP1252; outras collations não têm esse contrato.
+    if !unicode && collation != DEFAULT_COLLATION { return None; }
+    if max_len != u16::MAX {
+        let len = u16::from_le_bytes(take_rpc_bytes(body, 2)?.try_into().ok()?);
+        if max_len == 0 || max_len > 8000 || (unicode && max_len % 2 != 0) { return None; }
+        if len == u16::MAX { return Some(()); }
+        if len > max_len { return None; }
+        let bytes = take_rpc_bytes(body, usize::from(len))?;
+        return (!unicode || rpc_utf16_is_valid(bytes)).then_some(());
+    }
+    let total = u64::from_le_bytes(take_rpc_bytes(body, 8)?.try_into().ok()?);
+    if total == u64::MAX { return Some(()); }
+    let mut len = 0;
+    let mut text = Vec::new();
+    loop {
+        let chunk = u32::from_le_bytes(take_rpc_bytes(body, 4)?.try_into().ok()?) as usize;
+        if chunk == 0 { break; }
+        let bytes = take_rpc_bytes(body, chunk)?;
+        len += chunk as u64;
+        if unicode { text.extend_from_slice(bytes); }
+    }
+    ((total == u64::MAX - 1 || total == len) && (!unicode || rpc_utf16_is_valid(&text))).then_some(())
+}
+
+fn cluster_rpc_invalid() -> CasError {
+    CasError::Sql { number: 40510, message: "RPC fora do subconjunto permitido no modo Raft.".into() }
+}
+
+fn cluster_rpc_arg(param: cassql_tds::RpcParam, names: &[&str]) -> CasResult<cassql_tds::RpcParam> {
+    if !param.name.is_empty() && !names.iter().any(|name| param.name.eq_ignore_ascii_case(name)) {
+        return Err(cluster_rpc_invalid());
+    }
+    Ok(param)
+}
+
+fn cluster_rpc_int(param: cassql_tds::RpcParam, name: &str) -> CasResult<i32> {
+    let param = cluster_rpc_arg(param, &[name])?;
+    match (param.sql_type, param.value) {
+        (SqlType::Int, SqlValue::I32(value)) => Ok(value),
+        _ => Err(cluster_rpc_invalid()),
+    }
+}
+
+fn cluster_rpc_text(param: cassql_tds::RpcParam, names: &[&str], nullable: bool) -> CasResult<String> {
+    let param = cluster_rpc_arg(param, names)?;
+    match (param.sql_type, param.value) {
+        (SqlType::NVarChar { .. }, SqlValue::String(text)) if text.len() <= CLUSTER_MAX_SQL_BYTES => Ok(text),
+        (SqlType::NVarChar { .. }, SqlValue::Null) if nullable => Ok(String::new()),
+        _ => Err(cluster_rpc_invalid()),
+    }
+}
+
+fn missing_prepared(handle: i32) -> CasError {
+    CasError::Sql { number: 8179, message: format!("Comando preparado {handle} não encontrado nesta conexão.") }
+}
+
+async fn execute_cluster_rpc(
+    cluster: &ClusterTds, connection: &Arc<Uuid>, session: &mut SessionState, proc: cassql_tds::SpecialProcId, params: Vec<cassql_tds::RpcParam>,
+) -> CasResult<ExecResult> {
+    use cassql_tds::SpecialProcId::*;
+
+    let mut params = params.into_iter();
+    let mut next = || params.next().ok_or_else(cluster_rpc_invalid);
+    let args = |params: std::vec::IntoIter<cassql_tds::RpcParam>| {
+        params.map(|param| (param.name, param.sql_type, param.value)).collect()
+    };
+    match proc {
+        SpExecuteSql => {
+            let sql = cluster_rpc_text(next()?, &["@stmt", "@statement"], false)?;
+            let declarations = cluster_rpc_text(next()?, &["@params"], false)?;
+            if declarations.trim().is_empty() {
+                return Err(cluster_rpc_invalid());
+            }
+            cluster.sql.rpc(connection, session, ClusterRpc { sql, declarations, args: args(params) }, cluster.read_only).await
+        }
+        SpExecute | SpUnprepare => {
+            let handle = cluster_rpc_int(next()?, "@handle")?;
+            if proc == SpUnprepare {
+                if params.len() != 0 { return Err(cluster_rpc_invalid()); }
+                cluster.sql.authorize_session(session, cluster.read_only).await?;
+                session.prepared_stmts.remove(&handle).ok_or_else(|| missing_prepared(handle))?;
+                return Ok(ExecResult::default());
+            }
+            let prep = session.prepared_stmts.get(&handle).ok_or_else(|| missing_prepared(handle))?;
+            let rpc = ClusterRpc { sql: prep.sql.clone(), declarations: prep.params_decl.clone(), args: args(params) };
+            cluster.sql.rpc(connection, session, rpc, cluster.read_only).await
+        }
+        SpPrepare | SpPrepExec => {
+            let output = cluster_rpc_arg(next()?, &["@handle"])?;
+            if output.sql_type != SqlType::Int || !matches!(output.value, SqlValue::Null | SqlValue::I32(0)) {
+                return Err(cluster_rpc_invalid());
+            }
+            let declarations = cluster_rpc_text(next()?, &["@params"], true)?;
+            let sql = cluster_rpc_text(next()?, &["@stmt", "@statement"], false)?;
+            if proc == SpPrepare {
+                let options = params.next().map(|param| cluster_rpc_int(param, "@options")).transpose()?;
+                if options.unwrap_or(0) != 0 || params.len() != 0 {
+                    return Err(cluster_rpc_invalid());
+                }
+            }
+            if session.prepared_stmts.len() >= CLUSTER_MAX_PREPARED {
+                return Err(CasError::Sql { number: 40510, message: "Limite de comandos preparados Raft nesta conexão.".into() });
+            }
+            let handle = session.next_prepared_handle;
+            let next_handle = handle.checked_add(1).ok_or_else(cluster_rpc_invalid)?;
+            cluster.sql.prepare(&sql, &declarations, cluster.read_only)?;
+            let prep = PreparedStmt { handle, sql, params_decl: declarations };
+            let mut result = if proc == SpPrepExec {
+                let rpc = ClusterRpc { sql: prep.sql.clone(), declarations: prep.params_decl.clone(), args: args(params) };
+                cluster.sql.rpc(connection, session, rpc, cluster.read_only).await?
+            } else {
+                cluster.sql.authorize_session(session, cluster.read_only).await?;
+                ExecResult::default()
+            };
+            session.next_prepared_handle = next_handle;
+            session.prepared_stmts.insert(handle, prep);
+            result.output_params.push(("@handle".into(), SqlValue::I32(handle)));
+            Ok(result)
+        }
+        _ => Err(cluster_rpc_invalid()),
+    }
+}
+
 async fn handle_rpc_packet<S>(
     stream: &mut S,
     engine: &Arc<Engine>,
@@ -1486,6 +2398,41 @@ async fn handle_rpc_packet<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    if let Some(cluster) = &state.cluster {
+        let Ok(rpc) = parse_cluster_rpc(&pkt.data, state.txn_descriptor) else {
+            return reject_cluster_packet(stream, engine, state, "RPC fora do subconjunto permitido no modo Raft.", true).await;
+        };
+        let proc = match rpc.proc {
+            cassql_tds::RpcProc::Special(proc) => Some(proc),
+            cassql_tds::RpcProc::Named(name) => cluster_named_rpc(&name),
+            _ => None,
+        };
+        let Some(proc) = proc else {
+            return reject_cluster_packet(stream, engine, state, "RPC fora do subconjunto permitido no modo Raft.", true).await;
+        };
+        let sess = state.session.as_mut().expect("session checked");
+        let result = execute_cluster_rpc(cluster, &state.cluster_connection, sess, proc, rpc.params).await;
+        let inxact = if sess.current_txn.is_some() { DONE_INXACT } else { 0 };
+        state.cluster_indeterminate = closes_cluster_connection(&result);
+        let mut tokens = Vec::new();
+        let status = match result {
+            Ok(result) => {
+                encode_exec_events(&result, false, inxact, Some(proc.name()), state.wire, &mut tokens);
+                tokens.extend_from_slice(&encode_returnstatus(0));
+                for (name, value) in &result.output_params {
+                    tokens.extend_from_slice(&encode_returnvalue_typed(0, name, 0x01, &SqlType::Int, value));
+                }
+                DONE_FINAL
+            }
+            Err(error) => {
+                let result = cassql_exec::finalize_error(sess, &error);
+                encode_exec_events(&result, false, inxact, Some(proc.name()), state.wire, &mut tokens);
+                DONE_ERROR
+            }
+        };
+        tokens.extend_from_slice(&encode_doneproc(status | inxact, 0x00E0, 0));
+        return write_tabular_response(stream, engine, state, &tokens).await;
+    }
     let rpc = match parse_rpc(&pkt.data) {
         Ok(r) => r,
         Err(e) => {
@@ -1605,6 +2552,72 @@ where
         }
     }
 
+    write_tabular_response(stream, engine, state, &tokens).await
+}
+
+fn closes_cluster_connection(result: &CasResult<ExecResult>) -> bool {
+    matches!(result, Err(CasError::Sql { number: 40511 | 40512, .. }))
+}
+
+fn cluster_tm_sql(data: &[u8], descriptor: [u8; 8]) -> Option<String> {
+    let (headers, body) = cassql_tds::parse_all_headers(data).ok()?;
+    if headers.total_length > CLUSTER_MAX_ALL_HEADERS || !cluster_headers(&data[4..headers.total_length], descriptor) {
+        return None;
+    }
+    let (op, body) = (body.first_chunk::<2>()?, body.get(2..)?);
+    let kind = TmRequestType::from_u16(u16::from_le_bytes(*op))?;
+    let (command, body) = match kind {
+        TmRequestType::BeginXact => {
+            let (&isolation, body) = body.split_first()?;
+            if !matches!(isolation, 0 | 2) { return None; } // padrão ou READ COMMITTED
+            ("BEGIN TRANSACTION", body)
+        }
+        TmRequestType::CommitXact => ("COMMIT TRANSACTION", body),
+        TmRequestType::RollbackXact => ("ROLLBACK TRANSACTION", body),
+        TmRequestType::SaveXact => ("SAVE TRANSACTION", body),
+        _ => return None,
+    };
+    let (&len, body) = body.split_first()?;
+    let (name, flags) = body.split_at_checked(usize::from(len) * 2)?;
+    let name = String::from_utf16(&name.as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes).collect::<Vec<_>>()).ok()?;
+    let valid_flags = match kind {
+        TmRequestType::CommitXact | TmRequestType::RollbackXact => flags.is_empty() || flags == [0],
+        _ => flags.is_empty(),
+    };
+    if !valid_flags || (kind == TmRequestType::SaveXact && name.is_empty())
+        || name.len() > 32 || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        return None;
+    }
+    Some(if name.is_empty() { command.to_owned() } else { format!("{command} [{name}]") })
+}
+
+async fn handle_cluster_tm<S: AsyncWrite + Unpin>(
+    stream: &mut S, engine: &Arc<Engine>, state: &mut ConnState, pkt: &Packet,
+) -> CasResult<()> {
+    let Some(sql) = cluster_tm_sql(&pkt.data, state.txn_descriptor) else {
+        return reject_cluster_packet(stream, engine, state, "Transaction Manager fora do subconjunto Raft.", false).await;
+    };
+    let cluster = state.cluster.as_ref().expect("cluster checked");
+    let session = state.session.as_mut().expect("session checked");
+    let prev = session.current_txn;
+    let result = cluster.sql.batch(&state.cluster_connection, session, sql, cluster.read_only).await;
+    let current = session.current_txn;
+    state.cluster_indeterminate = closes_cluster_connection(&result);
+    let inxact = if current.is_some() { DONE_INXACT } else { 0 };
+    let mut tokens = Vec::new();
+    let status = match result {
+        Ok(result) => {
+            emit_txn_envchange_if_changed(state, prev, current, &result.message, &mut tokens);
+            DONE_FINAL
+        }
+        Err(error) => {
+            let (number, state, severity, message) = map_cas_error_to_sql(&error);
+            tokens.extend_from_slice(&encode_error_full(number, state, severity, &message, SERVER_NAME, "", 1));
+            DONE_ERROR
+        }
+    };
+    tokens.extend_from_slice(&encode_done_with_status(status | inxact, 0, 0));
     write_tabular_response(stream, engine, state, &tokens).await
 }
 
@@ -1773,7 +2786,12 @@ fn emit_txn_envchange_if_changed(
 ) {
     match (prev_txn, cur_txn) {
         (None, Some(tid)) => {
-            let desc = allocate_txn_descriptor(Some(tid), &mut state.next_txn_seq);
+            let desc = if state.cluster.is_some() {
+                state.session.as_ref().and_then(|s| s.cluster_txn_index)
+                    .expect("BEGIN Raft sem índice confirmado").to_le_bytes()
+            } else {
+                allocate_txn_descriptor(Some(tid), &mut state.next_txn_seq)
+            };
             state.txn_descriptor = desc;
             tokens.extend_from_slice(&encode_envchange_begin_tran(desc));
         }
@@ -1815,6 +2833,39 @@ fn reset_session_for_pool(engine: &Engine, sess: &mut SessionState, skip_tran: b
     sess.last_rowcount = 0;
     sess.last_error = 0;
     sess.catch_error = None;
+}
+
+async fn reset_cluster_session(state: &mut ConnState, mode: ClusterResetMode) -> CasResult<()> {
+    let cluster = state.cluster.as_ref().expect("cluster checked");
+    let session = state.session.as_mut().expect("session checked");
+    let descriptor = state.txn_descriptor;
+    if cluster.read_only || session.current_txn.is_none() {
+        cluster.sql.authorize_session(session, cluster.read_only).await?;
+    }
+    cluster.sql.reset(*state.cluster_connection, session, descriptor, mode).await?;
+
+    let mut reset = SessionState::new(session.session_id);
+    reset.login_name = std::mem::take(&mut session.login_name);
+    reset.cluster_principal_id = session.cluster_principal_id;
+    reset.auth_scheme = std::mem::take(&mut session.auth_scheme);
+    reset.app_name = std::mem::take(&mut session.app_name);
+    reset.host_name = std::mem::take(&mut session.host_name);
+    reset.isolation_level = session.isolation_level;
+    reset.next_prepared_handle = session.next_prepared_handle;
+    if mode == ClusterResetMode::PreserveTransaction {
+        reset.current_txn = session.current_txn;
+        reset.cluster_txn_index = session.cluster_txn_index;
+        reset.trancount = session.trancount;
+    } else {
+        state.txn_descriptor = [0; 8];
+        if descriptor != [0; 8] {
+            state.reset_tokens.extend_from_slice(&encode_envchange_rollback_tran(descriptor));
+        }
+    }
+    *session = reset;
+    // MS-TDS ENVCHANGE 18: conclusão do reset, sem valores novo e anterior.
+    state.reset_tokens.extend_from_slice(&[cassql_tds::TOKEN_ENVCHANGE, 3, 0, 18, 0, 0]);
+    Ok(())
 }
 
 fn escape_bracket_ident(ident: &str) -> String {
@@ -2013,6 +3064,192 @@ impl AsyncWrite for TdsPreloginTlsStream {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn pausa_tds_expirada_reabre_admissao_sem_reutilizar_sinal_antigo() {
+        let connections = ClusterConnections::new();
+        let (old, closed) = connections.admit().unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(20), connections.pause()).await.is_err());
+        assert!(*closed.borrow());
+        let (new, open) = connections.admit().unwrap();
+        assert!(!*open.borrow());
+        drop((old, new));
+        let pause = connections.pause().await.unwrap();
+        assert!(*open.borrow());
+        assert!(connections.admit().is_none());
+        drop(pause);
+        assert!(connections.admit().is_some());
+    }
+    #[test]
+    fn raft_transacoes_valida_descritor_e_transaction_manager() {
+        use cassql_tds::{encode_all_headers, encode_transaction_manager, AllHeaders, TransactionManagerRequest};
+
+        let descriptor = 17u64.to_le_bytes();
+        let mut request = TransactionManagerRequest {
+            headers: AllHeaders { transaction_descriptor: descriptor, outstanding_request_count: 1, ..Default::default() },
+            request_type: TmRequestType::SaveXact, isolation_level: None,
+            name: Some("ponto".into()), flags: 0, chained_begin_isolation: None, chained_begin_name: None, payload: Vec::new(),
+        };
+        let wire = encode_transaction_manager(&request);
+        assert_eq!(super::cluster_tm_sql(&wire, descriptor).as_deref(), Some("SAVE TRANSACTION [ponto]"));
+        assert!(super::cluster_tm_sql(&wire, [0; 8]).is_none());
+        request.headers.outstanding_request_count = 2;
+        assert!(super::cluster_tm_sql(&encode_transaction_manager(&request), descriptor).is_none());
+        request.headers.outstanding_request_count = 1;
+        request.request_type = TmRequestType::PromoteXact;
+        assert!(super::cluster_tm_sql(&encode_transaction_manager(&request), descriptor).is_none());
+        assert!(!super::cluster_headers(&[], descriptor));
+        assert!(super::cluster_headers(&encode_all_headers(descriptor, 1)[4..], descriptor));
+    }
+
+    #[tokio::test]
+    async fn rpc_raft_preparados_e_reset_em_uma_conexao() {
+        use cassql_tds::SpecialProcId::*;
+        use cassql_tds::{encode_rpc_request, AllHeaders, RpcParam, RpcProc, RpcRequest, PARAM_STATUS_BY_REF};
+
+        struct TestSql;
+        impl ClusterSql for TestSql {
+            fn batch<'a>(&'a self, _: &'a Arc<Uuid>, _: &'a mut SessionState, _: String, _: bool) -> ClusterBatch<'a> {
+                unreachable!("teste de RPC")
+            }
+
+            fn rpc<'a>(&'a self, _: &'a Arc<Uuid>, session: &'a mut SessionState, rpc: ClusterRpc, read_only: bool) -> ClusterBatch<'a> {
+                Box::pin(async move {
+                    assert_eq!(session.login_name, "app");
+                    self.prepare(&rpc.sql, &rpc.declarations, read_only)?;
+                    let decls = cassql_exec::procedural::scalar_rpc_declarations(&rpc.declarations)?;
+                    let mut session = SessionState::default();
+                    cassql_exec::procedural::bind_scalar_rpc(&decls, &rpc.args, &mut session)?;
+                    Ok(ExecResult::default())
+                })
+            }
+
+            fn prepare(&self, _: &str, _: &str, _: bool) -> CasResult<()> { Ok(()) }
+        }
+
+        let int = |name: &str, value| RpcParam { name: name.into(), status_flags: 0, sql_type: SqlType::Int, value };
+        let text = |name: &str, value: &str| RpcParam {
+            name: name.into(), status_flags: 0, sql_type: SqlType::NVarChar { max: None }, value: SqlValue::String(value.into()),
+        };
+        let prepare = || vec![
+            RpcParam { status_flags: PARAM_STATUS_BY_REF, ..int("@handle", SqlValue::Null) },
+            text("@params", "@v int"), text("@stmt", "SELECT @v"),
+        ];
+        let execute = |handle| vec![int("", SqlValue::I32(handle)), int("@v", SqlValue::I32(7))];
+        let decode = |proc, params| super::parse_cluster_rpc(&encode_rpc_request(&RpcRequest {
+            headers: AllHeaders { outstanding_request_count: 1, ..Default::default() }, proc, option_flags: 0, params,
+        }), [0; 8]);
+        let cluster = ClusterTds { sql: Arc::new(TestSql), read_only: true };
+        let connection = Arc::new(Uuid::new_v4());
+        let mut state = ConnState::new(false);
+        let mut session = SessionState { login_name: "app".into(), ..SessionState::new(70) };
+
+        let rpc = decode(RpcProc::Named("sys.sp_prepare".into()), prepare()).unwrap();
+        let first = super::execute_cluster_rpc(&cluster, &connection, &mut session, SpPrepare, rpc.params).await.unwrap();
+        assert_eq!(first.output_params, vec![("@handle".into(), SqlValue::I32(1))]);
+        let mut other = SessionState::new(71);
+        assert!(matches!(super::execute_cluster_rpc(&cluster, &connection, &mut other, SpExecute, execute(1)).await,
+            Err(CasError::Sql { number: 8179, .. })));
+        let rpc = decode(RpcProc::Special(SpExecute), execute(1)).unwrap();
+        assert!(super::execute_cluster_rpc(&cluster, &connection, &mut session, SpExecute, rpc.params).await.is_ok());
+
+        let mut combined = prepare();
+        combined.push(int("@v", SqlValue::I32(8)));
+        let rpc = decode(RpcProc::Special(SpPrepExec), combined).unwrap();
+        let second = super::execute_cluster_rpc(&cluster, &connection, &mut session, SpPrepExec, rpc.params).await.unwrap();
+        assert_eq!(second.output_params, vec![("@handle".into(), SqlValue::I32(2))]);
+        let mut extra = prepare();
+        extra.push(int("@options", SqlValue::I32(1)));
+        assert!(super::execute_cluster_rpc(&cluster, &connection, &mut session, SpPrepare, extra).await.is_err());
+        let mut no_output = prepare();
+        no_output[0].status_flags = 0;
+        assert!(decode(RpcProc::Special(SpPrepare), no_output).is_err());
+        let rpc = decode(RpcProc::Special(SpUnprepare), vec![int("", SqlValue::I32(2))]).unwrap();
+        super::execute_cluster_rpc(&cluster, &connection, &mut session, SpUnprepare, rpc.params).await.unwrap();
+        assert!(!session.prepared_stmts.contains_key(&2));
+
+        session.variables.insert("@local".into(), SqlValue::I32(2));
+        state.cluster = Some(cluster.clone());
+        state.session = Some(session);
+        super::reset_cluster_session(&mut state, ClusterResetMode::Rollback).await.unwrap();
+        assert_eq!(state.reset_tokens, [cassql_tds::TOKEN_ENVCHANGE, 3, 0, 18, 0, 0]);
+        let session = state.session.as_mut().unwrap();
+        assert_eq!((session.session_id, session.login_name.as_str()), (70, "app"));
+        assert!(session.variables.is_empty());
+        assert!(matches!(super::execute_cluster_rpc(&cluster, &connection, session, SpExecute, execute(1)).await,
+            Err(CasError::Sql { number: 8179, .. })));
+        let third = super::execute_cluster_rpc(&cluster, &connection, session, SpPrepare, prepare()).await.unwrap();
+        assert_eq!(third.output_params, vec![("@handle".into(), SqlValue::I32(3))]);
+
+        session.current_txn = Some(cassql_core::TxnId(12));
+        session.trancount = 1;
+        state.txn_descriptor = 12u64.to_le_bytes();
+        assert!(super::reset_cluster_session(&mut state, ClusterResetMode::Rollback).await.is_err());
+        assert!(state.session.as_ref().unwrap().prepared_stmts.contains_key(&3));
+        super::reset_cluster_session(&mut state, ClusterResetMode::PreserveTransaction).await.unwrap();
+        let session = state.session.as_ref().unwrap();
+        assert_eq!(session.current_txn, Some(cassql_core::TxnId(12)));
+        assert_eq!(session.trancount, 1);
+        assert_eq!(state.txn_descriptor, 12u64.to_le_bytes());
+        assert!(session.prepared_stmts.is_empty());
+    }
+
+    #[test]
+    fn rpc_raft_decodifica_entrada_tipificada_e_exige_um_unico_pedido() {
+        use cassql_tds::{encode_rpc_request, AllHeaders, RpcParam, RpcProc, RpcRequest, SpecialProcId};
+        use cassql_types::{SqlType, SqlValue};
+
+        let text = |value: &str| RpcParam {
+            name: String::new(), status_flags: 0, sql_type: SqlType::NVarChar { max: None },
+            value: SqlValue::String(value.into()),
+        };
+        let mut request = RpcRequest {
+            headers: AllHeaders { outstanding_request_count: 1, ..Default::default() },
+            proc: RpcProc::Special(SpecialProcId::SpExecuteSql), option_flags: 0,
+            params: vec![text("SELECT @v"), text("@v int"), RpcParam {
+                name: "@v".into(), status_flags: 0, sql_type: SqlType::Int, value: SqlValue::I32(7),
+            }],
+        };
+        let decoded = super::parse_cluster_rpc(&encode_rpc_request(&request), [0; 8]).unwrap();
+        assert_eq!(decoded.params[2], request.params[2]);
+        request.headers.outstanding_request_count = 2;
+        assert!(super::parse_cluster_rpc(&encode_rpc_request(&request), [0; 8]).is_err());
+        request.headers.outstanding_request_count = 1;
+        request.params[2].status_flags = 1;
+        assert!(super::parse_cluster_rpc(&encode_rpc_request(&request), [0; 8]).is_err());
+        request.params[2].status_flags = 0;
+        let mut bytes = encode_rpc_request(&request);
+        bytes.push(cassql_tds::rpc::RPC_BATCH_SEP_72);
+        assert!(super::parse_cluster_rpc(&bytes, [0; 8]).is_err());
+    }
+
+    #[tokio::test]
+    async fn cluster_limita_remontagem_sem_reduzir_sql_ascii() {
+        let mut payload = cassql_tds::encode_all_headers([0; 8], 1);
+        let headers_len = super::CLUSTER_MAX_ALL_HEADERS;
+        let extra_len = headers_len - payload.len();
+        payload[..4].copy_from_slice(&(headers_len as u32).to_le_bytes());
+        payload.extend_from_slice(&(extra_len as u32).to_le_bytes());
+        payload.extend_from_slice(&cassql_tds::HEADER_TRACE_ACTIVITY.to_le_bytes());
+        payload.resize(headers_len, 0);
+        payload.extend(" ".repeat(super::CLUSTER_MAX_SQL_BYTES).encode_utf16().flat_map(u16::to_le_bytes));
+        assert_eq!(cassql_tds::parse_sql_batch_full(&payload).unwrap().sql.len(), super::CLUSTER_MAX_SQL_BYTES);
+        for (size, cluster, accepted) in [
+            (payload.len(), true, true),
+            (super::CLUSTER_MAX_MESSAGE + 1, true, false),
+            (super::CLUSTER_MAX_MESSAGE + 1, false, true),
+        ] {
+            payload.resize(size, 0);
+            let (mut writer, mut reader) = tokio::io::duplex(size + 1024);
+            cassql_tds::write_packet_async(&mut writer, cassql_tds::PacketType::SqlBatch as u8, &payload).await.unwrap();
+            let result = super::read_authenticated_packet(&mut reader, cluster).await;
+            if accepted {
+                assert_eq!(result.unwrap().data, payload);
+            } else {
+                assert!(matches!(result, Err(cassql_core::CasError::Protocol(message)) if message.contains("exceeds limit")));
+            }
+        }
+    }
+
     use super::*;
     use cassql_core::IsolationLevel;
     use cassql_tds::{
@@ -2068,7 +3305,7 @@ mod tests {
 
     async fn do_prelogin(stream: &mut TcpStream) -> cassql_tds::PreLoginRequest {
         let req = encode_prelogin_response_full(
-            PreLoginVersion::SQL_SERVER_2022,
+            PreLoginVersion::SQL_SERVER_2025,
             EncryptionMode::NotSup,
             "",
             1234,
@@ -2104,6 +3341,113 @@ mod tests {
             .await
             .unwrap();
         read_packet_async(stream).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn routing_login_usa_politica_opt_in_e_nao_cria_sessao() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{duplex, AsyncReadExt};
+
+        struct RoutingSql {
+            auth: Arc<Engine>,
+            target: Option<(&'static str, u16)>,
+            calls: AtomicUsize,
+            reject_authorization: bool,
+        }
+        impl ClusterSql for RoutingSql {
+            fn batch<'a>(&'a self, _: &'a Arc<Uuid>, _: &'a mut SessionState, _: String, _: bool) -> ClusterBatch<'a> { unreachable!() }
+            fn rpc<'a>(&'a self, _: &'a Arc<Uuid>, _: &'a mut SessionState, _: ClusterRpc, _: bool) -> ClusterBatch<'a> { unreachable!() }
+            fn prepare(&self, _: &str, _: &str, _: bool) -> CasResult<()> { unreachable!() }
+            fn login<'a>(&'a self, name: &'a str, password: &'a str) -> ClusterLogin<'a> {
+                Box::pin(async move { self.auth.auth.authenticate_cluster(name, password) })
+            }
+            fn routing_target(&self, _: bool) -> CasResult<Option<ClusterRoutingTarget>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(self.target.map(|(server, port)| ClusterRoutingTarget { server: server.into(), port }))
+            }
+            fn authorize_session<'a>(&'a self, _: &'a SessionState, _: bool) -> ClusterReset<'a> {
+                Box::pin(async move {
+                    if self.reject_authorization { Err(CasError::Storage("indisponível".into())) } else { Ok(()) }
+                })
+            }
+        }
+
+        let path = std::env::temp_dir().join(format!("cassql_routing_{}", Uuid::new_v4()));
+        let engine = Arc::new(Engine::open(path).unwrap());
+        let password = cassql_auth::AuthManager::generate_random_sa_password();
+        engine.auth.alter_login_password("sa", &password).unwrap();
+        let mut request = Login7Request { tds_version: TDS_7_4, username: "sa".into(), password: password.clone(),
+            database: "master".into(), ..Login7Request::default() };
+        let backend = Arc::new(RoutingSql { auth: engine.clone(), target: Some(("node.example", 17400)), calls: AtomicUsize::new(0), reject_authorization: false });
+        let mut ctx = ConnectionContext { tls_enabled: true, ..Default::default() };
+        let packet = |request: &Login7Request| Packet { ptype: PacketType::Login7 as u8, status: STATUS_EOM, data: encode_login7(request) };
+
+        for (tls, version, expected_redirect) in [(true, TDS_7_4, true), (true, TDS_8_0, true),
+            (false, TDS_7_4, false), (true, TDS_7_3B, false), (true, 0xffff_ffff, false)] {
+            ctx.tls_enabled = tls;
+            request.tds_version = version;
+            let mut state = ConnState::new(true);
+            state.cluster = Some(ClusterTds { sql: backend.clone(), read_only: false });
+            let (mut server, mut client) = duplex(8192);
+            let prior_sessions: Vec<_> = engine.diag.list_sessions().into_iter().map(|s| s.session_id).collect();
+            let result = handle_login7_packet(&mut server, &engine, &ctx, &mut state, &packet(&request)).await.unwrap();
+            let reply = read_packet_async(&mut client).await.unwrap();
+            let tokens = scan_tokens(&reply.data);
+            let ack = tokens.iter().position(|token| matches!(token, DecodedToken::LoginAck)).unwrap();
+            let route = tokens.iter().position(|token| matches!(token, DecodedToken::EnvChange { env_type: cassql_tds::ENVCHANGE_ROUTING, .. }));
+            assert_eq!(route.is_some(), expected_redirect);
+            if let Some(route) = route {
+                assert!(ack < route);
+                let expected = encode_envchange_routing("node.example", 17400).unwrap();
+                assert!(reply.data.windows(expected.len()).any(|window| window == expected));
+                assert!(matches!(tokens.last(), Some(DecodedToken::Done { status, .. }) if *status == DONE_FINAL));
+                assert!(!result && state.session.is_none() && !state.authenticated);
+                assert_eq!(engine.diag.list_sessions().into_iter().map(|s| s.session_id).collect::<Vec<_>>(), prior_sessions);
+                drop(server);
+                let mut byte = [0];
+                assert_eq!(client.read(&mut byte).await.unwrap(), 0);
+            } else {
+                assert!(result && state.authenticated);
+                engine.close_session(&mut state.session.take().unwrap());
+            }
+        }
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 2);
+
+        ctx.tls_enabled = true;
+        request.tds_version = TDS_7_4;
+        request.password = "senha-incorreta".into();
+        let mut state = ConnState::new(true);
+        state.cluster = Some(ClusterTds { sql: backend.clone(), read_only: true });
+        let (mut server, mut client) = duplex(8192);
+        assert!(!handle_login7_packet(&mut server, &engine, &ctx, &mut state, &packet(&request)).await.unwrap());
+        assert!(scan_tokens(&read_packet_async(&mut client).await.unwrap().data).iter().any(|t| matches!(t, DecodedToken::Error { .. })));
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 2);
+
+        request.password = password;
+        for (target, reject_authorization) in [(None, false), (Some(("", 17400)), false),
+            (Some(("node.example", 0)), false), (Some(("node.example", 17400)), true)] {
+            let backend = Arc::new(RoutingSql { auth: engine.clone(), target, calls: AtomicUsize::new(0), reject_authorization });
+            let mut state = ConnState::new(true);
+            state.cluster = Some(ClusterTds { sql: backend, read_only: false });
+            let (mut server, mut client) = duplex(8192);
+            let result = handle_login7_packet(&mut server, &engine, &ctx, &mut state, &packet(&request)).await.unwrap();
+            let tokens = scan_tokens(&read_packet_async(&mut client).await.unwrap().data);
+            assert!(!tokens.iter().any(|t| matches!(t, DecodedToken::EnvChange { env_type: cassql_tds::ENVCHANGE_ROUTING, .. })));
+            assert_eq!(result, target.is_none());
+            assert_eq!(state.authenticated, target.is_none());
+            if target.is_some() {
+                assert!(state.session.is_none());
+                assert!(tokens.iter().any(|t| matches!(t, DecodedToken::Error { .. })));
+                assert!(!tokens.iter().any(|t| matches!(t, DecodedToken::LoginAck)));
+            }
+            if let Some(mut session) = state.session.take() { engine.close_session(&mut session); }
+        }
+        let mut standalone = ConnState::new(true);
+        let (mut server, mut client) = duplex(8192);
+        assert!(handle_login7_packet(&mut server, &engine, &ctx, &mut standalone, &packet(&request)).await.unwrap());
+        let tokens = scan_tokens(&read_packet_async(&mut client).await.unwrap().data);
+        assert!(!tokens.iter().any(|t| matches!(t, DecodedToken::EnvChange { env_type: cassql_tds::ENVCHANGE_ROUTING, .. })));
+        engine.close_session(&mut standalone.session.take().unwrap());
     }
 
     async fn send_sql_batch(stream: &mut TcpStream, sql: &str) -> Packet {
@@ -2402,6 +3746,112 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn external_authentication_does_not_fall_back_to_sql() {
+        let password = cassql_auth::AuthManager::generate_random_sa_password();
+        let (_dir, _engine, addr, shutdown, handle) = spawn_test_server("external_auth", &password).await;
+        for auth in [LOGIN7_INTEGRATED_SECURITY, FEATURE_FEDAUTH] {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            do_prelogin(&mut client).await;
+            let federated = auth == FEATURE_FEDAUTH;
+            let mut wire = encode_login7(&Login7Request {
+                username: "sa".into(), password: password.clone(),
+                option_flags2: if federated { 0 } else { auth },
+                extension: if federated { vec![0; 4] } else { Vec::new() },
+                ..Login7Request::default()
+            });
+            if federated {
+                let offset = wire.len() as u32;
+                let extension = u16::from_le_bytes([wire[56], wire[57]]) as usize;
+                wire[extension..extension + 4].copy_from_slice(&offset.to_le_bytes());
+                wire.extend_from_slice(&[FEATURE_FEDAUTH, 2, 0, 0, 0, 4, 1, 0xFF]);
+                let length = wire.len() as u32;
+                wire[..4].copy_from_slice(&length.to_le_bytes());
+            }
+            write_packet_async(&mut client, PacketType::Login7 as u8, &wire).await.unwrap();
+            let reply = read_packet_async(&mut client).await.unwrap();
+            let tokens = scan_tokens(&reply.data);
+            assert!(tokens.iter().any(|t| matches!(t, DecodedToken::Error { number: 18456, .. })));
+            assert!(!tokens.iter().any(|t| matches!(t, DecodedToken::LoginAck)));
+        }
+        let _ = shutdown.send(true);
+        handle.await.unwrap().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requer certificados PEM de homologação: CASSQL_TEST_WINDOWS_CERT, CASSQL_TEST_WINDOWS_KEY e CASSQL_TEST_WINDOWS_CA"]
+    async fn windows_sspi_roundtrip_with_tls() {
+        let path = |key| PathBuf::from(std::env::var_os(key).expect(key));
+        let cert = path("CASSQL_TEST_WINDOWS_CERT");
+        let key = path("CASSQL_TEST_WINDOWS_KEY");
+        let ca = path("CASSQL_TEST_WINDOWS_CA");
+        let who = std::process::Command::new("whoami.exe").output().unwrap();
+        assert!(who.status.success());
+        let account = String::from_utf8_lossy(&who.stdout);
+        let account = account.trim();
+        let dir = TempDataDir::new("windows-tls");
+        let engine = Arc::new(Engine::open(dir.0.clone()).unwrap());
+        engine.auth.create_windows_login(account, None).unwrap();
+        let config = TdsServerConfig { port: 0, tls_cert_path: Some(cert), tls_key_path: Some(key), ..Default::default() };
+        let (server, address) = TdsServer::bind(engine.clone(), config).await.unwrap();
+        let (shutdown, rx) = watch::channel(false);
+        let handle = tokio::spawn(server.run_until_shutdown(rx));
+
+        let mut roots = rustls::RootCertStore::empty();
+        let ca_certs = cassql_crypto::load_certs_from_file(ca).unwrap();
+        for cert in ca_certs.iter().cloned() {
+            roots.add(cert).unwrap();
+        }
+        let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth();
+        config.alpn_protocols = vec![TDS8_ALPN.to_vec()];
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+        for correct_binding in [true, false] {
+            let tcp = TcpStream::connect(address).await.unwrap();
+            let mut client = connector
+                .connect(rustls::pki_types::ServerName::try_from("localhost").unwrap(), tcp).await.unwrap();
+            let leaf = if correct_binding { &client.get_ref().1.peer_certificates().unwrap()[0] } else { &ca_certs[0] };
+            let mut principal = windows_auth::Context::new(leaf.as_ref(), Some(&format!("MSSQLSvc/localhost:{}", address.port()))).unwrap();
+            let pre = encode_prelogin_response_full(PreLoginVersion::SQL_SERVER_2025, EncryptionMode::Req, "", 0, false);
+            write_packet_async(&mut client, PacketType::PreLogin as u8, &pre).await.unwrap();
+            read_packet_async(&mut client).await.unwrap();
+            let request = encode_login7(&Login7Request {
+                tds_version: TDS_8_0, option_flags2: LOGIN7_INTEGRATED_SECURITY,
+                sspi: principal.step(None).unwrap(), ..Default::default()
+            });
+            write_packet_async(&mut client, PacketType::Login7 as u8, &request).await.unwrap();
+            let login = tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    let response = read_packet_async(&mut client).await.unwrap();
+                    let mut tokens = response.data.as_slice();
+                    if tokens.first() == Some(&cassql_tds::login::TOKEN_SSPI) {
+                        let length = u16::from_le_bytes([tokens[1], tokens[2]]) as usize;
+                        let answer = principal.step(Some(&tokens[3..3 + length])).unwrap();
+                        tokens = &tokens[3 + length..];
+                        if !answer.is_empty() {
+                            assert!(tokens.is_empty());
+                            write_packet_async(&mut client, PacketType::Sspi as u8, &answer).await.unwrap();
+                            continue;
+                        }
+                    }
+                    break scan_tokens(tokens);
+                }
+            }).await.unwrap();
+            assert_eq!(login.iter().any(|t| matches!(t, DecodedToken::LoginAck)), correct_binding, "{login:?}");
+            if correct_binding {
+                assert!(principal.complete());
+                assert!(engine.diag.list_sessions().iter().any(|s| s.login_name.eq_ignore_ascii_case(account)));
+                assert!(engine.diag.list_connections().iter().any(|c| matches!(c.auth_scheme.as_str(), "NTLM" | "KERBEROS")));
+            } else {
+                assert!(login.iter().any(|t| matches!(t, DecodedToken::Error { number: 18456, .. })), "{login:?}");
+            }
+            assert!(!engine.auth.get_login(account).unwrap().server_roles.iter().any(|role| role == "sysadmin"));
+        }
+        shutdown.send(true).unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn test_prelogin_login7_auth_success_and_18456_rejection() {
         let (_dir, engine, addr, shutdown_tx, handle) =
             spawn_test_server("auth", "StrongPass!123").await;
@@ -2438,7 +3888,7 @@ mod tests {
         {
             let mut stream = TcpStream::connect(addr).await.unwrap();
             let pre = do_prelogin(&mut stream).await;
-            assert_eq!(pre.version, Some(PreLoginVersion::SQL_SERVER_2022));
+            assert_eq!(pre.version, Some(PreLoginVersion::SQL_SERVER_2025));
 
             let reply = do_login7(&mut stream, "sa", "StrongPass!123", "master").await;
             let tokens = scan_tokens(&reply.data);
@@ -2931,7 +4381,7 @@ mod tests {
             });
 
             let pre_req = encode_prelogin_response_full(
-                PreLoginVersion::SQL_SERVER_2022,
+                PreLoginVersion::SQL_SERVER_2025,
                 EncryptionMode::NotSup,
                 "",
                 0,
@@ -2969,7 +4419,7 @@ mod tests {
         // Second client is accepted by OS backlog and immediately dropped by semaphore check
         let mut c2 = TcpStream::connect(addr).await.unwrap();
         let pre_req = encode_prelogin_response_full(
-            PreLoginVersion::SQL_SERVER_2022,
+            PreLoginVersion::SQL_SERVER_2025,
             EncryptionMode::NotSup,
             "",
             0,
@@ -3251,6 +4701,7 @@ mod tests {
             require_auth: true,
             handshake_timeout: Duration::from_millis(150),
             idle_timeout: Some(Duration::from_millis(200)),
+            entra: None,
         };
         let (server, addr) = TdsServer::bind(engine.clone(), cfg).await.unwrap();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);

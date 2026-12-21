@@ -46,6 +46,13 @@ pub struct ConnectionInfo {
     pub connect_time: DateTime<Utc>,
     pub num_reads: u64,
     pub num_writes: u64,
+    /// `SQL`, `NTLM` ou `KERBEROS`.
+    #[serde(default = "default_auth_scheme")]
+    pub auth_scheme: String,
+}
+
+fn default_auth_scheme() -> String {
+    "SQL".into()
 }
 
 impl ConnectionInfo {
@@ -121,6 +128,8 @@ pub struct HealthSnapshot {
 struct DiagnosticsState {
     started_at: Instant,
     sessions: HashMap<i32, SessionInfo>,
+    /// Sessões encerradas por KILL cuja conexão ainda não terminou o rollback: spid -> banco.
+    killed: HashMap<i32, String>,
     requests: HashMap<(i32, u64), RequestInfo>,
     connections: HashMap<i32, ConnectionInfo>,
     query_stats: HashMap<u64, QueryStat>,
@@ -134,6 +143,7 @@ impl DiagnosticsState {
         Self {
             started_at: Instant::now(),
             sessions: HashMap::new(),
+            killed: HashMap::new(),
             requests: HashMap::new(),
             connections: HashMap::new(),
             query_stats: HashMap::new(),
@@ -148,6 +158,8 @@ impl DiagnosticsState {
 #[derive(Clone)]
 pub struct DiagnosticsRegistry {
     inner: Arc<RwLock<DiagnosticsState>>,
+    /// Contador de KILL: conexões ociosas acordam e conferem se a própria sessão saiu do registro.
+    kills: Arc<tokio::sync::watch::Sender<u64>>,
 }
 
 impl Default for DiagnosticsRegistry {
@@ -160,7 +172,33 @@ impl DiagnosticsRegistry {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(RwLock::new(DiagnosticsState::new())),
+            kills: Arc::new(tokio::sync::watch::channel(0).0),
         }
+    }
+
+    /// Remove a sessão e avisa a conexão dona, que encerra o socket e desfaz a transação aberta.
+    pub fn kill_session(&self, session_id: i32) {
+        if let Ok(mut guard) = self.inner.write() {
+            if let Some(session) = guard.sessions.remove(&session_id) {
+                guard.killed.insert(session_id, session.database_name);
+            }
+            guard.connections.remove(&session_id);
+            guard.requests.retain(|(sid, _), _| *sid != session_id);
+        }
+        self.kills.send_modify(|count| *count = count.wrapping_add(1));
+    }
+
+    /// Há sessão encerrada por KILL ainda desfazendo trabalho neste banco?
+    pub fn killed_in_database(&self, database: &str) -> bool {
+        self.inner.read().is_ok_and(|guard| guard.killed.values().any(|db| db.eq_ignore_ascii_case(database)))
+    }
+
+    pub fn subscribe_kills(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.kills.subscribe()
+    }
+
+    pub fn has_session(&self, session_id: i32) -> bool {
+        self.inner.read().is_ok_and(|guard| guard.sessions.contains_key(&session_id))
     }
 
     // ---- Sessions ----
@@ -174,6 +212,7 @@ impl DiagnosticsRegistry {
     pub fn unregister_session(&self, session_id: i32) {
         if let Ok(mut guard) = self.inner.write() {
             guard.sessions.remove(&session_id);
+            guard.killed.remove(&session_id);
             guard.connections.remove(&session_id);
             guard.requests.retain(|(sid, _), _| *sid != session_id);
         }
@@ -654,7 +693,7 @@ impl DiagnosticsRegistry {
                     } else {
                         "FALSE".into()
                     },
-                    "SQL".into(),
+                    c.auth_scheme,
                     "0".into(),
                     c.num_reads.to_string(),
                     c.num_writes.to_string(),
@@ -799,6 +838,7 @@ mod tests {
             connect_time: now,
             num_reads: 1,
             num_writes: 1,
+            auth_scheme: "SQL".into(),
         });
         reg.register_request(RequestInfo {
             session_id: 51,

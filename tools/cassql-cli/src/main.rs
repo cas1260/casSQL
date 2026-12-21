@@ -718,7 +718,7 @@ async fn run_query(opts: QueryOptions) -> Result<String> {
         .await?
     };
 
-    Ok(format_tds_response(&resp))
+    format_tds_response(&resp)
 }
 
 async fn execute_tds_query_stream<S>(
@@ -734,7 +734,7 @@ where
 {
     // 1. PreLogin
     let prelogin_req = encode_prelogin_response_full(
-        PreLoginVersion::SQL_SERVER_2022,
+        PreLoginVersion::SQL_SERVER_2025,
         EncryptionMode::NotSup,
         "",
         std::process::id(),
@@ -1037,12 +1037,16 @@ fn parse_tds_token_stream_with_cols(
                 if token == TOKEN_DONE && (status & DONE_MORE == 0) {
                     saw_final_done = true;
                 }
-                if status & DONE_ERROR != 0 && response.errors.is_empty() {
+                if status & (DONE_ERROR | cassql_tds::DONE_SRVERROR) != 0 && response.errors.is_empty() {
                     response.errors.push(TdsErrorMessage {
                         number: 0,
                         state: 1,
                         severity: 16,
-                        message: "Server signaled DONE_ERROR".to_string(),
+                        message: if status & DONE_ERROR != 0 {
+                            "Server signaled DONE_ERROR"
+                        } else {
+                            "Server signaled DONE_SRVERROR"
+                        }.to_string(),
                         server: String::new(),
                         proc_name: String::new(),
                         line: 0,
@@ -1301,7 +1305,7 @@ fn format_hex_bytes(bytes: &[u8]) -> String {
     s
 }
 
-fn format_tds_response(resp: &TdsQueryResponse) -> String {
+fn format_tds_response(resp: &TdsQueryResponse) -> Result<String> {
     let mut out = String::new();
     for (idx, rs) in resp.result_sets.iter().enumerate() {
         if idx > 0 {
@@ -1330,7 +1334,10 @@ fn format_tds_response(resp: &TdsQueryResponse) -> String {
         }
         out.push_str(&format!("({} row(s) affected)", count));
     }
-    out
+    if !resp.errors.is_empty() {
+        bail!("{}", out);
+    }
+    Ok(out)
 }
 
 fn format_ascii_table(columns: &[String], rows: &[Vec<String>]) -> String {
@@ -1725,9 +1732,23 @@ mod tests {
         assert_eq!(resp.result_sets[0].rows, vec![vec!["42", "Alice"]]);
         assert_eq!(resp.row_counts, vec![1]);
 
-        let rendered = format_tds_response(&resp);
+        let rendered = format_tds_response(&resp).unwrap();
         assert!(rendered.contains("Alice"));
         assert!(rendered.contains("(1 row(s) affected)"));
+    }
+
+    #[test]
+    fn test_tds_query_erro_sql() {
+        let mut tokens = cassql_tds::encode_error(8134, "Divide by zero error encountered.");
+        tokens.extend(encode_done(0));
+        let resp = parse_tds_token_stream(&tokens).unwrap().response;
+        let err = format_tds_response(&resp).unwrap_err().to_string();
+        assert!(err.contains("Msg 8134") && err.contains("Divide by zero"));
+        for status in [DONE_ERROR, cassql_tds::DONE_SRVERROR] {
+            let tokens = cassql_tds::encode_done_with_status(status, 0, 0);
+            let resp = parse_tds_token_stream(&tokens).unwrap().response;
+            assert!(format_tds_response(&resp).is_err());
+        }
     }
 
     #[tokio::test]

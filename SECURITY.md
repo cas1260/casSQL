@@ -8,6 +8,7 @@ A segurança do **casSQL** é tratada como prioridade. Este documento descreve q
 
 | Versão | Status de Suporte de Segurança |
 | :--- | :--- |
+| `0.2.x` | Suportada (correções aplicadas na branch `main`) |
 | `0.1.x` | Suportada (correções aplicadas na branch `main`) |
 | `< 0.1.0` | Não suportada |
 
@@ -67,7 +68,7 @@ Os controles abaixo estão implementados diretamente no código-fonte do workspa
 Antes de disponibilizar uma instância do casSQL fora de testes descartáveis, verifique todos os itens abaixo:
 
 - [ ] **Manter bind em `127.0.0.1`:** utilize o padrão `listen_addr = "127.0.0.1"` sempre que o acesso remoto não for estritamente necessário. Se precisar expor em rede (`0.0.0.0` ou IP específico), restrinja o acesso via firewall/VPN.
-- [ ] **Definir `CASSQL_SA_PASSWORD` forte:** forneça uma senha robusta (mínimo 8+ caracteres com maiúsculas, minúsculas, dígitos e símbolos) antes da primeira inicialização. O servidor recusa iniciar em interfaces não-loopback com a senha padrão de bootstrap.
+- [ ] **Definir `CASSQL_SA_PASSWORD` forte:** forneça uma senha robusta antes da primeira inicialização. A variável não altera uma pasta já inicializada. Com autenticação habilitada, a senha persistida de bootstrap impede a inicialização em interfaces externas.
 - [ ] **Não passar senhas em argumentos de linha de comando:** prefira as variáveis de ambiente `CASSQL_SA_PASSWORD` (servidor) e `CASSQL_PASSWORD` (`cassql-cli`) em vez de `--sa-password` / `--password`, evitando exposição no histórico do shell e na tabela de processos do SO.
 - [ ] **Habilitar TLS com certificados válidos:** forneça `--tls-cert <cert.pem>` e `--tls-key <key.pem>` em qualquer ambiente de rede e valide o certificado no cliente (`--ca-cert` no `cassql-cli`, evitando `--trust-server-cert` em produção).
 - [ ] **Nunca usar `--no-auth` em produção ou rede compartilhada:** a flag desativa toda a verificação de `LOGIN7` e existe apenas para depuração local isolada.

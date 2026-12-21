@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>casSQL</title>
+  <desc>Três páginas de 8 KB empilhadas formam um C isométrico, do violeta ao ciano.</desc>
+  <defs>
+    <radialGradient id="background" cx="52%" cy="38%" r="72%">
+      <stop stop-color="#1B2140"/>
+      <stop offset=".61" stop-color="#10152B"/>
+      <stop offset="1" stop-color="#080B17"/>
+    </radialGradient>
+    <linearGradient id="surface" gradientUnits="userSpaceOnUse" x1="282" y1="419" x2="742" y2="263">
+      <stop stop-color="#AB7BFF"/>
+      <stop offset=".44" stop-color="#7B83FF"/>
+      <stop offset=".76" stop-color="#51B9FF"/>
+      <stop offset="1" stop-color="#67F4EF"/>
+    </linearGradient>
+    <linearGradient id="facet-a" gradientUnits="userSpaceOnUse" x1="282" y1="0" x2="742" y2="0">
+      <stop stop-color="#6143B4"/>
+      <stop offset=".5" stop-color="#454FBB"/>
+      <stop offset="1" stop-color="#247D9C"/>
+    </linearGradient>
+    <linearGradient id="facet-b" gradientUnits="userSpaceOnUse" x1="282" y1="0" x2="742" y2="0">
+      <stop stop-color="#7552D1"/>
+      <stop offset=".51" stop-color="#5468D8"/>
+      <stop offset="1" stop-color="#2E9CB6"/>
+    </linearGradient>
+    <linearGradient id="recess" gradientUnits="userSpaceOnUse" x1="282" y1="0" x2="742" y2="0">
+      <stop stop-color="#33234F"/>
+      <stop offset=".51" stop-color="#252D59"/>
+      <stop offset="1" stop-color="#1B4A61"/>
+    </linearGradient>
+    <path id="page" d="M512 130 742 262.791 677.914 299.791 512 204 370 285.984V428.016L512 510 677.914 414.209 742 451.209 512 584 282 451.209V262.791Z"/>
+    <g id="depth">
+      <path fill="url(#facet-a)" d="M677.914 299.791 512 204V222L677.914 317.791ZM512 584 282 451.209V469.209L512 602Z"/>
+      <path fill="url(#facet-b)" d="M742 262.791 677.914 299.791V317.791L742 280.791ZM512 204 370 285.984V303.984L512 222ZM742 451.209 512 584V602L742 469.209Z"/>
+    </g>
+    <g id="lower-page">
+      <use href="#depth"/>
+      <use href="#page" fill="url(#recess)"/>
+      <path d="M282 451.209 512 584 742 451.209M370 285.984 512 204 677.914 299.791 742 262.791" fill="none" stroke="#C4D3FF" stroke-opacity=".28" stroke-width="1.5" stroke-linejoin="round"/>
+    </g>
+  </defs>
+  <rect width="1024" height="1024" fill="url(#background)"/>
+  <g transform="translate(11 17)">
+    <use href="#lower-page" y="54"/>
+    <use href="#lower-page" y="27"/>
+    <use href="#depth"/>
+    <use href="#page" fill="url(#surface)" stroke="#F3F7FF" stroke-opacity=".36" stroke-width="1.5" stroke-linejoin="round"/>
+  </g>
+  <text x="512" y="846" fill="#F4F5FF" text-anchor="middle" font-family="'Segoe UI Variable Display','Segoe UI',Inter,Arial,sans-serif" font-size="138" font-weight="700" letter-spacing="-4">casSQL</text>
+</svg>

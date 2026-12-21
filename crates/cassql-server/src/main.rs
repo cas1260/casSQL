@@ -1,4 +1,4 @@
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -16,7 +16,37 @@ use tokio::sync::watch;
 use tracing::level_filters::LevelFilter;
 use tracing::{debug, error, info, warn};
 
+mod cluster;
+
 const AGENT_TICK_INTERVAL: Duration = Duration::from_secs(5);
+const DIRECTORY_LOCK: &str = "cluster-server.lock";
+
+struct DataDirectory {
+    path: PathBuf,
+    _lock: File,
+}
+
+impl DataDirectory {
+    fn lock(path: &Path) -> CasResult<Self> {
+        std::fs::create_dir_all(path)?;
+        let path = std::fs::canonicalize(path)?;
+        let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true)
+            .open(path.join(DIRECTORY_LOCK))?;
+        lock.try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => CasError::Storage("diretório de dados já está em uso por outro servidor".into()),
+            TryLockError::Error(error) => CasError::Io(error),
+        })?;
+        Ok(Self { path, _lock: lock })
+    }
+
+    fn validate_standalone(&self) -> CasResult<()> {
+        match self.path.join(cluster::MODE_MARKER).symlink_metadata() {
+            Ok(_) => Err(CasError::Invalid("diretório Raft não pode ser aberto em modo standalone".into())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -64,6 +94,10 @@ struct Cli {
     /// Disable LOGIN7 authentication (development/testing only; authentication is enabled by default).
     #[arg(long, default_value_t = false)]
     no_auth: bool,
+
+    /// Autoriza usar um diretório vazio na criação inicial de um cluster Raft.
+    #[arg(long)]
+    bootstrap_raft: bool,
 }
 
 fn level_rank(level: LevelFilter) -> u8 {
@@ -184,19 +218,16 @@ fn is_loopback_addr(addr: &str) -> bool {
 
 fn validate_default_sa_startup(
     listen_addr: &str,
-    no_auth: bool,
-    explicit_sa_pw: bool,
     using_default_sa: bool,
 ) -> CasResult<bool> {
-    if no_auth || explicit_sa_pw || !using_default_sa {
+    if !using_default_sa {
         return Ok(false);
     }
     if !is_loopback_addr(listen_addr) {
         return Err(CasError::Permission(format!(
             "Refusing to start on non-loopback address '{}' with the default bootstrap `sa` password. \
-             Set the {} environment variable, pass --sa-password, or change the password with ALTER LOGIN sa.",
-            listen_addr,
-            cassql_auth::ENV_SA_PASSWORD
+             Change the persisted password with ALTER LOGIN sa before enabling remote access.",
+            listen_addr
         )));
     }
     Ok(true)
@@ -234,6 +265,7 @@ fn build_tds_config(cli: &Cli, server_cfg: &ServerConfig) -> TdsServerConfig {
         tls_cert_path: cli.tls_cert.clone(),
         tls_key_path: cli.tls_key.clone(),
         require_auth: !cli.no_auth,
+        entra: server_cfg.entra.clone(),
         ..TdsServerConfig::default()
     }
 }
@@ -266,51 +298,42 @@ async fn run_agent_scheduler(engine: Arc<Engine>, mut shutdown_rx: watch::Receiv
             }
             _ = interval.tick() => {
                 let now = Utc::now();
-                let has_due = {
+                let due = {
                     match engine.agent.lock() {
-                        Ok(agent) => !agent.due_jobs(now).is_empty(),
+                        Ok(agent) => agent.due_jobs(now),
                         Err(_) => {
                             warn!("AgentManager lock poisoned; skipping scheduler tick");
-                            false
+                            continue;
                         }
                     }
                 };
-                if !has_due {
+                if due.is_empty() {
                     continue;
                 }
 
                 let eng = engine.clone();
                 let handle = tokio::runtime::Handle::current();
                 let tick_res = tokio::task::spawn_blocking(move || {
-                    let mut agent = match eng.agent.lock() {
-                        Ok(g) => g,
-                        Err(_) => return Err(CasError::Storage("agent lock poisoned".into())),
-                    };
-                    let eng_exec = eng.clone();
-                    handle.block_on(agent.execute_due_jobs(now, move |db, cmd| {
-                        let eng_step = eng_exec.clone();
-                        async move {
-                            let mut sess = eng_step.new_session();
-                            sess.login_name = "sa".to_string();
-                            sess.app_name = "casSQL Agent".to_string();
-                            if !db.is_empty() && !sess.current_db.eq_ignore_ascii_case(&db) {
-                                let use_sql = format!("USE [{}]", db.replace(']', "]]"));
-                                let _ = eng_step.execute_in_session(&mut sess, &use_sql);
-                            }
-                            let res = eng_step
-                                .execute_in_session(&mut sess, &cmd)
-                                .map(|r| r.message)
-                                .map_err(|e| e.to_string());
-                            eng_step.close_session(&mut sess);
-                            res
+                    let mut count = 0;
+                    for job in due {
+                        if eng.agent.lock().map_err(|_| CasError::Storage("agent lock poisoned".into()))?
+                            .get_job(job.job_id) != Some(&job) {
+                            continue;
                         }
-                    }))
+                        let entries = handle.block_on(cassql_agent::AgentManager::execute_steps(
+                            &job, |db, cmd| std::future::ready(run_agent_step(&eng, &db, &cmd)),
+                        ));
+                        count += entries.len();
+                        eng.agent.lock().map_err(|_| CasError::Storage("agent lock poisoned".into()))?
+                            .finish_scheduled_job(&job, now, entries)?;
+                    }
+                    Ok::<_, CasError>(count)
                 })
                 .await;
 
                 match tick_res {
-                    Ok(Ok(entries)) if !entries.is_empty() => {
-                        debug!(history_entries = entries.len(), "SQL Agent executed due jobs");
+                    Ok(Ok(count)) if count > 0 => {
+                        debug!(history_entries = count, "SQL Agent executed due jobs");
                     }
                     Ok(Ok(_)) => {}
                     Ok(Err(e)) => {
@@ -325,31 +348,35 @@ async fn run_agent_scheduler(engine: Arc<Engine>, mut shutdown_rx: watch::Receiv
     }
 }
 
-fn flush_engine_on_shutdown(engine: &Engine) {
+fn run_agent_step(engine: &Engine, db: &str, cmd: &str) -> Result<String, String> {
+    let mut sess = engine.new_session();
+    sess.login_name = "sa".to_string();
+    sess.app_name = "casSQL Agent".to_string();
+    let result = (|| {
+        if !db.is_empty() && !sess.current_db.eq_ignore_ascii_case(db) {
+            let sql = format!("USE [{}]", db.replace(']', "]]"));
+            engine.execute_in_session_strict(&mut sess, &sql)?;
+        }
+        engine.execute_in_session(&mut sess, cmd).map(|r| r.message)
+    })();
+    engine.close_session(&mut sess);
+    result.map_err(|e| e.to_string())
+}
+
+fn flush_engine_on_shutdown(engine: &Engine) -> CasResult<()> {
     info!("Flushing storage checkpoint and WAL before exit");
-    match engine.catalog.lock() {
-        Ok(mut cat) => {
-            if let Err(e) = cat.storage().checkpoint() {
-                warn!(error = %e, "Failed to checkpoint storage on shutdown");
-            }
-        }
-        Err(_) => {
-            warn!("Catalog lock poisoned during shutdown checkpoint");
-        }
+    let mut cat = engine.catalog.lock().map_err(|_| CasError::Storage("catalog lock poisoned".into()))?;
+    let mut wal = engine.wal.lock().map_err(|_| CasError::Storage("WAL lock poisoned".into()))?;
+    wal.flush()?;
+    drop(wal);
+    cat.flush_pending()?;
+    cat.storage().checkpoint()?;
+    if engine.txn.lock().map_err(|_| CasError::Storage("txn lock poisoned".into()))?.active_txns().is_empty() {
+        let mut wal = engine.wal.lock().map_err(|_| CasError::Storage("WAL lock poisoned".into()))?;
+        wal.append(0, WalRecordType::Checkpoint)?;
+        wal.flush()?;
     }
-    match engine.wal.lock() {
-        Ok(mut wal) => {
-            if let Err(e) = wal.append(0, WalRecordType::Checkpoint) {
-                warn!(error = %e, "Failed to append WAL checkpoint record on shutdown");
-            }
-            if let Err(e) = wal.flush() {
-                warn!(error = %e, "Failed to flush WAL on shutdown");
-            }
-        }
-        Err(_) => {
-            warn!("WAL lock poisoned during shutdown flush");
-        }
-    }
+    Ok(())
 }
 
 // PAR: o motor (parser/binder/executor) é recursivo; a pilha padrão de 2 MB dos workers pode estourar em
@@ -370,18 +397,57 @@ fn main() -> CasResult<()> {
 }
 
 fn run() -> CasResult<()> {
+    let cli = Cli::parse();
+    let server_cfg = resolve_server_config(&cli)?;
+    run_server(&cli, &server_cfg)
+}
+
+fn run_server(cli: &Cli, server_cfg: &ServerConfig) -> CasResult<()> {
+    if cli.bootstrap_raft && server_cfg.cluster.mode != cassql_core::ClusterMode::Raft {
+        return Err(CasError::Invalid("--bootstrap-raft exige modo Raft".into()));
+    }
+    if let Some(entra) = &server_cfg.entra {
+        entra.validate()?;
+        if server_cfg.cluster.mode != cassql_core::ClusterMode::Standalone || cli.no_auth
+            || cli.tls_cert.is_none() || cli.tls_key.is_none() || !entra.helper.is_file()
+        {
+            return Err(CasError::Invalid("Microsoft Entra exige modo standalone, TLS, autenticação ativa e auxiliar local.".into()));
+        }
+    }
+    cluster::ensure_sharding_available(&server_cfg.cluster)?;
+    if server_cfg.cluster.mode == cassql_core::ClusterMode::Raft {
+        // Fail-stop: um panic em tarefa ou thread bloqueante não pode deixar o nó servindo com estado incerto.
+        let report = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            report(info);
+            error!("Falha irrecuperável no nó Raft; processo encerrado para recuperação pelo PT-02.");
+            std::process::abort();
+        }));
+    }
+    // A trava sobrevive ao runtime, inclusive a tarefas bloqueantes ainda em execução.
+    let directory = DataDirectory::lock(&server_cfg.data_dir)?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(16 * 1024 * 1024)
         .build()?;
-    rt.block_on(async_main())
+    rt.block_on(async_main(cli, server_cfg, &directory))
 }
 
-async fn async_main() -> CasResult<()> {
-    let cli = Cli::parse();
-    let server_cfg = resolve_server_config(&cli)?;
+async fn async_main(cli: &Cli, server_cfg: &ServerConfig, directory: &DataDirectory) -> CasResult<()> {
+    if server_cfg.cluster.mode == cassql_core::ClusterMode::Raft {
+        return cluster::run(cli, server_cfg, directory).await;
+    }
+    run_standalone(cli, server_cfg, directory, wait_for_shutdown_signal()).await
+}
 
-    std::fs::create_dir_all(&server_cfg.data_dir)?;
+async fn run_standalone(
+    cli: &Cli,
+    server_cfg: &ServerConfig,
+    directory: &DataDirectory,
+    shutdown_signal: impl std::future::Future<Output = std::io::Result<cassql_platform::ShutdownSignal>>,
+) -> CasResult<()> {
+    directory.validate_standalone()?;
+
     let log_file_path = init_logging(&server_cfg.log_dir)?;
 
     let platform = PlatformInfo::current();
@@ -412,16 +478,10 @@ async fn async_main() -> CasResult<()> {
         info!("Configured `sa` login password from CLI flag");
     }
 
-    let env_sa_pw_set = std::env::var(cassql_auth::ENV_SA_PASSWORD)
-        .ok()
-        .is_some_and(|v| !v.is_empty());
-    let explicit_sa_pw = cli.sa_password.is_some() || env_sa_pw_set;
-    if !cli.no_auth && !explicit_sa_pw {
+    if !cli.no_auth {
         let using_default = engine.auth.is_using_default_sa_password();
         match validate_default_sa_startup(
             &server_cfg.listen_addr,
-            cli.no_auth,
-            explicit_sa_pw,
             using_default,
         ) {
             Ok(true) => {
@@ -448,7 +508,7 @@ async fn async_main() -> CasResult<()> {
         warn!("Authentication disabled via --no-auth (for development/testing only)");
     }
 
-    let tds_cfg = build_tds_config(&cli, &server_cfg);
+    let tds_cfg = build_tds_config(cli, server_cfg);
     let tls_enabled = tds_cfg.tls_cert_path.is_some() && tds_cfg.tls_key_path.is_some();
     let (server, bound_addr) = TdsServer::bind(engine.clone(), tds_cfg).await?;
 
@@ -472,7 +532,7 @@ async fn async_main() -> CasResult<()> {
     );
     cassql_platform::notify_service_ready();
 
-    match wait_for_shutdown_signal().await {
+    match shutdown_signal.await {
         Ok(sig) => {
             info!(signal = ?sig, "Shutdown signal received; initiating graceful shutdown");
         }
@@ -492,7 +552,7 @@ async fn async_main() -> CasResult<()> {
         warn!(error = %e, "Agent scheduler task join error");
     }
 
-    flush_engine_on_shutdown(&engine);
+    flush_engine_on_shutdown(&engine)?;
     info!("casSQL Server shut down cleanly");
     Ok(())
 }
@@ -501,6 +561,57 @@ async fn async_main() -> CasResult<()> {
 mod tests {
     use super::*;
     use uuid::Uuid;
+
+    #[test]
+    fn shard_sem_despacho_e_recusado_antes_de_criar_diretorio() {
+        let path = std::env::temp_dir().join(format!("cassql_shard_unavailable_{}", Uuid::new_v4()));
+        let cfg = ServerConfig {
+            data_dir: path.join("data"),
+            log_dir: path.join("logs"),
+            cluster: serde_json::from_value(serde_json::json!({
+                "mode": "raft", "node_id": 1, "raft_listen": "127.0.0.1:17600",
+                "peers": [{"id": 1, "raft_addr": "127.0.0.1:17600", "tds_addr": "127.0.0.1:17601"}],
+                "sharding": {"group_id": 1}
+            })).unwrap(),
+            ..Default::default()
+        };
+        let cli = Cli::parse_from(["cassql"]);
+        assert!(matches!(run_server(&cli, &cfg), Err(CasError::Invalid(message)) if message.contains("Sharding ainda indisponível")));
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn trava_impede_raft_concorrente_e_preserva_dados_standalone_legados() {
+        let dir = std::env::temp_dir().join(format!("cassql_srv_lock_{}", Uuid::new_v4()));
+        let data_dir = dir.join("data");
+        // Cria dados pelo motor, sem o arquivo de trava das versões novas do servidor.
+        let mut engine = Engine::open(data_dir.clone()).unwrap();
+        engine.execute("CREATE TABLE t(v int); INSERT t VALUES (42)").unwrap();
+        drop(engine);
+        assert!(!data_dir.join(DIRECTORY_LOCK).exists());
+
+        let cfg = ServerConfig { data_dir, log_dir: dir.join("logs"), port: 0, ..Default::default() };
+        let cli = Cli::parse_from(["cassql"]);
+        let mut raft = cfg.clone();
+        raft.cluster.mode = cassql_core::ClusterMode::Raft;
+        let directory = DataDirectory::lock(&cfg.data_dir).unwrap();
+        run_standalone(&cli, &cfg, &directory, async {
+            let error = run_server(&cli, &raft).unwrap_err();
+            assert!(matches!(error, CasError::Storage(message) if message.contains("em uso")));
+            assert!(!cfg.data_dir.join(cluster::MODE_MARKER).exists());
+            Ok(cassql_platform::ShutdownSignal::CtrlC)
+        }).await.unwrap();
+        drop(directory);
+
+        let directory = DataDirectory::lock(&cfg.data_dir).unwrap();
+        run_standalone(&cli, &cfg, &directory, std::future::ready(Ok(cassql_platform::ShutdownSignal::CtrlC)))
+            .await.unwrap();
+        let mut engine = Engine::open(cfg.data_dir.clone()).unwrap();
+        assert_eq!(engine.execute("SELECT v FROM t").unwrap().typed_rows, vec![vec![cassql_types::SqlValue::I32(42)]]);
+        drop(engine);
+        drop(directory);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn test_cli_flags_and_config_resolution() {
@@ -542,6 +653,7 @@ mod tests {
         let srv = resolve_server_config(&cli).unwrap();
         let tds = build_tds_config(&cli, &srv);
         assert!(tds.require_auth);
+        assert_eq!(srv.cluster.mode, cassql_core::ClusterMode::Standalone);
         assert_eq!(srv.listen_addr, "127.0.0.1");
         assert_eq!(tds.listen_addr, "127.0.0.1");
         assert_eq!(tds.port, 1433);
@@ -618,20 +730,26 @@ mod tests {
     }
 
     #[test]
+    fn test_agent_db_e_historico() {
+        let dir = std::env::temp_dir().join(format!("cassql_srv_agent_{}", Uuid::new_v4()));
+        let engine = Engine::open(dir).unwrap();
+        let sessions = engine.diag.list_sessions().len();
+        let sql = "SELECT COUNT(*) FROM msdb.dbo.sysjobs";
+        assert!(run_agent_step(&engine, &Uuid::new_v4().to_string(), sql).is_err());
+        run_agent_step(&engine, "msdb", sql).unwrap();
+        assert_eq!(engine.diag.list_sessions().len(), sessions);
+    }
+
+    #[test]
     fn test_validate_default_sa_startup_policy() {
-        // Non-loopback + default password + no explicit password + auth enabled => REFUSE.
-        let err = validate_default_sa_startup("0.0.0.0", false, false, true).unwrap_err();
-        assert!(matches!(err, CasError::Permission(ref m) if m.contains("CASSQL_SA_PASSWORD")));
+        let err = validate_default_sa_startup("0.0.0.0", true).unwrap_err();
+        assert!(matches!(err, CasError::Permission(_)));
 
         // Loopback + default password => allowed with loud warning (Ok(true)).
-        assert!(validate_default_sa_startup("127.0.0.1", false, false, true).unwrap());
-        assert!(validate_default_sa_startup("localhost", false, false, true).unwrap());
-        assert!(validate_default_sa_startup("::1", false, false, true).unwrap());
-
-        // Non-loopback with --no-auth, explicit password, or custom password => allowed cleanly.
-        assert!(!validate_default_sa_startup("0.0.0.0", true, false, true).unwrap());
-        assert!(!validate_default_sa_startup("0.0.0.0", false, true, true).unwrap());
-        assert!(!validate_default_sa_startup("0.0.0.0", false, false, false).unwrap());
+        assert!(validate_default_sa_startup("127.0.0.1", true).unwrap());
+        assert!(validate_default_sa_startup("localhost", true).unwrap());
+        assert!(validate_default_sa_startup("::1", true).unwrap());
+        assert!(!validate_default_sa_startup("0.0.0.0", false).unwrap());
     }
 
     #[test]

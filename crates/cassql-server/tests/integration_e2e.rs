@@ -10,7 +10,7 @@ use cassql_tds::{
     encode_all_headers, encode_login7, encode_password, encode_prelogin_response_full,
     encode_rpc_request, parse_prelogin, read_packet_async, write_packet_async, AllHeaders,
     EncryptionMode, Login7Request, Packet, PacketType, PreLoginRequest, PreLoginVersion, RpcParam,
-    RpcProc, RpcRequest, SpecialProcId, DONE_ERROR, ENVCHANGE_DATABASE, ENVCHANGE_PACKET_SIZE,
+    RpcProc, RpcRequest, SpecialProcId, DONE_COUNT, DONE_ERROR, DONE_FINAL, DONE_MORE, ENVCHANGE_DATABASE, ENVCHANGE_PACKET_SIZE,
     ENVCHANGE_SQL_COLLATION, PARAM_STATUS_BY_REF, TDS_7_4, TOKEN_COLMETADATA, TOKEN_DONE,
     TOKEN_DONEINPROC, TOKEN_DONEPROC, TOKEN_ENVCHANGE, TOKEN_ERROR, TOKEN_INFO, TOKEN_LOGINACK,
     TOKEN_RETURNSTATUS, TOKEN_RETURNVALUE, TOKEN_ROW, TYPE_BIGVARBIN, TYPE_BIGVARCHAR, TYPE_BITN,
@@ -139,6 +139,7 @@ struct TdsErrorInfo {
 struct TdsEnvChange {
     env_type: u8,
     new_val_len: u8,
+    descriptor: Option<[u8; 8]>,
 }
 
 #[derive(Debug, Clone)]
@@ -158,6 +159,7 @@ struct TdsDone {
 struct TdsResponse {
     env_changes: Vec<TdsEnvChange>,
     login_ack: bool,
+    fedauth_ack: bool,
     errors: Vec<TdsErrorInfo>,
     infos: Vec<TdsErrorInfo>,
     result_sets: Vec<TdsResultSet>,
@@ -194,12 +196,7 @@ fn encode_hex(bytes: &[u8]) -> String {
 }
 
 fn decode_utf16le(bytes: &[u8]) -> String {
-    let units: Vec<u16> = bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&c| u16::from_le_bytes(c))
-        .collect();
+    let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
     String::from_utf16_lossy(&units)
 }
 
@@ -430,16 +427,32 @@ fn decode_tds_tokens(data: &[u8]) -> TdsResponse {
                 pos += 2;
                 let env_type = data[pos];
                 let new_val_len = data.get(pos + 1).copied().unwrap_or(0);
+                let descriptor = if env_type == cassql_tds::ENVCHANGE_BEGIN_TRAN && new_val_len == 8 {
+                    Some(data[pos + 2..pos + 10].try_into().unwrap())
+                } else { None };
                 pos += len;
                 resp.env_changes.push(TdsEnvChange {
                     env_type,
                     new_val_len,
+                    descriptor,
                 });
             }
             TOKEN_LOGINACK => {
                 let len = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
                 pos += 2 + len;
                 resp.login_ack = true;
+            }
+            0xAE => {
+                while data[pos] != 0xFF {
+                    let id = data[pos];
+                    let len = u32::from_le_bytes(data[pos + 1..pos + 5].try_into().unwrap()) as usize;
+                    if id == cassql_tds::login::FEATURE_FEDAUTH {
+                        assert_eq!(len, 0, "confirmação FEDAUTH sem nonce");
+                        resp.fedauth_ack = true;
+                    }
+                    pos += 5 + len;
+                }
+                pos += 1;
             }
             TOKEN_ERROR | TOKEN_INFO => {
                 let len = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
@@ -531,7 +544,7 @@ impl TdsClient {
 
     async fn prelogin(&mut self) -> PreLoginRequest {
         let payload = encode_prelogin_response_full(
-            PreLoginVersion::SQL_SERVER_2022,
+            PreLoginVersion::SQL_SERVER_2025,
             EncryptionMode::NotSup,
             "",
             0,
@@ -584,13 +597,26 @@ impl TdsClient {
     }
 
     async fn batch(&mut self, sql: &str) -> TdsResponse {
-        let mut payload = encode_all_headers([0u8; 8], 1);
+        self.batch_with_status(sql, [0; 8], 0).await
+    }
+
+    async fn batch_with_status(&mut self, sql: &str, descriptor: [u8; 8], status: u8) -> TdsResponse {
+        let mut payload = encode_all_headers(descriptor, 1);
         for u in sql.encode_utf16() {
             payload.extend_from_slice(&u.to_le_bytes());
         }
-        write_packet_async(&mut self.stream, PacketType::SqlBatch as u8, &payload)
-            .await
-            .expect("write SqlBatch");
+        if status == 0 {
+            write_packet_async(&mut self.stream, PacketType::SqlBatch as u8, &payload).await.unwrap();
+        } else {
+            use tokio::io::AsyncWriteExt;
+            let header = cassql_tds::PacketHeader {
+                ptype: PacketType::SqlBatch as u8, status: cassql_tds::STATUS_EOM | status,
+                length: (payload.len() + cassql_tds::PACKET_HEADER_SIZE).try_into().unwrap(),
+                spid: 0, packet_id: 1, window: 0,
+            };
+            self.stream.write_all(&header.encode()).await.unwrap();
+            self.stream.write_all(&payload).await.unwrap();
+        }
         let reply = read_packet_async(&mut self.stream)
             .await
             .expect("read SqlBatch response");
@@ -611,6 +637,1163 @@ impl TdsClient {
     async fn read_raw(&mut self) -> cassql_core::CasResult<Packet> {
         read_packet_async(&mut self.stream).await
     }
+
+    async fn transaction_manager(&mut self, op: cassql_tds::TmRequestType, descriptor: [u8; 8], name: &str) -> TdsResponse {
+        use cassql_tds::TmRequestType::*;
+        let mut payload = encode_all_headers(descriptor, 1);
+        payload.extend((op as u16).to_le_bytes());
+        if op == BeginXact { payload.push(2); }
+        payload.push(name.encode_utf16().count().try_into().unwrap());
+        payload.extend(name.encode_utf16().flat_map(u16::to_le_bytes));
+        if matches!(op, CommitXact | RollbackXact) { payload.push(0); }
+        write_packet_async(&mut self.stream, PacketType::TransactionManager as u8, &payload).await.unwrap();
+        decode_tds_tokens(&self.read_raw().await.unwrap().data)
+    }
+}
+
+fn certificados_raft(root_path: &std::path::Path, count: u64) -> std::collections::BTreeMap<u64, cassql_core::config::RaftPeerTlsIdentity> {
+    certificados_fixture(root_path, (1..=count).map(|id| format!("node-{id}.test")))
+}
+
+fn certificados_fixture(root_path: &std::path::Path, names: impl IntoIterator<Item = String>) -> std::collections::BTreeMap<u64, cassql_core::config::RaftPeerTlsIdentity> {
+    use cassql_core::config::RaftPeerTlsIdentity;
+    let openssl = |args: &[&str]| {
+        let output = std::process::Command::new("openssl").current_dir(root_path).args(args).output().unwrap();
+        assert!(output.status.success(), "OpenSSL: {}", String::from_utf8_lossy(&output.stderr));
+    };
+    openssl(&["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", "ca.key",
+        "-out", "ca.pem", "-days", "1", "-subj", "/CN=Raft E2E CA", "-addext", "basicConstraints=critical,CA:TRUE",
+        "-addext", "keyUsage=critical,keyCertSign"]);
+    let mut identities = std::collections::BTreeMap::new();
+    for (index, name) in names.into_iter().enumerate() {
+        let id = index as u64 + 1;
+        let key = format!("{name}.key");
+        let cert = format!("{name}.pem");
+        let csr = format!("{name}.csr");
+        openssl(&["req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", &key,
+            "-out", &csr, "-subj", &format!("/CN={name}"), "-addext", &format!("subjectAltName=DNS:{name}"),
+            "-addext", "extendedKeyUsage=serverAuth,clientAuth"]);
+        openssl(&["x509", "-req", "-in", &csr, "-CA", "ca.pem", "-CAkey", "ca.key", "-set_serial", &id.to_string(),
+            "-copy_extensions", "copy", "-out", &cert, "-days", "1"]);
+        identities.insert(id, RaftPeerTlsIdentity { server_name: name, cert_file: root_path.join(cert) });
+    }
+    identities
+}
+
+#[tokio::test]
+#[ignore = "requer o auxiliar OIDC de teste e os binários compilados; executado na CI"]
+async fn e2e_fedauth_oidc_local() {
+    use cassql_tds::login::{encode_fedauth_packet, encode_login7_with_fedauth, parse_fedauth_info, FedAuthFeature};
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::process::Command;
+    use std::process::Stdio;
+    use uuid::Uuid;
+
+    let path = |key| PathBuf::from(std::env::var_os(key).expect(key));
+    let helper = path("CASSQL_TEST_ENTRA_FIXTURE");
+    let root = TempDirGuard::new("fedauth_oidc");
+    let data = root.path().join("data");
+    let password = cassql_auth::generate_random_sa_password();
+    cassql_auth::AuthManager::open_with_sa_password(&data, Some(&password)).unwrap();
+    let mut fixture = Command::new(&helper).arg("serve").kill_on_drop(true)
+        .stdout(Stdio::piped()).spawn().unwrap();
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(15), BufReader::new(fixture.stdout.take().unwrap()).read_line(&mut line))
+        .await.unwrap().unwrap();
+    #[derive(serde::Deserialize)]
+    struct OidcFixture { port: u16, tenant: Uuid, audience: Uuid, enabled: Uuid, application: Uuid, disabled: Uuid }
+    let oidc: OidcFixture = serde_json::from_str(&line).expect("descritor OIDC da fixture");
+    let (tenant, audience) = (oidc.tenant, oidc.audience);
+    let oidc_port = oidc.port.to_string();
+    let certs = certificados_fixture(&root.path(), ["localhost".into()]);
+    let cert = &certs[&1].cert_file;
+    let ca = root.path().join("ca.pem");
+    let mut guard = None;
+    for port in 17672..=17699 {
+        if let Ok(socket) = std::net::TcpListener::bind(("127.0.0.1", port)) { guard = Some(socket); break; }
+    }
+    let guard = guard.expect("porta de fixture 176xx");
+    let addr = guard.local_addr().unwrap();
+    let config = cassql_core::ServerConfig {
+        data_dir: data, log_dir: root.path().join("logs"), port: addr.port(),
+        entra: Some(cassql_core::config::EntraConfig {
+            helper: helper.clone(), tenant_id: tenant, audience, resource: format!("api://{audience}"),
+        }),
+        ..Default::default()
+    };
+    let config_path = root.path().join("config.json");
+    config.save(&config_path).unwrap();
+    drop(guard);
+    let mut server = Command::new(env!("CARGO_BIN_EXE_cassql")).kill_on_drop(true)
+        .arg("--config").arg(&config_path).arg("--tls-cert").arg(cert)
+        .arg("--tls-key").arg(cert.with_extension("key"))
+        .env("CASSQL_TEST_OIDC_PORT", &oidc_port).env("RUST_LOG", "error")
+        .stdout(Stdio::null()).spawn().unwrap();
+
+    let connect = || {
+        Command::new("openssl").kill_on_drop(true)
+            .args(["s_client", "-quiet", "-verify_return_error", "-alpn", "tds/8.0", "-connect"])
+            .arg(addr.to_string()).arg("-CAfile").arg(&ca)
+            .args(["-servername", "localhost", "-verify_hostname", "localhost"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap()
+    };
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while TcpStream::connect(addr).await.is_err() {
+            assert!(server.try_wait().unwrap().is_none(), "servidor FEDAUTH encerrou durante a inicialização");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await.expect("porta TLS da fixture");
+
+    async fn transmit(client: &mut tokio::process::Child, kind: PacketType, payload: &[u8]) -> Packet {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            write_packet_async(client.stdin.as_mut().unwrap(), kind as u8, payload).await.unwrap();
+            read_packet_async(client.stdout.as_mut().unwrap()).await.unwrap()
+        }).await.expect("resposta TDS no prazo")
+    }
+    async fn sql(client: &mut tokio::process::Child, sql: &str) -> TdsResponse {
+        let mut payload = encode_all_headers([0; 8], 1);
+        payload.extend(sql.encode_utf16().flat_map(u16::to_le_bytes));
+        decode_tds_tokens(&transmit(client, PacketType::SqlBatch, &payload).await.data)
+    }
+
+    let mut admin = connect();
+    let mut request = Login7Request { tds_version: cassql_tds::TDS_8_0, ..Default::default() };
+    let prelogin = cassql_tds::packet::encode_prelogin_with_fedauth(
+        PreLoginVersion::SQL_SERVER_2025, EncryptionMode::Req, "", 0, false, Some(true));
+    transmit(&mut admin, PacketType::PreLogin, &prelogin).await;
+    request.username = "sa".into();
+    request.password.clone_from(&password);
+    assert!(decode_tds_tokens(&transmit(&mut admin, PacketType::Login7, &encode_login7(&request)).await.data).login_ack);
+    for (login, object) in [("qa_fedauth", oidc.enabled), ("qa_app", oidc.application), ("qa_disabled", oidc.disabled)] {
+        let ddl = format!("CREATE LOGIN {login} FROM EXTERNAL PROVIDER WITH TENANT_ID='{tenant}', OBJECT_ID='{object}'");
+        sql(&mut admin, &ddl).await.assert_no_errors("cadastro do login de fixture");
+    }
+    for command in ["ALTER LOGIN qa_disabled DISABLE", "CREATE USER qa_fedauth FOR LOGIN qa_fedauth", "CREATE USER qa_app FOR LOGIN qa_app",
+        "CREATE TABLE dbo.pt05_publico (id INT)", "CREATE TABLE dbo.pt05_privado (id INT)",
+        "INSERT dbo.pt05_publico VALUES (17689)", "GRANT SELECT ON dbo.pt05_publico TO qa_fedauth",
+        "GRANT SELECT ON dbo.pt05_publico TO qa_app"] {
+        sql(&mut admin, command).await.assert_no_errors(command);
+    }
+
+    let mut direct = connect();
+    let pre = transmit(&mut direct, PacketType::PreLogin, &prelogin).await;
+    assert_eq!(parse_prelogin(&pre.data).unwrap().fed_auth_required, Some(1));
+    request.username.clear();
+    request.password.clear();
+    let raw = encode_login7_with_fedauth(&request, &FedAuthFeature::Adal { echo: true, workflow: 3 }).unwrap();
+    let info = parse_fedauth_info(&transmit(&mut direct, PacketType::Login7, &raw).await.data).unwrap();
+    assert_eq!(info.sts_url, format!("https://login.microsoftonline.com/{tenant}"));
+    assert_eq!(info.spn, config.entra.as_ref().unwrap().resource);
+    let mut issuer = Command::new(&helper).env("CASSQL_TEST_OIDC_PORT", &oidc_port).kill_on_drop(true)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut input = issuer.stdin.take().unwrap();
+    input.write_all(&serde_json::to_vec(&json!({"operation":"acquire", "tenant":tenant, "user":"valid"})).unwrap()).await.unwrap();
+    drop(input);
+    let issued = tokio::time::timeout(Duration::from_secs(10), issuer.wait_with_output()).await.unwrap().unwrap();
+    assert!(issued.status.success());
+    let token: Value = serde_json::from_slice(&issued.stdout).unwrap();
+    let mut token: Vec<_> = token["token"].as_str().unwrap().encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut packet = encode_fedauth_packet(&token, None).unwrap();
+    token.fill(0);
+    let ack = decode_tds_tokens(&transmit(&mut direct, PacketType::FedAuth, &packet).await.data);
+    packet.fill(0);
+    assert!(ack.login_ack && ack.fedauth_ack);
+    assert_eq!(sql(&mut direct, "SELECT SUSER_SNAME()").await.last_rows(), [vec!["qa_fedauth".to_owned()]]);
+    println!("PT-05 local: FEDAUTHINFO e login delegado aprovado");
+
+    for (label, feature, valid_sql_password) in [
+        ("token ausente", &[3, 0, 0, 0, 0][..], false),
+        ("sem fallback SQL", &[5, 3][..], true),
+    ] {
+        let mut client = connect();
+        transmit(&mut client, PacketType::PreLogin, &prelogin).await;
+        let mut wire = encode_login7_with_fedauth(&Login7Request {
+            username: if valid_sql_password { "sa".into() } else { String::new() },
+            password: if valid_sql_password { password.clone() } else { String::new() },
+            ..request.clone()
+        }, &FedAuthFeature::Adal { echo: true, workflow: 3 }).unwrap();
+        let start = wire.len() - 7;
+        wire.truncate(start);
+        wire.extend_from_slice(&(feature.len() as u32).to_le_bytes());
+        wire.extend_from_slice(feature);
+        wire.push(0xFF);
+        let length = wire.len() as u32;
+        wire[..4].copy_from_slice(&length.to_le_bytes());
+        let result = decode_tds_tokens(&transmit(&mut client, PacketType::Login7, &wire).await.data);
+        assert!(!result.login_ack && !result.fedauth_ack, "{label}");
+        assert_eq!(result.errors.first().map(|error| error.number), Some(18456), "{label}");
+        println!("PT-05 local: {label} recusado");
+    }
+
+    // O teste do cliente roda em outro processo para limitar todas as variáveis à fixture.
+    let mut studio = Command::new(path("CASSQL_TEST_CASSTUDIO_HARNESS"));
+    studio.args(["itest::fedauth_oidc_local", "--ignored", "--exact", "--nocapture"])
+        .env("CASSTUDIO_TEST_FEDAUTH_PORT", addr.port().to_string())
+        .env("CASSTUDIO_TEST_FEDAUTH_HOST", &certs[&1].server_name)
+        .env("CASSTUDIO_TEST_CA", &ca)
+        .env("CASSQL_ENTRA_HELPER", &helper).env("CASSQL_ENTRA_TENANT_ID", tenant.to_string())
+        .env("CASSQL_ENTRA_RESOURCE", &config.entra.as_ref().unwrap().resource)
+        .env("CASSQL_TEST_OIDC_PORT", &oidc_port).kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(120), studio.output()).await.unwrap().unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    print!("{stdout}");
+    eprint!("{}", String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(), "cliente casStudio da fixture");
+    assert_eq!(stdout.lines().filter(|line| line.starts_with("PT-05 local: casStudio ")).count(), 9,
+        "os nove cenários do casStudio devem ser executados");
+
+    // R-11: emissão de token pela fixture, fora do servidor.
+    let acquire = |user: &'static str| {
+        let (helper, oidc_port) = (helper.clone(), oidc_port.clone());
+        async move {
+            let mut issuer = Command::new(&helper).env("CASSQL_TEST_OIDC_PORT", &oidc_port).kill_on_drop(true)
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            let mut input = issuer.stdin.take().unwrap();
+            input.write_all(&serde_json::to_vec(&json!({"operation":"acquire", "tenant":tenant, "user":user})).unwrap()).await.unwrap();
+            drop(input);
+            let issued = tokio::time::timeout(Duration::from_secs(10), issuer.wait_with_output()).await.unwrap().unwrap();
+            assert!(issued.status.success());
+            issued
+        }
+    };
+    let downloads = || async {
+        let mut http = TcpStream::connect(("127.0.0.1", oidc.port)).await.unwrap();
+        http.write_all(b"GET /stats HTTP/1.1\r\nHost: fixture\r\n\r\n").await.unwrap();
+        let mut body = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut http, &mut body).await.unwrap();
+        let stats: Value = serde_json::from_str(body.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        stats["downloads"].as_u64().unwrap()
+    };
+    let login_token = |issued: &std::process::Output| {
+        let mut client = connect();
+        let token: Value = serde_json::from_slice(&issued.stdout).unwrap();
+        let mut token: Vec<_> = token["token"].as_str().unwrap().encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let wire = encode_login7_with_fedauth(&request, &FedAuthFeature::SecurityToken { echo: true, token: &token, nonce: None }).unwrap();
+        token.fill(0);
+        let prelogin = prelogin.clone();
+        async move {
+            let mut wire = wire;
+            transmit(&mut client, PacketType::PreLogin, &prelogin).await;
+            let result = decode_tds_tokens(&transmit(&mut client, PacketType::Login7, &wire).await.data);
+            wire.fill(0);
+            result
+        }
+    };
+    // Vários logons simultâneos com `kid` desconhecido: no máximo uma renovação no intervalo, mesmo entre processos.
+    let before = downloads().await;
+    let mut unknown = Vec::new();
+    for _ in 0..6 { unknown.push(acquire("unknownkey").await); }
+    let mut logons = tokio::task::JoinSet::new();
+    for issued in &unknown { logons.spawn(login_token(issued)); }
+    let refused = logons.join_all().await;
+    assert!(refused.iter().all(|result| !result.login_ack), "token com chave fora do JWKS recusado");
+    let extra = downloads().await - before;
+    assert!(extra <= 1, "renovação do JWKS limitada a uma por intervalo; houve {extra}");
+    println!("PT-05 local: chave desconhecida recusada com {extra} renovação no intervalo");
+
+    // Reserva vencida disputada por vários processos: só um renova.
+    let cache = root.path().join("data").join("entra-oidc-cache");
+    let reservations: Vec<_> = std::fs::read_dir(&cache).unwrap().flatten().map(|file| file.path())
+        .filter(|file| file.extension().is_some_and(|ext| ext == "refresh")).collect();
+    assert_eq!(reservations.len(), 1, "uma reserva por emissor");
+    let expired = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() - 6 * 60 * 1000;
+    std::fs::write(&reservations[0], expired.to_string()).unwrap();
+    let before = downloads().await;
+    let mut logons = tokio::task::JoinSet::new();
+    for issued in &unknown { logons.spawn(login_token(issued)); }
+    assert!(logons.join_all().await.iter().all(|result| !result.login_ack));
+    let renewed = downloads().await - before;
+    assert_eq!(renewed, 1, "reserva vencida renovada por um único processo");
+    println!("PT-05 local: reserva vencida disputada renovada {renewed} vez");
+
+    // Um token emitido antes de desligar o emissor ainda valida, com o metadata guardado em disco.
+    let issued = acquire("valid").await;
+    let files: Vec<_> = std::fs::read_dir(&cache).expect("diretório do cache OIDC").flatten().map(|file| file.path()).collect();
+    assert!(!files.iter().any(|file| file.extension().is_some_and(|ext| ext == "tmp")), "sem temporários: {files:?}");
+    let cached: Vec<_> = files.into_iter().filter(|file| file.extension().is_some_and(|ext| ext == "json")).collect();
+    assert_eq!(cached.len(), 1, "um documento de metadata por emissor");
+    let entry: Value = serde_json::from_str(&std::fs::read_to_string(&cached[0]).unwrap()).unwrap();
+    let keys: Value = serde_json::from_str(entry["Keys"].as_str().unwrap()).unwrap();
+    let keys = keys["keys"].as_array().unwrap();
+    assert!(!keys.is_empty() && keys.iter().all(|key| key.get("d").is_none() && key["n"].is_string()),
+        "cache guarda só chaves públicas");
+    fixture.kill().await.unwrap();
+    let mut offline = connect();
+    transmit(&mut offline, PacketType::PreLogin, &prelogin).await;
+    let token: Value = serde_json::from_slice(&issued.stdout).unwrap();
+    let mut token: Vec<_> = token["token"].as_str().unwrap().encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut wire = encode_login7_with_fedauth(&request, &FedAuthFeature::SecurityToken { echo: true, token: &token, nonce: None }).unwrap();
+    token.fill(0);
+    let ack = decode_tds_tokens(&transmit(&mut offline, PacketType::Login7, &wire).await.data);
+    wire.fill(0);
+    assert!(ack.login_ack && ack.fedauth_ack, "logon com o emissor desligado usa o metadata em cache");
+    println!("PT-05 local: metadata OIDC em cache com o emissor desligado");
+
+    // Documento corrompido não bloqueia: sem emissor, o logon é recusado em vez de aceitar metadata inválido.
+    std::fs::write(&cached[0], b"{corrompido").unwrap();
+    let mut broken = connect();
+    transmit(&mut broken, PacketType::PreLogin, &prelogin).await;
+    let token: Value = serde_json::from_slice(&issued.stdout).unwrap();
+    let mut token: Vec<_> = token["token"].as_str().unwrap().encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut wire = encode_login7_with_fedauth(&request, &FedAuthFeature::SecurityToken { echo: true, token: &token, nonce: None }).unwrap();
+    token.fill(0);
+    let refused = decode_tds_tokens(&transmit(&mut broken, PacketType::Login7, &wire).await.data);
+    wire.fill(0);
+    assert!(!refused.login_ack && refused.errors.first().map(|error| error.number) == Some(18456));
+    println!("PT-05 local: cache corrompido descartado sem aceitar o token");
+    drop((admin, direct, offline, broken));
+    server.kill().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requer OpenSSL no PATH para os certificados efêmeros e o cliente TLS"]
+async fn e2e_shards_commit_rollback_e_reeleicao() {
+    use cassql_core::config::{RaftPeerTlsConfig, ShardGroup, ShardTransportConfig, ShardTransportPeer, ShardingConfig};
+    use tokio::io::AsyncWriteExt;
+    use tokio::sync::Notify;
+
+    let root = TempDirGuard::new("dois_shards");
+    let path = root.path();
+    let certificates = certificados_raft(&path, 6);
+    let ca = path.join("ca.pem");
+    let (base, mut sockets) = (17672..=17673).find_map(|base| {
+        let sockets = (base..base + 27).map(|port| std::net::TcpListener::bind(("127.0.0.1", port)))
+            .collect::<Result<Vec<_>, _>>().ok()?;
+        Some((base, sockets))
+    }).expect("27 portas consecutivas de fixture 176xx");
+    let endpoint = |index: usize, offset: u16| SocketAddr::from(([127, 0, 0, 1], base + index as u16 * 4 + offset));
+    let group = |index: usize| index as u64 / 3 + 1;
+    let actual_shard = |i: usize| SocketAddr::from(([127, 0, 0, 1], base + 24 + (i - 3) as u16));
+    // O relay só repassa bytes TLS. O corte conta conexões para a réplica real e não simula respostas.
+    let mut relays = tokio::task::JoinSet::new();
+    let cuts: Vec<_> = (3..6).map(|i| {
+        let socket = sockets.swap_remove(i * 4 + 3);
+        socket.set_nonblocking(true).unwrap();
+        let listener = tokio::net::TcpListener::from_std(socket).unwrap();
+        let (cut, mut armed) = watch::channel(None::<(usize, Arc<Notify>)>);
+        let target = actual_shard(i);
+        relays.spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            let mut remaining = None;
+            loop {
+                tokio::select! {
+                    biased;
+                    Ok(()) = armed.changed() => {
+                        remaining = armed.borrow_and_update().clone().map(|(count, notify)| (count, Some(notify)));
+                        connections.abort_all();
+                    }
+                    _ = connections.join_next(), if !connections.is_empty() => {}
+                    accepted = listener.accept() => {
+                        let (mut source, _) = accepted.unwrap();
+                        if let Some((count, reached)) = &mut remaining {
+                            if *count == 0 {
+                                if let Some(reached) = reached.take() {
+                                    reached.notify_one();
+                                    connections.spawn(async move {
+                                        tokio::time::sleep(Duration::from_secs(6)).await;
+                                        drop(source);
+                                    });
+                                }
+                                continue;
+                            }
+                            *count -= 1;
+                        }
+                        connections.spawn(async move {
+                            if let Ok(mut target) = TcpStream::connect(target).await {
+                                let _ = tokio::io::copy_bidirectional(&mut source, &mut target).await;
+                            }
+                        });
+                    }
+                }
+            }
+        });
+        cut
+    }).collect();
+    let cut_after = |i: usize, count| {
+        let reached = Arc::new(Notify::new());
+        cuts[i - 3].send(Some((count, reached.clone()))).unwrap();
+        reached
+    };
+    let restore = |i: usize| cuts[i - 3].send(None).unwrap();
+    let peers = |g| (0..6).filter(|&i| group(i) == g).map(|i| cassql_core::ClusterPeer {
+        id: i as u64 + 1, raft_addr: endpoint(i, 0).to_string(), tds_addr: endpoint(i, 1).to_string(),
+    }).collect::<Vec<_>>();
+    let transport_peers: Vec<_> = (0..6).map(|i| {
+        let cert = &certificates[&(i as u64 + 1)];
+        ShardTransportPeer { group_id: group(i), node_id: i as u64 + 1, address: endpoint(i, 3),
+            server_name: cert.server_name.clone(), cert_file: cert.cert_file.clone() }
+    }).collect();
+    let secrets = [path.join("raft-1.secret"), path.join("raft-2.secret")];
+    for secret in &secrets { std::fs::write(secret, cassql_core::det::DetSeed::fresh().seed).unwrap(); }
+    let password = cassql_auth::generate_random_sa_password();
+    let spawn = |i: usize, bootstrap: bool| {
+        let id = i as u64 + 1;
+        let g = group(i);
+        let cert = &certificates[&id];
+        let key = cert.cert_file.with_extension("key");
+        let mut transport_peers = transport_peers.clone();
+        if g == 2 { transport_peers[i].address = actual_shard(i); }
+        let config = cassql_core::ServerConfig {
+            data_dir: path.join(format!("data-{id}")), log_dir: path.join(format!("log-{id}")),
+            port: endpoint(i, 1).port(),
+            cluster: cassql_core::ClusterConfig {
+                mode: cassql_core::ClusterMode::Raft, node_id: id, raft_listen: endpoint(i, 0).to_string(),
+                peers: peers(g), secret_file: Some(secrets[(g - 1) as usize].clone()),
+                replacement_transport: Some(RaftPeerTlsConfig { ca_file: ca.clone(), cert_file: cert.cert_file.clone(), key_file: key.clone(),
+                    peers: certificates.iter().filter(|&(&id, _)| group(id as usize - 1) == g).map(|(&id, cert)| (id, cert.clone())).collect() }),
+                sharding: Some(ShardingConfig { group_id: g, groups: vec![ShardGroup { group_id: 3 - g, peers: peers(3 - g) }],
+                    transport: Some(ShardTransportConfig { coordinator_group: 1, ca_file: ca.clone(), cert_file: cert.cert_file.clone(),
+                         key_file: key.clone(), peers: transport_peers }) }),
+                ..Default::default()
+            }, ..Default::default()
+        };
+        let config_path = path.join(format!("config-{id}.json"));
+        config.save(&config_path).unwrap();
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_cassql"));
+        if bootstrap { command.arg("--bootstrap-raft"); }
+        command.kill_on_drop(true).arg("--config").arg(config_path)
+            .arg("--tls-cert").arg(&cert.cert_file).arg("--tls-key").arg(key)
+            .env(cassql_auth::ENV_SA_PASSWORD, &password).env("RUST_LOG", "warn")
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).spawn().unwrap()
+    };
+    drop(sockets);
+    let mut nodes: Vec<_> = (0..6).map(|i| Some(spawn(i, true))).collect();
+
+    async fn query(client: &mut tokio::process::Child, sql: &str, descriptor: [u8; 8]) -> TdsResponse {
+        tokio::time::timeout(Duration::from_secs(40), async {
+            let mut payload = encode_all_headers(descriptor, 1);
+            payload.extend(sql.encode_utf16().flat_map(u16::to_le_bytes));
+            let stream = client.stdin.as_mut().unwrap();
+            write_packet_async(stream, PacketType::SqlBatch as u8, &payload).await.unwrap();
+            stream.flush().await.unwrap();
+            decode_tds_tokens(&read_packet_async(client.stdout.as_mut().unwrap()).await.unwrap().data)
+        }).await.expect("resposta TDS dentro do prazo")
+    }
+    let ca = &ca;
+    let certificates = &certificates;
+    let password = &password;
+    let connect = |i| async move {
+        let mut client = tokio::process::Command::new("openssl").kill_on_drop(true)
+            .args(["s_client", "-quiet", "-verify_return_error", "-alpn", "tds/8.0", "-connect"])
+            .arg(endpoint(i, 1).to_string()).arg("-CAfile").arg(ca)
+            .arg("-servername").arg(&certificates[&(i as u64 + 1)].server_name)
+            .arg("-verify_hostname").arg(&certificates[&(i as u64 + 1)].server_name)
+            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null())
+            .spawn().ok()?;
+        let request = Login7Request { tds_version: cassql_tds::TDS_8_0, username: "sa".into(), password: password.clone(), ..Default::default() };
+        let stream = client.stdin.as_mut()?;
+        write_packet_async(stream, PacketType::Login7 as u8, &encode_login7(&request)).await.ok()?;
+        stream.flush().await.ok()?;
+        let reply = read_packet_async(client.stdout.as_mut()?).await.ok()?;
+        decode_tds_tokens(&reply.data).login_ack.then_some(client)
+    };
+    let leader = |excluded, shard_group| async move {
+        tokio::time::timeout(Duration::from_secs(50), async {
+            loop {
+                for i in (0..6).filter(|i| group(*i) == shard_group && Some(*i) != excluded) {
+                    if let Ok(Some(mut client)) = tokio::time::timeout(Duration::from_secs(2), connect(i)).await {
+                        // Consulta sem rota é recusada pelo líder com 40510; seguidores recusam com 976.
+                        let response = query(&mut client, "SELECT 1", [0; 8]).await;
+                        if response.errors.first().is_some_and(|error| error.number == 40510) { return (i, client); }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+        }).await.expect("líder do grupo coordenador")
+    };
+    let (first, mut client) = leader(None, 1).await;
+    let ddl = "CREATE TABLE Pedidos(Id INT PRIMARY KEY, Valor INT NOT NULL)";
+    let batch = query(&mut client, &format!("{ddl}\nGO"), [0; 8]).await;
+    assert_eq!(batch.errors.first().map(|error| error.number), Some(40510));
+    query(&mut client, ddl, [0; 8]).await.assert_no_errors("DDL de shards");
+    query(&mut client, ddl, [0; 8]).await.assert_no_errors("repetição do mesmo DDL");
+    let conflict = query(&mut client, "CREATE TABLE Pedidos(Id INT PRIMARY KEY, Valor INT)", [0; 8]).await;
+    assert_eq!(conflict.errors.first().map(|error| error.number), Some(2714));
+    let map = serde_json::json!({"table":"Pedidos","map":{"version":1,"key_column":"Id","ranges":[
+        {"start":i32::MIN,"end":0,"group_id":1}, {"start":0,"end":i64::from(i32::MAX)+1,"group_id":2}
+    ]}});
+    query(&mut client, &format!("EXEC cassql_partition_table {map}"), [0; 8]).await.assert_no_errors("mapa de shards");
+    query(&mut client, &format!("EXEC cassql_partition_table {map}"), [0; 8]).await.assert_no_errors("repetição do mesmo mapa");
+    query(&mut client, "INSERT Pedidos(Id,Valor) VALUES(3,55)", [0; 8]).await.assert_no_errors("autocommit remoto");
+    let response = query(&mut client, "SELECT Valor FROM Pedidos WHERE Id=3", [0; 8]).await;
+    response.assert_no_errors("leitura remota de autocommit");
+    assert_eq!(response.last_rows(), &[vec!["55".to_owned()]]);
+    let begin = query(&mut client, "BEGIN TRANSACTION", [0; 8]).await;
+    begin.assert_no_errors("BEGIN distribuído");
+    let descriptor = begin.env_changes.iter().find_map(|change| change.descriptor).unwrap();
+    for sql in ["INSERT Pedidos(Id,Valor) VALUES(-1,17)", "INSERT Pedidos(Id,Valor) VALUES(1,42)", "COMMIT TRANSACTION"] {
+        query(&mut client, sql, descriptor).await.assert_no_errors(sql);
+    }
+    for (sql, expected) in [("SELECT Valor FROM Pedidos WHERE Id=-1", "17"), ("SELECT Valor FROM Pedidos WHERE Id=1", "42")] {
+        let result = query(&mut client, sql, [0; 8]).await;
+        result.assert_no_errors("roteamento por chave após commit");
+        assert_eq!(result.last_rows(), &[vec![expected.to_owned()]]);
+    }
+    let begin = query(&mut client, "BEGIN TRANSACTION", [0; 8]).await;
+    let descriptor = begin.env_changes.iter().find_map(|change| change.descriptor).unwrap();
+    for sql in ["INSERT Pedidos(Id,Valor) VALUES(-2,1)", "INSERT Pedidos(Id,Valor) VALUES(2,1)", "ROLLBACK TRANSACTION"] {
+        query(&mut client, sql, descriptor).await.assert_no_errors(sql);
+    }
+    let begin = query(&mut client, "BEGIN TRANSACTION", [0; 8]).await;
+    let descriptor = begin.env_changes.iter().find_map(|change| change.descriptor).unwrap();
+    for sql in ["INSERT Pedidos(Id,Valor) VALUES(-2,1)", "INSERT Pedidos(Id,Valor) VALUES(1,99)"] {
+        query(&mut client, sql, descriptor).await.assert_no_errors(sql);
+    }
+    assert!(!query(&mut client, "COMMIT TRANSACTION", descriptor).await.errors.is_empty());
+    for key in [-2, 2] {
+        let response = query(&mut client, &format!("SELECT Valor FROM Pedidos WHERE Id={key}"), [0; 8]).await;
+        response.assert_no_errors("nenhum efeito de rollback ou abort de preparo");
+        assert!(response.last_rows().is_empty());
+    }
+
+    async fn remote_leader(client: &mut tokio::process::Child) -> usize {
+        let value = query(client, "EXEC cassql_shard_leader 2", [0; 8]).await;
+        value.assert_no_errors("identificar líder do segundo grupo");
+        value.last_rows()[0][0].parse::<usize>().unwrap() - 1
+    }
+    async fn await_shard_state(client: &mut tokio::process::Child, status: &str, expected: &str) {
+        tokio::time::timeout(Duration::from_secs(40), async {
+            loop {
+                let progress = query(client, status, [0; 8]).await;
+                if progress.errors.is_empty() && progress.last_rows() == [vec![expected.to_owned()]] { break; }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }).await.unwrap_or_else(|_| panic!("transação deveria chegar ao estado {expected}"));
+    }
+
+    async fn block_shard_reads(client: &mut tokio::process::Child) {
+        for sql in ["SELECT Valor FROM Pedidos WHERE Id=-5", "SELECT Valor FROM Pedidos WHERE Id=5"] {
+            let response = query(client, sql, [0; 8]).await;
+            assert_eq!(response.errors.first().map(|error| error.number), Some(1222));
+            assert!(response.last_rows().is_empty());
+        }
+    }
+
+    let snapshot = |i: usize| std::fs::read_dir(path.join(format!("data-{}/raft", i + 1)))
+        .is_ok_and(|entries| entries.flatten().any(|entry| entry.file_name().to_str()
+            .is_some_and(|name| name.starts_with("snapshot-") && name.ends_with(".raft"))));
+    let remote = remote_leader(&mut client).await;
+    let other = (3..6).find(|&node| node != remote).unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        for (i, group) in [(first, 1), (other, 2)] {
+            query(&mut client, &format!("EXEC cassql_shard_snapshot {group}"), [0; 8]).await.assert_no_errors("solicitar snapshot do grupo");
+            while !snapshot(i) { tokio::time::sleep(Duration::from_millis(100)).await; }
+        }
+    }).await.expect("snapshots dos nós que serão reiniciados");
+    let begin = query(&mut client, "BEGIN TRANSACTION", [0; 8]).await;
+    begin.assert_no_errors("iniciar transação a interromper no preparo");
+    let descriptor = begin.env_changes.iter().find_map(|change| change.descriptor).unwrap();
+    let transaction = begin.infos.iter().find_map(|info| info.message.rsplit(' ').next().and_then(|id| uuid::Uuid::parse_str(id).ok())).unwrap();
+    for sql in ["INSERT Pedidos(Id,Valor) VALUES(-5,100)", "INSERT Pedidos(Id,Valor) VALUES(5,200)"] {
+        query(&mut client, sql, descriptor).await.assert_no_errors(sql);
+    }
+    let mut observer = connect(first).await.unwrap();
+    let status = format!("EXEC cassql_shard_transaction {transaction}");
+    // Primeiro acesso ao líder remoto é o PREPARE, após preparo local e antes da decisão.
+    nodes[other].take().unwrap().kill().await.unwrap();
+    let reached = cut_after(remote, 0);
+    let mut interrupted = Box::pin(query(&mut client, "COMMIT TRANSACTION", descriptor));
+    tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(25), reached.notified()) => result.expect("corte antes do PREPARE remoto"),
+        _ = &mut interrupted => panic!("COMMIT retornou antes da interrupção no preparo"),
+    }
+    let state = query(&mut observer, &status, [0; 8]).await;
+    state.assert_no_errors("leitura da intenção no coordenador original");
+    assert_eq!(state.last_rows(), [vec!["preparing".to_owned()]]);
+    block_shard_reads(&mut observer).await;
+    nodes[remote].take().unwrap().kill().await.unwrap();
+    nodes[first].take().unwrap().kill().await.unwrap();
+    drop(interrupted);
+    drop(client);
+    drop(observer);
+    restore(remote);
+    let (second, mut client) = leader(Some(first), 1).await;
+    await_shard_state(&mut client, &status, "aborting").await;
+    block_shard_reads(&mut client).await;
+    nodes[other] = Some(spawn(other, false));
+    await_shard_state(&mut client, &status, "aborted").await;
+    for key in [-5, 5] {
+        let response = query(&mut client, &format!("SELECT Valor FROM Pedidos WHERE Id={key}"), [0; 8]).await;
+        response.assert_no_errors("retomada não expõe alterações do abort");
+        assert!(response.last_rows().is_empty());
+    }
+    let response = query(&mut client, "SELECT Valor FROM Pedidos WHERE Id=1", [0; 8]).await;
+    response.assert_no_errors("leitura após troca do coordenador");
+    assert_eq!(response.last_rows(), &[vec!["42".to_owned()]]);
+
+    nodes[first] = Some(spawn(first, false));
+    let recovered = path.join(format!("data-{}/engine-current.raft", first + 1));
+    tokio::time::timeout(Duration::from_secs(35), async {
+        while !recovered.is_file() || connect(first).await.is_none() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }).await.expect("coordenador original reabriu o disco após o abort");
+    let remote = remote_leader(&mut client).await;
+    let begin = query(&mut client, "BEGIN TRANSACTION", [0; 8]).await;
+    begin.assert_no_errors("iniciar transação a interromper na finalização");
+    let descriptor = begin.env_changes.iter().find_map(|change| change.descriptor).unwrap();
+    let transaction = begin.infos.iter().find_map(|info| info.message.rsplit(' ').next().and_then(|id| uuid::Uuid::parse_str(id).ok())).unwrap();
+    for sql in ["INSERT Pedidos(Id,Valor) VALUES(-5,100)", "INSERT Pedidos(Id,Valor) VALUES(5,200)"] {
+        query(&mut client, sql, descriptor).await.assert_no_errors(sql);
+    }
+    let mut observer = connect(second).await.unwrap();
+    let status = format!("EXEC cassql_shard_transaction {transaction}");
+    // Deixa passar o PREPARE; a conexão seguinte é FINISH, após COMMIT e finalização local.
+    let reached = cut_after(remote, 1);
+    let mut interrupted = Box::pin(query(&mut client, "COMMIT TRANSACTION", descriptor));
+    tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(25), reached.notified()) => result.expect("corte após o PREPARE remoto"),
+        _ = &mut interrupted => panic!("COMMIT retornou antes da interrupção na finalização"),
+    }
+    let state = query(&mut observer, &status, [0; 8]).await;
+    state.assert_no_errors("leitura da decisão irrevogável no coordenador original");
+    assert_eq!(state.last_rows(), [vec!["committing".to_owned()]]);
+    block_shard_reads(&mut observer).await;
+    let result = interrupted.await;
+    assert_eq!(result.errors.first().map(|error| error.number), Some(40511));
+    block_shard_reads(&mut observer).await;
+    nodes[second].take().unwrap().kill().await.unwrap();
+    drop(client);
+    drop(observer);
+    let (_, mut client) = leader(Some(second), 1).await;
+    await_shard_state(&mut client, &status, "committing").await;
+    block_shard_reads(&mut client).await;
+    restore(remote);
+    await_shard_state(&mut client, &status, "committed").await;
+    for (key, value) in [(-5, "100"), (5, "200")] {
+        let response = query(&mut client, &format!("SELECT Valor FROM Pedidos WHERE Id={key}"), [0; 8]).await;
+        response.assert_no_errors("COMMIT retomado publica ambos os shards");
+        assert_eq!(response.last_rows(), [vec![value.to_owned()]]);
+    }
+    query(&mut client, "INSERT Pedidos(Id,Valor) VALUES(6,61)", [0; 8]).await.assert_no_errors("novo commit no grupo recuperado");
+    let result = query(&mut client, "SELECT Valor FROM Pedidos WHERE Id=6", [0; 8]).await;
+    result.assert_no_errors("novo commit depois de retomar finalização");
+    assert_eq!(result.last_rows(), &[vec!["61".to_owned()]]);
+    drop(client);
+    for mut child in nodes.into_iter().flatten() { child.kill().await.unwrap(); }
+}
+
+#[tokio::test]
+#[ignore = "requer OpenSSL no PATH para gerar certificados mTLS efêmeros"]
+async fn e2e_cluster_tds_substitui_no_sem_disco() {
+    use cassql_core::config::RaftPeerTlsConfig;
+    use std::collections::BTreeMap;
+
+    let root = TempDirGuard::new("raft_reposicao");
+    let root_path = root.path();
+    let identities = certificados_raft(&root_path, 4);
+    let (base, sockets) = (17600..=17688).find_map(|base| {
+        let listeners = (base..base+12).map(|port| std::net::TcpListener::bind(("127.0.0.1", port)))
+            .collect::<Result<Vec<_>, _>>().ok()?;
+        Some((base, listeners))
+    }).expect("portas 176xx disponíveis");
+    let addr = |node: u16, offset: u16| SocketAddr::from(([127, 0, 0, 1], base + 3 * (node - 1) + offset));
+    let peers: Vec<_> = (1..=3u16).map(|id| cassql_core::ClusterPeer {
+        id: id.into(), raft_addr: addr(id, 0).to_string(), tds_addr: addr(id, 1).to_string(),
+    }).collect();
+    let secret = root_path.join("raft.secret");
+    std::fs::write(&secret, cassql_core::det::DetSeed::fresh().seed).unwrap();
+    let password = cassql_auth::generate_random_sa_password();
+    let reader_password = cassql_auth::generate_random_sa_password();
+    let spawn = |id: u16, bootstrap: bool| {
+        let node = u64::from(id);
+        let identity = &identities[&node];
+        let config = cassql_core::ServerConfig {
+            data_dir: root_path.join(format!("data-{id}")), log_dir: root_path.join(format!("log-{id}")),
+            port: addr(id, 1).port(),
+            cluster: cassql_core::ClusterConfig {
+                mode: cassql_core::ClusterMode::Raft, node_id: node, raft_listen: addr(id, 0).to_string(),
+                peers: peers.clone(), secret_file: Some(secret.clone()), replacement_learner: id == 4,
+                replacement_transport: Some(RaftPeerTlsConfig {
+                    ca_file: root_path.join("ca.pem"), cert_file: identity.cert_file.clone(),
+                    key_file: identity.cert_file.with_extension("key"), peers: identities.clone(),
+                }), ..Default::default()
+            }, ..Default::default()
+        };
+        let config_path = root_path.join(format!("node-{id}.json"));
+        config.save(&config_path).unwrap();
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_cassql"));
+        if bootstrap { command.arg("--bootstrap-raft"); }
+        command.arg("--config").arg(config_path).env(cassql_auth::ENV_SA_PASSWORD, &password)
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).kill_on_drop(true).spawn().unwrap()
+    };
+    drop(sockets);
+    let mut nodes = BTreeMap::from([(1, spawn(1, true)), (2, spawn(2, true)), (3, spawn(3, true)), (4, spawn(4, false))]);
+    let login = |address, username: String, password: String| async move {
+        let mut stream = TcpStream::connect(address).await.ok()?;
+        let req = Login7Request { tds_version: TDS_7_4, username, password, ..Default::default() };
+        write_packet_async(&mut stream, PacketType::Login7 as u8, &encode_login7(&req)).await.ok()?;
+        let response = read_packet_async(&mut stream).await.ok()?;
+        decode_tds_tokens(&response.data).login_ack.then_some(TdsClient { stream })
+    };
+    let (leader, mut client) = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            for id in 1..=3 {
+                if let Ok(Some(mut client)) = tokio::time::timeout(Duration::from_secs(2), login(addr(id, 1), "sa".into(), password.clone())).await {
+                    if client.batch("SELECT 1").await.errors.is_empty() { return (id, client); }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }).await.expect("líder inicial com quórum");
+    assert!(nodes.get_mut(&4).unwrap().try_wait().unwrap().is_none());
+    assert!(!matches!(tokio::time::timeout(Duration::from_millis(500), login(addr(4, 1), "sa".into(), password.clone())).await, Ok(Some(_))));
+
+    for sql in ["CREATE TABLE reposicao(v int)".to_string(), "INSERT reposicao VALUES(17),(42)".into(),
+        "CREATE TABLE restrita(v int)".into(), format!("CREATE LOGIN leitor WITH PASSWORD = '{}'", reader_password.replace('\'', "''")),
+        "CREATE USER leitor FOR LOGIN leitor".into(), "GRANT SELECT ON dbo.reposicao TO leitor".into()] {
+        client.batch(&sql).await.assert_no_errors("estado inicial da recuperação");
+    }
+    for sql in ["CREATE TABLE efeito_agent(v int)", "EXEC msdb.dbo.sp_add_job @job_name=N'reposicao_job'",
+        "EXEC msdb.dbo.sp_add_jobstep @job_name=N'reposicao_job', @step_name=N'primeiro', @command=N'INSERT efeito_agent VALUES(7)'",
+        "EXEC msdb.dbo.sp_start_job @job_name=N'reposicao_job'"] {
+        client.batch(sql).await.assert_no_errors("SQL Agent antes da substituição");
+    }
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let result = client.batch("SELECT v FROM efeito_agent").await;
+            result.assert_no_errors("passo do Agent aplicado no líder");
+            if !result.result_sets[0].rows.is_empty() { break; }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }).await.unwrap();
+    let retired = (1..=3).find(|id| *id != leader).unwrap();
+    nodes.remove(&retired).unwrap().kill().await.unwrap();
+    let intent = serde_json::json!({"request": uuid::Uuid::new_v4(), "retired_id": retired, "new_id": 4,
+        "raft_addr": addr(4, 0), "tds_addr": addr(4, 1)});
+    let sql = format!("EXEC cassql_replace_raft_node {intent}");
+    tokio::time::timeout(Duration::from_secs(75), async {
+        loop {
+            let result = client.batch(&sql).await;
+            result.assert_no_errors("pedido de substituição");
+            if result.infos.iter().any(|info| info.message.contains("confirmada")) { break; }
+            assert!(result.infos.iter().any(|info| info.message.contains("pendente")), "{result:?}");
+        }
+    }).await.expect("aprendiz promovido");
+    let mut reader = tokio::time::timeout(Duration::from_secs(25), async {
+        loop {
+            if let Ok(Some(reader)) = tokio::time::timeout(Duration::from_secs(2), login(addr(4, 2), "leitor".into(), reader_password.clone())).await { break reader; }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }).await.expect("LOGIN7 do aprendiz promovido");
+    let result = reader.batch("SELECT v FROM reposicao ORDER BY v").await;
+    result.assert_no_errors("leitura autorizada no nó novo");
+    assert_eq!(result.result_sets[0].rows, vec![vec!["17".to_owned()], vec!["42".to_owned()]]);
+    assert_eq!(reader.batch("SELECT v FROM restrita").await.errors.first().map(|error| error.number), Some(229));
+    let repeated = client.batch(&sql).await;
+    repeated.assert_no_errors("repetição do pedido confirmado");
+    assert!(repeated.infos.iter().any(|info| info.message.contains("confirmada")));
+    drop(reader);
+    nodes.remove(&4).unwrap().kill().await.unwrap();
+    nodes.insert(4, spawn(4, false));
+    let mut recovered = tokio::time::timeout(Duration::from_secs(40), async {
+        loop {
+            assert!(nodes.get_mut(&4).unwrap().try_wait().unwrap().is_none(), "o novo nó saiu antes de recuperar");
+            if let Ok(Some(reader)) = tokio::time::timeout(Duration::from_secs(2), login(addr(4, 2), "sa".into(), password.clone())).await { break reader; }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }).await.expect("LOGIN7 após queda do nó de reposição");
+    let agent = recovered.batch("SELECT v FROM efeito_agent").await;
+    agent.assert_no_errors("efeito do Agent preservado após queda do nó novo");
+    assert_eq!(agent.result_sets[0].rows, vec![vec!["7".to_owned()]]);
+    let mut old = spawn(retired, false);
+    assert!(!matches!(tokio::time::timeout(Duration::from_secs(3), login(addr(retired, 1), "sa".into(), password.clone())).await, Ok(Some(_))));
+    if old.try_wait().unwrap().is_none() { old.kill().await.unwrap(); }
+    for (_, mut child) in nodes { child.kill().await.unwrap(); }
+}
+
+#[tokio::test]
+async fn e2e_cluster_tds_quorum_failover_and_read_only() {
+    let root = TempDirGuard::new("raft");
+    let password = cassql_auth::generate_random_sa_password();
+    let secret = root.path().join("raft.secret");
+    std::fs::write(&secret, cassql_auth::generate_random_sa_password() + &cassql_auth::generate_random_sa_password()).unwrap();
+    let count = 15;
+    let (base, reservations) = (17600..=(17700 - count)).find_map(|base| {
+        let sockets = (base..base + count).map(|port| std::net::TcpListener::bind(("127.0.0.1", port)))
+            .collect::<Result<Vec<_>, _>>().ok()?;
+        Some((base, sockets))
+    }).expect("portas de teste Raft 176xx disponíveis");
+    let addr = |offset| SocketAddr::from(([127, 0, 0, 1], base + offset));
+    let peers: Vec<_> = (0..3u16).map(|i| cassql_core::ClusterPeer {
+        id: u64::from(i) + 1, raft_addr: addr(i * 3).to_string(), tds_addr: addr(i * 3 + 1).to_string(),
+    }).collect();
+    let configs: Vec<_> = (0..3u16).map(|i| {
+        let cfg = cassql_core::ServerConfig {
+            data_dir: root.path().join(format!("data-{i}")), log_dir: root.path().join(format!("log-{i}")),
+            port: addr(i * 3 + 1).port(),
+            cluster: cassql_core::ClusterConfig {
+                mode: cassql_core::ClusterMode::Raft, node_id: u64::from(i) + 1,
+                raft_listen: peers[i as usize].raft_addr.clone(), peers: peers.clone(),
+                secret_file: Some(secret.clone()),
+                gateway_rw_listen: Some(addr(9 + 2 * i).to_string()),
+                gateway_ro_listen: Some(addr(10 + 2 * i).to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let path = root.path().join(format!("config-{i}.json"));
+        cfg.save(&path).unwrap();
+        path
+    }).collect();
+    drop(reservations);
+
+    let spawn = |i: usize, bootstrap: bool| {
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_cassql"));
+        if bootstrap { cmd.arg("--bootstrap-raft"); }
+        cmd.kill_on_drop(true).arg("--config").arg(&configs[i])
+            .env(cassql_auth::ENV_SA_PASSWORD, &password).stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::inherit());
+        cmd.spawn().unwrap()
+    };
+    let mut nodes = [spawn(0, true), spawn(1, true), spawn(2, true)];
+    let password = &password;
+    let login_as = |address, username: String, password: String| async move {
+        let stream = TcpStream::connect(address).await.ok()?;
+        let mut client = TdsClient { stream };
+        let req = Login7Request { tds_version: TDS_7_4, username, password, ..Default::default() };
+        write_packet_async(&mut client.stream, PacketType::Login7 as u8, &encode_login7(&req)).await.ok()?;
+        let response = read_packet_async(&mut client.stream).await.ok()?;
+        decode_tds_tokens(&response.data).login_ack.then_some(client)
+    };
+    let login = |address| login_as(address, "sa".into(), password.to_owned());
+    let wait_login = |address| async move {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                if let Ok(Some(client)) = tokio::time::timeout(Duration::from_secs(2), login(address)).await {
+                    return client;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.expect("LOGIN7 do cluster")
+    };
+    let leader = |excluded| async move {
+        tokio::time::timeout(Duration::from_secs(90), async {
+            loop {
+                for i in (0..3u16).filter(|i| Some(*i) != excluded) {
+                    if let Ok(Some(mut client)) = tokio::time::timeout(Duration::from_secs(2), login(addr(i * 3 + 1))).await {
+                        if client.batch("SELECT 1").await.errors.is_empty() {
+                            return i;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+        }).await.expect("eleição Raft")
+    };
+
+    let first = leader(None).await;
+    let mut follower_rw = wait_login(addr(((first + 1) % 3) * 3 + 1)).await;
+    assert_eq!(follower_rw.batch("SELECT 1").await.errors[0].number, 976);
+    let gateway = (first + 1) % 3;
+    let rw_addr = addr(9 + 2 * gateway);
+    let ro_addr = addr(10 + 2 * gateway);
+    let mut legacy = TdsClient::connect(rw_addr).await;
+    let request = Login7Request {
+        tds_version: cassql_tds::TDS_7_3B,
+        username: "sa".into(),
+        password: password.to_owned(),
+        ..Default::default()
+    };
+    write_packet_async(&mut legacy.stream, PacketType::Login7 as u8, &encode_login7(&request)).await.unwrap();
+    let reply = decode_tds_tokens(&legacy.read_raw().await.unwrap().data);
+    reply.assert_no_errors("login TDS 7.3B pelo gateway TCP");
+    assert!(reply.login_ack);
+    assert!(!reply.env_changes.iter().any(|change| change.env_type == cassql_tds::ENVCHANGE_ROUTING));
+    let reply = legacy.batch("SELECT 1").await;
+    reply.assert_no_errors("consulta TDS 7.3B pelo gateway TCP");
+    assert_eq!(reply.last_rows(), &[vec!["1".to_owned()]]);
+    drop(legacy);
+    let mut rw = wait_login(rw_addr).await;
+    rw.batch("CREATE TABLE replayed(id uniqueidentifier DEFAULT NEWID(), occurred_at datetime2 DEFAULT SYSDATETIME(), amount int)").await.assert_no_errors("DDL Raft");
+    let overflow = rw.batch("SELECT GETUTCDATE() + 2147483647").await;
+    assert_eq!(overflow.errors.first().map(|error| error.number), Some(8115), "{overflow:?}");
+
+    let text = |name: &str, value: &str| RpcParam {
+        name: name.into(), status_flags: 0, sql_type: SqlType::NVarChar { max: None }, value: SqlValue::String(value.into()),
+    };
+    let int = |name: &str, value| RpcParam {
+        name: name.into(), status_flags: 0, sql_type: SqlType::Int, value,
+    };
+    let headers = AllHeaders { outstanding_request_count: 1, ..Default::default() };
+    let select = RpcRequest {
+        headers: headers.clone(), proc: RpcProc::Named("sys.sp_executesql".into()), option_flags: 0,
+        params: vec![
+            text("@stmt", "SELECT @a AS a, @b AS b, @c AS c"), text("@params", "@a int, @b int, @c int"),
+            int("@c", SqlValue::Null), int("@b", SqlValue::I32(72)), int("@a", SqlValue::I32(37)),
+        ],
+    };
+    let insert = RpcRequest {
+        headers: headers.clone(), proc: RpcProc::Special(SpecialProcId::SpExecuteSql), option_flags: 0,
+        params: vec![
+            text("", "INSERT replayed(amount) VALUES (@amount)"), text("", "@amount int"),
+            int("@amount", SqlValue::I32(37)),
+        ],
+    };
+    let rpc_done = |response: &TdsResponse, statement: Option<(u16, u64)>, final_status| {
+        let mut expected = Vec::new();
+        if let Some((status, rowcount)) = statement {
+            expected.push((TOKEN_DONEINPROC, status | DONE_MORE, rowcount));
+        }
+        expected.push((TOKEN_DONEPROC, final_status, 0));
+        let actual: Vec<_> = response.dones.iter().map(|done| (done.token, done.status, done.rowcount)).collect();
+        assert_eq!(actual, expected);
+        assert_eq!(response.return_status, (final_status == DONE_FINAL).then_some(0));
+    };
+    let mut ro = wait_login(ro_addr).await;
+    for client in [&mut rw, &mut ro] {
+        let response = client.rpc(&select).await;
+        response.assert_no_errors("SELECT RPC Raft");
+        assert_eq!(response.last_rows(), &[vec!["37".to_string(), "72".into(), "NULL".into()]]);
+        rpc_done(&response, Some((DONE_COUNT, 1)), DONE_FINAL);
+    }
+    let mut follower_insert = insert.clone();
+    follower_insert.params[2].value = SqlValue::I32(72);
+    let rejected = follower_rw.rpc(&follower_insert).await;
+    assert_eq!(rejected.errors.first().map(|error| error.number), Some(976), "{rejected:?}");
+    rpc_done(&rejected, Some((DONE_ERROR, 0)), DONE_ERROR);
+    let mut invalid = insert.clone();
+    invalid.params[2] = text("@amount", "72");
+    assert_eq!(rw.rpc(&invalid).await.errors[0].number, 40510);
+    let rejected = ro.rpc(&insert).await;
+    assert_eq!(rejected.errors[0].number, 3906);
+    rpc_done(&rejected, Some((DONE_ERROR, 0)), DONE_ERROR);
+    let written = rw.rpc(&insert).await;
+    written.assert_no_errors("INSERT RPC Raft após rejeições");
+    rpc_done(&written, Some((DONE_COUNT, 1)), DONE_FINAL);
+    let query = "SELECT id, occurred_at, amount FROM replayed ORDER BY id";
+    let first_rows = rw.batch(query).await.last_rows().to_vec();
+    assert_eq!(first_rows.len(), 1);
+    assert_eq!(first_rows[0][2], "37");
+    assert_eq!(ro.batch("INSERT replayed DEFAULT VALUES").await.errors[0].number, 3906);
+    assert_eq!(rw.batch("INSERT replayed DEFAULT VALUES\nGO 2--repetição").await.errors[0].number, 40510);
+    assert_eq!(rw.batch("EXEC sp_start_job 'replayed'").await.errors[0].number, 40510);
+    let rejected = rw.rpc(&RpcRequest {
+        headers: headers.clone(), proc: RpcProc::Special(SpecialProcId::SpExecuteSql), option_flags: 0, params: vec![],
+    }).await;
+    assert_eq!(rejected.errors[0].number, 40510);
+    rpc_done(&rejected, Some((DONE_ERROR, 0)), DONE_ERROR);
+    let prepared = |proc, sql: &str| RpcRequest {
+        headers: headers.clone(), proc: RpcProc::Special(proc), option_flags: 0,
+        params: vec![RpcParam { status_flags: PARAM_STATUS_BY_REF, ..int("@handle", SqlValue::Null) },
+            text("@params", "@amount int"), text("@stmt", sql)],
+    };
+    let prepared_handle = |response: &TdsResponse| {
+        response.assert_no_errors("RPC de preparo");
+        assert_eq!(response.return_status, Some(0));
+        let handle = response.return_values.iter().find(|value| value.name == "@handle").unwrap();
+        handle.value.parse::<i32>().unwrap()
+    };
+    let use_handle = |proc, handle, value: Option<i32>| {
+        let mut params = vec![int("@handle", SqlValue::I32(handle))];
+        if let Some(value) = value { params.push(int("@amount", SqlValue::I32(value))); }
+        RpcRequest { headers: headers.clone(), proc: RpcProc::Special(proc), option_flags: 0, params }
+    };
+    let handle = prepared_handle(&rw.rpc(&prepared(SpecialProcId::SpPrepare, "SELECT @amount AS amount")).await);
+    let execute = use_handle(SpecialProcId::SpExecute, handle, Some(72));
+    let response = rw.rpc(&execute).await;
+    assert_eq!(response.last_rows(), &[vec!["72".to_string()]]);
+    rpc_done(&response, Some((DONE_COUNT, 1)), DONE_FINAL);
+    assert_eq!(ro.rpc(&execute).await.errors[0].number, 8179);
+    let mut prepexec = prepared(SpecialProcId::SpPrepExec, "SELECT @amount AS amount");
+    prepexec.params.push(int("@amount", SqlValue::I32(81)));
+    let response = rw.rpc(&prepexec).await;
+    assert_eq!(response.last_rows(), &[vec!["81".to_string()]]);
+    let handle2 = prepared_handle(&response);
+    let released = rw.rpc(&use_handle(SpecialProcId::SpUnprepare, handle2, None)).await;
+    released.assert_no_errors("sp_unprepare Raft");
+    rpc_done(&released, None, DONE_FINAL);
+    assert_eq!(rw.rpc(&use_handle(SpecialProcId::SpExecute, handle2, Some(1))).await.errors[0].number, 8179);
+
+    write_packet_async(&mut rw.stream, PacketType::TransactionManager as u8, &[]).await.unwrap();
+    assert_eq!(decode_tds_tokens(&rw.read_raw().await.unwrap().data).errors[0].number, 40510);
+    use cassql_tds::TmRequestType::*;
+    let begin = |response: &TdsResponse| {
+        response.assert_no_errors("BEGIN Raft");
+        let descriptor = response.env_changes.iter().find_map(|env| env.descriptor).unwrap();
+        assert_ne!(descriptor, [0; 8]);
+        assert!(response.dones.iter().any(|done| done.status & cassql_tds::DONE_INXACT != 0));
+        descriptor
+    };
+    let descriptor = begin(&rw.transaction_manager(BeginXact, [0; 8], "").await);
+    let update = |descriptor, value| RpcRequest {
+        headers: AllHeaders { transaction_descriptor: descriptor, ..headers.clone() },
+        proc: RpcProc::Special(SpecialProcId::SpExecuteSql), option_flags: 0,
+        params: vec![text("@stmt", "UPDATE replayed SET amount = @amount"), text("@params", "@amount int"), int("@amount", SqlValue::I32(value))],
+    };
+    rw.rpc(&update(descriptor, 41)).await.assert_no_errors("UPDATE parametrizado na transação");
+    rw.transaction_manager(SaveXact, descriptor, "saved").await.assert_no_errors("TM SAVE");
+    let mut delete = update(descriptor, 41);
+    delete.params[0] = text("@stmt", "DELETE FROM replayed WHERE amount = @amount");
+    rw.rpc(&delete).await.assert_no_errors("DELETE parametrizado após SAVE");
+    let own = rw.batch_with_status("SELECT COUNT(*) FROM replayed", descriptor, 0).await;
+    own.assert_no_errors("visão própria depois de DELETE");
+    assert_eq!(own.last_rows(), &[vec!["0".to_string()]]);
+    let visible = ro.batch(query).await;
+    visible.assert_no_errors("visão confirmada antes do commit");
+    assert_eq!(visible.last_rows(), first_rows);
+    let mut contender = wait_login(rw_addr).await;
+    assert_eq!(contender.rpc(&update([0; 8], 44)).await.errors[0].number, 1222);
+    rw.transaction_manager(RollbackXact, descriptor, "saved").await.assert_no_errors("TM ROLLBACK ao savepoint");
+    let retained = rw.batch_with_status("SELECT amount FROM replayed", descriptor, cassql_tds::STATUS_RESET_CONNECTION_SKIP_TRAN).await;
+    retained.assert_no_errors("RESETCONNECTIONSKIPTRAN");
+    assert!(retained.env_changes.iter().any(|env| env.env_type == 18));
+    assert_eq!(retained.last_rows(), &[vec!["41".to_string()]]);
+    let mut stale = execute;
+    stale.headers.transaction_descriptor = descriptor;
+    assert_eq!(rw.rpc(&stale).await.errors[0].number, 8179);
+    let commit = rw.transaction_manager(CommitXact, descriptor, "").await;
+    commit.assert_no_errors("TM COMMIT após reset preservado");
+    assert!(commit.env_changes.iter().any(|env| env.env_type == cassql_tds::ENVCHANGE_COMMIT_TRAN));
+    let committed = rw.batch(query).await.last_rows().to_vec();
+    assert_eq!(committed.len(), 1);
+    assert_eq!(committed[0][2], "41");
+
+    let fresh = prepared_handle(&rw.rpc(&prepared(SpecialProcId::SpPrepare, "SELECT @amount AS amount")).await);
+    assert!(fresh > handle2);
+    let descriptor = begin(&rw.batch("BEGIN TRANSACTION").await);
+    rw.rpc(&update(descriptor, 50)).await.assert_no_errors("UPDATE antes do reset com rollback");
+    let reset = rw.batch_with_status(query, [0; 8], cassql_tds::STATUS_RESET_CONNECTION).await;
+    reset.assert_no_errors("RESETCONNECTION desfaz a transação");
+    assert!(reset.env_changes.iter().any(|env| env.env_type == 18));
+    assert!(reset.env_changes.iter().any(|env| env.env_type == cassql_tds::ENVCHANGE_ROLLBACK_TRAN));
+    assert_eq!(reset.last_rows(), committed);
+    assert_eq!(rw.rpc(&use_handle(SpecialProcId::SpExecute, fresh, Some(1))).await.errors[0].number, 8179);
+    let replicas = (0..3u16).filter(|i| *i != first);
+    for i in replicas {
+        let mut replica = wait_login(addr(i * 3 + 2)).await;
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if replica.batch(query).await.last_rows() == committed {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.expect("aplicação na réplica");
+    }
+
+    let app_password = cassql_auth::generate_random_sa_password();
+    let create = format!("CREATE LOGIN raft_reader WITH PASSWORD = '{}'", app_password.replace('\'', "''"));
+    for sql in [create.as_str(), "CREATE USER raft_reader FOR LOGIN raft_reader", "CREATE ROLE readers",
+        "ALTER ROLE readers ADD MEMBER raft_reader", "GRANT SELECT ON dbo.replayed TO readers"] {
+        rw.batch(sql).await.assert_no_errors("política replicada");
+    }
+    let mut app = login_as(addr(((first + 1) % 3) * 3 + 2), "raft_reader".into(), app_password)
+        .await.expect("LOGIN7 de leitor na réplica");
+    let handle = prepared_handle(&app.rpc(&prepared(SpecialProcId::SpPrepare, "SELECT amount FROM replayed WHERE amount = @amount")).await);
+    let read_prepared = use_handle(SpecialProcId::SpExecute, handle, Some(41));
+    let allowed = app.rpc(&read_prepared).await;
+    allowed.assert_no_errors("leitor preparado autorizado");
+    assert_eq!(allowed.last_rows(), &[vec!["41".to_string()]]);
+    rw.batch("DENY SELECT ON dbo.replayed TO readers").await.assert_no_errors("DENY replicado");
+    assert_eq!(app.rpc(&read_prepared).await.errors[0].number, 229);
+    rw.batch("REVOKE SELECT ON dbo.replayed FROM readers").await.assert_no_errors("REVOKE replicado");
+    assert_eq!(app.rpc(&read_prepared).await.errors[0].number, 229);
+    rw.batch("DENY CONNECT SQL TO raft_reader").await.assert_no_errors("revogação do logon");
+    assert_eq!(app.rpc(&read_prepared).await.errors[0].number, 18456);
+
+    for sql in ["CREATE TABLE job_effects(step int)", "EXEC msdb.dbo.sp_add_job @job_name=N'carga'",
+        "EXEC msdb.dbo.sp_add_jobstep @job_name=N'carga', @step_name=N'primeiro', @command=N'INSERT job_effects VALUES (7)', @on_success_action=3",
+        "EXEC msdb.dbo.sp_add_jobstep @job_name=N'carga', @step_name=N'segundo', @command=N'INSERT job_effects VALUES (9)'"] {
+        rw.batch(sql).await.assert_no_errors("configuração do Agent Raft");
+    }
+    let history = "EXEC msdb.dbo.sp_help_jobhistory @job_name=N'carga'";
+    let start_job = "EXEC msdb.dbo.sp_start_job @job_name=N'carga'";
+    assert_eq!(ro.batch(start_job).await.errors[0].number, 3906);
+    let mut lost = wait_login(addr(first * 3 + 1)).await;
+    let lost_descriptor = begin(&lost.transaction_manager(BeginXact, [0; 8], "").await);
+    lost.rpc(&update(lost_descriptor, 99)).await.assert_no_errors("UPDATE que não será confirmado");
+    assert_eq!(ro.batch(query).await.last_rows(), committed);
+    rw.batch(start_job).await.assert_no_errors("disparo manual registrado");
+    // Use a primeira amostra com progresso para exigir a queda entre passos.
+    let progress = tokio::time::timeout(Duration::from_secs(25), async {
+        loop {
+            let response = ro.batch(history).await;
+            response.assert_no_errors("progresso confirmado antes da queda do líder");
+            if !response.last_rows().is_empty() { break response; }
+            tokio::time::sleep(Duration::from_millis(75)).await;
+        }
+    }).await.expect("primeiro passo do Agent");
+    let rows = progress.last_rows();
+    assert!(!rows.iter().any(|row| row[3] == "0"), "job já concluído antes da queda: {rows:?}");
+    assert_eq!(rows.len(), 1, "esperado só o primeiro passo antes da queda: {rows:?}");
+    assert_eq!((rows[0][3].as_str(), rows[0][8].as_str()), ("1", "1"));
+    let effects = ro.batch("SELECT step FROM job_effects ORDER BY step").await;
+    effects.assert_no_errors("primeiro efeito confirmado antes da queda do líder");
+    assert_eq!(effects.last_rows(), &[vec!["7".to_string()]]);
+    nodes[first as usize].kill().await.unwrap();
+    let second = leader(Some(first)).await;
+    let mut rw = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let mut candidate = wait_login(rw_addr).await;
+            if candidate.batch("SELECT 1").await.errors.is_empty() {
+                return candidate;
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+    }).await.expect("reconexão pelo mesmo gateway rw");
+    let recover = rw.batch(query).await;
+    recover.assert_no_errors("rollback da época anterior");
+    assert_eq!(recover.last_rows(), committed);
+    let lost_commit = rw.transaction_manager(CommitXact, lost_descriptor, "").await;
+    assert_eq!(lost_commit.errors[0].number, 40510, "descritor antigo não pertence à conexão nova");
+    let late_rpc = rw.rpc(&update(lost_descriptor, 100)).await;
+    assert_eq!(late_rpc.errors[0].number, 40510, "um descritor antigo não autoriza outro cliente após eleição");
+    rw.batch("INSERT replayed DEFAULT VALUES").await.assert_no_errors("escrita após eleição");
+    assert_eq!(rw.batch("SELECT COUNT(*) FROM replayed").await.last_rows(), &[vec!["2".to_string()]]);
+    let mut promoted_ro = wait_login(addr(second * 3 + 2)).await;
+    assert_eq!(promoted_ro.batch("INSERT replayed DEFAULT VALUES").await.errors[0].number, 3906);
+
+    let completed = tokio::time::timeout(Duration::from_secs(40), async {
+        loop {
+            let response = promoted_ro.batch(history).await;
+            response.assert_no_errors("histórico replicado do Agent");
+            if response.last_rows().iter().any(|row| row[3] == "0") { break response; }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    }).await.expect("job terminou após eleição");
+    let mut steps: Vec<_> = completed.last_rows().iter().map(|row| (row[3].as_str(), row[8].as_str())).collect();
+    steps.sort_unstable();
+    assert_eq!(steps, [("0", "1"), ("1", "1"), ("2", "1")]);
+    let other = (0..3u16).find(|i| *i != first && *i != second).unwrap();
+    let mut surviving_replica = wait_login(addr(other * 3 + 2)).await;
+    for client in [&mut promoted_ro, &mut surviving_replica] {
+        assert_eq!(client.batch(history).await.last_rows(), completed.last_rows());
+        assert_eq!(client.batch("SELECT step FROM job_effects ORDER BY step").await.last_rows(),
+            &[vec!["7".to_string()], vec!["9".to_string()]]);
+    }
+    let mut leader_client = wait_login(addr(second * 3 + 1)).await;
+    nodes[other as usize].kill().await.unwrap();
+    let mut without_quorum = insert;
+    without_quorum.params[2].value = SqlValue::I32(99);
+    let result = tokio::time::timeout(Duration::from_secs(15), leader_client.rpc(&without_quorum))
+        .await.expect("resposta sem quórum");
+    // 976 recusa antes do append; 40511 deixa o resultado indeterminado. Envie só uma vez.
+    let error = result.errors.first().expect("erro RPC sem quórum");
+    assert!(matches!(error.number, 976 | 40511), "{result:?}");
+    if error.number == 40511 {
+        assert!(error.message.contains("indeterminado"), "{error:?}");
+    }
+    eprintln!("RPC sem quórum retornou {}", error.number);
+    rpc_done(&result, Some((DONE_ERROR, 0)), DONE_ERROR);
+    let denied = tokio::time::timeout(Duration::from_secs(15), promoted_ro.batch("SELECT COUNT(*) FROM replayed"))
+        .await.expect("recusa de leitura sem quórum");
+    assert_eq!(denied.errors[0].number, 976);
+    assert!(denied.result_sets.is_empty());
+    nodes[second as usize].kill().await.unwrap();
+
+    let marker = std::fs::read(root.path().join(format!("data-{first}/cluster-v1"))).unwrap();
+    let marker: serde_json::Value = serde_json::from_slice(&marker).unwrap();
+    assert!(marker.get("clean").is_some_and(serde_json::Value::is_null));
+    let mut restart = spawn(first as usize, false);
+    match tokio::time::timeout(Duration::from_secs(10), restart.wait()).await {
+        Ok(status) => assert!(!status.unwrap().success()),
+        Err(_) => {
+            assert!(tokio::time::timeout(Duration::from_secs(2), login(addr(first * 3 + 2))).await.ok().flatten().is_none());
+            restart.kill().await.unwrap();
+        }
+    }
 }
 
 // ============================================================================
@@ -626,7 +1809,7 @@ async fn e2e_test_a_tds_auth_and_handshake() {
     {
         let mut client = TdsClient::connect(srv.addr).await;
         let pre = client.prelogin().await;
-        assert_eq!(pre.version, Some(PreLoginVersion::SQL_SERVER_2022));
+        assert_eq!(pre.version, Some(PreLoginVersion::SQL_SERVER_2025));
         assert_eq!(pre.encryption, EncryptionMode::NotSup);
 
         let expected_obfuscated = encode_password("AuditPass#2026");
@@ -717,6 +1900,25 @@ async fn e2e_test_a_tds_auth_and_handshake() {
             "expected 18456 for unauthenticated SQLBatch, got {:?}",
             resp.errors
         );
+    }
+
+    // O comprimento interno do LOGIN7 deve corresponder à mensagem TDS remontada.
+    let request = Login7Request {
+        username: "sa".into(), password: "AuditPass#2026".into(), ..Default::default()
+    };
+    let valid = encode_login7(&request);
+    let exact = u32::try_from(valid.len()).unwrap();
+    for declared in [exact - 1, exact + 1] {
+        let mut client = TdsClient::connect(srv.addr).await;
+        client.prelogin().await;
+        let mut wire = valid.clone();
+        wire[..4].copy_from_slice(&declared.to_le_bytes());
+        write_packet_async(&mut client.stream, PacketType::Login7 as u8, &wire).await.unwrap();
+        let packet = tokio::time::timeout(Duration::from_secs(5), client.read_raw()).await.unwrap().unwrap();
+        let reply = decode_tds_tokens(&packet.data);
+        assert!(!reply.login_ack, "LOGIN7 com comprimento divergente");
+        assert_eq!(reply.errors.first().map(|error| error.number), Some(17832));
+        assert!(tokio::time::timeout(Duration::from_secs(5), client.read_raw()).await.unwrap().is_err());
     }
 
     srv.shutdown_clean().await;

@@ -1486,6 +1486,7 @@ fn fmt_expr(expr: &Expr) -> String {
                 BinOp::BitAnd => "&",
                 BinOp::BitOr => "|",
                 BinOp::BitXor => "^",
+                BinOp::Concat => "||",
             };
             format!("{} {} {}", fmt_expr(left), sym, fmt_expr(right))
         }

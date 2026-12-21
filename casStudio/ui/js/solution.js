@@ -1,4 +1,4 @@
-// Gerenciador de Soluções (Solution Explorer). Área: PLAN. Contrato: README (`mountSolutionExplorer`).
+// Gerenciador de Soluções (Solution Explorer). Dono: agente PLAN. Contrato: README (`mountSolutionExplorer`).
 // Solução = arquivo .cassln JSON {name, projects:[{name, path}]}; projeto = pasta com .casproj JSON
 // {name, connections:[{name, host, port, user, database}], queries:[relpath], misc:[relpath]}. Senhas nunca são gravadas.
 // A lógica pura (JSON, caminhos relativos, nomes) fica em toolslib.js. Toda alteração é gravada no disco na hora.
@@ -230,7 +230,7 @@ async function addExistingItem(p, kind) {
 async function addConnection(p) {
   const s = await studio.connectDialog({ attach: false, title: 'Adicionar Conexão ao Projeto' });
   if (!s) return;
-  const c = { name: s.name || `${s.host}${s.port && Number(s.port) !== 1433 ? ',' + s.port : ''}`, host: s.host, port: Number(s.port) || 1433, user: s.user || s.login || '', database: s.database || 'master' };
+  const c = { name: s.name || `${s.host}${s.port && Number(s.port) !== 1433 ? ',' + s.port : ''}`, host: s.host, port: Number(s.port) || 1433, user: s.user || s.login || '', database: s.database || 'master', auth_method: s.auth_method || 'sql', ca_cert: s.ca_cert || '' };
   if (p.data.connections.some((x) => sameConnection(x, c))) throw new Error('A conexão já existe no projeto.');
   p.data.connections.push(c);
   await saveProject(p);
@@ -245,9 +245,10 @@ async function removeConnection(p, c) {
 /** ServerNode já conectado que corresponde à conexão do projeto, ou diálogo de conexão preenchido (sem senha). */
 async function serverFor(c) {
   const lc = (x) => String(x ?? '').toLowerCase();
-  const found = studio.servers.find((s) => lc(s.host) === lc(c.host) && Number(s.port || 1433) === Number(c.port || 1433) && lc(s.user || s.login) === lc(c.user));
+  const found = studio.servers.find((s) => lc(s.host) === lc(c.host) && Number(s.port || 1433) === Number(c.port || 1433) && lc(s.user || s.login) === lc(c.user)
+    && (s.auth_method || 'sql') === (c.auth_method || 'sql') && (s.ca_cert || '') === (c.ca_cert || ''));
   if (found) return found;
-  return studio.connectDialog({ attach: false, host: c.host, port: c.port, user: c.user, database: c.database, name: c.name });
+  return studio.connectDialog({ attach: false, host: c.host, port: c.port, user: c.user, database: c.database, auth_method: c.auth_method, ca_cert: c.ca_cert, name: c.name });
 }
 
 async function openItem(p, rel, conn) {

@@ -23,7 +23,10 @@ use crate::mtf::{
 };
 use crate::sql_page::{scan_mqda_pages, MqdaScanSummary};
 
-use cassql_catalog::{CatalogManager, ColumnMeta, DatabaseSnapshot, DatabaseState, RecoveryModel};
+use cassql_catalog::{
+    move_restore_file, recover_pending_restore, sync_restore_dir, CatalogManager, ColumnMeta, DatabaseSnapshot,
+    DatabaseState, PendingRestoreSwap, RecoveryModel, PENDING_RESTORE, RESTORE_FILES,
+};
 use cassql_core::{CasError, CasResult};
 use cassql_crypto::BackupCrypto;
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
@@ -608,6 +611,9 @@ pub struct BackupFileEntry {
     /// `"D"` for data file, `"L"` for transaction log file.
     pub file_type: String,
     pub file_group_name: Option<String>,
+    /// `FileGroupId`: 0 for the log, 1 for PRIMARY. Missing in backups written before it existed.
+    #[serde(default)]
+    pub file_group_id: u32,
     pub size_bytes: u64,
     pub max_size_bytes: i64,
     pub file_id: u32,
@@ -868,11 +874,11 @@ pub fn backup_database_with_objects(
         check_backup_target(m)?;
     }
 
-    let start_dt = Utc::now();
+    let start_dt = cassql_core::det::now_utc();
     let backup_set_guid = opts
         .set_guid
         .clone()
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
+        .unwrap_or_else(|| cassql_core::det::uuid_v4().to_string());
     let hist = crate::history::load_history(catalog.data_dir());
     let (db_created_ms, rec_model) = catalog
         .get_database(db_name)
@@ -982,7 +988,7 @@ pub fn backup_database_with_objects(
     let compressed_data_bytes = final_cspg.len() as u64;
     let stream_cspg_crc32 = crc32fast::hash(&final_cspg);
 
-    let finish_dt = Utc::now();
+    let finish_dt = cassql_core::det::now_utc();
     // LSNs are microsecond clocks forced strictly above anything recorded before for this database.
     let floor = hist.max_lsn(db_name);
     let now_lsn = ((finish_dt.timestamp_micros().max(1)) as u64).max(floor + 2);
@@ -1020,6 +1026,7 @@ pub fn backup_database_with_objects(
             physical_name: format!("{}.mdf", db_name),
             file_type: "D".to_string(),
             file_group_name: Some("PRIMARY".to_string()),
+            file_group_id: 1,
             size_bytes: data_file_size,
             max_size_bytes: -1,
             file_id: 1,
@@ -1033,6 +1040,7 @@ pub fn backup_database_with_objects(
             physical_name: format!("{}_log.ldf", db_name),
             file_type: "L".to_string(),
             file_group_name: None,
+            file_group_id: 0,
             size_bytes: 65_536,
             max_size_bytes: -1,
             file_id: 2,
@@ -1171,8 +1179,8 @@ pub fn backup_database_with_objects(
         user_name: "sa".to_string(),
         physical_block_address: 0,
         media_write_date: MtfDateTime::from_utc(start_dt),
-        software_major_version: 16,
-        software_minor_version: 0,
+        software_major_version: cassql_core::version::PRODUCT_MAJOR,
+        software_minor_version: cassql_core::version::PRODUCT_MINOR,
         time_zone: 0,
         mtf_minor_version: 0,
         media_catalog_version: 1,
@@ -1264,8 +1272,8 @@ pub fn backup_database_with_objects(
         is_copy_only,
         has_checksum: opts.checksum,
         compatibility_level,
-        software_version_major: 16,
-        software_version_minor: 0,
+        software_version_major: cassql_core::version::PRODUCT_MAJOR,
+        software_version_minor: cassql_core::version::PRODUCT_MINOR,
         first_lsn,
         last_lsn: now_lsn,
         checkpoint_lsn: start_lsn,
@@ -1279,7 +1287,7 @@ pub fn backup_database_with_objects(
         recovery_model: metadata.recovery_model,
         expiration_date: metadata.expiration_date.clone(),
         stripe_count: metadata.stripe_count,
-        database_version: 957,
+        database_version: cassql_core::version::DATABASE_INTERNAL_VERSION,
     };
 
     if opts.record_history {
@@ -1391,6 +1399,7 @@ pub fn restore_filelistonly(
                     } else {
                         Some("PRIMARY".to_string())
                     },
+                    file_group_id: (fh.file_id != 2) as u32,
                     size_bytes: (fh.size_pages as u64) * 8192,
                     max_size_bytes: -1,
                     file_id: fh.file_id as u32,
@@ -1599,6 +1608,7 @@ pub fn restore_verifyonly_opts(
 /// Complete recovery of a database previously restored with `WITH NORECOVERY` or `WITH STANDBY`,
 /// bringing it ONLINE (`RESTORE DATABASE db WITH RECOVERY`).
 pub fn complete_recovery(target_dir: &Path) -> CasResult<RestoreReport> {
+    recover_pending_restore(target_dir)?;
     // legacy entry point: the (single) database that is still waiting in `target_dir`
     let db = std::fs::read_dir(target_dir)
         .ok()
@@ -1624,6 +1634,7 @@ pub fn complete_recovery(target_dir: &Path) -> CasResult<RestoreReport> {
 
 /// `RESTORE DATABASE <db> WITH RECOVERY` (no FROM): brings a RESTORING/STANDBY database ONLINE.
 pub fn complete_recovery_db(target_dir: &Path, db: &str) -> CasResult<RestoreReport> {
+    recover_pending_restore(target_dir)?;
     let started = Instant::now();
     let state_path = target_dir.join(state_file_name(db));
     let mut state: PendingRestoreState = read_state(target_dir, db).ok_or_else(|| {
@@ -1639,7 +1650,7 @@ pub fn complete_recovery_db(target_dir: &Path, db: &str) -> CasResult<RestoreRep
         ));
     }
     state.state = "ONLINE".to_string();
-    state.updated_at = Utc::now().to_rfc3339();
+    state.updated_at = cassql_core::det::now_utc().to_rfc3339();
     atomic_write_json(&state_path, &state)?;
 
     let mut catalog = CatalogManager::open(target_dir.to_path_buf())?;
@@ -1701,6 +1712,52 @@ pub fn complete_recovery_db(target_dir: &Path, db: &str) -> CasResult<RestoreRep
 pub fn restore_database_full(
     backup_path: &Path,
     target_dir: &Path,
+    opts: &RestoreOptions,
+) -> CasResult<RestoreReport> {
+    restore_database_live(backup_path, target_dir, opts, 256).map(|(report, _)| report)
+}
+
+pub fn restore_database_live(
+    backup_path: &Path,
+    target_dir: &Path,
+    opts: &RestoreOptions,
+    capacity: usize,
+) -> CasResult<(RestoreReport, CatalogManager)> {
+    std::fs::create_dir_all(target_dir)?;
+    recover_pending_restore(target_dir)?;
+    let stage_dir = target_dir.join(format!(".restore-{}", Uuid::new_v4()));
+    std::fs::create_dir(&stage_dir)?;
+    let result = (|| {
+        copy_engine_files(target_dir, &stage_dir)?;
+        let report = restore_database_full_in_dir(backup_path, target_dir, &stage_dir, opts)?;
+        let catalog = commit_staged_restore(&stage_dir, target_dir, &report, capacity, opts)?;
+        Ok((report, catalog))
+    })();
+    if let Err(e) = std::fs::remove_dir_all(&stage_dir) {
+        tracing::warn!(error = %e, "Falha ao limpar staging do RESTORE");
+    }
+    result
+}
+
+fn copy_engine_files(source_dir: &Path, stage_dir: &Path) -> CasResult<()> {
+    for name in RESTORE_FILES.into_iter().chain(["indexes.dirty"]) {
+        let src = source_dir.join(name);
+        match src.symlink_metadata() {
+            Ok(m) if m.is_file() => {
+                std::fs::copy(src, stage_dir.join(name))?;
+            }
+            Ok(_) => return Err(CasError::Storage(format!("Arquivo de catálogo inválido: {name}"))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+fn restore_database_full_in_dir(
+    backup_path: &Path,
+    target_dir: &Path,
+    stage_dir: &Path,
     opts: &RestoreOptions,
 ) -> CasResult<RestoreReport> {
     let started = Instant::now();
@@ -1828,7 +1885,7 @@ pub fn restore_database_full(
 
     // BAK: logical files always go to the MOVE destinations; the catalog stays in `target_dir`.
     let restored_files = resolve_restored_files(&meta, &db_name, opts)?;
-    let effective_dir = target_dir.to_path_buf();
+    let effective_dir = stage_dir.to_path_buf();
 
     let mut payload = decode_cspg_checked(cspg_bytes, &meta, opts, file_num, csck)?;
     for (_, extra) in extra_payloads {
@@ -1856,8 +1913,22 @@ pub fn restore_database_full(
     };
 
     // Existing state of THIS database (restore_state_<db>.json) and its catalog entry.
-    let existing_state = read_state(&effective_dir, &db_name);
-    let mut catalog = CatalogManager::open(effective_dir.clone())?;
+    let state_path = target_dir.join(state_file_name(&db_name));
+    if state_path.is_symlink() {
+        return Err(CasError::Storage("Estado de restauração inválido".into()));
+    }
+    let existing_state = match std::fs::read(state_path) {
+        Ok(bytes) => {
+            let state: PendingRestoreState = serde_json::from_slice(&bytes)?;
+            if !state.db_name.eq_ignore_ascii_case(&db_name) {
+                return Err(CasError::Storage("Estado de restauração pertence a outro banco".into()));
+            }
+            Some(state)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    let mut catalog = CatalogManager::open_for_restore(effective_dir.clone(), 256)?;
     let existing_db = catalog.get_database(&db_name).cloned();
     // RESTORING (NORECOVERY) or STANDBY (online + read-only, waiting for more logs)
     let is_continuing_chain = existing_db
@@ -1992,8 +2063,19 @@ pub fn restore_database_full(
     let mut functions_restored = meta.objects.functions.len();
     let mut triggers_restored = meta.objects.triggers.len();
 
-    // NOTE: log/differential sets are full snapshots (no row-level log), so STOPAT inside one cannot be
+    // ponytail: log/differential sets are full snapshots (no row-level log), so STOPAT inside one cannot be
     // replayed up to the instant; the database stays at the end of the previous set of the chain.
+    if !stop_reached {
+        let mut expected = BTreeSet::new();
+        for t in &meta.tables {
+            expected.insert((t.schema.to_ascii_lowercase(), t.name.to_ascii_lowercase()));
+        }
+        if expected.len() != meta.tables.len() || payload.tables.iter().any(|t| {
+            !expected.remove(&(t.schema.to_ascii_lowercase(), t.name.to_ascii_lowercase()))
+        }) || !expected.is_empty() {
+            return Err(CasError::Storage("Tabelas do backup divergentes do catálogo".into()));
+        }
+    }
     if stop_reached {
         // nothing to apply
     } else if let Some(snap) = meta.snapshot.clone() {
@@ -2010,31 +2092,6 @@ pub fn restore_database_full(
             opts.replace || is_continuing_chain,
         )?;
 
-        for tdata in &payload.tables {
-            let sk = catalog
-                .storage_key_for(&db_name, &tdata.schema, &tdata.name)
-                .unwrap_or_else(|| format!("{}.{}", tdata.schema, tdata.name));
-            // one flush/fsync per table (was one per row: 100k rows took minutes)
-            rows_restored += tdata.rows.len();
-            catalog.storage().insert_rows_bulk(&sk, tdata.rows.clone())?;
-        }
-        catalog.storage().checkpoint()?;
-
-        // Verify restored row counts directly from StorageManager!
-        for tdata in &payload.tables {
-            let sk = catalog
-                .storage_key_for(&db_name, &tdata.schema, &tdata.name)
-                .unwrap_or_else(|| format!("{}.{}", tdata.schema, tdata.name));
-            let read_back = catalog.storage_ref().scan_rows(&sk)?;
-            if read_back.len() != tdata.rows.len() {
-                return Err(CasError::Storage(format!(
-                    "post-restore integrity check failed for table '{}': expected {} rows, read back {}",
-                    sk,
-                    tdata.rows.len(),
-                    read_back.len()
-                )));
-            }
-        }
     } else {
         // Fallback path for minimal CSMD payloads without full DatabaseSnapshot
         if !catalog.database_exists(&db_name) {
@@ -2073,10 +2130,15 @@ pub fn restore_database_full(
             catalog.create_table_in_db(&db_name, &tbl.schema, &tbl.name, col_metas)?;
             tables_restored += 1;
         }
+    }
+    if !stop_reached {
+        if tables_restored != payload.tables.len() {
+            return Err(CasError::Storage("Quantidade de tabelas divergente no RESTORE".into()));
+        }
         for tdata in &payload.tables {
             let sk = catalog
                 .storage_key_for(&db_name, &tdata.schema, &tdata.name)
-                .unwrap_or_else(|| format!("{}.{}", tdata.schema, tdata.name));
+                .ok_or_else(|| CasError::Storage("Tabela ausente no catálogo restaurado".into()))?;
             rows_restored += tdata.rows.len();
             catalog.storage().insert_rows_bulk(&sk, tdata.rows.clone())?;
         }
@@ -2130,9 +2192,9 @@ pub fn restore_database_full(
                 "db_name": db_name,
                 "standby": true,
                 "last_lsn": meta.last_lsn,
-                "created_at": Utc::now().to_rfc3339(),
+        "created_at": cassql_core::det::now_utc().to_rfc3339(),
             });
-            atomic_write_json(undo_path, &undo_info)?;
+            atomic_write_json(&stage_dir.join("standby.json"), &undo_info)?;
             (
                 "STANDBY".to_string(),
                 Some(undo_path.display().to_string()),
@@ -2147,14 +2209,28 @@ pub fn restore_database_full(
         database_backup_lsn: if kind == "D" { meta.first_lsn } else { meta.database_backup_lsn },
         standby_file,
         applied_backup_guids: applied_guids,
-        updated_at: Utc::now().to_rfc3339(),
+        updated_at: cassql_core::det::now_utc().to_rfc3339(),
         db_created_ms,
     };
     atomic_write_json(&effective_dir.join(state_file_name(&db_name)), &new_state)?;
+    drop(catalog);
+    let staged = CatalogManager::open_for_restore(effective_dir, 256)?;
+    if !stop_reached {
+        for table in &payload.tables {
+            let key = staged.storage_key_for(&db_name, &table.schema, &table.name)
+                .ok_or_else(|| CasError::Storage("Tabela ausente após reabertura".into()))?;
+            if staged.storage_ref().scan_rows(&key)? != table.rows {
+                return Err(CasError::Storage(format!("Conteúdo divergente na tabela {key}")));
+            }
+        }
+    }
+    if !staged.storage_ref().verify_all_pages()?.is_ok() {
+        return Err(CasError::Storage("Páginas inválidas no staging do RESTORE".into()));
+    }
 
     Ok(RestoreReport {
         db_name,
-        target_dir: effective_dir.display().to_string(),
+        target_dir: target_dir.display().to_string(),
         recovery_state: recovery_state_str,
         tables_restored,
         rows_restored,
@@ -2170,6 +2246,84 @@ pub fn restore_database_full(
         backup_kind: kind,
         restored_files,
     })
+}
+
+fn commit_staged_restore(
+    stage_dir: &Path,
+    target_dir: &Path,
+    report: &RestoreReport,
+    capacity: usize,
+    opts: &RestoreOptions,
+) -> CasResult<CatalogManager> {
+    let state = state_file_name(&report.db_name);
+    let mut files = Vec::new();
+    for name in RESTORE_FILES.into_iter().chain(["extended_catalog.json", &state]) {
+        let src = stage_dir.join(name);
+        if name == "indexes.json" && !src.try_exists()? {
+            continue;
+        }
+        OpenOptions::new().write(true).open(&src)?.sync_all()?;
+        let existed = match target_dir.join(name).symlink_metadata() {
+            Ok(m) if m.is_file() => true,
+            Ok(_) => return Err(CasError::Storage(format!("Destino de RESTORE inválido: {name}"))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+        files.push((name.to_string(), existed));
+    }
+    let pending = PendingRestoreSwap { id: Uuid::new_v4(), files };
+    let rollback_dir = target_dir.join(format!(".restore-rollback-{}", pending.id));
+    std::fs::create_dir(&rollback_dir)?;
+    let marker = target_dir.join(PENDING_RESTORE);
+    let temp = stage_dir.join(PENDING_RESTORE);
+    atomic_write_json(&temp, &pending)?;
+    let guard = File::open(&temp)?;
+    guard.try_lock().map_err(|e| CasError::Storage(e.to_string()))?;
+    #[cfg(windows)]
+    move_restore_file(&temp, &marker, false)?;
+    #[cfg(not(windows))]
+    std::fs::hard_link(&temp, &marker)?;
+    let result: CasResult<CatalogManager> = (|| {
+        sync_restore_dir(target_dir)?;
+        for (name, existed) in &pending.files {
+            let dst = target_dir.join(name);
+            if *existed {
+                move_restore_file(&dst, &rollback_dir.join(name), false)?;
+                sync_restore_dir(&rollback_dir)?;
+            }
+            move_restore_file(&stage_dir.join(name), &dst, false)?;
+        }
+        sync_restore_dir(target_dir)?;
+        let catalog = CatalogManager::open_for_restore(target_dir.to_path_buf(), capacity)?;
+        if !catalog.database_exists(&report.db_name) {
+            return Err(CasError::Storage("Banco ausente após RESTORE".into()));
+        }
+        if let RecoveryMode::Standby(path) = &opts.recovery_mode {
+            let undo: serde_json::Value = serde_json::from_slice(&std::fs::read(stage_dir.join("standby.json"))?)?;
+            atomic_write_json(path, &undo)?;
+        }
+        sync_restore_dir(target_dir)?;
+        move_restore_file(&marker, &rollback_dir.join(PENDING_RESTORE), false)?;
+        Ok(catalog)
+    })();
+    drop(guard);
+    if let Err(err) = &result {
+        if let Err(e) = recover_pending_restore(target_dir) {
+            return Err(CasError::Sql {
+                number: 3414,
+                message: format!("RESTORE com reversão incompleta: {err}; {e}. Originais preservados. Reinicie o motor."),
+            });
+        }
+        return result;
+    }
+    sync_restore_dir(target_dir).map_err(|e| CasError::Sql {
+        number: 3414,
+        message: format!("RESTORE com resultado indeterminado ao sincronizar a confirmação: {e}. Originais preservados. Reinicie o motor."),
+    })?;
+    if let Err(e) = std::fs::remove_dir_all(&rollback_dir) {
+        tracing::warn!(error = %e, "Falha ao limpar reversão do RESTORE");
+    }
+    result
 }
 
 /// BAK: destination of every logical file: `WITH MOVE` wins, otherwise `<data dir>/<db>[ _log].mdf|ldf`.
@@ -2407,7 +2561,12 @@ fn build_header_info(
             recovery_model: meta.recovery_model,
             expiration_date: meta.expiration_date,
             stripe_count: meta.stripe_count,
-            database_version: 957,
+            // backup da v0.1.1 gravou SSET major 16 (SQL Server 2022): mantém a versão interna dele.
+            database_version: if set.sset.software_major_version >= cassql_core::version::PRODUCT_MAJOR {
+                cassql_core::version::DATABASE_INTERNAL_VERSION
+            } else {
+                cassql_core::version::LEGACY_DATABASE_INTERNAL_VERSION
+            },
         });
     }
 
@@ -2419,6 +2578,7 @@ fn build_header_info(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| set.sset.data_set_name.clone());
     let mut compat_level = 0u8;
+    let mut db_version = 0u16;
     let mut first_lsn = 0u64;
     let mut data_bytes = 0u64;
 
@@ -2432,6 +2592,7 @@ fn build_header_info(
                         db_name = boot.db_name;
                     }
                     compat_level = boot.compatibility_level;
+                    db_version = boot.db_version;
                     first_lsn = boot.create_lsn.vlf_seq as u64;
                 }
             }
@@ -2488,7 +2649,15 @@ fn build_header_info(
         recovery_model: 1,
         expiration_date: None,
         stripe_count: 1,
-        database_version: 0,
+        // boot page ilegível (backup comprimido ou criptografado): a versão interna vem do major do SSET, como no caminho
+        // do casSQL acima (antes ficava 0 e o HEADERONLY mostrava 957 fixo, mesmo num backup do SQL Server 2025).
+        database_version: if db_version != 0 {
+            db_version
+        } else if set.sset.software_major_version >= cassql_core::version::PRODUCT_MAJOR {
+            cassql_core::version::DATABASE_INTERNAL_VERSION
+        } else {
+            cassql_core::version::LEGACY_DATABASE_INTERNAL_VERSION
+        },
     })
 }
 
@@ -2587,4 +2756,91 @@ fn decompress_gzip(compressed: &[u8]) -> CasResult<Vec<u8>> {
     dec.read_to_end(&mut out)
         .map_err(|e| CasError::Storage(format!("backup gzip decompression failed: {}", e)))?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::*;
+
+    #[test]
+    fn reabre_apos_cada_troca_do_restore() -> CasResult<()> {
+        let dir = std::env::temp_dir().join(format!("cassql_swap_{}", Uuid::new_v4()));
+        let mut original = CatalogManager::open(dir.clone())?;
+        original.create_database("vizinho")?;
+        original.storage().checkpoint()?;
+        drop(original);
+        let state = state_file_name("vizinho");
+        let files: Vec<_> = RESTORE_FILES.into_iter().chain(["extended_catalog.json", &state])
+            .map(|n| (n.to_owned(), dir.join(n).is_file())).collect();
+        let snapshot = || files.iter().map(|(n, _)| std::fs::read(dir.join(n)).ok()).collect::<Vec<_>>();
+        let before = snapshot();
+        let steps = files.len() + files.iter().filter(|(_, exists)| *exists).count();
+        for stop in 0..=steps {
+            let pending = PendingRestoreSwap { id: Uuid::new_v4(), files: files.clone() };
+            let rollback = dir.join(format!(".restore-rollback-{}", pending.id));
+            std::fs::create_dir(&rollback)?;
+            atomic_write_json(&dir.join(PENDING_RESTORE), &pending)?;
+            let mut step = 0;
+            for (name, existed) in &files {
+                let dst = dir.join(name);
+                if step == stop { break; }
+                if *existed {
+                    std::fs::rename(&dst, rollback.join(name))?;
+                    step += 1;
+                    if step == stop { break; }
+                }
+                std::fs::write(&dst, before[0].as_ref().unwrap())?;
+                step += 1;
+            }
+            for _ in 0..2 {
+                let live = CatalogManager::open(dir.clone())?;
+                assert!(live.database_exists("vizinho"));
+                assert_eq!(snapshot(), before, "interrupção {stop}");
+                assert!(!dir.join(PENDING_RESTORE).exists());
+            }
+        }
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn restore_replace_reverte_falha_tardia_e_preserva_outro_banco() -> CasResult<()> {
+        let dir = std::env::temp_dir().join(format!("cassql_restore_{}", Uuid::new_v4()));
+        let bak = dir.join("backup.bak");
+        let mut catalog = CatalogManager::open(dir.clone())?;
+        for db in ["origem", "destino", "vizinho"] {
+            let meta = catalog.create_database(db)?;
+            catalog.create_table_in_db(db, "dbo", "ids", vec![ColumnMeta::new("id", "int", false, false)])?;
+            let key = catalog.storage_key_for(db, "dbo", "ids").unwrap();
+            catalog.storage().insert_row(&key, serde_json::to_vec(&[meta.database_id])?)?;
+        }
+        catalog.storage().checkpoint()?;
+        backup_database(&catalog, "origem", &bak, &BackupOptions::default())?;
+        let rows = |cat: &CatalogManager, db: &str| {
+            cat.storage_ref().scan_rows(&cat.storage_key_for(db, "dbo", "ids").unwrap()).unwrap()
+        };
+        let source = rows(&catalog, "origem");
+        let other = rows(&catalog, "vizinho");
+        drop(catalog);
+        let snapshot = || ["casdata.db", "catalog.json", "catalog_meta.json", "backup.bak", "backup_history.json"]
+            .map(|name| std::fs::read(dir.join(name)).unwrap());
+        let before = snapshot();
+        let mut opts = RestoreOptions {
+            target_db_name: Some("destino".into()),
+            replace: true,
+            recovery_mode: RecoveryMode::Standby(dir.clone()),
+            ..Default::default()
+        };
+        assert!(restore_database_full(&bak, &dir, &opts).is_err());
+        assert_eq!(before, snapshot());
+        assert!(!dir.join(state_file_name("destino")).exists());
+        opts.recovery_mode = RecoveryMode::Recovery;
+        let (_, live) = restore_database_live(&bak, &dir, &opts, 37)?;
+        assert_eq!(live.storage_ref().buffer_pool_stats().capacity, 37);
+        assert_eq!(rows(&live, "destino"), source);
+        assert_eq!(rows(&live, "vizinho"), other);
+        drop(live);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 }

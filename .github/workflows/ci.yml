@@ -8,6 +8,8 @@ on:
     branches:
       - main
   workflow_dispatch:
+  schedule:
+    - cron: "0 5 * * *"
 
 permissions:
   contents: read
@@ -33,15 +35,13 @@ jobs:
 
     steps:
       - name: Checkout do código-fonte
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Instalar toolchain Rust estável
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
+        run: rustup toolchain install
 
       - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Verificar formatação (rustfmt — informativo)
         if: matrix.os == 'ubuntu-latest'
@@ -49,9 +49,55 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Executar Clippy no workspace (strict)
-        run: cargo clippy --workspace --locked -- -D warnings
+        run: cargo clippy --workspace --locked --all-targets -- -D warnings
 
       - name: Executar suíte de testes no workspace (-D warnings)
         env:
           RUSTFLAGS: "-D warnings"
         run: cargo test --workspace --locked
+
+  fedauth-local:
+    name: Homologação local FEDAUTH
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Compilar auxiliar normal e fixture separadamente
+        run: |
+          dotnet build tools/cassql-entra/cassql-entra.csproj --artifacts-path "$RUNNER_TEMP/entra-normal" -warnaserror
+          dotnet build tools/cassql-entra/cassql-entra.csproj --artifacts-path "$RUNNER_TEMP/entra-fixture" -p:FedAuthFixture=true -warnaserror
+          normal="$RUNNER_TEMP/entra-normal/bin/cassql-entra/debug/cassql-entra"
+          status=0
+          printf '%s' '{}' | timeout 10s "$normal" serve > "$RUNNER_TEMP/entra-normal-result.json" || status=$?
+          if [ "$status" -ne 1 ]; then
+            exit 1
+          fi
+          grep -Fqx '{"error":"rejected"}' "$RUNNER_TEMP/entra-normal-result.json"
+      - name: Exercitar casStudio, TLS, TDS e OIDC local
+        run: |
+          cargo test -p casstudio --bin casstudio --no-run --message-format=json --locked > "$RUNNER_TEMP/casstudio-build.jsonl"
+          export CASSQL_TEST_CASSTUDIO_HARNESS="$(jq -er 'select(.reason == "compiler-artifact" and .profile.test and .target.name == "casstudio" and .executable != null) | .executable' "$RUNNER_TEMP/casstudio-build.jsonl")"
+          export CASSQL_TEST_ENTRA_FIXTURE="$RUNNER_TEMP/entra-fixture/bin/cassql-entra/debug/cassql-entra-fixture"
+          cargo test -p cassql-server --test integration_e2e --locked e2e_fedauth_oidc_local -- --ignored --exact --nocapture
+
+  e2e-cluster:
+    name: E2E de cluster (sharding, reposição e mTLS)
+    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Executar E2E ignorados na suíte padrão
+        run: |
+          openssl version
+          cargo test -p cassql-server --test integration_e2e --locked -- --ignored --exact --test-threads=1 --nocapture \
+            e2e_shards_commit_rollback_e_reeleicao e2e_cluster_tds_substitui_no_sem_disco
+          cargo test -p cassql-cluster --lib --locked -- --ignored --exact --nocapture \
+            network::tests::transporte_mtls_vincula_folhas_aos_ids_e_preserva_read_index

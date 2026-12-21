@@ -711,6 +711,9 @@ fn is_aggregate_function_name(name: &str) -> bool {
             | "GROUPING"
             | "GROUPING_ID"
             | "APPROX_COUNT_DISTINCT"
+            | "PRODUCT"
+            | "JSON_OBJECTAGG"
+            | "JSON_ARRAYAGG"
     )
 }
 
@@ -1344,6 +1347,34 @@ impl<'a> Binder<'a> {
                     ordinal: 2,
                 },
             ],
+            // C2: TVFs de expressão regular do SQL Server 2025.
+            u @ ("REGEXP_MATCHES" | "REGEXP_SPLIT_TO_TABLE") => {
+                let cols: &[(&str, SqlType)] = if u == "REGEXP_MATCHES" {
+                    &[
+                        ("match_id", SqlType::BigInt),
+                        ("start_position", SqlType::Int),
+                        ("end_position", SqlType::Int),
+                        ("match_value", SqlType::NVarChar { max: None }),
+                        ("substring_matches", SqlType::Json),
+                    ]
+                } else {
+                    &[("value", SqlType::NVarChar { max: None }), ("ordinal", SqlType::BigInt)]
+                };
+                cols.iter()
+                    .enumerate()
+                    .map(|(ordinal, (n, t))| BoundColumn {
+                        name: (*n).to_string(),
+                        table_alias: Some(eff_alias.to_string()),
+                        data_type: t.clone(),
+                        nullable: false,
+                        is_pk: false,
+                        is_identity: false,
+                        is_computed: false,
+                        has_default: false,
+                        ordinal,
+                    })
+                    .collect()
+            }
             _ => Vec::new(),
         }
     }
@@ -1950,6 +1981,19 @@ impl<'a> Binder<'a> {
                 .cloned()
                 .unwrap_or(SqlType::SqlVariant),
             "STRING_AGG" => SqlType::NVarChar { max: None },
+            // SQL Server 2025: PRODUCT segue a tabela de tipos de retorno da documentação.
+            "PRODUCT" => match arg_types.first() {
+                Some(SqlType::BigInt) => SqlType::BigInt,
+                Some(SqlType::Decimal { scale, .. } | SqlType::Numeric { scale, .. }) => SqlType::Decimal {
+                    precision: 38,
+                    scale: if *scale == 0 { 0 } else { 6 },
+                },
+                Some(SqlType::Money | SqlType::SmallMoney) => SqlType::Money,
+                Some(SqlType::Float { .. } | SqlType::Real) => SqlType::Float { n: 53 },
+                _ => SqlType::Int,
+            },
+            // ponytail: `RETURNING JSON` não muda o tipo (fica nvarchar(max), o texto JSON é o mesmo).
+            "JSON_OBJECTAGG" | "JSON_ARRAYAGG" => SqlType::NVarChar { max: None },
 
             // Ranking / Window
             "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "NTILE" => SqlType::BigInt,
@@ -1984,15 +2028,35 @@ impl<'a> Binder<'a> {
             | "SPACE" | "REVERSE" | "QUOTENAME" | "FORMAT" | "NCHAR" | "DATENAME"
             | "JSON_VALUE" | "JSON_QUERY" | "JSON_MODIFY" | "DB_NAME" | "SUSER_SNAME"
             | "USER_NAME" | "HOST_NAME" | "APP_NAME" | "OBJECT_NAME" | "SCHEMA_NAME"
-            | "ERROR_MESSAGE" | "ERROR_PROCEDURE" => SqlType::NVarChar { max: None },
+            | "ERROR_MESSAGE" | "ERROR_PROCEDURE" | "REGEXP_REPLACE" | "REGEXP_SUBSTR" => {
+                SqlType::NVarChar { max: None }
+            }
             "CHAR" => SqlType::Char { len: 1 },
 
             // Integer-returning built-ins
             "LEN" | "DATALENGTH" | "CHARINDEX" | "PATINDEX" | "ASCII" | "UNICODE" | "YEAR"
             | "MONTH" | "DAY" | "DATEPART" | "DATEDIFF" | "ISDATE" | "ISJSON" | "ISNUMERIC"
             | "DB_ID" | "OBJECT_ID" | "SCHEMA_ID" | "SIGN" | "ERROR_NUMBER" | "ERROR_SEVERITY"
-            | "ERROR_STATE" | "ERROR_LINE" => SqlType::Int,
+            | "ERROR_STATE" | "ERROR_LINE" | "REGEXP_INSTR" | "REGEXP_COUNT" => SqlType::Int,
             "DATEDIFF_BIG" => SqlType::BigInt,
+
+            // SQL Server 2025
+            "BASE64_ENCODE" => SqlType::VarChar {
+                max: match arg_types.first() {
+                    Some(SqlType::VarBinary { max: Some(n) } | SqlType::Binary { len: n }) if *n <= 6000 => Some(8000),
+                    _ => None,
+                },
+            },
+            "BASE64_DECODE" => SqlType::VarBinary {
+                max: match arg_types.first() {
+                    Some(SqlType::VarChar { max: Some(_) } | SqlType::NVarChar { max: Some(_) } | SqlType::Char { .. } | SqlType::NChar { .. }) => Some(8000),
+                    _ => None,
+                },
+            },
+            "UNISTR" => SqlType::NVarChar { max: None },
+            "EDIT_DISTANCE" | "EDIT_DISTANCE_SIMILARITY" | "JARO_WINKLER_SIMILARITY" => SqlType::Int,
+            "JARO_WINKLER_DISTANCE" | "VECTOR_NORM" | "VECTOR_DISTANCE" => SqlType::Float { n: 53 },
+            "VECTOR_NORMALIZE" => arg_types.first().cloned().unwrap_or(SqlType::Vector { dims: 0 }),
 
             // Numeric / Math functions
             "ABS" | "CEILING" | "FLOOR" | "ROUND" => arg_types
@@ -2013,7 +2077,7 @@ impl<'a> Binder<'a> {
             "SYSDATETIMEOFFSET" | "SWITCHOFFSET" | "TODATETIMEOFFSET" => {
                 SqlType::DateTimeOffset { scale: 7 }
             }
-            "EOMONTH" | "DATEFROMPARTS" => SqlType::Date,
+            "EOMONTH" | "DATEFROMPARTS" | "CURRENT_DATE" => SqlType::Date,
             "TIMEFROMPARTS" => SqlType::Time { scale: 7 },
             "DATEADD" => arg_types.get(2).cloned().unwrap_or(SqlType::DateTime),
 
@@ -2189,6 +2253,17 @@ fn infer_binary_op_type(lt: &SqlType, op: BinOp, rt: &SqlType) -> SqlType {
         }
         BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => promote_arithmetic_type(lt, rt, op),
         BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => merge_result_types(lt, rt),
+        // `||`: tipo de maior precedência entre os lados texto/binário (o outro lado vira texto).
+        BinOp::Concat => {
+            let is_bin = |t: &SqlType| matches!(t, SqlType::Binary { .. } | SqlType::VarBinary { .. });
+            if is_bin(lt) && is_bin(rt) {
+                SqlType::VarBinary { max: None }
+            } else if is_unicode_sql_type(lt) || is_unicode_sql_type(rt) {
+                SqlType::NVarChar { max: None }
+            } else {
+                SqlType::VarChar { max: None }
+            }
+        }
     }
 }
 

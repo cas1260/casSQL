@@ -103,6 +103,7 @@ pub async fn plan(conn: &Arc<Conn>, sql: &str, db: Option<String>, actual_rows: 
         Some(d) => d,
         None => match conn.session.try_lock() {
             Ok(s) => s.database.clone(),
+            Err(_) if conn.creds.database.is_empty() => "master".into(),
             Err(_) => conn.creds.database.clone(),
         },
     };

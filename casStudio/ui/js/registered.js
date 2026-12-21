@@ -1,4 +1,4 @@
-// Servidores Registrados (Ctrl+Alt+G). Área: SHELL.
+// Servidores Registrados (Ctrl+Alt+G). Dono: agente SHELL.
 // Dados em studio.settings.general.registeredServers = {groups:[{id, name, parent}], servers:[{id, name, description, group,
 // host, port, user, database, encrypt, trust_cert, remember}]} — a senha nunca vai para as configurações: com "Lembrar senha"
 // ela fica no cofre (api.secretPut, mesma chave do diálogo de conexão).

@@ -1,0 +1,735 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>casSQL — banco de dados compatível com SQL Server, escrito em Rust</title>
+<meta name="description" content="casSQL é um banco de dados relacional open source em Rust que fala MS-TDS e T-SQL. SSMS, DBeaver, sqlcmd, ODBC, JDBC e .NET conectam sem driver novo.">
+<!-- ponytail: domínio fixo; troque cassql.pages.dev aqui, em robots.txt e sitemap.xml quando tiver domínio próprio -->
+<link rel="canonical" href="https://cassql.pages.dev/">
+<meta name="theme-color" content="#ffffff">
+<meta name="color-scheme" content="light">
+<meta name="author" content="Cleber Almeida Soares">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<meta property="og:type" content="website">
+<meta property="og:locale" content="pt_BR">
+<meta property="og:site_name" content="casSQL">
+<meta property="og:url" content="https://cassql.pages.dev/">
+<meta property="og:title" content="casSQL — o SQL Server que você conhece, reescrito em Rust">
+<meta property="og:description" content="Protocolo MS-TDS, T-SQL, WAL, MVCC, backup .bak e um estúdio gráfico. Open source, MIT, para Windows, macOS e Linux.">
+<meta property="og:image" content="https://cassql.pages.dev/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Logo do casSQL: hexágono de cobre com um cilindro de banco de dados vazado">
+<meta name="twitter:card" content="summary_large_image">
+<script type="application/ld+json">
+{"@context":"https://schema.org","@graph":[
+{"@type":"SoftwareApplication","name":"casSQL","url":"https://cassql.pages.dev/","image":"https://cassql.pages.dev/og.png","description":"Banco de dados relacional open source escrito em Rust, compatível com o protocolo MS-TDS e a linguagem T-SQL do Microsoft SQL Server.","applicationCategory":"DeveloperApplication","applicationSubCategory":"Database","operatingSystem":"Windows, macOS, Linux","softwareVersion":"0.1.1","license":"https://opensource.org/licenses/MIT","downloadUrl":"https://github.com/cas1260/casSQL/releases/latest","offers":{"@type":"Offer","price":"0","priceCurrency":"BRL"},"author":{"@id":"#autor"},"sameAs":["https://github.com/cas1260/casSQL"]},
+{"@type":"Person","@id":"#autor","name":"Cleber Almeida Soares","email":"mailto:cas1260@gmail.com","url":"https://github.com/cas1260"},
+{"@type":"FAQPage","mainEntity":[
+{"@type":"Question","name":"O que é o casSQL?","acceptedAnswer":{"@type":"Answer","text":"Um banco de dados relacional open source, escrito em Rust, que implementa o protocolo MS-TDS e a linguagem T-SQL do Microsoft SQL Server. Para as ferramentas e os drivers, ele se apresenta como um SQL Server 2025."}},
+{"@type":"Question","name":"Preciso de um driver novo para conectar?","acceptedAnswer":{"@type":"Answer","text":"Não. SSMS, DBeaver, sqlcmd e os drivers ODBC, JDBC e .NET conectam no casSQL como em um SQL Server, com autenticação SQL Server."}},
+{"@type":"Question","name":"Como trago um banco do SQL Server para o casSQL?","acceptedAnswer":{"@type":"Answer","text":"Com RESTORE DATABASE a partir de um backup completo (.bak) ou com CREATE DATABASE ... FOR ATTACH usando os arquivos .mdf e .ndf. Tabelas, colunas, linhas e IDENTITY são importados."}},
+{"@type":"Question","name":"Em quais sistemas o casSQL roda?","acceptedAnswer":{"@type":"Answer","text":"Windows x64, macOS (Intel e Apple Silicon) e Linux, com instaladores nativos, pacotes portáteis e imagem Docker."}},
+{"@type":"Question","name":"Quanto custa o casSQL?","acceptedAnswer":{"@type":"Answer","text":"Nada. O casSQL é distribuído sob a Licença MIT e o código está no GitHub."}},
+{"@type":"Question","name":"Como posso contribuir?","acceptedAnswer":{"@type":"Answer","text":"Abra uma issue ou um pull request no GitHub. O guia de contribuição está em CONTRIBUTING.md."}}
+]}
+]}
+</script>
+<style>
+:root{--ink:#0e1726;--text:#17253d;--muted:#4b5a70;--blue:#0f6cbd;--blue-d:#0c5a9e;--bg:#f4f8fc;--line:#dde5ee;--card:#fff;--r:24px;--sh:0 0 2px rgba(0,0,0,.12),0 2px 4px rgba(0,0,0,.14);--sh-l:0 8px 24px rgba(16,36,70,.14),0 0 2px rgba(0,0,0,.1);--font:"Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,Roboto,"Helvetica Neue",Arial,sans-serif;--disp:"Segoe UI Variable Display","Segoe UI",system-ui,-apple-system,Roboto,"Helvetica Neue",Arial,sans-serif;--mono:ui-monospace,"Cascadia Code","SF Mono",Consolas,"Liberation Mono",monospace}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth;scroll-padding-top:76px;-webkit-text-size-adjust:100%}
+@media (prefers-reduced-motion:reduce){html{scroll-behavior:auto}*{transition:none!important}}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.5 var(--font);letter-spacing:-.01em;-webkit-font-smoothing:antialiased}
+a{color:var(--blue)}
+:focus-visible{outline:2px solid var(--blue);outline-offset:3px;border-radius:6px}
+h1,h2,h3{font-family:var(--disp);font-weight:500;color:var(--ink);margin:0;letter-spacing:-.025em}
+h1{font-size:clamp(2.4rem,5vw,3.25rem);line-height:1.15}
+h2{font-size:clamp(1.85rem,3.4vw,2.5rem);line-height:1.2}
+h3{font-size:clamp(1.25rem,2.2vw,1.5rem);line-height:1.3;letter-spacing:-.015em}
+h1,h2,h3{text-wrap:balance}
+p{margin:0;text-wrap:pretty}
+code{font:.88em var(--mono);background:#eaf0f6;padding:.1em .35em;border-radius:4px}
+.wrap{width:min(1160px,100% - clamp(32px,6vw,48px));margin-inline:auto}
+.wrap>*{min-width:0}
+@media (min-width:1680px){.wrap{width:min(1320px,100% - 96px)}}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.skip{position:absolute;left:-999px;top:8px;background:var(--blue);color:#fff;padding:8px 14px;border-radius:8px;z-index:20}
+.skip:focus{left:8px}
+.eyebrow{display:block;font:600 .75rem/1.3 var(--font);letter-spacing:.08em;text-transform:uppercase;color:var(--ink);margin-bottom:12px}
+.muted{color:var(--muted)}
+.lead{font-size:1.125rem;color:var(--muted);max-width:40em}
+.center{text-align:center}
+.center .lead{margin-inline:auto}
+
+/* botões */
+.btn{display:inline-flex;align-items:center;justify-content:center;white-space:nowrap;min-height:44px;gap:8px;padding:11px 20px;border-radius:8px;font-weight:600;font-size:.95rem;text-decoration:none;border:1px solid transparent;transition:background .15s,box-shadow .15s}
+.btn svg{width:18px;height:18px;flex:none}
+.btn.pri{background:var(--blue);color:#fff}
+.btn.pri:hover{background:var(--blue-d)}
+.btn.sec{background:#fff;color:var(--blue);border-color:var(--blue)}
+.btn.sec:hover{background:#eef5fc}
+.btn.sm{padding:8px 14px;font-size:.88rem}
+.ctas{display:flex;flex-wrap:wrap;gap:12px}
+
+/* cabeçalho */
+.top{position:sticky;top:0;z-index:30;background:rgba(255,255,255,.94);-webkit-backdrop-filter:saturate(1.6) blur(12px);backdrop-filter:saturate(1.6) blur(12px);border-bottom:1px solid #e3e8ef}
+.top .wrap{display:flex;align-items:center;gap:clamp(12px,2.2vw,28px);height:60px}
+.links{display:flex;gap:clamp(14px,1.7vw,24px)}
+.links a{color:#243a5e;font-weight:600;font-size:.9rem;text-decoration:none;white-space:nowrap;padding:18px 0 15px;border-bottom:3px solid transparent}
+.links a:hover,.links a.on{border-bottom-color:#243a5e}
+.menu nav a.on{color:var(--blue)}
+.menu{display:none}
+.menu summary{list-style:none;cursor:pointer;width:44px;height:44px;margin-right:-10px;display:grid;place-items:center;border-radius:8px}
+.menu summary::-webkit-details-marker{display:none}
+.menu summary:hover{background:#f0f4f9}
+.menu summary i,.menu summary i::before,.menu summary i::after{display:block;width:20px;height:2px;background:var(--ink);border-radius:2px;transition:transform .2s,background .2s}
+.menu summary i{position:relative}
+.menu summary i::before,.menu summary i::after{content:"";position:absolute;left:0}
+.menu summary i::before{top:-6px}
+.menu summary i::after{top:6px}
+.menu[open] summary i{background:transparent}
+.menu[open] summary i::before{transform:translateY(6px) rotate(45deg)}
+.menu[open] summary i::after{transform:translateY(-6px) rotate(-45deg)}
+.menu nav{position:absolute;left:0;right:0;top:100%;max-height:calc(100vh - 60px);max-height:calc(100dvh - 60px);overflow-y:auto;overscroll-behavior:contain;background:#fff;border-bottom:1px solid #e3e8ef;box-shadow:0 16px 32px rgba(16,36,70,.14);padding:12px max(clamp(16px,3vw,24px),calc((100% - 1160px)/2)) 20px;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),360px));gap:8px 48px}
+.menu .mh{display:block;font:600 .72rem/1 var(--font);letter-spacing:.08em;text-transform:uppercase;color:var(--muted);padding:12px 0 6px}
+.menu nav a{display:flex;align-items:center;min-height:48px;color:var(--ink);font-weight:600;text-decoration:none;border-bottom:1px solid #eef2f6}
+.menu nav a:hover{color:var(--blue)}
+.menu nav div a:last-child{border-bottom:0}
+@media (max-width:1179px){.links{display:none}.menu{display:block}}
+.brand{display:flex;align-items:center;gap:10px;color:var(--ink);text-decoration:none;font:600 1.2rem var(--disp);letter-spacing:-.02em}
+.brand svg{width:28px;height:28px}
+.top .ctas{margin-left:auto;gap:8px;flex-wrap:nowrap}
+@media (max-width:520px){.top .btn.sec{display:none}}
+@media (max-width:380px){.top .wrap{gap:10px}.top .btn.pri{padding:8px 12px}}
+@media (max-width:480px){.hero .ctas .btn{flex:1 1 100%}}
+.news{background:var(--blue);color:#fff;text-align:center;padding:12px 24px;font-size:.95rem}
+.news a{color:#fff;font-weight:600;display:inline-block;padding:2px 0}
+.news code{background:#0a4f8c;color:#fff}
+
+/* hero */
+.hero{padding:72px 0 88px;background:linear-gradient(180deg,#e9f0f8,var(--bg))}
+.hero .wrap{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:40px;align-items:center}
+.art{display:block;width:100%;height:auto;max-width:500px;justify-self:end;overflow:hidden}
+.art text{font:700 13px var(--mono);text-anchor:middle;dominant-baseline:central}
+.wires{animation:flow 1.6s linear infinite}
+@keyframes flow{to{stroke-dashoffset:-24}}
+@media (prefers-reduced-motion:reduce){.wires{animation:none}}
+@media (max-width:860px){.hero .wrap{grid-template-columns:minmax(0,1fr)}.art{display:none}}
+.hero .lead{margin:22px 0 30px;max-width:30em}
+.glass{margin-top:44px;max-width:380px;display:flex;gap:18px;align-items:flex-start;padding:22px;border-radius:var(--r);background:rgba(255,255,255,.55);border:1px solid rgba(255,255,255,.8);box-shadow:0 2px 12px rgba(16,36,70,.06);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px)}
+.tile{flex:none;width:56px;height:56px;border-radius:12px;background:#fff;display:grid;place-items:center;color:var(--blue);box-shadow:var(--sh)}
+.tile svg{width:28px;height:28px}
+.glass strong{display:block;font:600 1.08rem/1.35 var(--disp);color:var(--ink);margin-bottom:8px}
+@media (max-width:760px){.hero{padding:56px 0 72px}}
+
+
+/* seções */
+section{padding:clamp(56px,9vw,88px) 0}
+.head{max-width:760px;margin-bottom:clamp(28px,5vw,44px)}
+.head h2+.lead{margin-top:16px}
+.head.center{margin-inline:auto}
+
+/* visão geral: acordeão + painel */
+.ov{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:clamp(32px,5vw,56px);align-items:start}
+@media (max-width:960px){.ov{grid-template-columns:minmax(0,1fr)}}
+.acc details{border-left:4px solid #c9d4e2;padding:4px 0 4px 24px}
+.acc details+details{margin-top:8px}
+.acc details[open]{border-left-color:#243a5e}
+.acc summary{list-style:none;cursor:pointer;display:flex;justify-content:space-between;gap:16px;align-items:center;font:500 1.25rem/1.35 var(--disp);color:var(--ink);padding:10px 0}
+.acc summary::-webkit-details-marker{display:none}
+.acc summary::after{content:"";flex:none;width:10px;height:10px;border-right:2px solid currentColor;border-bottom:2px solid currentColor;transform:rotate(45deg) translateY(-3px);transition:transform .2s}
+.acc details[open] summary::after{transform:rotate(-135deg) translateY(-2px)}
+.acc p{color:var(--muted);padding:2px 0 8px}
+.acc .more{display:inline-block;margin:0 0 6px;padding:8px 0;color:var(--ink);font-weight:600}
+.glass a{display:inline-block;padding:6px 0}
+.faq .a a,.lead a{display:inline-block;padding:2px 0}
+.panel{background:linear-gradient(160deg,#dcecfa,#eaf3fb);border-radius:var(--r);padding:40px}
+@media (max-width:600px){.panel{padding:16px}}
+
+/* terminal */
+.term{background:#0e1726;border-radius:16px;overflow:hidden;box-shadow:0 24px 48px -16px rgba(14,23,38,.45)}
+.term-bar{display:flex;align-items:center;gap:7px;padding:12px 16px;background:#16223a;border-bottom:1px solid #22314f}
+.term-bar i{width:11px;height:11px;border-radius:50%;background:#33415e}
+.term-bar b{margin-left:8px;font:500 .78rem var(--mono);color:#a9b6cc}
+.term pre{margin:0;padding:20px 22px;font:clamp(.72rem,2.6vw,.84rem)/1.65 var(--mono);color:#d5deea;overflow-x:auto}
+@media (max-width:480px){.term pre{padding:16px}}
+.k{color:#6cb6ff}.s{color:#9fe0a6}.c{color:#8d9ab0}.p{color:#ffb86b}.n{color:#f5a3c7}
+
+/* cartões */
+.cards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}
+@media (max-width:760px){.cards{grid-template-columns:minmax(0,1fr)}}
+.card{background:var(--card);border-radius:var(--r);box-shadow:var(--sh);padding:clamp(20px,4vw,28px);display:flex;flex-direction:column;gap:12px}
+.card p{color:var(--muted)}
+.go{margin-top:auto;padding-top:12px;display:inline-flex;align-self:flex-start;min-height:44px;align-items:center;gap:12px;color:var(--ink);font-weight:600;font-size:.92rem;text-decoration:none}
+.go span.ic{width:34px;height:34px;border-radius:8px;background:var(--blue);color:#fff;display:grid;place-items:center;transition:background .15s}
+.go span.ic svg{width:16px;height:16px}
+.go:hover span.ic{background:var(--blue-d)}
+.go:hover{text-decoration:underline}
+
+/* números */
+.stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:clamp(24px,4vw,32px);list-style:none;padding:0;margin:0 0 40px}
+@media (max-width:760px){.stats{grid-template-columns:minmax(0,1fr)}}
+.stats strong{font-size:clamp(2rem,5vw,2.5rem)}
+.stats li{border-left:4px solid var(--blue);padding-left:18px}
+.stats strong{display:block;font:500 2.5rem/1.15 var(--disp);color:var(--ink);letter-spacing:-.03em;margin-bottom:10px}
+.stats span{color:var(--muted)}
+
+/* cartão horizontal */
+.hcard{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);background:#fff;border-radius:var(--r);box-shadow:var(--sh);overflow:hidden}
+@media (max-width:860px){.hcard{grid-template-columns:minmax(0,1fr)}}
+.hcard .txt{padding:48px 44px;display:flex;flex-direction:column;gap:16px}
+.hcard .txt h2{font-size:clamp(1.7rem,3vw,2.25rem)}
+.hcard .side{background:#0e1726;display:flex;align-items:center;padding:32px}
+.hcard .side .term{width:100%;box-shadow:none}
+.hcard .pic{background:#eef3f8;padding:24px;display:flex;align-items:center}
+.hcard .pic img{border-radius:12px;box-shadow:var(--sh)}
+@media (max-width:600px){.hcard .txt{padding:28px 22px}.hcard .side,.hcard .pic{padding:14px}}
+.checks{list-style:none;padding:0;margin:4px 0 0;display:grid;gap:10px}
+.checks li{position:relative;padding-left:30px}
+.checks li::before{content:"";position:absolute;left:0;top:.2em;width:20px;height:20px;border-radius:50%;background:var(--blue) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Cpath d='M6 10.3l2.6 2.5L14 7.4' fill='none' stroke='%23fff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center/20px no-repeat}
+
+/* tabela */
+.tblcard{background:#fff;border-radius:var(--r);box-shadow:var(--sh);overflow-x:auto}
+.tbl{width:100%;border-collapse:collapse;font-size:.95rem}
+.tbl th,.tbl td{text-align:left;padding:16px 20px;border-bottom:1px solid #e7edf3;vertical-align:top}
+.tbl tr:last-child td{border-bottom:0}
+.tbl th{font:600 .75rem var(--font);text-transform:uppercase;letter-spacing:.08em;color:var(--muted);background:#f7f9fc}
+.tbl td:first-child{font-weight:600;color:var(--ink);white-space:nowrap}
+.tbl td:last-child{color:var(--muted)}
+.mono{font-family:var(--mono);font-size:.86rem}
+.ok{display:inline-block;font:600 .75rem var(--font);color:#0b6a2b;background:#e3f4e8;padding:3px 10px;border-radius:999px}
+@media (max-width:700px){
+  .tbl thead{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+  .tbl tr{display:block;padding:18px 20px;border-bottom:1px solid #e7edf3}
+  .tbl tr:last-child{border-bottom:0}
+  .tbl td{display:grid;grid-template-columns:92px minmax(0,1fr);gap:12px;padding:5px 0;border:0;white-space:normal}
+  .tbl td::before{content:attr(data-label);font:600 .7rem/1.9 var(--font);text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
+  .tbl td:first-child{display:block;font-size:1.05rem;padding-bottom:8px}
+  .tbl td:first-child::before{content:none}
+  .tbl td .ok{justify-self:start}
+}
+
+/* capturas */
+.shots{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px;margin-top:18px}
+@media (max-width:760px){.shots{grid-template-columns:minmax(0,1fr)}}
+.shot{margin:0;background:#fff;border-radius:var(--r);box-shadow:var(--sh);padding:8px 8px 22px}
+.shot img{display:block;width:100%;height:auto;border-radius:16px;background:#e9edf2}
+.shot figcaption{padding:18px 18px 0}
+.shot small{display:block;font-size:.8rem;color:var(--blue);font-weight:600;margin-bottom:6px}
+.shot b{display:block;font:500 1.2rem/1.3 var(--disp);color:var(--ink);margin-bottom:6px}
+.shot span{color:var(--muted);font-size:.95rem}
+img{max-width:100%;height:auto}
+
+/* downloads */
+.dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr));gap:18px}
+.dl .card{gap:8px}
+.dl h3{font-size:1.3rem}
+.dl a.f{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 0;min-height:48px;border-top:1px solid #e7edf3;color:var(--ink);font-weight:600;text-decoration:none}
+.dl a.f:hover{color:var(--blue)}
+.dl a.f small{font:500 .78rem var(--mono);color:var(--muted)}
+.dl pre{margin:8px 0 0;padding:14px;border-radius:12px;background:#0e1726;color:#d5deea;font:.8rem/1.6 var(--mono);white-space:pre-wrap;word-break:break-all}
+
+/* perguntas */
+.faq details{border-bottom:1px solid #cfd8e3}
+.faq summary{list-style:none;cursor:pointer;display:grid;grid-template-columns:120px minmax(0,1fr) 44px;gap:16px;align-items:center;padding:clamp(18px,3vw,26px) 0}
+.faq summary::-webkit-details-marker{display:none}
+.faq .n{font-size:.9rem;color:#243a5e}
+.faq .q{font:600 1.15rem/1.4 var(--disp);color:var(--ink)}
+.faq .pm{width:44px;height:44px;border-radius:8px;background:var(--blue);position:relative}
+.faq .pm::before,.faq .pm::after{content:"";position:absolute;left:50%;top:50%;width:16px;height:2px;background:#fff;transform:translate(-50%,-50%)}
+.faq .pm::after{transform:translate(-50%,-50%) rotate(90deg);transition:transform .2s}
+.faq details[open] .pm::after{transform:translate(-50%,-50%) rotate(0)}
+.faq summary:hover .pm{background:var(--blue-d)}
+.faq .a{padding:0 60px 28px 136px;color:var(--muted)}
+@media (max-width:760px){.faq summary{grid-template-columns:minmax(0,1fr) 44px}.faq .n{display:none}.faq .q{font-size:1.05rem}.faq .a{padding:0 0 24px}}
+
+/* faixa final */
+.final{position:relative;overflow:hidden;text-align:center;padding:clamp(64px,10vw,104px) 0;background:radial-gradient(640px 320px at 50% 0%,rgba(216,149,107,.3),transparent 70%),linear-gradient(180deg,#0e1726,#132a4d)}
+.final .deco{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;overflow:hidden}
+.final .wrap{position:relative}
+.final h2{color:#fff}
+.final p{margin:16px auto 28px;max-width:36em;color:#c9d5e6;font-size:1.05rem}
+.final .ctas{justify-content:center}
+
+/* rodapé */
+footer{background:#f2f2f2;color:#5b5b5b;font-size:.84rem;padding:44px 0 28px}
+.foot{display:grid;grid-template-columns:1.5fr repeat(3,1fr);gap:28px}
+@media (max-width:860px){.foot{grid-template-columns:repeat(2,minmax(0,1fr))}.foot>div:first-child{grid-column:1/-1}}
+@media (max-width:480px){.foot{grid-template-columns:minmax(0,1fr)}}
+footer h2{font:600 .95rem var(--font);color:#262626;letter-spacing:0;margin-bottom:12px}
+footer ul{list-style:none;padding:0;margin:0;display:grid;gap:2px}
+footer li{min-height:28px;display:flex;align-items:center}
+footer a{color:#5b5b5b;text-decoration:none;display:inline-block;padding:4px 0;overflow-wrap:anywhere}
+footer{padding-bottom:calc(28px + env(safe-area-inset-bottom))}
+footer a:hover{text-decoration:underline;color:#262626}
+.legal{margin-top:36px;padding-top:20px;border-top:1px solid #dadada;display:flex;flex-wrap:wrap;justify-content:space-between;gap:12px}
+
+/* botão flutuante */
+.float{position:fixed;right:max(20px,env(safe-area-inset-right));bottom:max(20px,env(safe-area-inset-bottom));z-index:15;display:inline-flex;align-items:center;gap:8px;background:var(--blue-d);color:#fff;text-decoration:none;font-weight:600;font-size:.92rem;padding:12px 18px;border-radius:8px;box-shadow:0 8px 24px rgba(12,90,158,.35)}
+.float svg{width:18px;height:18px}
+.float:hover{background:#0a4c86}
+@media (max-width:600px){.float span{display:none}.float{padding:13px;border-radius:50%}}
+@media (max-height:480px) and (orientation:landscape){.float{display:none}}
+@media (max-width:600px){.news{font-size:.88rem}}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <linearGradient id="hx-bevel" gradientUnits="userSpaceOnUse" x1="350" y1="180" x2="674" y2="615"><stop stop-color="#FFDCB8"/><stop offset=".4" stop-color="#DE9D75"/><stop offset=".76" stop-color="#9B573B"/><stop offset="1" stop-color="#783E2E"/></linearGradient>
+  <linearGradient id="hx-copper" gradientUnits="userSpaceOnUse" x1="352" y1="193" x2="680" y2="607"><stop stop-color="#F0BE96"/><stop offset=".43" stop-color="#D8956B"/><stop offset=".78" stop-color="#BE7752"/><stop offset="1" stop-color="#A95F42"/></linearGradient>
+  <symbol id="logo" viewBox="262 152 500 500">
+    <path fill="url(#hx-bevel)" fill-rule="evenodd" d="M493 163Q512 152 531 163L710 266.5Q729 277.5 729 299.5V504.5Q729 526.5 710 537.5L531 641Q512 652 493 641L314 537.5Q295 526.5 295 504.5V299.5Q295 277.5 314 266.5ZM389 321C389 298 444 279 512 279S635 298 635 321V483C635 506 580 525 512 525S389 506 389 483Z"/>
+    <path fill="url(#hx-copper)" fill-rule="evenodd" d="M493 173.4Q512 162.4 531 173.4L701 271.7Q720 282.7 720 304.7V499.3Q720 521.3 701 532.3L531 630.6Q512 641.6 493 630.6L323 532.3Q304 521.3 304 499.3V304.7Q304 282.7 323 271.7ZM389 321C389 298 444 279 512 279S635 298 635 321V483C635 506 580 525 512 525S389 506 389 483Z"/>
+    <path d="M389 321C389 344 444 362 512 362S635 344 635 321M429 394h25m28 0h113M429 432h25m28 0h113M429 470h25m28 0h113" fill="none" stroke="#E2A57C" stroke-width="16" stroke-linecap="round"/>
+  </symbol>
+  <symbol id="gh" viewBox="0 0 16 16"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38v-1.33c-2.23.48-2.7-1.07-2.7-1.07-.36-.92-.89-1.17-.89-1.17-.73-.5.06-.49.06-.49.8.06 1.23.83 1.23.83.71 1.22 1.87.87 2.33.66.07-.52.28-.87.5-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.6 7.6 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48v2.2c0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></symbol>
+  <symbol id="down" viewBox="0 0 24 24"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19h14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="chev" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="db" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6"><ellipse cx="12" cy="5.5" rx="7" ry="2.8"/><path d="M5 5.5v13c0 1.5 3.1 2.8 7 2.8s7-1.3 7-2.8v-13M5 12c0 1.5 3.1 2.8 7 2.8s7-1.3 7-2.8"/></g></symbol>
+  <symbol id="mail" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m4 7 8 6 8-6"/></g></symbol>
+</svg>
+<a class="skip" href="#conteudo">Pular para o conteúdo</a>
+
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="/" aria-label="casSQL, início"><svg aria-hidden="true"><use href="#logo"/></svg>casSQL</a>
+    <nav class="links" aria-label="Nesta página">
+      <a href="#visao-geral">Visão geral</a>
+      <a href="#recursos">Recursos</a>
+      <a href="#seguranca">Segurança</a>
+      <a href="#migracao">Migração</a>
+      <a href="#compatibilidade">Compatibilidade</a>
+      <a href="#studio">Studio</a>
+      <a href="#perguntas">Perguntas</a>
+    </nav>
+    <div class="ctas">
+      <a class="btn pri sm" href="#download">Baixar grátis</a>
+      <a class="btn sec sm" href="https://github.com/cas1260/casSQL" rel="noopener"><svg aria-hidden="true"><use href="#gh"/></svg>GitHub</a>
+    </div>
+    <details class="menu">
+      <summary aria-label="Menu"><i></i></summary>
+      <nav aria-label="Menu">
+        <div>
+          <span class="mh">Nesta página</span>
+          <a href="#visao-geral">Visão geral</a>
+          <a href="#recursos">Recursos</a>
+          <a href="#seguranca">Segurança</a>
+          <a href="#migracao">Migração</a>
+          <a href="#compatibilidade">Compatibilidade</a>
+          <a href="#studio">Studio</a>
+          <a href="#download">Download</a>
+          <a href="#perguntas">Perguntas frequentes</a>
+        </div>
+        <div>
+          <span class="mh">Projeto</span>
+          <a href="https://github.com/cas1260/casSQL#readme" rel="noopener">Documentação</a>
+          <a href="https://github.com/cas1260/casSQL/releases" rel="noopener">Releases</a>
+          <a href="https://github.com/cas1260/casSQL/issues" rel="noopener">Suporte</a>
+          <a href="https://github.com/cas1260/casSQL" rel="noopener">GitHub</a>
+          <a href="mailto:cas1260@gmail.com">Contato</a>
+        </div>
+      </nav>
+    </details>
+  </div>
+</header>
+<p class="news"><strong>Um comando. Seus dados do SQL Server rodando no casSQL.</strong> Novo na v0.1.1: <code>RESTORE DATABASE</code> direto do seu <code>.bak</code>. <a href="#migracao">Veja como</a></p>
+
+<main id="conteudo">
+<section class="hero" aria-labelledby="titulo">
+  <div class="wrap">
+    <div>
+    <h1 id="titulo">casSQL</h1>
+    <p class="lead">O banco de dados relacional open source, escrito em Rust, que fala o protocolo MS-TDS e a linguagem T-SQL do SQL Server. Suas ferramentas, drivers e scripts conectam nele sem mudar nada.</p>
+    <div class="ctas">
+      <a class="btn pri" href="#download"><svg aria-hidden="true"><use href="#down"/></svg>Baixar a v0.1.1</a>
+      <a class="btn sec" href="https://github.com/cas1260/casSQL" rel="noopener"><svg aria-hidden="true"><use href="#gh"/></svg>Ver no GitHub</a>
+    </div>
+    <div class="glass">
+      <span class="tile"><svg aria-hidden="true"><use href="#db"/></svg></span>
+      <div>
+        <strong>Conecte o SSMS, o DBeaver ou o sqlcmd e rode seu T-SQL de sempre</strong>
+        <a href="#compatibilidade">Veja a compatibilidade</a>
+      </div>
+    </div>
+    </div>
+    <svg class="art" viewBox="0 0 500 460" overflow="hidden" role="img" aria-label="O casSQL no centro, conectado por MS-TDS ao SSMS, DBeaver, sqlcmd, ODBC, JDBC e .NET">
+      <defs>
+        <pattern id="hgrid" width="41.57" height="72" patternUnits="userSpaceOnUse"><path d="M20.78 0 41.57 12V36L20.78 48 0 36V12ZM20.78 48V72" fill="none" stroke="#0f6cbd" stroke-opacity=".16"/></pattern>
+        <radialGradient id="fade" cx=".5" cy=".5" r=".5"><stop offset=".35" stop-color="#fff"/><stop offset="1" stop-color="#000"/></radialGradient>
+        <mask id="mfade"><rect width="500" height="460" fill="url(#fade)"/></mask>
+        <radialGradient id="glow" cx=".5" cy=".5" r=".5"><stop offset="0" stop-color="#f0be96" stop-opacity=".55"/><stop offset="1" stop-color="#f0be96" stop-opacity="0"/></radialGradient>
+        <polygon id="hn" points="0,-40 34.64,-20 34.64,20 0,40 -34.64,20 -34.64,-20" stroke-linejoin="round"/>
+        <filter id="sh" x="-30%" y="-30%" width="160%" height="160%"><feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#10243f" flood-opacity=".16"/></filter>
+      </defs>
+      <rect width="500" height="460" fill="url(#hgrid)" mask="url(#mfade)"/>
+      <circle cx="250" cy="230" r="150" fill="url(#glow)"/>
+      <g class="wires" fill="none" stroke="#0f6cbd" stroke-width="2" stroke-dasharray="5 7" stroke-linecap="round">
+        <path d="M250 150V100M319 190l43-25M319 270l43 25M250 310v50M181 270l-43 25M181 190l-43-25"/>
+      </g>
+      <g fill="#fff" stroke="#c7d6e8" stroke-width="1.5" filter="url(#sh)">
+        <use href="#hn" x="250" y="60"/><use href="#hn" x="397.2" y="145"/><use href="#hn" x="397.2" y="315"/>
+        <use href="#hn" x="250" y="400"/><use href="#hn" x="102.8" y="315"/><use href="#hn" x="102.8" y="145"/>
+      </g>
+      <g fill="#0f4f8c">
+        <text x="250" y="60">SSMS</text><text x="397.2" y="145">DBeaver</text><text x="397.2" y="315">sqlcmd</text>
+        <text x="250" y="400">.NET</text><text x="102.8" y="315">JDBC</text><text x="102.8" y="145">ODBC</text>
+      </g>
+      <use href="#logo" x="160" y="140" width="180" height="180" filter="url(#sh)"/>
+    </svg>
+  </div>
+</section>
+
+
+<section id="visao-geral" aria-labelledby="t-vg">
+  <div class="wrap">
+    <div class="head">
+      <span class="eyebrow">Visão geral</span>
+      <h2 id="t-vg">O SQL Server que você conhece, reescrito em Rust</h2>
+    </div>
+    <div class="ov">
+      <div class="acc">
+        <details name="vg" open>
+          <summary>Use as ferramentas que você já tem</summary>
+          <p>SSMS, DBeaver, sqlcmd e os drivers ODBC, JDBC e .NET conectam sem driver próprio. Para eles, o casSQL é um SQL Server 2025.</p>
+          <a class="more" href="#compatibilidade">Veja a compatibilidade</a>
+        </details>
+        <details name="vg">
+          <summary>T-SQL de verdade, não um dialeto</summary>
+          <p>Joins, CTEs recursivas, window functions, <code>PIVOT</code>, <code>MERGE</code>, procedures, triggers, cursores e <code>TRY</code>/<code>CATCH</code>, com os mesmos códigos de erro do SQL Server.</p>
+          <a class="more" href="#recursos">Conheça os recursos</a>
+        </details>
+        <details name="vg">
+          <summary>Traga seu banco em um comando</summary>
+          <p><code>RESTORE DATABASE</code> a partir de um <code>.bak</code> ou <code>FOR ATTACH</code> com os arquivos <code>.mdf</code> e <code>.ndf</code>. Sem exportar CSV e sem ferramenta extra.</p>
+          <a class="more" href="#migracao">Veja como migrar</a>
+        </details>
+        <details name="vg">
+          <summary>Leve, seguro e multiplataforma</summary>
+          <p>Binários nativos para Windows, macOS e Linux, com serviço do sistema, TLS e escuta local por padrão.</p>
+          <a class="more" href="#download">Baixe para o seu sistema</a>
+        </details>
+      </div>
+      <div class="panel">
+        <div class="term" role="img" aria-label="Terminal executando uma consulta T-SQL com window function no casSQL pelo sqlcmd">
+          <div class="term-bar"><i></i><i></i><i></i><b>sqlcmd · 127.0.0.1,1433</b></div>
+<pre><span class="c">$</span> sqlcmd -S 127.0.0.1,1433 -U sa
+<span class="c">1&gt;</span> <span class="k">SELECT</span> cliente, <span class="p">SUM</span>(valor) <span class="k">AS</span> total,
+<span class="c">2&gt;</span>   <span class="p">RANK</span>() <span class="k">OVER</span> (<span class="k">ORDER BY</span> <span class="p">SUM</span>(valor) <span class="k">DESC</span>) <span class="k">AS</span> posicao
+<span class="c">3&gt;</span> <span class="k">FROM</span> dbo.pedidos <span class="k">GROUP BY</span> cliente;
+<span class="c">4&gt;</span> <span class="k">GO</span>
+cliente  total   posicao
+-------  ------  -------
+Ana      <span class="n">160.40</span>  <span class="n">1</span>
+Bruno    <span class="n"> 80.00</span>  <span class="n">2</span>
+
+<span class="s">(2 rows affected)</span></pre>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="recursos" aria-labelledby="t-rec">
+  <div class="wrap">
+    <div class="head center">
+      <span class="eyebrow">Recursos</span>
+      <h2 id="t-rec">Tudo que um banco relacional precisa, do fio ao disco</h2>
+      <p class="lead">Protocolo, linguagem, armazenamento, transações e backup escritos do zero em Rust, com o comportamento e os códigos de erro do SQL Server.</p>
+    </div>
+    <div class="cards">
+      <article class="card">
+        <h3>Protocolo MS-TDS 7.4 e 8.0</h3>
+        <p>PreLogin, Login7, RPC e TLS nativo com <code>rustls</code>, incluindo TDS 8.0 Strict na mesma porta. Os tipos <code>json</code> e <code>vector</code> do SQL Server 2025 trafegam em binário.</p>
+        <a class="go" href="https://github.com/cas1260/casSQL/blob/main/docs/ARQUITETURA.md" rel="noopener"><span class="ic"><svg aria-hidden="true"><use href="#chev"/></svg></span>Saiba mais<span class="sr"> sobre o protocolo</span></a>
+      </article>
+      <article class="card">
+        <h3>T-SQL relacional e procedural</h3>
+        <p>Window functions, CTEs recursivas, <code>PIVOT</code>, <code>MERGE</code>, <code>FOR JSON</code>, procedures, functions, triggers e cursores. 100% dos testes de consulta e de controle de fluxo aprovados.</p>
+        <a class="go" href="https://github.com/cas1260/casSQL/blob/main/docs/MATRIZ_COMPATIBILIDADE.md" rel="noopener"><span class="ic"><svg aria-hidden="true"><use href="#chev"/></svg></span>Saiba mais<span class="sr"> sobre o T-SQL suportado</span></a>
+      </article>
+      <article class="card">
+        <h3>Armazenamento com WAL e ARIES</h3>
+        <p>Páginas de 8 KB com CRC32, buffer pool LRU configurável, índices B-Tree, LOB fora da linha e Write-Ahead Log com recuperação Redo/Undo.</p>
+        <a class="go" href="https://github.com/cas1260/casSQL/blob/main/docs/ARQUITETURA.md" rel="noopener"><span class="ic"><svg aria-hidden="true"><use href="#chev"/></svg></span>Saiba mais<span class="sr"> sobre o armazenamento</span></a>
+      </article>
+      <article class="card">
+        <h3>Transações ACID com MVCC</h3>
+        <p>Todos os níveis de isolamento do SQL Server, incluindo <code>SNAPSHOT</code> e <code>READ_COMMITTED_SNAPSHOT</code>, com 12 modos de lock e detector de deadlock.</p>
+        <a class="go" href="https://github.com/cas1260/casSQL/blob/main/docs/ARQUITETURA.md" rel="noopener"><span class="ic"><svg aria-hidden="true"><use href="#chev"/></svg></span>Saiba mais<span class="sr"> sobre as transações</span></a>
+      </article>
+      <article class="card">
+        <h3>Backup e restore em <code>.bak</code></h3>
+        <p><code>FULL</code>, <code>DIFFERENTIAL</code>, <code>LOG</code> e <code>COPY_ONLY</code> com compressão, checksum e criptografia AES-256-GCM. <code>HEADERONLY</code>, <code>FILELISTONLY</code> e <code>VERIFYONLY</code> incluídos.</p>
+        <a class="go" href="https://github.com/cas1260/casSQL/blob/main/docs/OPERACAO_E_RESTORE.md" rel="noopener"><span class="ic"><svg aria-hidden="true"><use href="#chev"/></svg></span>Saiba mais<span class="sr"> sobre backup e restore</span></a>
+      </article>
+      <article class="card">
+        <h3>Pronto para o dia a dia do DBA</h3>
+        <p>SQL Agent compatível com <code>msdb</code>, <code>DBCC CHECKDB</code>, <code>sp_configure</code>, <code>sp_who2</code> e mais de 170 views <code>sys.*</code> e DMVs.</p>
+        <a class="go" href="https://github.com/cas1260/casSQL/blob/main/docs/OPERACAO_E_RESTORE.md" rel="noopener"><span class="ic"><svg aria-hidden="true"><use href="#chev"/></svg></span>Saiba mais<span class="sr"> sobre a operação</span></a>
+      </article>
+    </div>
+  </div>
+</section>
+
+<section id="seguranca" aria-labelledby="t-seg">
+  <div class="wrap">
+    <div class="head center">
+      <span class="eyebrow">Segurança</span>
+      <h2 id="t-seg">Seguro por padrão, do login ao backup</h2>
+      <p class="lead">Escuta só em <code>127.0.0.1</code> até você decidir o contrário e não sobe em rede com senha de fábrica.</p>
+    </div>
+    <ul class="stats">
+      <li><strong>100.000</strong><span>iterações de PBKDF2-HMAC-SHA256 por senha, com salt aleatório e comparação em tempo constante.</span></li>
+      <li><strong>256 bits</strong><span>de criptografia AES-GCM na hierarquia de chaves, nos certificados e nos backups.</span></li>
+      <li><strong>5 tentativas</strong><span>até o bloqueio automático do login, com RBAC completo e trilha de auditoria em JSONL.</span></li>
+    </ul>
+    <div class="ctas" style="justify-content:center"><a class="btn pri" href="https://github.com/cas1260/casSQL/blob/main/SECURITY.md" rel="noopener">Leia a política de segurança</a></div>
+  </div>
+</section>
+
+<section id="migracao" aria-labelledby="t-mig">
+  <div class="wrap">
+    <div class="hcard">
+      <div class="txt">
+        <span class="eyebrow">Migração</span>
+        <h2 id="t-mig">Traga seu banco do SQL Server em um comando</h2>
+        <p class="muted">O casSQL lê as páginas de um <code>.bak</code> ou dos arquivos <code>.mdf</code> e <code>.ndf</code> da Microsoft e importa suas tabelas direto, sem exportar CSV.</p>
+        <ul class="checks">
+          <li>Tabelas, colunas, linhas e <code>IDENTITY</code> com semente, incremento e último valor</li>
+          <li><code>text</code>, <code>image</code>, tipos <code>(max)</code> e row-overflow</li>
+          <li>Vários arquivos, filegroups e tabelas particionadas</li>
+          <li>Conferido valor a valor contra SQL Server 2019 e 2025</li>
+        </ul>
+        <div class="ctas" style="margin-top:8px"><a class="btn pri" href="https://github.com/cas1260/casSQL/blob/main/docs/OPERACAO_E_RESTORE.md" rel="noopener">Leia o guia de migração</a></div>
+      </div>
+      <div class="side">
+        <div class="term" role="img" aria-label="Comandos RESTORE DATABASE e CREATE DATABASE FOR ATTACH no casSQL">
+          <div class="term-bar"><i></i><i></i><i></i><b>migracao.sql</b></div>
+<pre><span class="c">-- a partir de um backup da Microsoft</span>
+<span class="k">RESTORE DATABASE</span> Vendas
+  <span class="k">FROM DISK</span> = <span class="s">'C:\bak\Vendas.bak'</span>;
+
+<span class="c">-- ou direto dos arquivos de dados</span>
+<span class="k">CREATE DATABASE</span> Legado
+  <span class="k">ON</span> (<span class="k">FILENAME</span> = <span class="s">'C:\dados\Legado.mdf'</span>)
+  <span class="k">FOR ATTACH</span>;</pre>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="compatibilidade" aria-labelledby="t-compat">
+  <div class="wrap">
+    <div class="head center">
+      <span class="eyebrow">Compatibilidade verificada</span>
+      <h2 id="t-compat">462 comandos T-SQL auditados ao vivo. Nenhuma falha.</h2>
+      <p class="lead">Para os clientes, o casSQL se apresenta como SQL Server 2025. Cada ferramenta abaixo foi validada conectando de verdade.</p>
+    </div>
+    <ul class="stats">
+      <li><strong>462</strong><span>comandos T-SQL executados um a um contra o servidor.</span></li>
+      <li><strong>0 falhas</strong><span>na auditoria de compatibilidade com o SQL Server.</span></li>
+      <li><strong>466 testes</strong><span>automatizados passando, sem nenhum aviso do Clippy.</span></li>
+    </ul>
+    <div class="tblcard">
+      <table class="tbl">
+        <thead><tr><th scope="col">Cliente</th><th scope="col">Pilha</th><th scope="col">Status</th><th scope="col">O que foi validado</th></tr></thead>
+        <tbody>
+          <tr><td>SSMS 19 e 20 + SMO</td><td class="mono" data-label="Pilha">SqlClient 6.0.1</td><td data-label="Status"><span class="ok">OK</span></td><td data-label="Validado">Conexão, Object Explorer, criação e script de tabelas e views, backup e restore</td></tr>
+          <tr><td>DBeaver</td><td class="mono" data-label="Pilha">mssql-jdbc 13.2.1</td><td data-label="Status"><span class="ok">42/42</span></td><td data-label="Validado">Todas as consultas do plugin oficial de SQL Server</td></tr>
+          <tr><td>sqlcmd</td><td class="mono" data-label="Pilha">ODBC Driver 17</td><td data-label="Status"><span class="ok">OK</span></td><td data-label="Validado">Auditoria completa dos 462 comandos T-SQL</td></tr>
+          <tr><td>.NET</td><td class="mono" data-label="Pilha">SqlClient 8.0.0</td><td data-label="Status"><span class="ok">OK</span></td><td data-label="Validado"><span><code>json</code> e <code>vector</code> idênticos a um SQL Server 2025 real</span></td></tr>
+          <tr><td>unixODBC e FreeTDS</td><td class="mono" data-label="Pilha">libtdsodbc / tsql</td><td data-label="Status"><span class="ok">OK</span></td><td data-label="Validado">Conexão, DDL, DML e consultas de catálogo</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="ctas" style="justify-content:center;margin-top:36px"><a class="btn pri" href="https://github.com/cas1260/casSQL/blob/main/docs/MATRIZ_COMPATIBILIDADE.md" rel="noopener">Veja a matriz de compatibilidade</a></div>
+  </div>
+</section>
+
+<section id="studio" aria-labelledby="t-studio">
+  <div class="wrap">
+    <div class="head center">
+      <span class="eyebrow">casStudio</span>
+      <h2 id="t-studio">Um estúdio gráfico no estilo do SSMS. Incluso.</h2>
+    </div>
+    <div class="hcard">
+      <div class="txt">
+        <span class="eyebrow">cas Management Studio</span>
+        <h3>Pesquisador de Objetos, editor T-SQL com IntelliSense e resultados em grade</h3>
+        <p class="muted">Vem junto com o servidor e abre como aplicativo no navegador que você já tem: Edge, Chrome, Chromium ou Brave. Funciona em Windows, macOS e Linux.</p>
+        <ul class="checks">
+          <li>Designers de tabela, view e consulta</li>
+          <li>Edição de dados, diagramas e Gerar Scripts</li>
+          <li>Segurança, SQL Agent, Profiler e relatórios</li>
+          <li>Senhas salvas cifradas com AES-256-GCM</li>
+        </ul>
+      </div>
+      <div class="pic">
+        <img src="/img/studio-consulta-1200.webp" srcset="/img/studio-consulta-800.webp 800w, /img/studio-consulta-1200.webp 1200w, /img/studio-consulta-1600.webp 1600w" sizes="(max-width:960px) 100vw, 560px" width="1200" height="840" loading="lazy" decoding="async" alt="cas Management Studio com o Pesquisador de Objetos aberto no banco Loja, uma consulta T-SQL com window functions no editor e a grade de resultados com seis clientes">
+      </div>
+    </div>
+    <div class="shots">
+      <figure class="shot">
+        <img src="/img/studio-plano-800.webp" srcset="/img/studio-plano-800.webp 800w, /img/studio-plano-1600.webp 1600w" sizes="(max-width:760px) 100vw, 560px" width="800" height="560" loading="lazy" decoding="async" alt="Plano de execução gráfico com Nested Loops, Stream Aggregate, Sort e Clustered Index Seek, com o custo de cada operador">
+        <figcaption><small>casStudio</small><b>Plano de execução</b><span>Estimado e real, com o custo de cada operador.</span></figcaption>
+      </figure>
+      <figure class="shot">
+        <img src="/img/studio-designer-800.webp" srcset="/img/studio-designer-800.webp 800w, /img/studio-designer-1600.webp 1600w" sizes="(max-width:760px) 100vw, 560px" width="800" height="560" loading="lazy" decoding="async" alt="Designer de tabela da dbo.clientes com colunas, tipos de dados, chave primária e propriedades de identidade">
+        <figcaption><small>casStudio</small><b>Designer de tabela</b><span>Colunas, tipos, chaves e script de alteração.</span></figcaption>
+      </figure>
+      <figure class="shot">
+        <img src="/img/studio-monitor-800.webp" srcset="/img/studio-monitor-800.webp 800w, /img/studio-monitor-1600.webp 1600w" sizes="(max-width:760px) 100vw, 560px" width="800" height="560" loading="lazy" decoding="async" alt="Monitor de Atividades com gráficos de processador, tarefas em espera, E/S e lotes por segundo, além da lista de sessões">
+        <figcaption><small>casStudio</small><b>Monitor de Atividades</b><span>Gráficos e sessões ao vivo.</span></figcaption>
+      </figure>
+      <figure class="shot">
+        <img src="/img/studio-backup-800.webp" srcset="/img/studio-backup-800.webp 800w, /img/studio-backup-1600.webp 1600w" sizes="(max-width:760px) 100vw, 560px" width="800" height="560" loading="lazy" decoding="async" alt="Assistente Fazer Backup do Banco de Dados com origem, tipo de backup, conjunto de backup e destino em disco">
+        <figcaption><small>casStudio</small><b>Backup e restore</b><span>O mesmo assistente que você conhece do SSMS.</span></figcaption>
+      </figure>
+    </div>
+  </div>
+</section>
+
+<section id="download" aria-labelledby="t-dl">
+  <div class="wrap">
+    <div class="head">
+      <span class="eyebrow">Download · v0.1.1</span>
+      <h2 id="t-dl">Comece hoje com o casSQL</h2>
+      <p class="lead">Instaladores nativos com serviço do sistema, pacotes portáteis e checksums SHA-256 em toda release.</p>
+    </div>
+    <div class="dl">
+      <div class="card">
+        <h3>Windows x64</h3>
+        <p>Instalador gráfico com serviço nativo e casStudio.</p>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.1.1/casSQL-0.1.1-x86_64-setup.exe">Instalador <small>.exe</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.1.1/casSQL-0.1.1-x86_64.zip">Portátil <small>.zip</small></a>
+      </div>
+      <div class="card">
+        <h3>macOS</h3>
+        <p>Universal: Intel e Apple Silicon.</p>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.1.1/casSQL-0.1.1-universal.dmg">Imagem de disco <small>.dmg</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.1.1/casSQL-0.1.1-universal.pkg">Instalador Apple <small>.pkg</small></a>
+      </div>
+      <div class="card">
+        <h3>Linux</h3>
+        <p>Pacotes com unit systemd e usuário dedicado.</p>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.1.1/cassql_0.1.1_amd64.deb">Debian e Ubuntu <small>.deb</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.1.1/cassql-0.1.1-1.x86_64.rpm">Fedora, RHEL e openSUSE <small>.rpm</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.1.1/cassql-0.1.1-amd64-linux.tar.gz">Qualquer distro <small>.tar.gz</small></a>
+      </div>
+      <div class="card">
+        <h3>Docker</h3>
+        <p>Imagem multi-stage com usuário sem privilégios.</p>
+<pre>git clone https://github.com/cas1260/casSQL
+cd casSQL && cp .env.example .env
+docker compose up -d --build</pre>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="perguntas" aria-labelledby="t-faq">
+  <div class="wrap">
+    <div class="head"><h2 id="t-faq">Perguntas frequentes</h2></div>
+    <div class="faq">
+      <details>
+        <summary><span class="n">01/</span><span class="q">O que é o casSQL?</span><span class="pm" aria-hidden="true"></span></summary>
+        <p class="a">Um banco de dados relacional open source, escrito em Rust, que implementa o protocolo MS-TDS e a linguagem T-SQL do Microsoft SQL Server. Para as ferramentas e os drivers, ele se apresenta como um SQL Server 2025.</p>
+      </details>
+      <details>
+        <summary><span class="n">02/</span><span class="q">Preciso de um driver novo para conectar?</span><span class="pm" aria-hidden="true"></span></summary>
+        <p class="a">Não. SSMS, DBeaver, sqlcmd e os drivers ODBC, JDBC e .NET conectam no casSQL como em um SQL Server: servidor <code>127.0.0.1,1433</code>, autenticação SQL Server e o login <code>sa</code>.</p>
+      </details>
+      <details>
+        <summary><span class="n">03/</span><span class="q">Como trago um banco do SQL Server para o casSQL?</span><span class="pm" aria-hidden="true"></span></summary>
+        <p class="a">Com <code>RESTORE DATABASE</code> a partir de um backup completo (<code>.bak</code>) ou com <code>CREATE DATABASE ... FOR ATTACH</code> usando os arquivos <code>.mdf</code> e <code>.ndf</code>. Tabelas, colunas, linhas e <code>IDENTITY</code> são importados. O passo a passo está no <a href="https://github.com/cas1260/casSQL/blob/main/docs/OPERACAO_E_RESTORE.md" rel="noopener">guia de operação</a>.</p>
+      </details>
+      <details>
+        <summary><span class="n">04/</span><span class="q">Em quais sistemas o casSQL roda?</span><span class="pm" aria-hidden="true"></span></summary>
+        <p class="a">Windows x64, macOS (Intel e Apple Silicon) e Linux, com instaladores nativos, pacotes portáteis e imagem Docker.</p>
+      </details>
+      <details>
+        <summary><span class="n">05/</span><span class="q">Quanto custa o casSQL?</span><span class="pm" aria-hidden="true"></span></summary>
+        <p class="a">Nada. O casSQL é distribuído sob a <a href="https://github.com/cas1260/casSQL/blob/main/LICENSE" rel="noopener">Licença MIT</a> e o código está no GitHub.</p>
+      </details>
+      <details>
+        <summary><span class="n">06/</span><span class="q">Como posso contribuir?</span><span class="pm" aria-hidden="true"></span></summary>
+        <p class="a">Abra uma <a href="https://github.com/cas1260/casSQL/issues" rel="noopener">issue</a> ou um pull request no GitHub. O guia está em <a href="https://github.com/cas1260/casSQL/blob/main/CONTRIBUTING.md" rel="noopener">CONTRIBUTING.md</a>.</p>
+      </details>
+    </div>
+  </div>
+</section>
+
+<section class="final" aria-labelledby="t-final">
+  <svg class="deco" viewBox="0 0 1200 420" preserveAspectRatio="xMidYMid slice" aria-hidden="true"><defs><pattern id="hcd" width="83.14" height="144" patternUnits="userSpaceOnUse"><path d="M41.57 0 83.14 24V72L41.57 96 0 72V24ZM41.57 96V144" fill="none" stroke="#fff" stroke-opacity=".09"/></pattern><radialGradient id="fd2" cx=".5" cy=".5" r=".6"><stop offset=".2" stop-color="#000"/><stop offset="1" stop-color="#fff"/></radialGradient><mask id="m2"><rect width="1200" height="420" fill="url(#fd2)"/></mask></defs><rect width="1200" height="420" fill="url(#hcd)" mask="url(#m2)"/></svg>
+  <div class="wrap">
+    <h2 id="t-final">Seu próximo banco já fala a sua língua</h2>
+    <p>Baixe, conecte o SSMS e rode o seu T-SQL de sempre. Grátis e open source.</p>
+    <div class="ctas">
+      <a class="btn pri" href="https://github.com/cas1260/casSQL/releases/latest"><svg aria-hidden="true"><use href="#down"/></svg>Baixar agora</a>
+      <a class="btn sec" href="https://github.com/cas1260/casSQL" rel="noopener"><svg aria-hidden="true"><use href="#gh"/></svg>Dar uma estrela no GitHub</a>
+    </div>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <div class="foot">
+      <div>
+        <a class="brand" href="/" aria-label="casSQL, início"><svg aria-hidden="true"><use href="#logo"/></svg>casSQL</a>
+        <p style="margin-top:12px;max-width:30em">Banco de dados relacional open source em Rust, compatível com o protocolo e a linguagem do Microsoft SQL Server.</p>
+      </div>
+      <nav aria-labelledby="f-proj">
+        <h2 id="f-proj">Projeto</h2>
+        <ul>
+          <li><a href="https://github.com/cas1260/casSQL" rel="noopener">Repositório no GitHub</a></li>
+          <li><a href="https://github.com/cas1260/casSQL/releases" rel="noopener">Releases</a></li>
+          <li><a href="https://github.com/cas1260/casSQL/blob/main/CHANGELOG.md" rel="noopener">Changelog</a></li>
+          <li><a href="https://github.com/cas1260/casSQL/blob/main/docs/MATRIZ_COMPATIBILIDADE.md" rel="noopener">Matriz de compatibilidade</a></li>
+        </ul>
+      </nav>
+      <nav aria-labelledby="f-com">
+        <h2 id="f-com">Comunidade</h2>
+        <ul>
+          <li><a href="https://github.com/cas1260/casSQL/issues" rel="noopener">Issues</a></li>
+          <li><a href="https://github.com/cas1260/casSQL/blob/main/CONTRIBUTING.md" rel="noopener">Como contribuir</a></li>
+          <li><a href="https://github.com/cas1260/casSQL/blob/main/SECURITY.md" rel="noopener">Segurança</a></li>
+          <li><a href="https://github.com/cas1260/casSQL/blob/main/LICENSE" rel="noopener">Licença MIT</a></li>
+        </ul>
+      </nav>
+      <div>
+        <h2>Autor</h2>
+        <ul>
+          <li>Cleber Almeida Soares</li>
+          <li><a href="mailto:cas1260@gmail.com">cas1260@gmail.com</a></li>
+          <li><a href="https://github.com/cas1260" rel="noopener">github.com/cas1260</a></li>
+        </ul>
+      </div>
+    </div>
+    <div class="legal">
+      <span>© 2026 casSQL. Distribuído sob a Licença MIT.</span>
+      <span>Microsoft e SQL Server são marcas da Microsoft Corporation. O casSQL é um projeto independente.</span>
+    </div>
+  </div>
+</footer>
+<!-- o hash do script abaixo está no CSP do _headers: depois de editar, rode python langpage/csp-hash.py -->
+<script>
+// menu ☰: fecha ao escolher um link, ao tocar fora, com Esc ou ao passar para tela larga
+// links: marcam a seção que está no meio da tela
+(()=>{const m=document.querySelector('.menu'),c=()=>{m.open=false};
+m.addEventListener('click',e=>{if(e.target.closest('nav a'))c()});
+document.addEventListener('click',e=>{if(m.open&&!m.contains(e.target))c()});
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&m.open){c();m.querySelector('summary').focus()}});
+matchMedia('(min-width:1180px)').addEventListener('change',e=>{if(e.matches)c()});
+const L=[...document.querySelectorAll('.links a,.menu nav a[href^="#"]')];
+const io=new IntersectionObserver(es=>es.forEach(x=>{if(!x.isIntersecting)return;
+L.forEach(a=>{const on=a.hash==='#'+x.target.id;a.classList.toggle('on',on);if(on)a.setAttribute('aria-current','true');else a.removeAttribute('aria-current')})}),{rootMargin:'-45% 0px -50% 0px'});
+document.querySelectorAll('main section[id]').forEach(s=>io.observe(s));})();
+</script>
+<a class="float" href="mailto:cas1260@gmail.com" aria-label="Fale com o autor por e-mail"><svg aria-hidden="true"><use href="#mail"/></svg><span>Fale com o autor</span></a>
+</body>
+</html>

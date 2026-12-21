@@ -1,5 +1,5 @@
 // Navegador de Modelos (Template Browser, Ctrl+Alt+T) e "Especificar Valores para Parâmetros de Modelo".
-// Área: PLAN. Contrato: README (`mountTemplateBrowser`, `specifyTemplateParameters`, `templateText`).
+// Dono: agente PLAN. Contrato: README (`mountTemplateBrowser`, `specifyTemplateParameters`, `templateText`).
 // A lógica pura (parâmetros `<nome, tipo, valor>`, filtros) fica em toolslib.js; os modelos em templatedata.js.
 import { h, icon, clear, contextMenu, showDialog, confirmBox, promptBox, showError, simpleTable, toast, errText, input, textarea, field } from './ui.js';
 import { studio } from './studio.js';

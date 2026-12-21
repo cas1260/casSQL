@@ -1,13 +1,18 @@
 // Edição de dados (SSMS "Editar as N Linhas Superiores") e "Selecionar as N Linhas Superiores".
 // Contrato (README): editTopRows(server, db, obj, top) · selectTopRows(server, db, obj, top). T-SQL em editdata-sql.js.
 import { studio } from './studio.js';
-import { h, icon, toolbar, confirmBox, alertBox, showError, toast, showDialog, clear, contextMenu } from './ui.js';
 import { qn, q2, typeFamily } from './sql.js';
 import { loadColumns } from './scripting-meta.js';
 import { selectTopSql } from './scripting-obj.js';
 import * as ED from './editdata-sql.js';
 
+const { h, icon, toolbar, confirmBox, alertBox, showError, toast, showDialog, clear, contextMenu } =
+  typeof document !== 'undefined' ? await import('./ui.js') : {};
 const ROW_H = 21;
+
+export function hasOriginalSource(sql, originalSql, resultCount) {
+  return sql === originalSql && resultCount === 1;
+}
 
 /** Abre uma consulta com SELECT TOP (N) e a executa. */
 export async function selectTopRows(server, db, obj, top = 1000) {
@@ -32,10 +37,11 @@ export async function editTopRows(server, db, obj, top = 200) {
     pk = await primaryKey(server, db, schema, name);
   } catch (e) { return showError(e, 'Editar Linhas'); }
 
+  const originalSql = `SELECT TOP (${Number(top) || 200}) ${cols.map((c) => qn(c.name)).join(', ')}\nFROM ${q2(schema, name)}`;
   const state = {
     rows: [], // {orig:[], row:[], kind:'clean'|'edit'|'new', touched:Set}
-    cur: { r: 0, c: 0 }, editing: null, sel: new Set([0]), readOnly: false, loading: false,
-    sql: `SELECT TOP (${Number(top) || 200}) ${cols.map((c) => qn(c.name)).join(', ')}\nFROM ${q2(schema, name)}`,
+    cur: { r: 0, c: 0 }, editing: null, sel: new Set([0]), readOnly: true, loading: false,
+    sql: originalSql,
     mapping: cols.map((_, i) => i), fullCols: cols,
   };
   let doc;
@@ -168,8 +174,9 @@ export async function editTopRows(server, db, obj, top = 200) {
 
   // ---- edição de célula ----
   function materialize(i) {
+    if (state.readOnly) return null;
     if (state.rows[i]) return state.rows[i];
-    if (i !== state.rows.length || state.readOnly) return null;
+    if (i !== state.rows.length) return null;
     const rec = { orig: state.fullCols.map(() => null), row: state.fullCols.map(() => null), kind: 'new', touched: new Set() };
     state.rows.push(rec);
     return rec;
@@ -320,12 +327,14 @@ export async function editTopRows(server, db, obj, top = 200) {
 
   async function deleteRows() {
     if (state.readOnly) return;
+    const rows = state.rows;
     const idx = [...state.sel].filter((i) => state.rows[i]).sort((a, b) => b - a);
     if (!idx.length) return;
     const a = await confirmBox(`Você está prestes a excluir permanentemente ${idx.length} linha(s). Se você clicar em Sim, não poderá desfazer esse comando.\n\nDeseja continuar?`, 'cas Management Studio', ['Sim', 'Não']);
     if (a !== 'Sim') return;
     for (const i of idx) {
-      const rec = state.rows[i];
+      if (state.rows !== rows) return;
+      const rec = rows[i];
       try {
         if (rec.kind !== 'new') {
           const res = await runOne(ED.withRowCount(ED.deleteStatement(schema, name, state.fullCols, pk, rec.orig)));
@@ -333,7 +342,7 @@ export async function editTopRows(server, db, obj, top = 200) {
           const bad = ED.rowCountProblem(n, pk.length > 0, 'excluir');
           if (bad) { await alertBox(bad, 'cas Management Studio', 'error'); return; }
         }
-        state.rows.splice(i, 1);
+        rows.splice(i, 1);
       } catch (e) { await alertBox(e.message || String(e), 'cas Management Studio', 'error'); return; }
     }
     state.cur.r = Math.max(0, Math.min(state.cur.r, totalRows() - 1));
@@ -348,20 +357,23 @@ export async function editTopRows(server, db, obj, top = 200) {
       const a = await confirmBox('Há alterações não gravadas. Descartá-las e executar a consulta novamente?', 'cas Management Studio', ['Sim', 'Não']);
       if (a !== 'Sim') return;
     }
-    state.sql = sqlBox.value.trim() || state.sql;
+    const sql = sqlBox.value.trim() || state.sql;
+    state.sql = sql;
     sqlMsg.hidden = true;
     state.editing = null;
     studio.status('Executando consulta...', 'busy');
     try {
-      const r = await studio.exec(server, state.sql, { db, maxRows: 100000 });
+      const r = await studio.exec(server, sql, { db, maxRows: 100000 });
       const res = r.results?.[0];
       if (!res) throw new Error('A consulta não devolveu um conjunto de resultados.');
       const map = res.columns.map((c) => colIndexByName.get(c.name) ?? -1);
-      const sameShape = map.every((m) => m >= 0) && new Set(map).size === map.length;
+      const sameShape = map.length === cols.length && map.every((m) => m >= 0) && new Set(map).size === map.length;
       const used = sameShape ? map.map((m) => ({ ...cols[m] })) : res.columns.map((c) => ({ name: c.name, type: c.type, nullable: true, readonly: true, big: false, lob: false }));
-      state.readOnly = !sameShape || !pkOrAllCovered(used);
+      const sourceProven = hasOriginalSource(sql, originalSql, r.results.length);
+      state.readOnly = !sourceProven || !sameShape || !pkOrAllCovered(used);
       state.fullCols = used;
-      if (!sameShape) showMsg('O resultado não corresponde às colunas da tabela: exibindo somente leitura.');
+      if (!sourceProven) showMsg('A origem da consulta não foi comprovada: exibindo somente leitura.');
+      else if (!sameShape) showMsg('O resultado não corresponde às colunas da tabela: exibindo somente leitura.');
       else if (!pkOrAllCovered(used)) showMsg('O resultado não inclui todas as colunas da chave primária: exibindo somente leitura.');
       state.rows = res.rows.map((row) => ({ orig: [...row], row: [...row], kind: 'clean', touched: new Set() }));
       if (res.truncated) showMsg('O resultado foi truncado no limite de linhas.');

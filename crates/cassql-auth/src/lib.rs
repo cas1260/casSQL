@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Mutex, RwLock};
 
-use cassql_core::{CasError, CasResult, ServerConfig};
+use cassql_core::{CasError, CasResult, ServerConfig, det};
+use cassql_core::config::EntraIdentity;
 use chrono::{DateTime, Duration, Utc};
 use pbkdf2::pbkdf2_hmac;
-use rand::rngs::OsRng;
 use rand::{Rng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -103,7 +103,7 @@ impl PasswordHash {
     pub fn from_password_with_iterations(password: &str, iterations: u32) -> Self {
         let rounds = iterations.max(1);
         let mut salt = [0u8; SALT_LEN];
-        OsRng.fill_bytes(&mut salt);
+        det::fill_bytes(&mut salt);
         let mut derived = [0u8; HASH_LEN];
         pbkdf2_hmac::<Sha256>(password.as_bytes(), &salt, rounds, &mut derived);
         let out = Self {
@@ -149,7 +149,32 @@ pub fn verify_password(password: &str, stored: &PasswordHash) -> bool {
     stored.verify(password)
 }
 
-/// Generate a cryptographically random strong password for `sa` via `OsRng`
+struct PasswordRng;
+
+impl RngCore for PasswordRng {
+    fn next_u32(&mut self) -> u32 {
+        let mut bytes = [0; 4];
+        self.fill_bytes(&mut bytes);
+        u32::from_le_bytes(bytes)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut bytes = [0; 8];
+        self.fill_bytes(&mut bytes);
+        u64::from_le_bytes(bytes)
+    }
+
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        det::fill_bytes(dest);
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand::Error> {
+        self.fill_bytes(dest);
+        Ok(())
+    }
+}
+
+/// Generate a cryptographically random strong password for `sa`
 /// that satisfies `PasswordPolicy` (uppercase, lowercase, digit, symbol, 24 chars).
 pub fn generate_random_sa_password() -> String {
     const UPPER: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ";
@@ -159,7 +184,7 @@ pub fn generate_random_sa_password() -> String {
     const ALL: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*-_=+";
     const LEN: usize = 24;
 
-    let mut rng = OsRng;
+    let mut rng = PasswordRng;
     let mut chars = Vec::with_capacity(LEN);
     chars.push(UPPER[rng.gen_range(0..UPPER.len())]);
     chars.push(LOWER[rng.gen_range(0..LOWER.len())]);
@@ -330,7 +355,7 @@ pub enum Permission {
     AlterServerState,
     AlterSettings,
     // SEC: demais permissoes de servidor do SQL Server 2022 (SSMS Propriedades do Servidor > Permissoes).
-    // NOTE: gravadas/listadas/negadas como as outras; o motor nao tem os recursos que elas protegem.
+    // ponytail: gravadas/listadas/negadas como as outras; o motor nao tem os recursos que elas protegem.
     AdministerBulkOperations,
     AlterAnyAvailabilityGroup,
     AlterAnyConnection,
@@ -634,6 +659,9 @@ pub struct LoginInfo {
     pub check_expiration: bool,
     pub must_change: bool,
     pub sid: Vec<u8>,
+    pub windows_login: bool,
+    #[serde(default)]
+    pub entra_login: bool,
 }
 
 /// Row model for `sys.server_principals`.
@@ -705,7 +733,12 @@ pub enum AuditEvent {
 struct LoginRecord {
     principal_id: i32,
     name: String,
-    password_hash: PasswordHash,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    password_hash: Option<PasswordHash>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    windows_login: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    entra: Option<EntraIdentity>,
     default_database: String,
     is_disabled: bool,
     check_policy: bool,
@@ -735,6 +768,10 @@ fn derive_sid(name_key: &str) -> Vec<u8> {
 }
 
 impl LoginRecord {
+    fn windows_sid_hex(&self) -> &str {
+        if self.windows_login { &self.sid_hex } else { "" }
+    }
+
     fn sid(&self) -> Vec<u8> {
         if let Ok(b) = hex::decode(&self.sid_hex) {
             if !b.is_empty() {
@@ -749,6 +786,8 @@ impl LoginRecord {
             check_expiration: self.check_expiration,
             must_change: self.must_change,
             sid: self.sid(),
+            windows_login: self.windows_login,
+            entra_login: self.entra.is_some(),
             principal_id: self.principal_id,
             name: self.name.clone(),
             default_database: self.default_database.clone(),
@@ -779,9 +818,21 @@ struct DatabaseUserRecord {
     principal_id: i32,
     name: String,
     login_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    windows_sid_hex: String,
     default_schema: String,
     created_at: DateTime<Utc>,
     modified_at: DateTime<Utc>,
+}
+
+impl DatabaseUserRecord {
+    fn matches_login(&self, key: &str, login: Option<&LoginRecord>) -> bool {
+        if self.windows_sid_hex.is_empty() {
+            !key.is_empty() && self.login_name == key && !login.is_some_and(|l| l.windows_login)
+        } else {
+            login.is_some_and(|l| l.windows_login && l.sid_hex == self.windows_sid_hex)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -903,6 +954,7 @@ impl DatabaseSecurity {
                 principal_id: 1,
                 name: "dbo".to_string(),
                 login_name: "sa".to_string(),
+                windows_sid_hex: String::new(),
                 default_schema: "dbo".to_string(),
                 created_at: now,
                 modified_at: now,
@@ -941,12 +993,12 @@ impl DatabaseSecurity {
 
     /// Resolve the transitive set of principals (the user, `"public"`, and all directly/indirectly inherited roles).
     fn effective_principals(&self, user_key: &str) -> BTreeSet<String> {
-        let mut visited = BTreeSet::new();
-        let mut queue = VecDeque::new();
-        visited.insert(user_key.to_string());
-        visited.insert("public".to_string());
-        queue.push_back(user_key.to_string());
-        queue.push_back("public".to_string());
+        self.role_closure(&[user_key, "public"])
+    }
+
+    fn role_closure(&self, roots: &[&str]) -> BTreeSet<String> {
+        let mut visited: BTreeSet<_> = roots.iter().map(|root| (*root).to_string()).collect();
+        let mut queue: VecDeque<_> = visited.iter().cloned().collect();
 
         while let Some(member) = queue.pop_front() {
             for (role_key, role) in &self.roles {
@@ -978,7 +1030,7 @@ struct AuthState {
 
 impl AuthState {
     fn bootstrap(sa_password: &str) -> Self {
-        let now = Utc::now();
+        let now = det::now_utc();
         let mut server_roles = BTreeMap::new();
         for &(role_name, role_id) in BUILTIN_SERVER_ROLES {
             server_roles.insert(
@@ -1004,7 +1056,9 @@ impl AuthState {
             LoginRecord {
                 principal_id: 1,
                 name: "sa".to_string(),
-                password_hash: PasswordHash::from_password(sa_password),
+                password_hash: Some(PasswordHash::from_password(sa_password)),
+                windows_login: false,
+                entra: None,
                 default_database: "master".to_string(),
                 is_disabled: false,
                 check_policy: false,
@@ -1042,6 +1096,8 @@ pub struct AuthManager {
     state: RwLock<AuthState>,
     /// SEC: contexto de seguranca por sessao (pilha de EXECUTE AS, SQL dinamico). Chave = spid.
     sessions: Mutex<HashMap<u16, SessionSec>>,
+    /// Falhas do logon Raft por login, só neste nó: o estado replicado não muda.
+    cluster_failures: Mutex<HashMap<String, (u32, std::time::Instant)>>,
 }
 
 /// SEC: um nivel de `EXECUTE AS` (a pilha permite REVERT).
@@ -1107,7 +1163,7 @@ impl AuthManager {
         let (state, bootstrapped) = if security_path.exists() {
             let content = fs::read_to_string(&security_path)?;
             let mut loaded: AuthState = serde_json::from_str(&content)?;
-            let now = Utc::now();
+            let now = det::now_utc();
             for &(role_name, role_id) in BUILTIN_SERVER_ROLES {
                 loaded
                     .server_roles
@@ -1151,6 +1207,7 @@ impl AuthManager {
             audit_path,
             state: RwLock::new(state),
             sessions: Mutex::new(HashMap::new()),
+            cluster_failures: Mutex::default(),
         };
 
         if bootstrapped {
@@ -1161,7 +1218,7 @@ impl AuthManager {
             mgr.persist_state_locked(&guard)?;
             drop(guard);
             mgr.append_audit(&AuditEvent::AdminAction {
-                timestamp: Utc::now(),
+                timestamp: det::now_utc(),
                 actor: "system".to_string(),
                 action: "BOOTSTRAP_SECURITY".to_string(),
                 target: Some("sa".to_string()),
@@ -1182,7 +1239,7 @@ impl AuthManager {
         &self.audit_path
     }
 
-    /// Generate a cryptographically random strong password for `sa` via `OsRng`
+    /// Generate a cryptographically random strong password for `sa`
     /// that satisfies `PasswordPolicy`.
     pub fn generate_random_sa_password() -> String {
         generate_random_sa_password()
@@ -1193,7 +1250,8 @@ impl AuthManager {
         self.rd().is_ok_and(|g| {
             g.logins
                 .get("sa")
-                .is_some_and(|l| l.password_hash.verify(DEFAULT_BOOTSTRAP_SA_PASSWORD))
+                .and_then(|l| l.password_hash.as_ref())
+                .is_some_and(|hash| hash.verify(DEFAULT_BOOTSTRAP_SA_PASSWORD))
         })
     }
 
@@ -1216,7 +1274,7 @@ impl AuthManager {
         self.persist_state_locked(&guard)?;
         drop(guard);
         self.append_audit(&AuditEvent::AdminAction {
-            timestamp: Utc::now(),
+            timestamp: det::now_utc(),
             actor: "sa".to_string(),
             action: "UPDATE_PASSWORD_POLICY".to_string(),
             target: None,
@@ -1248,29 +1306,95 @@ impl AuthManager {
         default_db: Option<&str>,
         check_policy: bool,
     ) -> CasResult<i32> {
+        self.create_login_record(name, Some(password), None, None, default_db, check_policy)
+    }
+
+    #[cfg(windows)]
+    pub fn create_windows_login(&self, name: &str, default_db: Option<&str>) -> CasResult<i32> {
+        use std::ptr::null;
+        use windows_sys::Win32::{Foundation::{GetLastError, ERROR_INSUFFICIENT_BUFFER}, Security::{LookupAccountNameW, SidTypeUser}};
+
+        let name = name.trim();
+        let not_found = || sql_err(15401, "Conta individual do Windows não encontrada. Use DOMÍNIO\\usuário.");
+        if !name.split_once('\\').is_some_and(|(domain, user)| !domain.is_empty() && !user.is_empty() && !user.contains('\\'))
+            || name.contains('\0')
+        {
+            return Err(not_found());
+        }
+        let account: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        let (mut sid_len, mut domain_len, mut kind) = (0, 0, 0);
+        unsafe {
+            LookupAccountNameW(null(), account.as_ptr(), std::ptr::null_mut(), &mut sid_len,
+                std::ptr::null_mut(), &mut domain_len, &mut kind);
+            if GetLastError() != ERROR_INSUFFICIENT_BUFFER || sid_len == 0 || sid_len > 68 || domain_len > 1024 {
+                return Err(not_found());
+            }
+        }
+        let mut sid = vec![0u32; (sid_len as usize).div_ceil(4)];
+        let mut domain = vec![0u16; domain_len as usize];
+        let found = unsafe {
+            LookupAccountNameW(null(), account.as_ptr(), sid.as_mut_ptr().cast(), &mut sid_len,
+                domain.as_mut_ptr(), &mut domain_len, &mut kind)
+        };
+        if found == 0 || kind != SidTypeUser || sid_len as usize > sid.len() * size_of::<u32>() {
+            return Err(not_found());
+        }
+        let sid = unsafe { std::slice::from_raw_parts(sid.as_ptr().cast::<u8>(), sid_len as usize) };
+        self.create_login_record(name, None, Some(sid), None, default_db, false)
+    }
+
+    pub fn create_entra_login(&self, name: &str, identity: EntraIdentity, default_db: Option<&str>) -> CasResult<i32> {
+        if det::is_active() || identity.tenant_id.is_nil() || identity.object_id.is_nil() {
+            return Err(sql_err(40517, "Login Microsoft Entra exige identidade válida em modo standalone."));
+        }
+        self.create_login_record(name, None, None, Some(identity), default_db, false)
+    }
+
+    fn create_login_record(
+        &self,
+        name: &str,
+        password: Option<&str>,
+        windows_sid: Option<&[u8]>,
+        entra: Option<EntraIdentity>,
+        default_db: Option<&str>,
+        check_policy: bool,
+    ) -> CasResult<i32> {
         let trimmed = name.trim();
         let key = normalize_ident(trimmed);
         if key.is_empty() {
             return Err(CasError::Invalid("login name cannot be empty".to_string()));
         }
 
-        let mut guard = self
+        let mut state = self
             .state
             .write()
             .map_err(|_| CasError::Storage("auth lock poisoned".to_string()))?;
-
-        if guard.logins.contains_key(&key) {
+        let mut staged = entra.is_some().then(|| state.clone());
+        let guard = staged.as_mut().unwrap_or(&mut state);
+        if guard.logins.contains_key(&key)
+            || guard.server_roles.contains_key(&key)
+            || (entra.is_some() && guard.has_unbound_login_permissions(&key))
+        {
             return Err(CasError::Sql {
                 number: 15025,
                 message: format!("The server principal '{}' already exists.", trimmed),
             });
         }
 
-        if check_policy || guard.policy.enforce_policy {
+        if let Some(password) = password.filter(|_| check_policy || guard.policy.enforce_policy) {
             guard.policy.validate(password)?;
         }
+        if let Some(sid) = windows_sid {
+            let sid = hex::encode(sid);
+            if guard.logins.values().any(|l| l.windows_login && l.sid_hex == sid) {
+                return Err(sql_err(15025, "A conta do Windows já está vinculada a outro login."));
+            }
+        }
+        if entra.is_some() && guard.logins.values().any(|login| login.entra == entra) {
+            return Err(sql_err(15025, "A identidade Microsoft Entra já está vinculada a outro login."));
+        }
 
-        let now = Utc::now();
+        let now = det::now_utc();
         let principal_id = guard.next_server_principal_id;
         guard.next_server_principal_id += 1;
 
@@ -1282,7 +1406,9 @@ impl AuthManager {
             LoginRecord {
                 principal_id,
                 name: trimmed.to_string(),
-                password_hash: PasswordHash::from_password(password),
+                password_hash: password.map(PasswordHash::from_password),
+                windows_login: windows_sid.is_some(),
+                entra,
                 default_database: default_db
                     .map(|d| d.trim().to_string())
                     .filter(|d| !d.is_empty())
@@ -1296,15 +1422,20 @@ impl AuthManager {
                 modified_at: now,
                 check_expiration: false,
                 must_change: false,
-                sid_hex: hex::encode(derive_sid(&normalize_ident(trimmed))),
+                sid_hex: if let Some(identity) = entra {
+                    hex::encode(identity.object_id.as_bytes())
+                } else {
+                    windows_sid.map(hex::encode).unwrap_or_else(|| hex::encode(derive_sid(&normalize_ident(trimmed))))
+                },
             },
         );
 
-        self.persist_state_locked(&guard)?;
-        drop(guard);
+        self.persist_state_locked(guard)?;
+        if let Some(staged) = staged { *state = staged; }
+        drop(state);
 
         self.append_audit(&AuditEvent::LoginChange {
-            timestamp: Utc::now(),
+            timestamp: det::now_utc(),
             login_name: trimmed.to_string(),
             action: "CREATE_LOGIN".to_string(),
         })?;
@@ -1325,6 +1456,12 @@ impl AuthManager {
                 .logins
                 .get(&key)
                 .ok_or_else(|| CasError::NotFound(format!("login '{}'", name)))?;
+            if login.windows_login {
+                return Err(sql_err(15151, "A senha do login Windows é administrada pelo sistema operacional."));
+            }
+            if login.entra.is_some() {
+                return Err(sql_err(15151, "O login Microsoft Entra não usa senha SQL."));
+            }
             login.check_policy || guard.policy.enforce_policy
         };
 
@@ -1337,8 +1474,8 @@ impl AuthManager {
                 .logins
                 .get_mut(&key)
                 .ok_or_else(|| CasError::NotFound(format!("login '{}'", name)))?;
-            login.password_hash = PasswordHash::from_password(new_password);
-            login.modified_at = Utc::now();
+            login.password_hash = Some(PasswordHash::from_password(new_password));
+            login.modified_at = det::now_utc();
             login.name.clone()
         };
 
@@ -1346,7 +1483,7 @@ impl AuthManager {
         drop(guard);
 
         self.append_audit(&AuditEvent::LoginChange {
-            timestamp: Utc::now(),
+            timestamp: det::now_utc(),
             login_name: login_display,
             action: "ALTER_LOGIN_PASSWORD".to_string(),
         })
@@ -1365,14 +1502,14 @@ impl AuthManager {
             .get_mut(&key)
             .ok_or_else(|| CasError::NotFound(format!("login '{}'", name)))?;
         login.is_disabled = disabled;
-        login.modified_at = Utc::now();
+        login.modified_at = det::now_utc();
         let login_display = login.name.clone();
 
         self.persist_state_locked(&guard)?;
         drop(guard);
 
         self.append_audit(&AuditEvent::LoginChange {
-            timestamp: Utc::now(),
+            timestamp: det::now_utc(),
             login_name: login_display,
             action: if disabled {
                 "DISABLE_LOGIN".to_string()
@@ -1396,14 +1533,14 @@ impl AuthManager {
             .ok_or_else(|| CasError::NotFound(format!("login '{}'", name)))?;
         login.failed_attempts = 0;
         login.locked_until = None;
-        login.modified_at = Utc::now();
+        login.modified_at = det::now_utc();
         let login_display = login.name.clone();
 
         self.persist_state_locked(&guard)?;
         drop(guard);
 
         self.append_audit(&AuditEvent::LoginChange {
-            timestamp: Utc::now(),
+            timestamp: det::now_utc(),
             login_name: login_display,
             action: "UNLOCK_LOGIN".to_string(),
         })
@@ -1423,6 +1560,14 @@ impl AuthManager {
             .write()
             .map_err(|_| CasError::Storage("auth lock poisoned".to_string()))?;
 
+        if guard.logins.get(&key).is_some_and(|login| login.entra.is_some()) {
+            return Err(sql_err(15151, "Use DROP LOGIN para remover o vínculo Microsoft Entra."));
+        }
+        if guard.logins.get(&key).is_some_and(|login| login.windows_login)
+            && guard.databases.values().any(|db| normalize_ident(&db.owner_login) == key)
+        {
+            return Err(sql_err(15174, "Transfira a propriedade dos bancos antes de remover o login Windows."));
+        }
         let removed = guard
             .logins
             .remove(&key)
@@ -1432,7 +1577,7 @@ impl AuthManager {
         drop(guard);
 
         self.append_audit(&AuditEvent::LoginChange {
-            timestamp: Utc::now(),
+            timestamp: det::now_utc(),
             login_name: removed.name,
             action: "DROP_LOGIN".to_string(),
         })
@@ -1482,7 +1627,7 @@ impl AuthManager {
             None => "sa".to_string(),
         };
 
-        let now = Utc::now();
+        let now = det::now_utc();
         let principal_id = guard.next_server_principal_id;
         guard.next_server_principal_id += 1;
 
@@ -1502,7 +1647,7 @@ impl AuthManager {
         drop(guard);
 
         self.append_audit(&AuditEvent::AdminAction {
-            timestamp: Utc::now(),
+            timestamp: det::now_utc(),
             actor: "sa".to_string(),
             action: "CREATE_SERVER_ROLE".to_string(),
             target: Some(trimmed.to_string()),
@@ -1546,6 +1691,11 @@ impl AuthManager {
                 "The role has members. It must be empty before it can be dropped.",
             ));
         }
+        if guard.server_roles.iter().any(|(key, role)| {
+            key != &role_key && normalize_ident(&role.owner_login) == role_key
+        }) {
+            return Err(sql_err(15174, "Transfira a propriedade antes de remover o papel de servidor."));
+        }
 
         let removed = guard.server_roles.remove(&role_key).expect("checked above");
         guard
@@ -1556,7 +1706,7 @@ impl AuthManager {
         drop(guard);
 
         self.append_audit(&AuditEvent::AdminAction {
-            timestamp: Utc::now(),
+            timestamp: det::now_utc(),
             actor: "sa".to_string(),
             action: "DROP_SERVER_ROLE".to_string(),
             target: Some(removed.name),
@@ -1603,7 +1753,7 @@ impl AuthManager {
             }
             if let Some(mut rec) = guard.server_roles.remove(&old_key) {
                 rec.name = new_trimmed.to_string();
-                rec.modified_at = Utc::now();
+                rec.modified_at = det::now_utc();
                 guard.server_roles.insert(new_key.clone(), rec);
             }
             for login in guard.logins.values_mut() {
@@ -1630,7 +1780,7 @@ impl AuthManager {
         drop(guard);
 
         self.append_audit(&AuditEvent::AdminAction {
-            timestamp: Utc::now(),
+            timestamp: det::now_utc(),
             actor: "sa".to_string(),
             action: "RENAME_SERVER_ROLE".to_string(),
             target: Some(new_trimmed.to_string()),
@@ -1646,56 +1796,32 @@ impl AuthManager {
 
     /// Add a login to a server-level role (e.g. `sysadmin`, `securityadmin`, `dbcreator`, or user-defined).
     pub fn add_server_role_member(&self, role_name: &str, login_name: &str) -> CasResult<()> {
-        let role_key = normalize_ident(role_name);
-        let login_key = normalize_ident(login_name);
-        let mut guard = self
-            .state
-            .write()
-            .map_err(|_| CasError::Storage("auth lock poisoned".to_string()))?;
-
-        if !guard.server_roles.contains_key(&role_key) {
-            return Err(CasError::NotFound(format!("server role '{}'", role_name)));
-        }
-        let login = guard
-            .logins
-            .get_mut(&login_key)
-            .ok_or_else(|| CasError::NotFound(format!("login '{}'", login_name)))?;
-        login.server_roles.insert(role_key.clone());
-        login.modified_at = Utc::now();
-        let login_display = login.name.clone();
-
-        self.persist_state_locked(&guard)?;
-        drop(guard);
-
-        self.append_audit(&AuditEvent::AdminAction {
-            timestamp: Utc::now(),
-            actor: "sa".to_string(),
-            action: format!("ADD_SERVER_ROLE_MEMBER:{}", role_key),
-            target: Some(login_display),
-            database: None,
-        })
+        self.change_server_role_member(None, role_name, login_name, true)
     }
 
     /// Remove a login from a server-level role (cannot remove `public`, nor `sysadmin` from `sa`).
     pub fn drop_server_role_member(&self, role_name: &str, login_name: &str) -> CasResult<()> {
+        self.change_server_role_member(None, role_name, login_name, false)
+    }
+
+    fn change_server_role_member(&self, caller: Option<&Caller>, role_name: &str, login_name: &str, add: bool) -> CasResult<()> {
         let role_key = normalize_ident(role_name);
         let login_key = normalize_ident(login_name);
-        if role_key == "public" {
+        let mut guard = self.wr()?;
+        if let Some(caller) = caller {
+            Self::authorize_server_role_member(&guard, caller, role_name, login_name, &role_key, &login_key, add)?;
+        }
+        if !add && role_key == "public" {
             return Err(CasError::Permission(
                 "Cannot remove a login from the 'public' server role.".to_string(),
             ));
         }
-        if login_key == "sa" && role_key == "sysadmin" {
+        if !add && login_key == "sa" && role_key == "sysadmin" {
             return Err(CasError::Permission(
                 "Cannot remove 'sa' from the 'sysadmin' server role.".to_string(),
             ));
         }
 
-        let mut guard = self
-            .state
-            .write()
-            .map_err(|_| CasError::Storage("auth lock poisoned".to_string()))?;
-
         if !guard.server_roles.contains_key(&role_key) {
             return Err(CasError::NotFound(format!("server role '{}'", role_name)));
         }
@@ -1703,17 +1829,23 @@ impl AuthManager {
             .logins
             .get_mut(&login_key)
             .ok_or_else(|| CasError::NotFound(format!("login '{}'", login_name)))?;
-        login.server_roles.remove(&role_key);
-        login.modified_at = Utc::now();
+        let action = if add {
+            login.server_roles.insert(role_key.clone());
+            "ADD_SERVER_ROLE_MEMBER"
+        } else {
+            login.server_roles.remove(&role_key);
+            "DROP_SERVER_ROLE_MEMBER"
+        };
+        login.modified_at = det::now_utc();
         let login_display = login.name.clone();
 
         self.persist_state_locked(&guard)?;
         drop(guard);
 
         self.append_audit(&AuditEvent::AdminAction {
-            timestamp: Utc::now(),
+            timestamp: det::now_utc(),
             actor: "sa".to_string(),
-            action: format!("DROP_SERVER_ROLE_MEMBER:{}", role_key),
+            action: format!("{action}:{role_key}"),
             target: Some(login_display),
             database: None,
         })
@@ -1724,6 +1856,52 @@ impl AuthManager {
         let key = normalize_ident(name);
         let guard = self.state.read().ok()?;
         guard.logins.get(&key).map(LoginRecord::to_info)
+    }
+
+    pub fn authorize_cluster_login(&self, name: &str, principal_id: Option<i32>) -> CasResult<()> {
+        let guard = self.rd()?;
+        let key = normalize_ident(name);
+        guard.cluster_login(&key, principal_id).map(|_| ())
+    }
+
+    /// O logon Raft não grava no estado replicado; tentativas e bloqueio ficam em memória neste nó.
+    pub fn authenticate_cluster(&self, name: &str, password: &str) -> CasResult<AuthSession> {
+        let guard = self.rd()?;
+        let key = normalize_ident(name);
+        let (max_attempts, lockout) = (guard.policy.max_failed_attempts,
+            std::time::Duration::from_secs(guard.policy.lockout_duration_secs.max(1) as u64));
+        let failure = |reason: &str| {
+            let _ = self.append_audit(&AuditEvent::LoginFailure {
+                timestamp: det::now_utc(), login_name: name.to_string(), reason: reason.into(),
+            });
+            sql_err(18456, "Falha no logon SQL do cluster.")
+        };
+        let now = std::time::Instant::now();
+        {
+            let mut failures = self.cluster_failures.lock().unwrap_or_else(|error| error.into_inner());
+            failures.retain(|_, (_, last)| now.duration_since(*last) < lockout);
+            if max_attempts > 0 && failures.get(&key).is_some_and(|(count, _)| *count >= max_attempts) {
+                drop(failures);
+                return Err(failure("cluster_login_locked_out"));
+            }
+        }
+        let Ok(login) = guard.cluster_login(&key, None) else { return Err(failure("cluster_login_unavailable")) };
+        if !login.password_hash.as_ref().is_some_and(|hash| hash.verify(password)) {
+            let mut failures = self.cluster_failures.lock().unwrap_or_else(|error| error.into_inner());
+            // ponytail: limite de entradas evita crescimento com nomes inventados; contador por IP só se houver ataque distribuído real.
+            if failures.len() < 4096 || failures.contains_key(&key) {
+                let entry = failures.entry(key).or_insert((0, now));
+                *entry = (entry.0.saturating_add(1), now);
+            }
+            drop(failures);
+            return Err(failure("cluster_invalid_credentials"));
+        }
+        self.cluster_failures.lock().unwrap_or_else(|error| error.into_inner()).remove(&key);
+        Ok(AuthSession {
+            login_name: login.name.clone(), principal_id: login.principal_id,
+            default_database: "master".into(), server_roles: login.server_roles.iter().cloned().collect(),
+            is_sysadmin: login.server_roles.contains("sysadmin"), authenticated_at: det::now_utc(),
+        })
     }
 
     /// List all logins (excluding password hashes).
@@ -1738,7 +1916,7 @@ impl AuthManager {
     /// lockout enforcement, audit logging, and SQL Server error 18456 on failure.
     pub fn authenticate(&self, username: &str, password: &str) -> CasResult<AuthSession> {
         let key = normalize_ident(username);
-        let now = Utc::now();
+        let now = det::now_utc();
 
         let mut guard = self
             .state
@@ -1760,8 +1938,11 @@ impl AuthManager {
 
         let login_display = login.name.clone();
 
+        let Some(hash) = login.password_hash.as_ref().filter(|_| !login.windows_login && login.entra.is_none()) else {
+            return Err(login_failed_error(username));
+        };
         // SEC: 18470 = conta desabilitada (o SQL Server so informa depois de validar a senha).
-        if login.is_disabled && login.password_hash.verify(password) {
+        if login.is_disabled && hash.verify(password) {
             drop(guard);
             let _ = self.append_audit(&AuditEvent::LoginFailure {
                 timestamp: now,
@@ -1796,7 +1977,7 @@ impl AuthManager {
             }
         }
 
-        if !login.password_hash.verify(password) {
+        if !hash.verify(password) {
             let mut reason = "invalid_credentials".to_string();
             if login.check_policy {
                 login.failed_attempts = login.failed_attempts.saturating_add(1);
@@ -1855,6 +2036,80 @@ impl AuthManager {
         Ok(session)
     }
 
+    /// Chamado pelo TDS somente após o provedor validar o token.
+    pub fn authenticate_entra(&self, identity: EntraIdentity) -> CasResult<AuthSession> {
+        let now = det::now_utc();
+        let state = self.rd()?;
+        let mut matching = state.logins.iter().filter(|(_, login)| login.entra == Some(identity));
+        let (key, login) = matching.next().ok_or_else(|| login_failed_error("Microsoft Entra"))?;
+        if matching.next().is_some() || login.is_disabled || !state.server_perm(key, Permission::ConnectSql, None) {
+            return Err(login_failed_error("Microsoft Entra"));
+        }
+        let session = AuthSession {
+            login_name: login.name.clone(),
+            principal_id: login.principal_id,
+            default_database: login.default_database.clone(),
+            server_roles: login.server_roles.iter().cloned().collect(),
+            is_sysadmin: state.login_is_sysadmin(key),
+            authenticated_at: now,
+        };
+        drop(state);
+        self.append_audit(&AuditEvent::LoginSuccess {
+            timestamp: now, login_name: session.login_name.clone(), principal_id: session.principal_id,
+        })?;
+        Ok(session)
+    }
+
+    pub fn authorize_entra_session(&self, name: &str, principal_id: i32, database: Option<&str>) -> CasResult<()> {
+        let state = self.rd()?;
+        let key = normalize_ident(name);
+        if !state.logins.get(&key).is_some_and(|login| {
+            login.principal_id == principal_id && login.entra.is_some() && !login.is_disabled
+                && state.server_perm(&key, Permission::ConnectSql, None)
+                && database.is_none_or(|database| {
+                    state.resolve_ctx_with_guest_policy(&key, None, &normalize_ident(database), true).is_some()
+                })
+        }) {
+            return Err(login_failed_error("Microsoft Entra"));
+        }
+        Ok(())
+    }
+
+    /// Recebe somente o SID do token autenticado pelo SSPI, nunca um nome fornecido pelo cliente.
+    #[cfg(windows)]
+    pub fn authenticate_windows_sid(&self, sid: &[u8]) -> CasResult<AuthSession> {
+        let sid = hex::encode(sid);
+        let now = det::now_utc();
+        let guard = self.rd()?;
+        let found = guard.logins.iter().find(|(_, login)| login.windows_login && login.sid_hex == sid);
+        let reason = match found {
+            None => Some("unknown_windows_sid"),
+            Some((_, login)) if login.is_disabled => Some("login_disabled"),
+            Some((key, _)) if !guard.server_perm(key, Permission::ConnectSql, None) => Some("connect_sql_denied"),
+            Some(_) => None,
+        };
+        if let Some(reason) = reason {
+            let login_name = found.map_or_else(|| format!("SID:{sid}"), |(_, l)| l.name.clone());
+            drop(guard);
+            let _ = self.append_audit(&AuditEvent::LoginFailure { timestamp: now, login_name, reason: reason.to_string() });
+            return Err(login_failed_error("Windows"));
+        }
+        let (key, login) = found.ok_or_else(|| login_failed_error("Windows"))?;
+        let session = AuthSession {
+            login_name: login.name.clone(),
+            principal_id: login.principal_id,
+            default_database: login.default_database.clone(),
+            server_roles: login.server_roles.iter().cloned().collect(),
+            is_sysadmin: guard.login_is_sysadmin(key),
+            authenticated_at: now,
+        };
+        drop(guard);
+        self.append_audit(&AuditEvent::LoginSuccess {
+            timestamp: now, login_name: session.login_name.clone(), principal_id: session.principal_id,
+        })?;
+        Ok(session)
+    }
+
     /// Create a database user mapped to an existing server login.
     pub fn create_user(&self, db: &str, user_name: &str, login_name: &str) -> CasResult<i32> {
         self.create_user_with_schema(db, user_name, login_name, None)
@@ -1882,11 +2137,10 @@ impl AuthManager {
             .write()
             .map_err(|_| CasError::Storage("auth lock poisoned".to_string()))?;
 
-        if !guard.logins.contains_key(&login_key) {
-            return Err(CasError::NotFound(format!("login '{}'", login_name)));
-        }
+        let login = guard.logins.get(&login_key).ok_or_else(|| CasError::NotFound(format!("login '{}'", login_name)))?;
+        let windows_sid_hex = login.windows_sid_hex().to_string();
 
-        let now = Utc::now();
+        let now = det::now_utc();
         let db_sec = guard
             .databases
             .entry(db_key.clone())
@@ -1912,6 +2166,7 @@ impl AuthManager {
                 principal_id,
                 name: user_name.trim().to_string(),
                 login_name: login_key,
+                windows_sid_hex,
                 default_schema: default_schema
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
@@ -1925,7 +2180,7 @@ impl AuthManager {
         drop(guard);
 
         self.append_audit(&AuditEvent::AdminAction {
-            timestamp: Utc::now(),
+            timestamp: det::now_utc(),
             actor: "sa".to_string(),
             action: "CREATE_USER".to_string(),
             target: Some(user_name.trim().to_string()),
@@ -1968,7 +2223,7 @@ impl AuthManager {
         drop(guard);
 
         self.append_audit(&AuditEvent::AdminAction {
-            timestamp: Utc::now(),
+            timestamp: det::now_utc(),
             actor: "sa".to_string(),
             action: "DROP_USER".to_string(),
             target: Some(removed.name),
@@ -1991,7 +2246,10 @@ impl AuthManager {
             .write()
             .map_err(|_| CasError::Storage("auth lock poisoned".to_string()))?;
 
-        let now = Utc::now();
+        if guard.db_view(&db_key).has_principal(&role_key) {
+            return Err(sql_err(15023, "Usuário ou papel já existente."));
+        }
+        let now = det::now_utc();
         let db_sec = guard
             .databases
             .entry(db_key.clone())
@@ -2028,7 +2286,7 @@ impl AuthManager {
         drop(guard);
 
         self.append_audit(&AuditEvent::AdminAction {
-            timestamp: Utc::now(),
+            timestamp: det::now_utc(),
             actor: "sa".to_string(),
             action: "CREATE_ROLE".to_string(),
             target: Some(role_name.trim().to_string()),
@@ -2076,7 +2334,7 @@ impl AuthManager {
         drop(guard);
 
         self.append_audit(&AuditEvent::AdminAction {
-            timestamp: Utc::now(),
+            timestamp: det::now_utc(),
             actor: "sa".to_string(),
             action: "DROP_ROLE".to_string(),
             target: Some(removed.name),
@@ -2109,7 +2367,7 @@ impl AuthManager {
             .write()
             .map_err(|_| CasError::Storage("auth lock poisoned".to_string()))?;
 
-        let now = Utc::now();
+        let now = det::now_utc();
         let db_sec = guard
             .databases
             .entry(db_key.clone())
@@ -2150,7 +2408,7 @@ impl AuthManager {
         drop(guard);
 
         self.append_audit(&AuditEvent::AdminAction {
-            timestamp: Utc::now(),
+            timestamp: det::now_utc(),
             actor: "sa".to_string(),
             action: format!("ADD_ROLE_MEMBER:{}", role_key),
             target: Some(member_name.trim().to_string()),
@@ -2184,13 +2442,13 @@ impl AuthManager {
             .ok_or_else(|| CasError::NotFound(format!("role '{}' in database '{}'", role_name, db)))?;
 
         role.members.remove(&member_key);
-        role.modified_at = Utc::now();
+        role.modified_at = det::now_utc();
 
         self.persist_state_locked(&guard)?;
         drop(guard);
 
         self.append_audit(&AuditEvent::AdminAction {
-            timestamp: Utc::now(),
+            timestamp: det::now_utc(),
             actor: "sa".to_string(),
             action: format!("DROP_ROLE_MEMBER:{}", role_key),
             target: Some(member_name.trim().to_string()),
@@ -2246,7 +2504,7 @@ impl AuthManager {
             .write()
             .map_err(|_| CasError::Storage("auth lock poisoned".to_string()))?;
 
-        let now = Utc::now();
+        let now = det::now_utc();
         let db_sec = guard
             .databases
             .entry(db_key.clone())
@@ -2287,7 +2545,7 @@ impl AuthManager {
             PermissionState::GrantWithGrantOption => "GRANT_WITH_GRANT_OPTION",
         };
         self.append_audit(&AuditEvent::PermissionChange {
-            timestamp: Utc::now(),
+            timestamp: det::now_utc(),
             database: db_key,
             grantee: grantee_key,
             object: obj_norm,
@@ -2328,7 +2586,7 @@ impl AuthManager {
         drop(guard);
 
         self.append_audit(&AuditEvent::PermissionChange {
-            timestamp: Utc::now(),
+            timestamp: det::now_utc(),
             database: db_key,
             grantee: grantee_key,
             object: obj_norm,
@@ -2384,7 +2642,7 @@ impl AuthManager {
         let Some((user_key, _)) = db_sec
             .users
             .iter()
-            .find(|(_, u)| u.login_name == login_key)
+            .find(|(_, u)| u.matches_login(&login_key, Some(login_rec)))
         else {
             return Err(permission_denied_error(login, db, object, perm));
         };
@@ -2433,8 +2691,8 @@ impl AuthManager {
             rows.push(ServerPrincipalRow {
                 name: login.name.clone(),
                 principal_id: login.principal_id,
-                principal_type: "S".to_string(),
-                type_desc: "SQL_LOGIN".to_string(),
+                principal_type: if login.entra.is_some() { "E" } else if login.windows_login { "U" } else { "S" }.into(),
+                type_desc: if login.entra.is_some() { "EXTERNAL_LOGIN" } else if login.windows_login { "WINDOWS_LOGIN" } else { "SQL_LOGIN" }.into(),
                 is_disabled: login.is_disabled,
                 create_date: login.created_at,
                 modify_date: login.modified_at,
@@ -2507,8 +2765,8 @@ impl AuthManager {
             rows.push(DatabasePrincipalRow {
                 name: user.name.clone(),
                 principal_id: user.principal_id,
-                principal_type: "S".to_string(),
-                type_desc: "SQL_USER".to_string(),
+                principal_type: if user.windows_sid_hex.is_empty() { "S" } else { "U" }.into(),
+                type_desc: if user.windows_sid_hex.is_empty() { "SQL_USER" } else { "WINDOWS_USER" }.into(),
                 default_schema_name: Some(user.default_schema.clone()),
                 create_date: user.created_at,
                 modify_date: user.modified_at,
@@ -2577,7 +2835,7 @@ impl AuthManager {
         database: Option<&str>,
     ) -> CasResult<()> {
         self.append_audit(&AuditEvent::AdminAction {
-            timestamp: Utc::now(),
+            timestamp: det::now_utc(),
             actor: actor.to_string(),
             action: action.to_string(),
             target: target.map(str::to_string),
@@ -2617,11 +2875,12 @@ impl AuthManager {
     }
 
     fn persist_state_locked(&self, state: &AuthState) -> CasResult<()> {
+        det::ensure_writable()?;
         fs::create_dir_all(&self.data_dir)?;
         let json = serde_json::to_string_pretty(state)?;
 
         let mut rand_suffix = [0u8; 8];
-        OsRng.fill_bytes(&mut rand_suffix);
+        det::fill_bytes(&mut rand_suffix);
         let tmp_name = format!(
             "{}.tmp.{}.{}",
             SECURITY_FILE_NAME,
@@ -2644,7 +2903,26 @@ impl AuthManager {
             file.sync_all()?;
         }
 
+        #[cfg(windows)]
+        if det::is_active() {
+            use std::os::windows::ffi::OsStrExt;
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
+            }
+            const REPLACE_EXISTING: u32 = 1;
+            const WRITE_THROUGH: u32 = 8;
+            let src: Vec<_> = tmp_path.as_os_str().encode_wide().chain([0]).collect();
+            let dst: Vec<_> = self.security_path.as_os_str().encode_wide().chain([0]).collect();
+            // SAFETY: vetores terminados em zero permanecem vivos na chamada síncrona.
+            if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), REPLACE_EXISTING | WRITE_THROUGH) } == 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            return Ok(());
+        }
         fs::rename(&tmp_path, &self.security_path)?;
+        #[cfg(unix)]
+        if det::is_active() { fs::File::open(&self.data_dir)?.sync_all()?; }
         Ok(())
     }
 }
@@ -2708,10 +2986,27 @@ fn implied_perm(effective: &BTreeSet<String>, perm: Permission) -> (bool, bool) 
 }
 
 impl AuthState {
+    fn has_unbound_login_permissions(&self, key: &str) -> bool {
+        self.databases.values().any(|db| {
+            normalize_ident(&db.owner_login) == key || db.users.values().any(|user| user.login_name == key)
+        }) || self.server_roles.values().any(|role| normalize_ident(&role.owner_login) == key)
+            || self.server_permissions.iter().any(|entry| entry.grantee == key || entry.object.as_deref() == Some(key))
+    }
+
+    fn cluster_login(&self, key: &str, principal_id: Option<i32>) -> CasResult<&LoginRecord> {
+        self.logins.get(key).filter(|login| {
+            principal_id.is_none_or(|id| id == login.principal_id) && !login.is_disabled
+                && !login.windows_login && login.entra.is_none() && !login.check_policy && !login.check_expiration
+                && !login.must_change && login.failed_attempts == 0 && login.locked_until.is_none()
+                && login.default_database.eq_ignore_ascii_case("master")
+                && self.server_perm(key, Permission::ConnectSql, None)
+                && self.resolve_ctx_with_guest_policy(key, None, "master", true).is_some()
+        }).ok_or_else(|| sql_err(18456, "A identidade SQL não está autorizada neste cluster."))
+    }
     fn db_view(&self, db_key: &str) -> std::borrow::Cow<'_, DatabaseSecurity> {
         match self.databases.get(db_key) {
             Some(d) => std::borrow::Cow::Borrowed(d),
-            None => std::borrow::Cow::Owned(DatabaseSecurity::new_bootstrapped(Utc::now())),
+            None => std::borrow::Cow::Owned(DatabaseSecurity::new_bootstrapped(det::now_utc())),
         }
     }
 
@@ -2723,6 +3018,10 @@ impl AuthState {
 
     /// Contexto de seguranca do chamador no banco; `None` = sem acesso ao banco (erro 916).
     fn resolve_ctx(&self, login_key: &str, as_user: Option<&str>, db_key: &str) -> Option<Ctx> {
+        self.resolve_ctx_with_guest_policy(login_key, as_user, db_key, false)
+    }
+
+    fn resolve_ctx_with_guest_policy(&self, login_key: &str, as_user: Option<&str>, db_key: &str, check_guest_connect: bool) -> Option<Ctx> {
         if as_user.is_none() && self.login_is_sysadmin(login_key) {
             return Some(Ctx {
                 sysadmin: true,
@@ -2743,35 +3042,22 @@ impl AuthState {
                 } else {
                     db.users
                         .iter()
-                        .find(|(k, u)| {
-                            k.as_str() != "dbo" && !u.login_name.is_empty() && u.login_name == login_key
-                        })
+                        .find(|(k, u)| k.as_str() != "dbo" && u.matches_login(login_key, self.logins.get(login_key)))
                         .map(|(k, _)| k.clone())
                 }
             }
         };
-        let user_key = match user_key {
-            Some(k) => k,
-            None => {
-                if GUEST_DATABASES.contains(&db_key) || db.users.contains_key("guest") {
-                    let mut effective = db.effective_principals("guest");
-                    effective.insert("guest".to_string());
-                    return Some(Ctx {
-                        sysadmin: false,
-                        dbo: false,
-                        user: "guest".to_string(),
-                        effective,
-                    });
-                }
-                return None;
-            }
-        };
+        let guest_fallback = user_key.is_none();
+        let user_key = user_key.or_else(|| {
+            (GUEST_DATABASES.contains(&db_key) || db.users.contains_key("guest")).then(|| "guest".to_string())
+        })?;
         let mut effective = db.effective_principals(&user_key);
         if user_key == "dbo" {
             effective.insert("db_owner".to_string());
         }
-        let dbo = user_key == "dbo" || effective.contains("db_owner");
+        let dbo = !guest_fallback && (user_key == "dbo" || effective.contains("db_owner"));
         if !dbo
+            && (!guest_fallback || check_guest_connect)
             && db.permissions.iter().any(|p| {
                 p.state == PermissionState::Deny
                     && p.permission == Permission::Connect
@@ -2849,6 +3135,18 @@ impl AuthState {
             };
         }
         let any_col_entry = !col_grant.is_empty() || !col_deny.is_empty();
+        // `[""]` = "alguma coluna" (`COUNT(*)`, `WHERE 1 = 0`, MERGE, UPDATE/DELETE com FROM): basta uma coluna com GRANT e sem
+        // DENY. Antes só a tabela inteira valia, e quem tinha `SELECT (id)` recebia 230 na coluna `''` (NEO5A/NEO5B r19).
+        if cols.len() == 1 && cols[0].is_empty() && !table_deny_hard {
+            let alguma = if table_grant && !obj_deny {
+                true
+            } else {
+                col_grant.iter().any(|c| !col_deny.contains(c))
+            };
+            if alguma {
+                return Verdict::Allowed;
+            }
+        }
         for c in cols {
             let c = c.to_ascii_lowercase();
             let blocked = col_deny.contains(&c)
@@ -2871,17 +3169,18 @@ impl AuthState {
         let Some(login) = self.logins.get(login_key) else {
             return false;
         };
-        if login.server_roles.contains("sysadmin") {
+        self.server_perm_for_roles(login_key, &login.server_roles, perm, object)
+    }
+
+    fn server_perm_for_roles(&self, login_key: &str, roles: &BTreeSet<String>, perm: Permission, object: Option<&str>) -> bool {
+        if roles.contains("sysadmin") {
             return true;
         }
-        let mut principals: BTreeSet<String> = login.server_roles.clone();
-        principals.insert(login_key.to_string());
-        principals.insert("public".to_string());
         let mut granted = matches!(
             (perm, ()),
             (Permission::ConnectSql, _) | (Permission::ViewAnyDatabase, _)
         );
-        let has = |r: &str| login.server_roles.contains(r);
+        let has = |r: &str| roles.contains(r);
         if (has("dbcreator")
             && matches!(
                 perm,
@@ -2907,7 +3206,7 @@ impl AuthState {
         }
         let mut denied = false;
         for e in &self.server_permissions {
-            if !principals.contains(&e.grantee) || !e.permission.covers(perm) {
+            if !(e.grantee == login_key || e.grantee == "public" || roles.contains(&e.grantee)) || !e.permission.covers(perm) {
                 continue;
             }
             if let Some(o) = object {
@@ -3314,7 +3613,7 @@ impl AuthManager {
     pub fn set_database_encryption(&self, db: &str, on: bool) -> CasResult<()> {
         let db_key = normalize_ident(db);
         let mut guard = self.wr()?;
-        let now = Utc::now();
+        let now = det::now_utc();
         let dbs = guard
             .databases
             .entry(db_key)
@@ -3341,7 +3640,7 @@ impl AuthManager {
     pub fn set_database_owner(&self, db: &str, owner_login: &str) -> CasResult<()> {
         let db_key = normalize_ident(db);
         let mut guard = self.wr()?;
-        let now = Utc::now();
+        let now = det::now_utc();
         let owner_name = guard
             .logins
             .get(&normalize_ident(owner_login))
@@ -3401,11 +3700,21 @@ impl AuthManager {
         let Some(ctx) = guard.resolve_ctx(&login_key, caller.as_user.as_deref(), db_key) else {
             return false;
         };
-        if ctx.sysadmin || ctx.dbo || ctx.effective.contains("db_securityadmin") {
+        if ctx.sysadmin || ctx.dbo {
             return true;
         }
         let dbs = guard.db_view(db_key);
         let target = spec.object.clone();
+        let object = target.as_deref().unwrap_or("");
+        let (schema, name) = match spec.class {
+            PermClass::Object => object.split_once('.').unwrap_or(("dbo", object)),
+            PermClass::Schema => (object, ""),
+            _ => ("", ""),
+        };
+        if matches!(AuthState::verdict(&dbs, &ctx, schema, name, spec.permission, &spec.columns), Verdict::Denied) {
+            return false;
+        }
+        if ctx.effective.contains("db_securityadmin") { return true; }
         dbs.permissions.iter().any(|p| {
             p.state == PermissionState::GrantWithGrantOption
                 && ctx.effective.contains(&p.grantee)
@@ -3414,6 +3723,9 @@ impl AuthManager {
                 && (p.object == target
                     || (p.class == PermClass::Object && object_matches(&p.object, &target))
                     || (p.class == PermClass::Database))
+                // A opção de concessão por coluna não autoriza conceder a tabela inteira.
+                && (!p.col_scoped || (!spec.columns.is_empty()
+                    && spec.columns.iter().all(|col| p.columns.contains(&col.to_ascii_lowercase()))))
         })
     }
 
@@ -3445,24 +3757,13 @@ impl AuthManager {
                 )
             });
         }
-        let grantor = grantor_as
-            .map(normalize_ident)
-            .unwrap_or_else(|| normalize_ident(&caller.as_user.clone().unwrap_or_else(|| {
-                guard
-                    .db_view(&db_key)
-                    .users
-                    .iter()
-                    .find(|(_, u)| u.login_name == normalize_ident(&caller.login))
-                    .map(|(k, _)| k.clone())
-                    .unwrap_or_default()
-            })));
-        let now = Utc::now();
-        let dbs = guard
-            .databases
-            .entry(db_key.clone())
-            .or_insert_with(|| DatabaseSecurity::new_bootstrapped(now));
-        dbs.ensure_builtin_roles(now);
-        if !dbs.has_principal(&grantee_key) && grantee_key != "guest" {
+        let grantor = grantor_as.map(normalize_ident).unwrap_or_else(|| {
+            guard.resolve_ctx(&normalize_ident(&caller.login), caller.as_user.as_deref(), &db_key)
+                .map(|ctx| ctx.user).unwrap_or_default()
+        });
+        let now = det::now_utc();
+        // Recusa antes de criar o registro do banco em memória.
+        if !guard.db_view(&db_key).has_principal(&grantee_key) && grantee_key != "guest" {
             return Err(sql_err(
                 15151,
                 format!(
@@ -3471,6 +3772,8 @@ impl AuthManager {
                 ),
             ));
         }
+        let dbs = guard.databases.entry(db_key.clone()).or_insert_with(|| DatabaseSecurity::new_bootstrapped(now));
+        dbs.ensure_builtin_roles(now);
         let cols: Vec<String> = spec.columns.iter().map(|c| c.to_ascii_lowercase()).collect();
         let same = |p: &PermissionEntry| {
             p.grantee == grantee_key
@@ -3543,8 +3846,8 @@ impl AuthManager {
         dbs.permissions.retain(|p| !(p.col_scoped && p.columns.is_empty()));
         self.persist_state_locked(&guard)?;
         drop(guard);
-        let _ = self.append_audit(&AuditEvent::PermissionChange {
-            timestamp: Utc::now(),
+        let audit = self.append_audit(&AuditEvent::PermissionChange {
+            timestamp: det::now_utc(),
             database: db_key,
             grantee: grantee_key,
             object: spec.object.clone(),
@@ -3556,6 +3859,7 @@ impl AuthManager {
             }
             .to_string(),
         });
+        audit?;
         Ok(())
     }
 
@@ -3633,7 +3937,19 @@ impl AuthManager {
                 format!("'{}' is not a valid login or you do not have permission.", login_name),
             ));
         }
-        let now = Utc::now();
+        let login = guard.logins.get(&login_key);
+        let windows_sid_hex = login.map(LoginRecord::windows_sid_hex).unwrap_or_default().to_string();
+        let login_taken = |dbs: &DatabaseSecurity| !login_key.is_empty()
+            && (dbs.users.iter().any(|(k, u)| k != "dbo" && (
+                if windows_sid_hex.is_empty() { u.windows_sid_hex.is_empty() && u.login_name == login_key }
+                else { u.windows_sid_hex == windows_sid_hex }
+            )) || normalize_ident(&dbs.owner_login) == login_key);
+        {
+            let dbs = guard.db_view(&db_key);
+            if dbs.has_principal(&user_key) { return Err(sql_err(15023, "Usuário ou papel já existente.")); }
+            if login_taken(&dbs) { return Err(sql_err(15063, "The login already has an account under a different user name.")); }
+        }
+        let now = det::now_utc();
         let dbs = guard
             .databases
             .entry(db_key.clone())
@@ -3645,10 +3961,7 @@ impl AuthManager {
                 format!("User, group, or role '{}' already exists in the current database.", user_name.trim()),
             ));
         }
-        if !login_key.is_empty()
-            && (dbs.users.iter().any(|(k, u)| k != "dbo" && u.login_name == login_key)
-                || normalize_ident(&dbs.owner_login) == login_key)
-        {
+        if login_taken(dbs) {
             return Err(sql_err(15063, "The login already has an account under a different user name."));
         }
         let principal_id = dbs.next_principal_id;
@@ -3659,6 +3972,7 @@ impl AuthManager {
                 principal_id,
                 name: user_name.trim().to_string(),
                 login_name: login_key,
+                windows_sid_hex,
                 default_schema: default_schema
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
@@ -3669,13 +3983,14 @@ impl AuthManager {
         );
         self.persist_state_locked(&guard)?;
         drop(guard);
-        let _ = self.append_audit(&AuditEvent::AdminAction {
-            timestamp: Utc::now(),
+        let audit = self.append_audit(&AuditEvent::AdminAction {
+            timestamp: det::now_utc(),
             actor: "sa".to_string(),
             action: "CREATE_USER".to_string(),
             target: Some(user_name.trim().to_string()),
             database: Some(db_key),
         });
+        audit?;
         Ok(principal_id)
     }
 
@@ -3694,10 +4009,9 @@ impl AuthManager {
         let login_checked = match login {
             Some(l) => {
                 let k = normalize_ident(l);
-                if !guard.logins.contains_key(&k) {
-                    return Err(sql_err(15007, format!("'{}' is not a valid login or you do not have permission.", l)));
-                }
-                Some(k)
+                let record = guard.logins.get(&k)
+                    .ok_or_else(|| sql_err(15007, format!("'{}' is not a valid login or you do not have permission.", l)))?;
+                Some((k, record.windows_sid_hex().to_string()))
             }
             None => None,
         };
@@ -3708,6 +4022,21 @@ impl AuthManager {
                 format!("Cannot find the user '{}', because it does not exist or you do not have permission.", user_name),
             ));
         };
+        if let (Some((lk, sid)), Some(rec)) = (&login_checked, dbs.users.get(&user_key)) {
+            // SQL Server: 33016 para usuário sem login (ou dbo), 33017 ao trocar SQL por Windows, 15063 se o login já tem usuário.
+            if user_key == "dbo" || rec.login_name.is_empty() {
+                return Err(sql_err(33016, "The user cannot be remapped to a login. Remapping can only be done for users that were mapped to Windows or SQL logins."));
+            }
+            if rec.windows_sid_hex.is_empty() != sid.is_empty() {
+                return Err(sql_err(33017, "Cannot remap a user of one type to a login of a different type. For example, a SQL user must be mapped to a SQL login; it cannot be remapped to a Windows login."));
+            }
+            let taken = dbs.users.iter().any(|(k, u)| k != &user_key && k != "dbo"
+                && if sid.is_empty() { u.windows_sid_hex.is_empty() && &u.login_name == lk } else { &u.windows_sid_hex == sid })
+                || normalize_ident(&dbs.owner_login) == *lk;
+            if taken {
+                return Err(sql_err(15063, "The login already has an account under a different user name."));
+            }
+        }
         if let Some(nn) = new_name {
             let nk = normalize_ident(nn);
             if nk != user_key && (dbs.users.contains_key(&nk) || dbs.roles.contains_key(&nk)) {
@@ -3718,10 +4047,11 @@ impl AuthManager {
             if let Some(ls) = default_schema {
                 rec.default_schema = ls.trim().to_string();
             }
-            if let Some(lk) = login_checked {
+            if let Some((lk, sid)) = login_checked {
                 rec.login_name = lk;
+                rec.windows_sid_hex = sid;
             }
-            rec.modified_at = Utc::now();
+            rec.modified_at = det::now_utc();
         }
         if let Some(nn) = new_name {
             let nk = normalize_ident(nn);
@@ -3856,6 +4186,16 @@ impl AuthManager {
         r
     }
 
+    /// Papéis fixos exigem dbo, inclusive quando alcançados pelo papel alterado.
+    pub fn role_requires_dbo(&self, db: &str, role: &str) -> CasResult<bool> {
+        let guard = self.rd()?;
+        let dbs = guard.db_view(&normalize_ident(db));
+        let role = normalize_ident(role);
+        Ok(dbs.role_closure(&[&role]).iter().any(|key| {
+            dbs.roles.get(key).is_some_and(|role| role.is_fixed_role)
+        }))
+    }
+
     /// Pode alterar o papel/usuario? dbo/db_owner/sysadmin, db_securityadmin (papeis), db_accessadmin (usuarios), ALTER ANY *.
     pub fn can_manage_principals(&self, caller: &Caller, db: &str, users: bool) -> bool {
         let Ok(guard) = self.rd() else { return false };
@@ -3869,6 +4209,11 @@ impl AuthManager {
         let dbs = guard.db_view(&db_key);
         let need = if users { Permission::AlterAnyUser } else { Permission::AlterAnyRole };
         let role = if users { "db_accessadmin" } else { "db_securityadmin" };
+        if dbs.permissions.iter().any(|p| p.class == PermClass::Database
+            && p.state == PermissionState::Deny && p.permission.covers(need) && ctx.effective.contains(&p.grantee))
+        {
+            return false;
+        }
         ctx.effective.contains(role)
             || ctx.effective.contains("db_securityadmin")
             || dbs.permissions.iter().any(|p| {
@@ -3914,7 +4259,11 @@ impl AuthManager {
     /// ALTER LOGIN (senha, banco default, politica, expiracao, MUST_CHANGE, ENABLE/DISABLE, UNLOCK, NAME).
     pub fn alter_login(&self, name: &str, o: &LoginOpts, self_service: bool) -> CasResult<()> {
         let key = normalize_ident(name);
-        let mut guard = self.wr()?;
+        let mut state = self.wr()?;
+        let external = state.logins.get(&key).is_some_and(|login| login.entra.is_some());
+        // Valida em cópia: política recusada ou falha de gravação não altera o estado em memória.
+        let mut staged = state.clone();
+        let guard = &mut staged;
         let not_found = || {
             sql_err(
                 15151,
@@ -3925,6 +4274,14 @@ impl AuthManager {
         {
             let global_enforce = guard.policy.enforce_policy;
             let login = guard.logins.get_mut(&key).ok_or_else(not_found)?;
+            if login.windows_login && o.new_name.as_ref().is_some_and(|name| normalize_ident(name) != key) {
+                return Err(sql_err(15151, "O nome de um login Windows não pode ser alterado pelo casSQL."));
+            }
+            if (login.windows_login || login.entra.is_some())
+                && (o.password.is_some() || o.check_policy.is_some() || o.check_expiration.is_some() || o.must_change || o.unlock)
+            {
+                return Err(sql_err(15151, "A política de senha deste login é administrada pelo provedor externo."));
+            }
             if let Some(cp) = o.check_policy {
                 login.check_policy = cp;
                 if !cp {
@@ -3941,7 +4298,7 @@ impl AuthManager {
             if let Some(pw) = &o.password {
                 if self_service {
                     match &o.old_password {
-                        Some(old) if login.password_hash.verify(old) => {}
+                        Some(old) if login.password_hash.as_ref().is_some_and(|hash| hash.verify(old)) => {}
                         _ => {
                             return Err(sql_err(
                                 15151,
@@ -3953,7 +4310,7 @@ impl AuthManager {
                 if login.check_policy || global_enforce {
                     policy_validate = Some(pw.clone());
                 }
-                login.password_hash = PasswordHash::from_password(pw);
+                login.password_hash = Some(PasswordHash::from_password(pw));
                 login.must_change = false;
             }
             if o.must_change {
@@ -3970,7 +4327,7 @@ impl AuthManager {
                 login.failed_attempts = 0;
                 login.locked_until = None;
             }
-            login.modified_at = Utc::now();
+            login.modified_at = det::now_utc();
         }
         if let Some(pw) = policy_validate {
             guard.policy.validate(&pw)?;
@@ -3981,7 +4338,9 @@ impl AuthManager {
                 if key == "sa" {
                     return Err(sql_err(15405, "Cannot use the special principal 'sa'."));
                 }
-                if guard.logins.contains_key(&nk) {
+                if (external && (nk.is_empty() || guard.has_unbound_login_permissions(&nk))) || guard.logins.contains_key(&nk)
+                    || guard.server_roles.contains_key(&nk)
+                {
                     return Err(sql_err(15025, format!("The server principal '{}' already exists.", nn)));
                 }
                 if let Some(mut rec) = guard.logins.remove(&key) {
@@ -4013,7 +4372,12 @@ impl AuthManager {
                 }
             }
         }
-        self.persist_state_locked(&guard)
+        self.persist_state_locked(guard)?;
+        *state = staged;
+        drop(state);
+        self.append_audit(&AuditEvent::LoginChange {
+            timestamp: det::now_utc(), login_name: key, action: "ALTER_LOGIN".into(),
+        })
     }
 
     /// DROP LOGIN com erros SQL (15151 / 15405).
@@ -4022,52 +4386,82 @@ impl AuthManager {
         if key == "sa" {
             return Err(sql_err(15405, "Cannot use the special principal 'sa'."));
         }
-        if !self.rd()?.logins.contains_key(&key) {
+        let mut state = self.wr()?;
+        let mut guard = state.clone();
+        if guard.databases.values().any(|db| normalize_ident(&db.owner_login) == key)
+            || guard.server_roles.values().any(|role| normalize_ident(&role.owner_login) == key)
+        {
+            return Err(sql_err(15174, "Transfira a propriedade antes de remover o login."));
+        }
+        if guard.logins.remove(&key).is_none() {
             return Err(sql_err(
                 15151,
                 format!("Cannot drop the login '{}', because it does not exist or you do not have permission.", name),
             ));
         }
-        self.drop_login(name)?;
-        let mut guard = self.wr()?;
+        for db in guard.databases.values_mut() {
+            for user in db.users.values_mut().filter(|user| user.login_name == key) {
+                user.login_name.clear();
+                user.windows_sid_hex.clear();
+            }
+        }
         guard.server_permissions.retain(|e| e.grantee != key && e.object.as_deref() != Some(key.as_str()));
-        self.persist_state_locked(&guard)
+        self.persist_state_locked(&guard)?;
+        *state = guard;
+        drop(state);
+        self.append_audit(&AuditEvent::LoginChange {
+            timestamp: det::now_utc(), login_name: key, action: "DROP_LOGIN".into(),
+        })
     }
 
     /// Adicionar a papel de servidor (erro 15014 papel / 15007 login) com checagem do chamador (15247).
     pub fn add_server_role_member_ex(&self, caller: &Caller, role: &str, login: &str, add: bool) -> CasResult<()> {
-        let role_key = normalize_ident(role);
-        let login_key = normalize_ident(login);
+        self.change_server_role_member(Some(caller), role, login, add)
+    }
+
+    fn authorize_server_role_member(guard: &AuthState, caller: &Caller, role: &str, login: &str, role_key: &str, login_key: &str, add: bool) -> CasResult<()> {
+        let role_record = guard.server_roles.get(role_key)
+            .ok_or_else(|| sql_err(15014, format!("'{}' is not a known fixed role.", role)))?;
+        let target = guard.logins.get(login_key)
+            .ok_or_else(|| sql_err(15007, format!("'{}' is not a valid login or you do not have permission.", login)))?;
+        let ckey = normalize_ident(&caller.login);
+        let sys = caller.as_user.is_none() && guard.login_is_sysadmin(&ckey);
+        let member = guard.logins.get(&ckey).is_some_and(|l| l.server_roles.contains(role_key));
+        let secadmin = guard.logins.get(&ckey).is_some_and(|l| l.server_roles.contains("securityadmin"));
+        if !sys && !guard.server_perm(&ckey, Permission::AlterAnyServerRole, None)
+            && guard.server_permissions.iter().any(|entry| entry.state == PermissionState::Deny
+                && entry.object.is_none() && entry.permission.covers(Permission::AlterAnyServerRole)
+                && (entry.grantee == ckey || entry.grantee == "public"
+                    || guard.logins.get(&ckey).is_some_and(|login| login.server_roles.contains(&entry.grantee))))
         {
-            let guard = self.rd()?;
-            if !guard.server_roles.contains_key(&role_key) {
-                return Err(sql_err(15014, format!("'{}' is not a known fixed role.", role)));
+            return Err(sql_err(15247, "User does not have permission to perform this action."));
+        }
+        let owner = caller.as_user.is_none() && !role_record.is_fixed_role
+            && normalize_ident(&role_record.owner_login) == ckey;
+        let allowed = sys
+            || owner
+            || (role_key != "sysadmin" && (member || secadmin))
+            || (caller.as_user.is_none() && guard.server_perm(&ckey, Permission::AlterAnyServerRole, None));
+        if !allowed {
+            return Err(sql_err(15247, "User does not have permission to perform this action."));
+        }
+        if !sys {
+            let role_only = BTreeSet::from([role_key.to_string()]);
+            // A barreira de ALTER/DROP LOGIN também vale para a autoridade do papel e a resultante.
+            let mut roles = target.server_roles.clone();
+            if add {
+                roles.insert(role_key.to_string());
+            } else {
+                roles.remove(role_key);
             }
-            if !guard.logins.contains_key(&login_key) {
-                return Err(sql_err(15007, format!("'{}' is not a valid login or you do not have permission.", login)));
-            }
-            let ckey = normalize_ident(&caller.login);
-            let sys = caller.as_user.is_none() && guard.login_is_sysadmin(&ckey);
-            let member = guard.logins.get(&ckey).is_some_and(|l| l.server_roles.contains(&role_key));
-            let secadmin = guard.logins.get(&ckey).is_some_and(|l| l.server_roles.contains("securityadmin"));
-            let owner = caller.as_user.is_none()
-                && guard
-                    .server_roles
-                    .get(&role_key)
-                    .is_some_and(|r| !r.is_fixed_role && normalize_ident(&r.owner_login) == ckey);
-            let allowed = sys
-                || owner
-                || (role_key != "sysadmin" && (member || secadmin))
-                || (caller.as_user.is_none() && guard.server_perm(&ckey, Permission::AlterAnyServerRole, None));
-            if !allowed {
+            if guard.server_perm_for_roles(role_key, &role_only, Permission::ControlServer, None)
+                || guard.server_perm(login_key, Permission::ControlServer, None)
+                || guard.server_perm_for_roles(login_key, &roles, Permission::ControlServer, None)
+            {
                 return Err(sql_err(15247, "User does not have permission to perform this action."));
             }
         }
-        if add {
-            self.add_server_role_member(role, login)
-        } else {
-            self.drop_server_role_member(role, login)
-        }
+        Ok(())
     }
 
     // ---------------------------------------------------------------- funcoes
@@ -4222,12 +4616,15 @@ impl AuthManager {
     pub fn database_principals_full(&self, db: &str) -> Vec<DbPrincipalFull> {
         let Ok(g) = self.rd() else { return Vec::new() };
         let dbs = g.db_view(&normalize_ident(db));
-        let now = Utc::now();
+        let now = det::now_utc();
         let mut rows = Vec::new();
         let owner_key = normalize_ident(&dbs.owner_login);
         for (key, u) in &dbs.users {
             let lk = if key == "dbo" { owner_key.clone() } else { u.login_name.clone() };
-            let sid = if lk.is_empty() {
+            let windows = !u.windows_sid_hex.is_empty();
+            let sid = if windows {
+                hex::decode(&u.windows_sid_hex).ok()
+            } else if lk.is_empty() {
                 None
             } else {
                 g.logins.get(&lk).map(|l| l.sid()).or_else(|| Some(derive_sid(&lk)))
@@ -4235,8 +4632,8 @@ impl AuthManager {
             rows.push(DbPrincipalFull {
                 name: u.name.clone(),
                 principal_id: u.principal_id,
-                type_code: "S",
-                type_desc: "SQL_USER",
+                type_code: if windows { "U" } else { "S" },
+                type_desc: if windows { "WINDOWS_USER" } else { "SQL_USER" },
                 default_schema: Some(u.default_schema.clone()),
                 owning_principal_id: None,
                 sid,
@@ -4510,7 +4907,7 @@ mod tests {
 
     fn temp_dir(label: &str) -> PathBuf {
         let mut r = [0u8; 8];
-        OsRng.fill_bytes(&mut r);
+        det::fill_bytes(&mut r);
         let p = std::env::temp_dir().join(format!(
             "cassql_auth_test_{}_{}_{}",
             label,
@@ -4525,6 +4922,137 @@ mod tests {
     impl Drop for TempGuard {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn raft_preserva_propriedade_de_papeis_de_servidor() {
+        let dir = temp_dir("raft_server_role_owner");
+        let _guard = TempGuard(dir.clone());
+        let auth = AuthManager::open(&dir).unwrap();
+        let seed = det::DetSeed::fresh();
+        let owner_id = det::scope(seed, || {
+            let owner_id = auth.create_server_role("gestao", None).unwrap();
+            auth.create_server_role("operacao", Some("GESTAO")).unwrap();
+            assert!(matches!(auth.drop_server_role("gestao"), Err(CasError::Sql { number: 15174, .. })));
+            auth.rename_server_role("gestao", "governanca").unwrap();
+            owner_id
+        });
+        drop(auth);
+
+        let auth = AuthManager::open(&dir).unwrap();
+        {
+            let guard = auth.rd().unwrap();
+            assert!(!guard.server_roles.contains_key("gestao"));
+            assert_eq!(guard.server_roles["governanca"].principal_id, owner_id);
+            assert_eq!(guard.server_roles["operacao"].owner_login, "governanca");
+        }
+        det::scope(det::DetSeed::fresh(), || {
+            assert!(matches!(auth.drop_server_role("governanca"), Err(CasError::Sql { number: 15174, .. })));
+            auth.drop_server_role("operacao").unwrap();
+            auth.drop_server_role("governanca").unwrap();
+        });
+        assert!(!auth.server_role_exists("governanca"));
+
+        // Standalone segue a mesma regra de propriedade do Raft.
+        auth.create_server_role("gestao_local", None).unwrap();
+        auth.create_server_role("operacao_local", Some("gestao_local")).unwrap();
+        assert!(matches!(auth.drop_server_role("gestao_local"), Err(CasError::Sql { number: 15174, .. })));
+        auth.drop_server_role("operacao_local").unwrap();
+        auth.drop_server_role("gestao_local").unwrap();
+    }
+
+    #[test]
+    fn raft_protege_autoridade_efetiva_na_associacao_de_papeis() {
+        let dir = temp_dir("raft_server_role_authority");
+        let auth = AuthManager::open(&dir).unwrap();
+        let password = generate_random_sa_password();
+        let admin = Caller::login("sa");
+        let owner = Caller::login("gestor");
+        let delegate = Caller::login("operador");
+        let target = Caller::login("membro");
+        for caller in [&owner, &delegate, &target] {
+            auth.create_login_with_options(&caller.login, &password, None, false).unwrap();
+        }
+        for role in ["administracao", "restricao", "comum"] {
+            auth.create_server_role(role, Some(&owner.login)).unwrap();
+        }
+        let grant = PermVerb::Grant { with_grant_option: false };
+        auth.apply_server_permission(&admin, "administracao", Permission::ControlServer, None, grant).unwrap();
+        auth.apply_server_permission(&admin, &delegate.login, Permission::AlterAnyServerRole, None, grant).unwrap();
+        auth.apply_server_permission(&admin, "restricao", Permission::ControlServer, None, PermVerb::Deny).unwrap();
+        let change = |caller, role, add| auth.add_server_role_member_ex(caller, role, &target.login, add);
+        let denied = |caller, role, add| {
+            let before = fs::read(dir.join(SECURITY_FILE_NAME)).unwrap();
+            let audit = fs::metadata(&auth.audit_path).unwrap().len();
+            assert!(matches!(change(caller, role, add), Err(CasError::Sql { number: 15247, .. })));
+            assert!(fs::read(dir.join(SECURITY_FILE_NAME)).unwrap() == before);
+            assert_eq!(fs::metadata(&auth.audit_path).unwrap().len(), audit);
+        };
+        det::scope(det::DetSeed::fresh(), || {
+            for caller in [&owner, &delegate] {
+                denied(caller, "administracao", true);
+            }
+            assert_eq!(auth.is_server_role_member("administracao", &target.login), Some(false));
+            change(&owner, "comum", true).unwrap();
+            assert_eq!(auth.is_server_role_member("comum", &target.login), Some(true));
+            change(&delegate, "comum", false).unwrap();
+            assert_eq!(auth.is_server_role_member("comum", &target.login), Some(false));
+
+            change(&admin, "administracao", true).unwrap();
+            denied(&delegate, "administracao", false);
+            assert!(auth.has_server_permission(&target, Permission::ControlServer));
+            change(&admin, "restricao", true).unwrap();
+            assert!(!auth.has_server_permission(&target, Permission::ControlServer));
+            denied(&owner, "restricao", false);
+            assert_eq!(auth.is_server_role_member("restricao", &target.login), Some(true));
+        });
+
+        // Standalone aplica a mesma barreira; só sysadmin retira a restrição.
+        denied(&owner, "restricao", false);
+        change(&admin, "restricao", false).unwrap();
+        assert!(auth.has_server_permission(&target, Permission::ControlServer));
+        let reopened = AuthManager::open(&dir).unwrap();
+        assert!(reopened.has_server_permission(&target, Permission::ControlServer));
+    }
+
+    #[test]
+    fn login_raft_bloqueia_tentativas_sem_alterar_estado_replicado() {
+        let dir = temp_dir("raft_cluster_lockout");
+        let _guard = TempGuard(dir.clone());
+        let password = generate_random_sa_password();
+        let auth = AuthManager::open_with_sa_password(&dir, Some(&password)).unwrap();
+        auth.create_login_with_options("leitor", &password, None, false).unwrap();
+        let before = fs::read(dir.join(SECURITY_FILE_NAME)).unwrap();
+        for _ in 0..5 {
+            assert!(matches!(auth.authenticate_cluster("leitor", "errada"), Err(CasError::Sql { number: 18456, .. })));
+        }
+        assert!(matches!(auth.authenticate_cluster("leitor", &password), Err(CasError::Sql { number: 18456, .. })));
+        assert_eq!(fs::read(dir.join(SECURITY_FILE_NAME)).unwrap(), before);
+        let audit = fs::read_to_string(&auth.audit_path).unwrap();
+        assert!(audit.contains("cluster_invalid_credentials") && audit.contains("cluster_login_locked_out"));
+        assert!(!audit.contains(&password));
+        assert!(auth.authenticate_cluster("outro", &password).is_err());
+        auth.cluster_failures.lock().unwrap().clear();
+        assert!(auth.authenticate_cluster("leitor", &password).is_ok());
+    }
+
+    #[test]
+    fn login_raft_respeita_deny_connect_de_guest_e_public() {
+        let dir = temp_dir("raft_guest_connect");
+        let _guard = TempGuard(dir.clone());
+        let password = generate_random_sa_password();
+        let auth = AuthManager::open_with_sa_password(&dir, Some(&password)).unwrap();
+        let id = auth.create_login_with_options("reader", &password, None, false).unwrap();
+        assert!(auth.authenticate_cluster("reader", &password).is_ok());
+        let spec = PermSpec { class: PermClass::Database, object: None, columns: Vec::new(), permission: Permission::Connect };
+        for principal in ["guest", "public"] {
+            auth.apply_permission(&Caller::login("sa"), "master", principal, &spec, PermVerb::Deny, None).unwrap();
+            assert!(matches!(auth.authorize_cluster_login("reader", Some(id)), Err(CasError::Sql { number: 18456, .. })));
+            assert!(matches!(auth.authenticate_cluster("reader", &password), Err(CasError::Sql { number: 18456, .. })));
+            assert_eq!(auth.current_db_user(&Caller::login("reader"), "master").as_deref(), Some("guest"));
+            auth.apply_permission(&Caller::login("sa"), "master", principal, &spec, PermVerb::Revoke { cascade: false }, None).unwrap();
+            assert!(auth.authorize_cluster_login("reader", Some(id)).is_ok());
         }
     }
 
@@ -4600,6 +5128,48 @@ mod tests {
         assert_eq!(alice_session.login_name, "alice");
         assert_eq!(alice_session.default_database, "appdb");
         assert!(!alice_session.is_sysadmin);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_login_persiste_sid_sem_senha_sql() {
+        let who = std::process::Command::new("whoami.exe").output().unwrap();
+        assert!(who.status.success());
+        let account = String::from_utf8_lossy(&who.stdout);
+        let account = account.trim();
+        let dir = temp_dir("windows_sid");
+        let _guard = TempGuard(dir.clone());
+        let mgr = AuthManager::open(&dir).unwrap();
+        mgr.create_windows_login(account, None).unwrap();
+        let login = mgr.get_login(account).unwrap();
+        assert!(login.windows_login);
+        assert!(mgr.authenticate(account, "").is_err());
+        assert!(mgr.alter_login_password(account, "").is_err());
+        assert!(!mgr.authenticate_windows_sid(&login.sid).unwrap().is_sysadmin);
+        mgr.create_user_ex("win_db", "win_user", account, None).unwrap();
+        assert_eq!(mgr.current_db_user(&mgr.caller(0, account), "win_db").as_deref(), Some("win_user"));
+        let user = mgr.database_principals_full("win_db").into_iter().find(|user| user.name == "win_user").unwrap();
+        assert_eq!((user.type_code, user.type_desc, user.sid.as_deref()), ("U", "WINDOWS_USER", Some(login.sid.as_slice())));
+        let rename = LoginOpts { new_name: Some("outro_login".into()), ..Default::default() };
+        assert!(mgr.alter_login(account, &rename, false).is_err());
+        let admin = mgr.caller(0, "sa");
+        mgr.apply_server_permission(&admin, account, Permission::ConnectSql, None, PermVerb::Deny).unwrap();
+        assert!(mgr.authenticate_windows_sid(&login.sid).is_err());
+        mgr.apply_server_permission(&admin, account, Permission::ConnectSql, None, PermVerb::Revoke { cascade: false }).unwrap();
+        assert!(mgr.authenticate_windows_sid(&login.sid).is_ok());
+        mgr.set_login_disabled(account, true).unwrap();
+        drop(mgr);
+        let reopened = AuthManager::open(&dir).unwrap();
+        assert!(reopened.get_login(account).unwrap().windows_login);
+        assert!(reopened.authenticate_windows_sid(&login.sid).is_err());
+        assert!(reopened.authenticate_windows_sid(&[1, 1, 0, 0, 0, 0, 0, 5, 7, 0, 0, 0]).is_err());
+        let failures: Vec<String> = reopened.read_audit_log().unwrap().into_iter().filter_map(|e| match e {
+            AuditEvent::LoginFailure { reason, .. } => Some(reason),
+            _ => None,
+        }).collect();
+        for reason in ["connect_sql_denied", "login_disabled", "unknown_windows_sid"] {
+            assert!(failures.iter().any(|r| r == reason), "auditoria sem {reason}: {failures:?}");
+        }
     }
 
     #[test]

@@ -19,13 +19,26 @@ use std::path::{Path, PathBuf};
 const MS_VENDOR_ID: u16 = 0x1200;
 const PAGE: u64 = SQL_PAGE_SIZE as u64;
 
+/// `SFIN` file type: data, log, memory-optimized container.
+pub const FILE_DATA: u32 = 1;
+pub const FILE_LOG: u32 = 2;
+pub const FILE_MEMORY_OPTIMIZED: u32 = 7;
+/// `SFIN` status bits, checked against `RESTORE FILELISTONLY` of 2019 and 2025: the file is in the
+/// backup (`IsPresent`); read-only (`IsReadOnly`); removed from the database, still listed by the
+/// backup but never by the server.
+const FILE_PRESENT: u32 = 0x4;
+const FILE_READ_ONLY: u32 = 0x40;
+const FILE_REMOVED: u32 = 0x20;
+
 /// Log sequence number: virtual log file, block, slot.
 pub type Lsn = (u32, u32, u16);
 
 #[derive(Debug, Clone)]
 pub struct MsBackupFile {
     pub file_id: u32,
-    pub is_log: bool,
+    /// `FILE_DATA`, `FILE_LOG` or `FILE_MEMORY_OPTIMIZED`.
+    pub file_type: u32,
+    pub status: u32,
     pub filegroup_id: u32,
     pub size_bytes: u64,
     pub logical_name: String,
@@ -137,7 +150,8 @@ impl MsBackupSet {
                 b"SFGI" if len >= 20 => groups.push((u32le(s, 12), text(s, 16))),
                 b"SFIN" if len >= 56 => files.push(MsBackupFile {
                     file_id: u32le(s, 20),
-                    is_log: u32le(s, 28) == 2,
+                    file_type: u32le(s, 28),
+                    status: u32le(s, 8),
                     filegroup_id: u32le(s, 36),
                     size_bytes: u64le(s, 40),
                     logical_name: text(s, 48),
@@ -175,15 +189,39 @@ impl MsBackup {
             0 => 4096,
             n => n,
         };
+        let block = tape.block_size() as u64;
         let mut me = Self { path: path.to_path_buf(), tape, media_set_id: String::new(), family_count: 1, family_sequence: 1, sets: Vec::new() };
         // Preliminary metadata comes in `MSCI`, the final one in `MSLS`: the last copy read wins.
-        let mut pos = 0u64;
+        let (mut pos, mut sset_pos) = (0u64, 0u64);
         while pos + 52 <= len {
             let mut h = [0u8; 52];
             read_at(&mut f, pos, &mut h)?;
             let common = CommonDblkHeader::decode(&h).map_err(bad)?;
             if &h[..4] == b"SFMB" {
                 pos += sfmb;
+                continue;
+            }
+            if &h[..4] == b"SSET" {
+                sset_pos = pos;
+            }
+            if &h[..4] == b"PH6S" {
+                // The files of a memory-optimized container, in a layout of their own (no MTF streams).
+                // A block starts at `SSET + FLA * block size`: the next one is the first block boundary
+                // whose header checksum holds and whose FLA points back at it.
+                // ponytail: one 52-byte read per block of container data; keep the container's own
+                // length if that gets slow on very large containers.
+                let mut next = pos + block;
+                loop {
+                    if next + 52 > len {
+                        return Err(corrupt(path, "the memory-optimized container data runs past the end of the file"));
+                    }
+                    read_at(&mut f, next, &mut h)?;
+                    match CommonDblkHeader::decode(&h) {
+                        Ok(c) if &h[..4] == b"SFMB" || c.format_logical_address.checked_mul(block).and_then(|o| o.checked_add(sset_pos)) == Some(next) => break,
+                        _ => next += block,
+                    }
+                }
+                pos = next;
                 continue;
             }
             // Streams: 22-byte header + data, the next one on a 4-byte boundary; `SPAD` runs to the next block.
@@ -318,16 +356,26 @@ impl MsBackup {
         if set.transformed {
             return no("the backup set declares compression or encryption");
         }
+        // A partial backup (`READ_WRITE_FILEGROUPS`) is read like a full one: the filegroups it
+        // leaves out are reported by the catalog reader and their tables skipped.
         match set.kind {
-            'D' => {}
+            'D' | 'P' => {}
             'I' => return no("it is a differential backup; only full database backups are supported"),
             'L' => return no("it is a transaction log backup; only full database backups are supported"),
             'F' => return no("it is a file or filegroup backup; only full database backups are supported"),
+            'G' | 'Q' => return no("it is a differential backup; only full database backups are supported"),
             k => return no(&format!("unknown backup type '{k}'")),
         }
+        let data = || set.files.iter().filter(|x| x.file_type == FILE_DATA && x.status & FILE_REMOVED == 0);
         let limits: HashMap<u16, u64> =
-            set.files.iter().filter(|x| !x.is_log).map(|x| (x.file_id as u16, x.size_bytes / PAGE)).collect();
-        // NOTE: 8 bytes of map per page of the database (about 1 GB per TB); index by extent if that weighs.
+            data().filter(|x| x.status & FILE_PRESENT != 0).map(|x| (x.file_id as u16, x.size_bytes / PAGE)).collect();
+        let missing: Vec<(u32, String)> = set
+            .filegroups
+            .iter()
+            .filter(|g| data().any(|x| x.filegroup_id == g.0 && x.status & FILE_PRESENT == 0))
+            .cloned()
+            .collect();
+        // ponytail: 8 bytes of map per page of the database (about 1 GB per TB); index by extent if that weighs.
         let mut maps: BTreeMap<u16, Vec<u64>> = BTreeMap::new();
         let mut max_lsn: Lsn = (0, 0, 0);
         self.for_each_page(set, &mut |off, page| {
@@ -347,7 +395,7 @@ impl MsBackup {
             }
             Ok(())
         })?;
-        // NOTE: "nothing to recover" is inferred from the 46 sets studied (first LSN = checkpoint
+        // ponytail: "nothing to recover" is inferred from the 46 sets studied (first LSN = checkpoint
         // LSN and no page newer than the checkpoint); replay the log (`MQTL`) to lift the restriction.
         let fuzzy = set.first_lsn != set.checkpoint_lsn || max_lsn > set.checkpoint_lsn;
         if fuzzy && !allow_fuzzy {
@@ -355,9 +403,9 @@ impl MsBackup {
         }
         let files = maps
             .into_iter()
-            .map(|(id, map)| Ok(PageFile::mapped(id, File::open(&self.path)?, map)))
+            .map(|(id, map)| PageFile::mapped(id, &self.path, map))
             .collect::<CasResult<Vec<_>>>()?;
-        Ok((MdfReader::from_files(files)?, fuzzy))
+        Ok((MdfReader::from_files(files, &missing)?, fuzzy))
     }
 
     /// `RESTORE HEADERONLY`.
@@ -367,6 +415,9 @@ impl MsBackup {
                 'I' => (5, "Database Differential"),
                 'L' => (2, "Transaction Log"),
                 'F' => (4, "File or Filegroup"),
+                'G' => (6, "File Differential"),
+                'P' => (7, "Partial"),
+                'Q' => (8, "Partial Differential"),
                 _ => (1, "Database"),
             };
             BackupHeaderInfo {
@@ -399,7 +450,7 @@ impl MsBackup {
                 collation: String::new(),
                 backup_kind: s.kind.to_string(),
                 database_creation_ms: s.db_created.to_utc().map_or(0, |d| d.timestamp_millis()),
-                // NOTE: the recovery model is not among the fields identified in the backup; reported as FULL.
+                // ponytail: the recovery model is not among the fields identified in the backup; reported as FULL.
                 recovery_model: 1,
                 expiration_date: None,
                 stripe_count: self.family_count as u32,
@@ -413,18 +464,25 @@ impl MsBackup {
     pub fn file_list(&self, file_number: usize) -> CasResult<Vec<BackupFileEntry>> {
         let set = self.set(file_number)?;
         let group = |id: u32| set.filegroups.iter().find(|g| g.0 == id).map(|g| g.1.clone());
-        let rows = set.files.iter().map(|f| BackupFileEntry {
+        let rows = set.files.iter().filter(|f| f.status & FILE_REMOVED == 0).map(|f| BackupFileEntry {
             logical_name: f.logical_name.clone(),
             physical_name: f.physical_name.clone(),
-            file_type: if f.is_log { "L" } else { "D" }.to_string(),
+            // ponytail: FILESTREAM ('S' too on the server) has no sample; its type code is unknown, so it shows as 'D'.
+            file_type: match f.file_type {
+                FILE_LOG => "L",
+                FILE_MEMORY_OPTIMIZED => "S",
+                _ => "D",
+            }
+            .to_string(),
             file_group_name: group(f.filegroup_id),
+            file_group_id: f.filegroup_id,
             size_bytes: f.size_bytes,
-            max_size_bytes: -1,
+            max_size_bytes: if f.file_type == FILE_MEMORY_OPTIMIZED { 0 } else { -1 },
             file_id: f.file_id,
             create_lsn: 0,
             drop_lsn: 0,
-            is_read_only: false,
-            is_present: true,
+            is_read_only: f.status & FILE_READ_ONLY != 0,
+            is_present: f.status & FILE_PRESENT != 0,
         });
         Ok(rows.collect())
     }
@@ -451,7 +509,7 @@ impl MsBackup {
 
     /// `RESTORE VERIFYONLY`: the container was walked by `open` (every block and stream header
     /// checksum); this checks the checksum of every stored page that carries one.
-    /// NOTE: the backup-level `CSUM` streams of `WITH CHECKSUM` are not checked (algorithm not identified).
+    /// ponytail: the backup-level `CSUM` streams of `WITH CHECKSUM` are not checked (algorithm not identified).
     pub fn verify(&self, file_number: usize, require_checksum: bool) -> CasResult<VerifyResult> {
         let set = self.set(file_number)?;
         if require_checksum && set.flags & 16 == 0 {

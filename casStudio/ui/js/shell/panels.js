@@ -7,7 +7,7 @@ import { S } from './state.js';
 
 const PROPS_SEL = 'sel', PROPS_DOC = 'doc';
 
-/** Monta um módulo de outra área em `container`. Falha → mensagem no próprio painel (não lança). */
+/** Monta um módulo de outro agente em `container`. Falha → mensagem no próprio painel (não lança). */
 async function mountVia(container, path, fn) {
   try {
     const mod = await import(new URL(path, new URL('../', import.meta.url)).href);

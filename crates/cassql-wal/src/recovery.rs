@@ -61,6 +61,7 @@ impl RecoveryEngine {
                 }
                 WalRecordType::Insert { .. }
                 | WalRecordType::Update { .. }
+                | WalRecordType::Relocate { .. }
                 | WalRecordType::Delete { .. }
                 | WalRecordType::CreateTable { .. }
                 | WalRecordType::DropTable { .. } => {

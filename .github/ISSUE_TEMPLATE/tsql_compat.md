@@ -15,7 +15,7 @@ Informe o comando T-SQL, função nativa, view `sys.*` / `INFORMATION_SCHEMA.*`,
 ```
 
 ## Comportamento no Microsoft SQL Server (Referência)
-Informe a versão/nível de compatibilidade do SQL Server usado como referência (ex.: SQL Server 2022 / compat `160`) e o resultado esperado (colunas, tipos, linhas ou número de erro SQL).
+Informe a versão/nível de compatibilidade do SQL Server usado como referência (ex.: SQL Server 2025 / compat `170`) e o resultado esperado (colunas, tipos, linhas ou número de erro SQL).
 
 ## Comportamento Atual no casSQL
 Informe o resultado ou número de erro obtido no casSQL.

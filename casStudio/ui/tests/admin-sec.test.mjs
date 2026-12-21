@@ -11,6 +11,11 @@ export function createLogin_opcoes_e_aspas() {
   assert.equal(sql, "CREATE LOGIN [o]]k] WITH PASSWORD = N'a''b#1' MUST_CHANGE, DEFAULT_DATABASE = [master], DEFAULT_LANGUAGE = [us_english], CHECK_EXPIRATION = ON, CHECK_POLICY = ON, CREDENTIAL = [cr1]");
   assert.equal(S.createLoginSql({ name: 'x', password: 'p', checkPolicy: false, checkExpiration: false }), "CREATE LOGIN [x] WITH PASSWORD = N'p', CHECK_EXPIRATION = OFF, CHECK_POLICY = OFF");
 }
+export function createLogin_windows() {
+  assert.equal(S.createLoginSql({ windows: true, name: 'DOM\\ana', defaultDb: 'db1', password: 'ignorada' }), 'CREATE LOGIN [DOM\\ana] FROM WINDOWS WITH DEFAULT_DATABASE = [db1]');
+  assert.equal(S.validateLogin({ windows: true, name: 'DOM\\ana' }, true), null);
+  assert.ok(S.validateLogin({ windows: true, name: 'ana' }, true));
+}
 export function alterLogin_so_o_que_mudou() {
   const orig = { name: 'lg', disabled: false, defaultDb: 'master', defaultLang: 'us_english', checkPolicy: false, checkExpiration: false, credential: '' };
   eq(S.alterLoginSql(orig, { ...orig }), []);

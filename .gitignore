@@ -67,6 +67,21 @@ backup_history.json
 *.pfx
 *.p12
 
+# ==============================================================================
+# Ferramentas de IA & Artefatos Locais de Sessao
+# ==============================================================================
+.cursor/
+.antigravity/
+.gemini/
+checklist.txt
+docs/memoria-*.md
+.codex/
+.agents/
+AGENTS.md
+docs/contexto-atual.md
+docs/revisao-*.md
+docs/v-*-restante.md
+casStudio/tasks/
 
 # ==============================================================================
 # Sistema Operacional (macOS / Windows / Linux)

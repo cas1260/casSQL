@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>casSQL</title>
+  <desc>Três anéis de cobre com dentes de engrenagem formam um cilindro sobre a inscrição casSQL em grafite.</desc>
+  <defs>
+    <linearGradient id="copper" gradientUnits="userSpaceOnUse" x1="-135" y1="-100" x2="120" y2="100">
+      <stop stop-color="#F78140"/>
+      <stop offset=".58" stop-color="#E8590C"/>
+      <stop offset="1" stop-color="#D8490B"/>
+    </linearGradient>
+    <linearGradient id="flank" gradientUnits="userSpaceOnUse" x1="-215" y1="20" x2="215" y2="92">
+      <stop stop-color="#CB4F16"/>
+      <stop offset=".52" stop-color="#AE3C10"/>
+      <stop offset="1" stop-color="#8B2D0D"/>
+    </linearGradient>
+    <linearGradient id="graphite" gradientUnits="userSpaceOnUse" x1="-150" y1="-40" x2="143" y2="84">
+      <stop stop-color="#41464B"/>
+      <stop offset=".6" stop-color="#2D3034"/>
+      <stop offset="1" stop-color="#242629"/>
+    </linearGradient>
+    <path id="rim" d="M173.44-16.82 215-13.44V13.44L173.44 16.82A178 74.76 0 0 1 150.95 39.62L174.66 54.35 129.4 73.36 94.33 63.4A178 74.76 0 0 1 40.04 72.84L32 90.3H-32L-40.04 72.84A178 74.76 0 0 1-94.33 63.4L-129.4 73.36-174.66 54.35-150.95 39.62A178 74.76 0 0 1-173.44 16.82L-215 13.44V-13.44L-173.44-16.82A178 74.76 0 0 1-150.95-39.62L-174.66-54.35-129.4-73.36-94.33-63.4A178 74.76 0 0 1-40.04-72.84L-32-90.3H32L40.04-72.84A178 74.76 0 0 1 94.33-63.4L129.4-73.36 174.66-54.35 150.95-39.62A178 74.76 0 0 1 173.44-16.82Z"/>
+    <path id="core" fill="url(#graphite)" d="M-156 0A156 65.52 0 0 1 156 0V54A156 65.52 0 0 1-156 54Z"/>
+    <g id="ring">
+      <use href="#rim" y="39" fill="url(#flank)"/>
+      <path fill="url(#flank)" d="M-174.66-54.35-150.95-39.62V-.62L-174.66-15.35ZM174.66-54.35 150.95-39.62V-.62L174.66-15.35Z"/>
+      <path fill="url(#flank)" d="M215-13.44V52.44L173.44 55.82A178 74.76 0 0 1 150.95 78.62V39.62A178 74.76 0 0 0 173.44 16.82L215 13.44ZM-215-13.44V52.44L-173.44 55.82A178 74.76 0 0 0-150.95 78.62V39.62A178 74.76 0 0 1-173.44 16.82L-215 13.44Z"/>
+      <path fill="url(#flank)" d="M174.66 54.35 129.4 73.36 94.33 63.4A178 74.76 0 0 1 40.04 72.84L32 90.3H-32L-40.04 72.84A178 74.76 0 0 1-94.33 63.4L-129.4 73.36-174.66 54.35V93.35L-129.4 112.36-94.33 102.4A178 74.76 0 0 0-40.04 111.84L-32 129.3H32L40.04 111.84A178 74.76 0 0 0 94.33 102.4L129.4 112.36 174.66 93.35Z"/>
+      <path fill="#C64C16" d="M-174.66 54.35-129.4 73.36V112.36L-174.66 93.35Z"/>
+      <path fill="#B64212" d="M-32 90.3H32V129.3H-32Z"/>
+      <path fill="#A6370E" d="M129.4 73.36 174.66 54.35V93.35L129.4 112.36Z"/>
+      <use href="#rim" fill="url(#copper)"/>
+    </g>
+  </defs>
+  <rect width="1024" height="1024" fill="#F7F4EF"/>
+  <g transform="translate(512 276)">
+    <use href="#ring" y="186"/>
+    <use href="#core" y="132"/>
+    <use href="#ring" y="93"/>
+    <use href="#core" y="39"/>
+    <use href="#ring"/>
+    <ellipse rx="116" ry="48.72" fill="#A33B14"/>
+    <ellipse cy="-1" rx="111" ry="45.5" fill="url(#graphite)"/>
+  </g>
+  <text x="509" y="800" text-anchor="middle" fill="#25272A" font-family="'Segoe UI Variable Display','Segoe UI',Inter,Arial,sans-serif" font-size="204" font-weight="750" letter-spacing="-6.5">casSQL</text>
+</svg>

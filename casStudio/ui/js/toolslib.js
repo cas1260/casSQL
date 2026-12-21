@@ -1,5 +1,5 @@
 // Funções puras do planejador, dos modelos e das soluções (sem DOM: carregam em Node para os testes).
-// Área: PLAN. planview.js, templates.js e solution.js reexportam o que o contrato do README pede.
+// Dono: agente PLAN. planview.js, templates.js e solution.js reexportam o que o contrato do README pede.
 
 
 /** Número como o SSMS: inteiros sem casas; frações com até 6 casas, sem zeros à direita. */
@@ -422,7 +422,8 @@ export function parseProject(text) {
   const strs = (a) => (Array.isArray(a) ? a.filter((x) => typeof x === 'string' && x) : []);
   const connections = (Array.isArray(o.connections) ? o.connections : [])
     .filter((c) => c && c.host)
-    .map((c) => ({ name: String(c.name || `${c.host}${c.port && Number(c.port) !== 1433 ? ',' + c.port : ''}`), host: String(c.host), port: Number(c.port) || 1433, user: String(c.user ?? ''), database: String(c.database || 'master') }));
+    .map((c) => ({ name: String(c.name || `${c.host}${c.port && Number(c.port) !== 1433 ? ',' + c.port : ''}`), host: String(c.host), port: Number(c.port) || 1433, user: String(c.user ?? ''), database: String(c.database || 'master'),
+      ...(c.auth_method === 'windows' ? { auth_method: 'windows', ca_cert: String(c.ca_cert || '') } : {}) }));
   return { name: String(o.name || 'Projeto'), connections, queries: strs(o.queries), misc: strs(o.misc) };
 }
 
@@ -430,7 +431,8 @@ export const stringifySolution = (s) => JSON.stringify({ name: s.name, projects:
 /** Só grava os campos conhecidos de cada conexão: senha nunca vai para o disco. */
 export const stringifyProject = (p) => JSON.stringify({
   name: p.name,
-  connections: p.connections.map((c) => ({ name: c.name, host: c.host, port: c.port, user: c.user, database: c.database })),
+  connections: p.connections.map((c) => ({ name: c.name, host: c.host, port: c.port, user: c.user, database: c.database,
+    ...(c.auth_method === 'windows' ? { auth_method: 'windows', ca_cert: c.ca_cert || '' } : {}) })),
   queries: p.queries,
   misc: p.misc,
 }, null, 2) + '\n';
@@ -438,4 +440,5 @@ export const stringifyProject = (p) => JSON.stringify({
 /** Mesma conexão (host, porta, usuário e banco)? */
 export const sameConnection = (a, b) =>
   String(a.host).toLowerCase() === String(b.host).toLowerCase() && Number(a.port || 1433) === Number(b.port || 1433)
-  && String(a.user || '').toLowerCase() === String(b.user || '').toLowerCase() && String(a.database || 'master').toLowerCase() === String(b.database || 'master').toLowerCase();
+  && String(a.user || '').toLowerCase() === String(b.user || '').toLowerCase() && String(a.database || 'master').toLowerCase() === String(b.database || 'master').toLowerCase()
+  && (a.auth_method || 'sql') === (b.auth_method || 'sql');

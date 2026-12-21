@@ -1,5 +1,5 @@
 // Janela de consulta do casStudio: editor, execução incremental, resultados (grade/texto/arquivo), mensagens,
-// plano, estatísticas do cliente, opções da consulta, modo SQLCMD. Área: QUERY.
+// plano, estatísticas do cliente, opções da consulta, modo SQLCMD. Dono: agente QUERY.
 // Contrato: ui/js/studio.js (QueryDocument) e README. Não toca o DOM ao carregar (testes em Node usam as funções puras).
 //
 // Eventos emitidos (studio.emit):
@@ -1014,12 +1014,19 @@ export function mountQuery(container, doc, opts = {}) {
   // ---- conexão (menu) ---------------------------------------------------------------------
   async function changeConnection() {
     if (executing || busy) return false;
-    const srv = await studio.connectDialog(server ? { host: server.host, port: server.port, user: server.user || server.login, database: db } : undefined);
+    const srv = await studio.connectDialog(server ? { host: server.host, port: server.port, user: server.user || server.login, database: db,
+      auth_method: server.auth_method, ca_cert: server.ca_cert } : undefined);
     if (!srv) return false;
     const old = conn;
+    busy = true;
     try {
+      if (!(await confirmClose('alterar a conexão'))) return false;
       await openConnection(srv, srv.database || undefined);
     } catch (e) { UI.showError(e, 'Não foi possível conectar'); return false; }
+    finally {
+      busy = false;
+      if (srv.detached && server !== srv) studio.reapDetached?.();
+    }
     if (old) { try { await API.disconnect(old); } catch { /* ok */ } }
     setState('connected', 'Conectado.');
     return true;
@@ -1052,16 +1059,17 @@ export function mountQuery(container, doc, opts = {}) {
     }
   }
 
-  async function confirmClose() {
+  async function confirmClose(action = 'fechar a janela') {
     if (executing) await cancel();
     if (!conn || !inTransaction || connDead) return true;
-    const r = await UI.confirmBox('Há transações não confirmadas. Deseja confirmá-las antes de fechar a janela?', 'cas Management Studio', ['Sim', 'Não', 'Cancelar']);
+    const r = await UI.confirmBox(`Há transações não confirmadas. Deseja confirmá-las antes de ${action}?`, 'cas Management Studio', ['Sim', 'Não', 'Cancelar']);
     if (r == null || r === 'Cancelar') return false;
     try {
       const sql = r === 'Sim' ? 'WHILE @@TRANCOUNT > 0 COMMIT TRANSACTION' : 'IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION';
       const res = await API.exec(conn, sql, {});
       const err = (res.messages || []).find((m) => m.kind === 'error');
       if (err) throw new Error(err.text);
+      if (res.cancelled || res.has_errors || res.in_transaction) throw new Error('Não foi possível confirmar o encerramento da transação.');
       inTransaction = false;
     } catch (e) { UI.showError(e, 'Não foi possível encerrar a transação'); return false; }
     return true;

@@ -67,17 +67,18 @@ fn vg(v: Uuid) -> SqlValue {
     SqlValue::Guid(*v.as_bytes())
 }
 fn vd(t: DateTime<Utc>) -> SqlValue {
-    SqlValue::datetime_micros(t.with_timezone(&chrono::Local).naive_local().and_utc().timestamp_micros())
+    let time = if det::is_active() { t.naive_utc() } else { t.with_timezone(&chrono::Local).naive_local() };
+    SqlValue::datetime_micros(time.and_utc().timestamp_micros())
 }
 fn vdo(t: Option<DateTime<Utc>>) -> SqlValue {
     t.map(vd).unwrap_or(SqlValue::Null)
 }
 fn ymd(t: DateTime<Utc>) -> i32 {
-    let l = t.with_timezone(&chrono::Local);
+    let l = if det::is_active() { t.naive_utc() } else { t.with_timezone(&chrono::Local).naive_local() };
     l.year() * 10000 + l.month() as i32 * 100 + l.day() as i32
 }
 fn hms(t: DateTime<Utc>) -> i32 {
-    let l = t.with_timezone(&chrono::Local);
+    let l = if det::is_active() { t.naive_utc() } else { t.with_timezone(&chrono::Local).naive_local() };
     l.hour() as i32 * 10000 + l.minute() as i32 * 100 + l.second() as i32
 }
 fn dur_hms(ms: u64) -> i32 {
@@ -166,7 +167,7 @@ fn val_guid(v: &SqlValue) -> Option<Uuid> {
 }
 
 fn today_ymd() -> i32 {
-    ymd(Utc::now())
+    ymd(det::now_utc())
 }
 
 const BUILTIN_CATEGORIES: &[(i32, i32, &str)] = &[
@@ -179,6 +180,87 @@ const BUILTIN_CATEGORIES: &[(i32, i32, &str)] = &[
 ];
 
 impl AgentManager {
+    /// Aplica a configuração em memória e só publica após validar o resultado inteiro.
+    pub fn call_raft_proc(
+        &mut self, name: &str, params: &[Param], login: &str, principal_id: i32,
+        validate_step: impl Fn(&str) -> CasResult<()>,
+    ) -> CasResult<ProcOut> {
+        let p = P(params);
+        if name == "sp_help_jobhistory" {
+            let mut params = p.0.to_vec();
+            params.push((Some("mode".into()), SqlValue::String("FULL".into()), false));
+            return self.call_proc(name, &params, login);
+        }
+        let mut staged = Self { data_dir: None, store: self.store.clone(), invoker: self.invoker.clone() };
+        let job = match name {
+            "sp_add_job" | "sp_add_schedule" | "sp_update_schedule" => None,
+            "sp_update_job" | "sp_add_jobstep" | "sp_update_jobstep" | "sp_add_jobschedule" | "sp_attach_schedule" | "sp_start_job" => {
+                let id = self.find_job(&p)?;
+                if !self.store.raft_owners.contains_key(&id) || self.store.raft_runs.contains_key(&id) && name != "sp_start_job" {
+                    return Err(raft_agent_error("Job legado ou em execução não pode ser alterado."));
+                }
+                Some(id)
+            }
+            _ => return Err(raft_agent_error("Procedimento fora do subconjunto do Agent Raft.")),
+        };
+        let schedule = if name == "sp_update_schedule" {
+            let no = self.find_schedule_no(&p)?;
+            if self.store.schedules.iter().any(|item| item.schedule_no == no && item.kind != ScheduleKind::SpecUtc)
+                || self.store.jobs.values().any(|job| self.store.raft_runs.contains_key(&job.job_id)
+                    && job.schedules.iter().any(|item| item.schedule_no == no))
+            {
+                return Err(raft_agent_error("Agenda legada ou vinculada a job em execução."));
+            }
+            Some(no)
+        } else { None };
+        if name == "sp_attach_schedule" {
+            let no = self.find_schedule_no(&p)?;
+            if !self.store.schedules.iter().any(|item| item.schedule_no == no && item.kind == ScheduleKind::SpecUtc) {
+                return Err(raft_agent_error("Agenda legada não pode ser vinculada a job Raft."));
+            }
+        }
+        let out = staged.call_proc(name, params, login)?;
+        if name == "sp_start_job" { return Ok(out); }
+        if name == "sp_add_job" {
+            let job = staged.get_job_by_name(&p.s("job_name", 0).unwrap_or_default()).ok_or_else(invalid_raft_cursor)?;
+            staged.store.raft_owners.insert(job.job_id, principal_id);
+        }
+        if let Some(id) = job {
+            let job = staged.store.jobs.get(&id).ok_or_else(invalid_raft_cursor)?;
+            let mut names = std::collections::BTreeSet::new();
+            for step in &job.steps {
+                if !step.subsystem.eq_ignore_ascii_case("TSQL") || !step.database.eq_ignore_ascii_case("master")
+                    || step.retry_attempts != 0 || step.retry_interval_secs != 0 || step.server.is_some()
+                    || step.database_user_name.is_some() || step.output_file_name.is_some() || step.additional_parameters.is_some()
+                    || !matches!(step.on_success, StepAction::QuitWithSuccess | StepAction::GoToNextStep)
+                    || step.on_fail != StepAction::QuitWithFailure || !names.insert(step.step_name.to_ascii_lowercase())
+                {
+                    return Err(raft_agent_error("Passo fora do subconjunto T-SQL do Agent Raft."));
+                }
+                validate_step(&step.command)?;
+            }
+        }
+        if matches!(name, "sp_add_schedule" | "sp_add_jobschedule" | "sp_update_schedule") {
+            let target = schedule.or_else(|| staged.store.schedules.last().map(|item| item.schedule_no));
+            let item = staged.store.schedules.iter().find(|item| Some(item.schedule_no) == target).ok_or_else(invalid_raft_cursor)?;
+            let spec = &item.spec;
+            let valid_time = |value: i32| (0..=235959).contains(&value) && value % 100 < 60 && value / 100 % 100 < 60;
+            if !matches!(spec.freq_type, 1 | 4 | 8 | 16) || !matches!(spec.freq_subday_type, 0 | 1 | 2 | 4 | 8)
+                || (matches!(spec.freq_subday_type, 2 | 4 | 8) && spec.freq_subday_interval <= 0)
+                || ymd_to_date(spec.active_start_date).is_none() || ymd_to_date(spec.active_end_date).is_none()
+                || spec.active_start_date > spec.active_end_date || !valid_time(spec.active_start_time)
+                || !valid_time(spec.active_end_time) || spec.active_start_time > spec.active_end_time
+                || staged.store.schedules.iter().any(|other| other.schedule_no != item.schedule_no && other.name.eq_ignore_ascii_case(&item.name))
+            {
+                return Err(raft_agent_error("Agenda fora do calendário UTC suportado pelo Agent Raft."));
+            }
+        }
+        staged.data_dir = self.data_dir.clone();
+        staged.persist()?;
+        self.store = staged.store;
+        Ok(out)
+    }
+
     // ---------------------------------------------------------------- lookups
     fn all_categories(&self) -> Vec<(i32, i32, i32, String)> {
         let mut v: Vec<(i32, i32, i32, String)> =
@@ -559,13 +641,13 @@ impl AgentManager {
             .find(|s| s.schedule_no == no)
             .cloned()
             .ok_or_else(|| sql_err(14262, format!("The specified @schedule_id ('{}') does not exist.", no)))?;
-        c.next_run_at = c.compute_next_run(Utc::now());
+        c.next_run_at = c.compute_next_run(det::now_utc());
         let j = self.store.jobs.get_mut(&job).ok_or_else(|| sql_err(14262, "The specified job does not exist."))?;
         if j.schedules.iter().any(|s| s.schedule_no == no) {
             return Err(sql_err(14369, "The specified schedule is already attached to the job."));
         }
         j.schedules.push(c);
-        j.modified_at = Utc::now();
+        j.modified_at = det::now_utc();
         Ok(())
     }
 
@@ -576,6 +658,11 @@ impl AgentManager {
     }
 
     pub fn call_proc(&mut self, name: &str, p: &[Param], login: &str) -> CasResult<ProcOut> {
+        if name.starts_with("sp_add_") || name.starts_with("sp_update_") || name.starts_with("sp_delete_")
+            || matches!(name, "sp_attach_schedule" | "sp_detach_schedule" | "sp_start_job" | "sp_stop_job" | "sp_purge_jobhistory")
+        {
+            det::ensure_writable()?;
+        }
         self.invoker = format!("User {}", login);
         let p = &P(p);
         let mut o = ProcOut::default();
@@ -664,7 +751,7 @@ impl AgentManager {
                     j.delete_level = v as i32;
                 }
                 j.version_number += 1;
-                j.modified_at = Utc::now();
+                j.modified_at = det::now_utc();
             }
             "sp_delete_job" => {
                 let id = self.find_job(p)?;
@@ -722,7 +809,7 @@ impl AgentManager {
                 j.steps.push(s);
                 j.steps.sort_by_key(|s| s.step_id);
                 j.version_number += 1;
-                j.modified_at = Utc::now();
+                j.modified_at = det::now_utc();
             }
             "sp_update_jobstep" => {
                 let id = self.find_job(p)?;
@@ -779,7 +866,7 @@ impl AgentManager {
                     s.flags = v as i32;
                 }
                 j.version_number += 1;
-                j.modified_at = Utc::now();
+                j.modified_at = det::now_utc();
             }
             "sp_delete_jobstep" => {
                 let id = self.find_job(p)?;
@@ -797,7 +884,7 @@ impl AgentManager {
                     }
                 }
                 j.version_number += 1;
-                j.modified_at = Utc::now();
+                j.modified_at = det::now_utc();
             }
             "sp_add_schedule" | "sp_add_jobschedule" => {
                 let (job, nm, en, ft) = if name == "sp_add_schedule" {
@@ -836,14 +923,17 @@ impl AgentManager {
                 if let Some(e) = en {
                     m.enabled = e != 0;
                 }
-                m.modified_at = Utc::now();
-                m.next_run_at = m.compute_next_run(Utc::now());
+                m.modified_at = det::now_utc();
+                m.next_run_at = m.compute_next_run(det::now_utc());
                 let fresh = m.clone();
                 for j in self.store.jobs.values_mut() {
                     for s in j.schedules.iter_mut().filter(|s| s.schedule_no == no) {
                         let last = s.last_run_at;
                         *s = fresh.clone();
                         s.last_run_at = last;
+                        if s.kind == ScheduleKind::SpecUtc && last.is_some_and(|last| s.next_run_at.is_some_and(|next| next <= last)) {
+                            s.next_run_at = last.and_then(|last| s.compute_next_run(last));
+                        }
                     }
                 }
             }
@@ -1026,7 +1116,11 @@ impl AgentManager {
                 let full = p.s("mode", 15).map(|m| m.eq_ignore_ascii_case("FULL")).unwrap_or(false);
                 let step = p.i("step_id", 1);
                 let status = p.i("run_status", 8);
-                let mut hs: Vec<(usize, &JobHistoryEntry)> = self.store.history.iter().enumerate().filter(|(_, h)| id.map(|i| i == h.job_id).unwrap_or(true)).filter(|(_, h)| step.map(|s| s == h.step_id as i64).unwrap_or(true)).filter(|(_, h)| status.map(|s| s == outcome(h.status) as i64).unwrap_or(true)).collect();
+                let mut hs: Vec<(usize, &JobHistoryEntry)> = self.store.history.iter().enumerate()
+                    .filter(|(_, h)| !det::is_active() || self.store.raft_owners.contains_key(&h.job_id))
+                    .filter(|(_, h)| id.map(|i| i == h.job_id).unwrap_or(true))
+                    .filter(|(_, h)| step.map(|s| s == h.step_id as i64).unwrap_or(true))
+                    .filter(|(_, h)| status.map(|s| s == outcome(h.status) as i64).unwrap_or(true)).collect();
                 hs.reverse();
                 let jn = |h: &JobHistoryEntry| self.store.jobs.get(&h.job_id).map(|j| j.name.clone()).unwrap_or_default();
                 if full {
@@ -1138,7 +1232,7 @@ impl AgentManager {
                         return Err(sql_err(14500, "Supply either a message_id or a severity (but not both) for the alert."));
                     }
                     let no = self.store.alerts.values().map(|a| a.no).max().unwrap_or(0) + 1;
-                    let a = Alert { no, alert_id: Uuid::new_v4(), name: n.clone(), enabled: true, ..Default::default() };
+                    let a = Alert { no, alert_id: det::uuid_v4(), name: n.clone(), enabled: true, ..Default::default() };
                     self.store.alerts.insert(a.alert_id, a);
                 }
                 let id = self.store.alerts.values().find(|x| x.name.eq_ignore_ascii_case(&n)).map(|x| x.alert_id).ok_or_else(|| sql_err(14262, format!("The specified @name ('{}') does not exist.", n)))?;
@@ -1374,7 +1468,7 @@ pub fn execute_job<F>(job: &Job, invoker: &str, mut executor: F) -> Vec<JobHisto
 where
     F: FnMut(&str, &str) -> Result<String, String>,
 {
-    let (run_id, t0, timer) = (Uuid::new_v4(), Utc::now(), Instant::now());
+    let (run_id, t0, timer) = (det::uuid_v4(), det::now_utc(), Instant::now());
     let mut out = Vec::new();
     let mut idx = 0usize;
     let mut last = (0u32, String::new());
@@ -1389,7 +1483,7 @@ where
             let attempts = step.retry_attempts + 1;
             let mut ok = false;
             for a in 1..=attempts {
-                let (started, tm) = (Utc::now(), Instant::now());
+                let (started, tm) = (det::now_utc(), Instant::now());
                 let res = match unsupported_subsystem(step) {
                     Some(e) => Err(e),
                     None => executor(&step.database, &step.command),
@@ -1432,7 +1526,7 @@ where
     out
 }
 
-/// NOTE: only TSQL steps run; other subsystems (CmdExec, PowerShell, SSIS...) fail with a clear message.
+/// ponytail: only TSQL steps run; other subsystems (CmdExec, PowerShell, SSIS...) fail with a clear message.
 pub fn unsupported_subsystem(step: &JobStep) -> Option<String> {
     let s = step.subsystem.trim();
     (!s.eq_ignore_ascii_case("TSQL") && !s.eq_ignore_ascii_case("TransactSql")).then(|| {
@@ -1449,14 +1543,14 @@ impl AgentManager {
     pub fn record_run(&mut self, job_id: Uuid, entries: Vec<JobHistoryEntry>) -> CasResult<()> {
         self.store.history.extend(entries);
         if let Some(j) = self.store.jobs.get_mut(&job_id) {
-            j.modified_at = Utc::now();
+            j.modified_at = det::now_utc();
         }
         self.persist()
     }
 
     /// Arms `freq_type 64` ("start when SQL Server Agent starts") schedules so the first scheduler tick runs them.
     pub fn arm_startup_schedules(&mut self) {
-        let now = Utc::now();
+        let now = det::now_utc();
         for j in self.store.jobs.values_mut() {
             for s in j.schedules.iter_mut().filter(|s| s.enabled && s.kind == ScheduleKind::Spec) {
                 if s.spec.freq_type == 64 {

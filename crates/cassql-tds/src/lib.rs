@@ -7,11 +7,11 @@ pub mod tokens;
 pub use login::{
     decode_password, encode_envchange_begin_tran, encode_envchange_collation,
     encode_envchange_commit_tran, encode_envchange_database, encode_envchange_packet_size,
-    encode_envchange_rollback_tran, encode_login7, encode_login_ack, encode_login_ack_full,
+    encode_envchange_rollback_tran, encode_envchange_routing, encode_login7, encode_login_ack, encode_login_ack_full,
     encode_feature_ext_ack, encode_password, negotiate_tds_version, parse_login7,
     parse_login7_feature_ext, parse_login7_username_password, Login7Request, FEATURE_JSONSUPPORT,
     FEATURE_VECTORSUPPORT, DEFAULT_COLLATION, ENVCHANGE_BEGIN_TRAN, ENVCHANGE_COMMIT_TRAN,
-    ENVCHANGE_DATABASE, ENVCHANGE_LANGUAGE, ENVCHANGE_PACKET_SIZE, ENVCHANGE_ROLLBACK_TRAN,
+    ENVCHANGE_DATABASE, ENVCHANGE_LANGUAGE, ENVCHANGE_PACKET_SIZE, ENVCHANGE_ROLLBACK_TRAN, ENVCHANGE_ROUTING,
     ENVCHANGE_SQL_COLLATION, TDS_7_1, TDS_7_1_REV1, TDS_7_2, TDS_7_3A, TDS_7_3B, TDS_7_4, TDS_8_0,
     TOKEN_ENVCHANGE, TOKEN_LOGINACK,
 };
@@ -101,6 +101,36 @@ mod tests {
         assert_eq!(n, vec![0, 0, 0, 0]);
     }
 
+    /// Revisão de código: o comprimento do token ERROR é `u16` em bytes; uma mensagem que cita um texto de 40 mil
+    /// caracteres dava a volta no campo e o fluxo TDS saía malformado. A mensagem é cortada em 2047 caracteres.
+    #[test]
+    fn error_com_mensagem_enorme_mantem_o_token_valido() {
+        let msg = format!("Conversion failed when converting the varchar value '{}' to data type int.", "y".repeat(40_000));
+        let tok = encode_error_full(245, 1, 16, &msg, "casSQL", "", 1);
+        assert_eq!(tok[0], 0xAA);
+        let declarado = u16::from_le_bytes([tok[1], tok[2]]) as usize;
+        assert_eq!(declarado, tok.len() - 3, "o comprimento do token tem de bater com os bytes que vêm depois dele");
+        let n_chars = u16::from_le_bytes([tok[9], tok[10]]) as usize;
+        assert_eq!(n_chars, 2047);
+        // como o RAISERROR do SQL Server: as primeiras 2044 unidades e reticências
+        assert_eq!(&tok[11 + 2 * 2044..11 + 2 * 2047], b".\0.\0.\0");
+        // INFO (PRINT): até 8000 caracteres, como o PRINT do SQL Server; abaixo disso nada muda
+        let info = encode_info(&"p".repeat(40_000));
+        assert_eq!(u16::from_le_bytes([info[1], info[2]]) as usize, info.len() - 3);
+        assert_eq!(u16::from_le_bytes([info[9], info[10]]), 8000);
+        let curta = encode_info(&"p".repeat(5000));
+        assert_eq!(u16::from_le_bytes([curta[9], curta[10]]), 5000);
+        // Neo r14: o teto conta unidades UTF-16 (3000 emojis = 6000 unidades); cortar por `char` mandava 4094 unidades
+        let emoji = encode_error_full(50000, 1, 16, &"😀".repeat(3000), "casSQL", "", 1);
+        assert_eq!(u16::from_le_bytes([emoji[1], emoji[2]]) as usize, emoji.len() - 3);
+        assert_eq!(u16::from_le_bytes([emoji[9], emoji[10]]), 2047, "1022 emojis inteiros (2044 unidades) e reticências");
+        assert_eq!(&emoji[11 + 2 * 2044..11 + 2 * 2047], b".\0.\0.\0", "o par substituto não é partido antes das reticências");
+        // mensagem dentro do teto passa inteira, sem reticências
+        let curto = encode_error_full(50000, 1, 16, &"z".repeat(2047), "casSQL", "", 1);
+        assert_eq!(u16::from_le_bytes([curto[9], curto[10]]), 2047);
+        assert_eq!(&curto[11 + 2 * 2044..11 + 2 * 2047], b"z\0z\0z\0");
+    }
+
     // -------------------------------------------------------------------------
     // 1. PreLogin & Packet Framing Tests
     // -------------------------------------------------------------------------
@@ -128,8 +158,8 @@ mod tests {
         assert_eq!(raw[25], 0xFF);
 
         // Payloads
-        // VERSION: 16.0.1000.6 => [16, 0, 0x03, 0xE8, 0x00, 0x06]
-        assert_eq!(&raw[26..32], &[16, 0, 0x03, 0xE8, 0x00, 0x06]);
+        // VERSION: 17.0.1000.7 => [17, 0, 0x03, 0xE8, 0x00, 0x07]
+        assert_eq!(&raw[26..32], &[17, 0, 0x03, 0xE8, 0x00, 0x07]);
         // ENCRYPTION: ENCRYPT_NOT_SUP (0x02)
         assert_eq!(raw[32], 0x02);
         // INSTOPT: 0x00
@@ -141,7 +171,10 @@ mod tests {
 
         // Round-trip through parse_prelogin
         let parsed = parse_prelogin(&raw).expect("parse_prelogin failed");
-        assert_eq!(parsed.version, Some(PreLoginVersion::SQL_SERVER_2022));
+        assert_eq!(parsed.version, Some(PreLoginVersion::SQL_SERVER_2025));
+        assert_eq!(PreLoginVersion::default(), PreLoginVersion::SQL_SERVER_2025);
+        // A constante histórica continua serializando os bytes do 2022.
+        assert_eq!(PreLoginVersion::SQL_SERVER_2022.to_bytes(), [16, 0, 0x03, 0xE8, 0x00, 0x06]);
         assert_eq!(parsed.encryption, EncryptionMode::NotSup);
         assert_eq!(parsed.instance, Some(String::new()));
         assert_eq!(parsed.thread_id, Some(0));
@@ -405,13 +438,28 @@ mod tests {
         assert_eq!(ack[8], 6);
         assert_eq!(ack.len(), 1 + 2 + 1 + 4 + 1 + 12 + 4);
         assert_eq!(declared_len, 22);
-        // ProgVersion: 16.0.1000
-        assert_eq!(&ack[21..25], &[16, 0, 0x03, 0xE8]);
+        // ProgVersion: 17.0.1000
+        assert_eq!(&ack[21..25], &[17, 0, 0x03, 0xE8]);
 
         // TDS 8.0 LOGINACK
-        let ack8 = encode_login_ack_full(TDS_8_0, "Microsoft SQL Server", 16, 0, 1000);
+        let ack8 = encode_login_ack_full(TDS_8_0, "Microsoft SQL Server", 17, 0, 1000);
         assert_eq!(u16::from_le_bytes([ack8[1], ack8[2]]) as usize, ack8.len() - 3);
         assert_eq!(&ack8[4..8], &[0x08, 0x00, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn test_envchange_routing_formato_e_limites() {
+        let token = encode_envchange_routing("a😀", 0x1234).unwrap();
+        assert_eq!(token, [0xe3, 16, 0, 20, 11, 0, 0, 0x34, 0x12, 3, 0,
+            0x61, 0, 0x3d, 0xd8, 0, 0xde, 0, 0]);
+        assert!(encode_envchange_routing("a", 0).is_err());
+        let max = encode_envchange_routing(&"a".repeat(32762), u16::MAX).unwrap();
+        assert_eq!(u16::from_le_bytes([max[1], max[2]]) as usize, max.len() - 3);
+        assert_eq!(u16::from_le_bytes([max[4], max[5]]) as usize, max.len() - 8);
+        assert_eq!(&max[max.len() - 2..], &[0, 0]);
+        assert!(encode_envchange_routing(&"a".repeat(32763), 1).is_err());
+        assert!(encode_envchange_routing(&"a".repeat(32766), 1).is_err());
+        assert!(encode_envchange_routing(&"a".repeat(65536), 1).is_err());
     }
 
     #[test]

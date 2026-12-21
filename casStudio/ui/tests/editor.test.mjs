@@ -4,7 +4,7 @@ import {
   tokenize, splitBatches, formatSql, parseSources, resolveQualifier, completionContext, matchScore, filterCompletions,
   signatureAt, splitSignature, declaredVariables, statementRange, unquoteIdent, buildFindRegex, findAll, replaceAllIn,
   expandReplacement, toggleLineComments, shiftLines, diffRange, visualColumn, lineOfOffset, quoteIfNeeded, keywordCase,
-  SchemaCache, indentLines, WRAPPERS, SNIPPETS,
+  SchemaCache, indentLines, WRAPPERS, SNIPPETS, BUILTIN_SIGNATURES,
 } from '../js/editor.js';
 
 const kinds = (sql) => tokenize(sql).map((t) => `${t.type}:${t.text}`);
@@ -47,6 +47,13 @@ export function tokenize_classes() {
   assert.equal(tokenize('sp_who')[0].type, 'sysproc');
   assert.equal(tokenize('CURRENT_TIMESTAMP')[0].type, 'function');
   assert.deepEqual(types('a<>b >= c'), ['identifier', 'operator', 'identifier', 'operator', 'identifier']);
+}
+export function funcoes_sql2025() {
+  for (const f of ['REGEXP_LIKE', 'BASE64_ENCODE', 'UNISTR', 'EDIT_DISTANCE', 'JARO_WINKLER_SIMILARITY', 'JSON_OBJECTAGG', 'PRODUCT', 'VECTOR_DISTANCE', 'VECTORPROPERTY']) {
+    assert.equal(tokenize(`${f}(x)`)[0].type, 'function', f);
+    assert.ok(BUILTIN_SIGNATURES[f].startsWith(`${f}(`), f);
+  }
+  assert.equal(tokenize('CURRENT_DATE')[0].type, 'function');
 }
 export function tokenize_go_and_sqlcmd() {
   assert.deepEqual(types('SELECT 1\nGO\nSELECT 2'), ['keyword', 'number', 'batch', 'keyword', 'number']);

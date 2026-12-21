@@ -14,7 +14,7 @@
 #   casSQL-<versão>-<arch>.dmg
 #   casSQL-<versão>-<arch>.dmg.sha256
 #
-# NOTE: a imagem é HFS+ não comprimido (UDRW), não UDZO como a do hdiutil.
+# ponytail: a imagem é HFS+ não comprimido (UDRW), não UDZO como a do hdiutil.
 # Teto: o arquivo fica maior e não é assinável aqui. Monta e instala igual; para
 # release assinado e notarizado, rode build-macos.sh num macOS ou no runner
 # `installers / macos-dmg` do workflow.

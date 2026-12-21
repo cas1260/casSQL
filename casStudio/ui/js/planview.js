@@ -1,5 +1,5 @@
 // Plano de execução (estilo SSMS): árvore da direita para a esquerda, tooltip, Propriedades, zoom.
-// Área: PLAN. Contrato: README (`renderPlan`, `openPlanDocument`). As funções puras (layout,
+// Dono: agente PLAN. Contrato: README (`renderPlan`, `openPlanDocument`). As funções puras (layout,
 // formatação, linhas do tooltip) ficam em toolslib.js (sem DOM) e são testadas em ui/tests/plan.test.mjs.
 import { h, icon, contextMenu, propertyGrid, copyText, toast, showError, errText, clear } from './ui.js';
 import { studio } from './studio.js';

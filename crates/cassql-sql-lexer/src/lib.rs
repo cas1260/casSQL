@@ -301,6 +301,8 @@ pub enum Token {
     PercentOp,
     Ampersand,
     Pipe,
+    /// `||` (concatenação de strings ANSI, SQL Server 2025)
+    Concat,
     Caret,
     Tilde,
     Eq,
@@ -316,6 +318,8 @@ pub enum Token {
     PercentEq,
     AmpEq,
     PipeEq,
+    /// `||=` (atribuição composta de concatenação, SQL Server 2025)
+    ConcatEq,
     CaretEq,
 
     // --- Literals & Identifiers ---
@@ -685,7 +689,7 @@ impl Token {
 // PAR: estado por THREAD (não global): não vaza entre sessões. O parse e quem lê a linha
 // (`Engine::execute_batches_inner`, que a copia para `session.raised`) rodam na mesma thread de execução;
 // o servidor formata o erro em outra thread, por isso a linha viaja na sessão, não aqui.
-// NOTE: o ideal é a linha dentro de `CasError::Sql`, mas mudar a variante quebra todo `match` em
+// ponytail: o ideal é a linha dentro de `CasError::Sql`, mas mudar a variante quebra todo `match` em
 // exec/net que a desestrutura sem `..` (cassql-core é de outro pacote).
 thread_local! {
     static ERROR_LINE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -811,7 +815,7 @@ impl Lexer {
                 && (self.peek_at(1) != Some('.') || self.peek_at(2).is_some_and(|d| d.is_ascii_digit()))
             {
                 // PAR: literal money `$10.50`, `$.5` => número (valor money exato fica a cargo do conversor)
-                // NOTE: vira Number decimal (não preserva o tipo money); add Token::MoneyLit se precisar do tipo.
+                // ponytail: vira Number decimal (não preserva o tipo money); add Token::MoneyLit se precisar do tipo.
                 self.advance();
                 self.read_number()
             } else if c == '$' && self.peek_at(1).is_some_and(|n| n.is_ascii_alphabetic()) {
@@ -1098,6 +1102,15 @@ impl Lexer {
                 if self.peek() == Some('=') {
                     self.advance();
                     Ok(Token::PipeEq)
+                } else if self.peek() == Some('|') && self.peek_at(1) == Some('=') {
+                    // SQL Server 2025: `||=` atribuição composta de concatenação
+                    self.advance();
+                    self.advance();
+                    Ok(Token::ConcatEq)
+                } else if self.peek() == Some('|') {
+                    // SQL Server 2025: `||` concatenação ANSI
+                    self.advance();
+                    Ok(Token::Concat)
                 } else {
                     Ok(Token::Pipe)
                 }
@@ -1714,6 +1727,46 @@ mod tests {
                 Token::Ge,
                 Token::ColonColon,
                 Token::Colon,
+                Token::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_concat_pipes_vs_bitor() {
+        let toks = tokenize("a | b || c |= d ||| e").unwrap();
+        assert_eq!(
+            toks,
+            vec![
+                Token::Ident("a".into()),
+                Token::Pipe,
+                Token::Ident("b".into()),
+                Token::Concat,
+                Token::Ident("c".into()),
+                Token::PipeEq,
+                Token::Ident("d".into()),
+                Token::Concat,
+                Token::Pipe,
+                Token::Ident("e".into()),
+                Token::Eof,
+            ]
+        );
+        // `||=` é um token; `|=` e `|| =` (com espaço) continuam como antes
+        let toks = tokenize("a ||= b |= c || = d |||= e").unwrap();
+        assert_eq!(
+            toks,
+            vec![
+                Token::Ident("a".into()),
+                Token::ConcatEq,
+                Token::Ident("b".into()),
+                Token::PipeEq,
+                Token::Ident("c".into()),
+                Token::Concat,
+                Token::Eq,
+                Token::Ident("d".into()),
+                Token::Concat,
+                Token::PipeEq,
+                Token::Ident("e".into()),
                 Token::Eof,
             ]
         );

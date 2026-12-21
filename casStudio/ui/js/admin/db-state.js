@@ -1,4 +1,4 @@
-// Leitura do estado de um banco e conferência do que o servidor aplicou. Área: ADMIN-DB.
+// Leitura do estado de um banco e conferência do que o servidor aplicou. Dono: agente ADMIN-DB.
 import { studio } from '../studio.js';
 import { qs, qn } from '../sql.js';
 import * as S from './db-sql.js';
@@ -32,7 +32,7 @@ export async function readDatabaseRow(s, db) {
 
 /** Estado editável a partir da linha: {recovery, compat, collation, options, state, userAccess...}. */
 export function stateFromRow(r) {
-  return { recovery: String(r.recovery_model_desc || 'FULL').toUpperCase(), compat: Number(r.compatibility_level) || 160, collation: r.collation_name || '', options: S.optionsFromRow(r),
+  return { recovery: String(r.recovery_model_desc || 'FULL').toUpperCase(), compat: Number(r.compatibility_level) || 170, collation: r.collation_name || '', options: S.optionsFromRow(r),
     state: String(r.state_desc || 'ONLINE').toUpperCase() };
 }
 

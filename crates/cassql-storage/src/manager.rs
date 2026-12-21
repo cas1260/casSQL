@@ -3,10 +3,10 @@ use crate::buffer_pool::{BufferPool, BufferPoolStats};
 use crate::lob::{LobManager, LobPointer, MAX_INLINE_RECORD_SIZE};
 use crate::page::{Page, RowId, PAGE_FLAG_LOB, SLOT_FLAG_LOB_PTR};
 use crate::{ColumnDef, StorageEngine, TableDef};
-use cassql_core::{CasError, CasResult};
+use cassql_core::{CasError, CasResult, TxnId};
 use cassql_types::SqlValue;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -106,6 +106,7 @@ fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> CasResult<()> {
 }
 
 pub struct StorageManager {
+    recovery_required: bool,
     data_dir: PathBuf,
     bp: Arc<Mutex<BufferPool>>,
     catalog: Catalog,
@@ -114,6 +115,8 @@ pub struct StorageManager {
     // `indexes.dirty` (arquivo marcador) faz o open reconstruir os indices a partir do heap apos uma queda.
     catalog_dirty: bool,
     indexes_dirty: bool,
+    // O slot conserva a imagem no disco; o mapa só identifica o dono durante a aplicação.
+    delete_reservations: HashMap<TxnId, BTreeSet<RowId>>,
     // PERF: versao por tabela (contador global monotonico entre instancias) para caches derivados do executor.
     versions: HashMap<String, u64>,
 }
@@ -147,12 +150,14 @@ impl StorageManager {
         let old_keys = !index_store.indexes.is_empty() && index_store.format < INDEX_KEY_FORMAT;
         let needs_rebuild = old_keys || data_dir.join("indexes.dirty").exists();
         let mut sm = Self {
+            recovery_required: false,
             data_dir,
             bp: Arc::new(Mutex::new(bp)),
             catalog,
             indexes: index_store.indexes,
             catalog_dirty: false,
             indexes_dirty: needs_rebuild,
+            delete_reservations: HashMap::new(),
             versions: HashMap::new(),
         };
         if needs_rebuild {
@@ -160,6 +165,18 @@ impl StorageManager {
             let _ = sm.rebuild_indexes_from_heap();
         }
         Ok(sm)
+    }
+
+    pub fn require_recovery(&mut self) {
+        self.recovery_required = true;
+    }
+
+    pub fn ensure_writable(&self) -> CasResult<()> {
+        cassql_core::det::ensure_writable()?;
+        if self.recovery_required {
+            return Err(CasError::Storage("Gravação suspensa até a recuperação do motor".into()));
+        }
+        Ok(())
     }
 
     fn rebuild_indexes_from_heap(&mut self) -> CasResult<()> {
@@ -208,6 +225,7 @@ impl StorageManager {
 
     /// PERF: indices em memoria passaram a ficar a frente do arquivo; grava o marcador (com fsync) uma vez por periodo.
     fn mark_indexes_dirty(&mut self) -> CasResult<()> {
+        self.ensure_writable()?;
         if self.indexes_dirty {
             return Ok(());
         }
@@ -265,6 +283,7 @@ impl StorageManager {
 
     /// PERF: grava a lista de paginas das tabelas se cresceu desde a ultima gravacao (no maximo 1 fsync por commit).
     pub fn commit_catalog(&mut self) -> CasResult<()> {
+        self.ensure_writable()?;
         if self.catalog_dirty {
             self.save_catalog()?;
             self.catalog_dirty = false;
@@ -275,6 +294,7 @@ impl StorageManager {
     /// PERF: ponto de durabilidade barato para o commit: grava paginas sujas (um fsync, nada se estiver limpo)
     /// e o catalogo de paginas se mudou. Nao grava indices (o marcador `indexes.dirty` cobre a queda).
     pub fn commit_flush(&mut self) -> CasResult<()> {
+        self.ensure_writable()?;
         self.bp.lock().unwrap().flush()?;
         if self.catalog_dirty {
             self.save_catalog()?;
@@ -284,6 +304,7 @@ impl StorageManager {
     }
 
     pub fn create_table(&mut self, def: TableDef) -> CasResult<()> {
+        self.ensure_writable()?;
         if self.catalog.tables.contains_key(&def.name) {
             return Err(CasError::Invalid("table exists".into()));
         }
@@ -308,6 +329,7 @@ impl StorageManager {
     }
 
     pub fn drop_table(&mut self, name: &str) -> CasResult<()> {
+        self.ensure_writable()?;
         let Some(meta) = self.catalog.tables.remove(name) else {
             return Err(CasError::NotFound(name.into()));
         };
@@ -392,9 +414,10 @@ impl StorageManager {
 
     /// PERF: nao faz flush/fsync nem grava o catalogo por linha (durabilidade em `commit_flush()`/`checkpoint()`).
     /// Insere na ultima pagina da tabela (sem varrer/clonar as demais); se nao couber, aloca pagina nova.
-    /// NOTE: espaco liberado por DELETE em paginas antigas nao e reaproveitado por INSERT (so por TRUNCATE);
+    /// ponytail: espaco liberado por DELETE em paginas antigas nao e reaproveitado por INSERT (so por TRUNCATE);
     /// adicionar mapa de espaco livre se tabelas com muita rotatividade crescerem demais.
     pub fn insert_row_returning_id(&mut self, table: &str, row: Vec<u8>) -> CasResult<RowId> {
+        self.ensure_writable()?;
         let last = self
             .catalog
             .tables
@@ -447,6 +470,7 @@ impl StorageManager {
     /// ATTACH: carga em fluxo de tabelas de qualquer tamanho. Custo O(lote): nao clona paginas nem a lista de
     /// paginas e nao regrava o catalogo (fica `catalog_dirty`; o chamador grava com `checkpoint()` por tabela).
     pub fn insert_rows_append(&mut self, table: &str, rows: Vec<Vec<u8>>) -> CasResult<()> {
+        self.ensure_writable()?;
         if rows.is_empty() {
             return Ok(());
         }
@@ -528,7 +552,51 @@ impl StorageManager {
         Ok(Some(row))
     }
 
+    /// A recuperação precisa manter o slot referenciado pelos demais registros do WAL.
+    pub fn restore_wal_row(&mut self, table: &str, rid: RowId, row: &[u8]) -> CasResult<()> {
+        self.ensure_writable()?;
+        let mut bp = self.bp.lock().unwrap();
+        if rid.page_id >= bp.num_pages() {
+            return Err(CasError::Storage(format!("Página do WAL ausente: {rid:?}")));
+        }
+        let old = bp.get(rid.page_id)?;
+        if old.header.flags == PAGE_FLAG_LOB
+            || old.has_delete_reservations()
+            || self.catalog.tables.iter().any(|(name, t)| name != table && t.pages.contains(&rid.page_id))
+        {
+            return Err(CasError::Storage(format!("Página incompatível com a tabela do WAL: {rid:?}")));
+        }
+        let (payload, flags) = Self::encode_payload(&mut bp, row)?;
+        let mut page = Page::new(rid.page_id);
+        for slot in 0..=rid.slot_id.max(old.header.num_slots.saturating_sub(1)) {
+            let previous = old.read_record_with_flags(slot);
+            let (data, flags) = if slot == rid.slot_id {
+                (payload.as_slice(), flags)
+            } else if let Some((data, flags)) = &previous {
+                (data.as_slice(), *flags)
+            } else {
+                (&[][..], 0)
+            };
+            if page.insert_record_with_flags(data, flags) != Some(slot) {
+                return Err(CasError::Storage(format!("Sem espaço para restaurar {rid:?}")));
+            }
+            if slot != rid.slot_id && previous.is_none() {
+                page.delete_record(slot);
+            }
+        }
+        let meta = self.catalog.tables.get_mut(table).ok_or_else(|| CasError::NotFound(table.into()))?;
+        bp.put(page, true)?;
+        drop(bp);
+        if !meta.pages.contains(&rid.page_id) {
+            meta.pages.push(rid.page_id);
+            self.catalog_dirty = true;
+        }
+        self.bump(table);
+        Ok(())
+    }
+
     pub fn update_row(&mut self, table: &str, rid: RowId, new_row: Vec<u8>) -> CasResult<RowId> {
+        self.ensure_writable()?;
         let pages = self
             .catalog
             .tables
@@ -537,7 +605,7 @@ impl StorageManager {
             .pages
             .clone();
 
-        let (old_lob, new_payload, new_flags, updated_in_place) = {
+        let (new_rid, new_page) = {
             let mut bp = self.bp.lock().unwrap();
             if rid.page_id >= bp.num_pages() {
                 return Err(CasError::NotFound(format!("row {:?}", rid)));
@@ -552,59 +620,49 @@ impl StorageManager {
                 None
             };
             let (new_payload, new_flags) = Self::encode_payload(&mut bp, &new_row)?;
-            if page.update_record_with_flags(rid.slot_id, &new_payload, new_flags) {
+            let result = if page.update_record_with_flags(rid.slot_id, &new_payload, new_flags) {
                 bp.put(page, true)?;
-                if let Some(ptr) = old_lob {
-                    let _ = LobManager::delete_lob(&mut bp, ptr);
-                }
-                (None, Vec::new(), 0, true) // PERF: sem flush por linha (durabilidade no commit)
+                (rid, false)
             } else {
+                // A origem permanece intacta e residente até a inserção no destino.
+                bp.get(rid.page_id)?;
+                bp.pin(rid.page_id);
+                let destination = (|| -> CasResult<_> {
+                    for &pid in &pages {
+                        if pid != rid.page_id {
+                            if let Some(slot) = bp.insert_record_in_page(pid, &new_payload, new_flags)? {
+                                return Ok((RowId::new(pid, slot), false));
+                            }
+                        }
+                    }
+                    let pid = bp.allocate_page()?;
+                    let mut target = Page::new(pid);
+                    let slot = target.insert_record_with_flags(&new_payload, new_flags)
+                        .ok_or_else(|| CasError::Storage("failed to insert relocated row".into()))?;
+                    bp.put(target, true)?;
+                    Ok((RowId::new(pid, slot), true))
+                })();
+                bp.unpin(rid.page_id);
+                let destination = destination?;
                 page.delete_record(rid.slot_id);
                 bp.put(page, true)?;
-                (old_lob, new_payload, new_flags, false)
-            }
-        };
-
-        self.bump(table); // PERF
-        if updated_in_place {
-            return Ok(rid);
-        }
-
-        // Relocate to another page in the table
-        for pid in &pages {
-            if *pid == rid.page_id {
-                continue;
-            }
-            let mut bp = self.bp.lock().unwrap();
-            if let Some(slot_id) = bp.insert_record_in_page(*pid, &new_payload, new_flags)? {
-                if let Some(ptr) = old_lob {
-                    let _ = LobManager::delete_lob(&mut bp, ptr);
-                }
-                return Ok(RowId::new(*pid, slot_id));
-            }
-        }
-
-        let (new_pid, new_slot) = {
-            let mut bp = self.bp.lock().unwrap();
-            let pid = bp.allocate_page()?;
-            let mut page = Page::new(pid);
-            let slot_id = page
-                .insert_record_with_flags(&new_payload, new_flags)
-                .ok_or_else(|| CasError::Storage("failed to insert relocated row".into()))?;
-            bp.put(page, true)?;
+                destination
+            };
             if let Some(ptr) = old_lob {
                 let _ = LobManager::delete_lob(&mut bp, ptr);
             }
-            (pid, slot_id)
+            result
         };
-
-        let meta = self.catalog.tables.get_mut(table).unwrap();
-        meta.pages.push(new_pid);
-        self.catalog_dirty = true; // PERF: ver insert_row_returning_id
-        Ok(RowId::new(new_pid, new_slot))
+        if new_page {
+            self.catalog.tables.get_mut(table).unwrap().pages.push(new_rid.page_id);
+            self.catalog_dirty = true;
+        }
+        self.bump(table);
+        Ok(new_rid)
     }
 
     pub fn delete_row(&mut self, table: &str, rid: RowId) -> CasResult<bool> {
+        self.ensure_writable()?;
         if !self.catalog.tables.contains_key(table) {
             return Err(CasError::NotFound(table.into()));
         }
@@ -633,7 +691,89 @@ impl StorageManager {
         Ok(deleted)
     }
 
+    pub fn reserve_raft_delete(&mut self, txn: TxnId, table: &str, rid: RowId) -> CasResult<()> {
+        self.ensure_writable()?;
+        if !self.catalog.tables.get(table).is_some_and(|meta| meta.pages.contains(&rid.page_id)) {
+            return Err(CasError::Storage(format!("Página fora da tabela no DELETE Raft: {rid:?}")));
+        }
+        let mut bp = self.bp.lock().unwrap();
+        let mut page = bp.get(rid.page_id)?;
+        if !page.reserve_delete(rid.slot_id) {
+            return Err(CasError::Storage(format!("Slot indisponível no DELETE Raft: {rid:?}")));
+        }
+        // Não liberar LOB: o ponteiro faz parte da imagem reservada.
+        bp.put(page, true)?;
+        drop(bp);
+        self.delete_reservations.entry(txn).or_default().insert(rid);
+        self.bump(table);
+        Ok(())
+    }
+
+    pub fn restore_raft_delete(&mut self, txn: TxnId, table: &str, rid: RowId, before: &[u8]) -> CasResult<()> {
+        self.ensure_writable()?;
+        if !self.delete_reservations.get(&txn).is_some_and(|rows| rows.contains(&rid)) {
+            return Err(Self::missing_delete_reservation(rid));
+        }
+        let mut bp = self.bp.lock().unwrap();
+        let mut page = bp.get(rid.page_id)?;
+        let (payload, flags) = page.read_reserved_delete(rid.slot_id)
+            .ok_or_else(|| Self::missing_delete_reservation(rid))?;
+        if Self::decode_payload(&mut bp, payload, flags)? != before || !page.finish_reserved_delete(rid.slot_id, true) {
+            return Err(CasError::Storage(format!("Imagem divergente no undo de DELETE Raft: {rid:?}")));
+        }
+        bp.put(page, true)?;
+        drop(bp);
+        let rows = self.delete_reservations.get_mut(&txn).unwrap();
+        rows.remove(&rid);
+        if rows.is_empty() { self.delete_reservations.remove(&txn); }
+        self.bump(table);
+        Ok(())
+    }
+
+    /// Chamado somente após o commit definitivo no WAL. Uma falha impede aplicar novas entradas.
+    pub fn commit_raft_deletes(&mut self, txn: TxnId) -> CasResult<()> {
+        self.ensure_writable()?;
+        let Some(rows) = self.delete_reservations.get(&txn) else { return Ok(()); };
+        let mut bp = self.bp.lock().unwrap();
+        let mut rows = rows.iter().peekable();
+        while let Some(rid) = rows.peek().copied() {
+            let mut page = bp.get(rid.page_id)?;
+            let mut lobs = Vec::new();
+            // Todos os slots desta página são liberados juntos, sem alterar seus RowIds.
+            while let Some(rid) = rows.next_if(|next| next.page_id == page.header.page_id) {
+                let (payload, flags) = page.read_reserved_delete(rid.slot_id)
+                    .ok_or_else(|| Self::missing_delete_reservation(*rid))?;
+                if !page.finish_reserved_delete(rid.slot_id, false) {
+                    return Err(Self::missing_delete_reservation(*rid));
+                }
+                if flags & SLOT_FLAG_LOB_PTR != 0 {
+                    let ptr = LobPointer::from_bytes(&payload)?;
+                    // Valida toda a cadeia antes de liberar: delete_lob tolera links inválidos.
+                    LobManager::read_lob(&mut bp, ptr)?;
+                    lobs.push(ptr);
+                }
+            }
+            page.compact();
+            bp.put(page, true)?;
+            for ptr in lobs {
+                LobManager::delete_lob(&mut bp, ptr)?;
+            }
+        }
+        drop(bp);
+        self.delete_reservations.remove(&txn);
+        Ok(())
+    }
+
+    pub fn has_raft_delete_reservations(&self) -> bool {
+        !self.delete_reservations.is_empty()
+    }
+
+    fn missing_delete_reservation(rid: RowId) -> CasError {
+        CasError::Storage(format!("Reserva ausente no DELETE Raft: {rid:?}"))
+    }
+
     pub fn truncate_table(&mut self, table: &str) -> CasResult<()> {
+        self.ensure_writable()?;
         let old_pages = self
             .catalog
             .tables
@@ -686,6 +826,7 @@ impl StorageManager {
     }
 
     pub fn create_index(&mut self, meta: IndexMeta) -> CasResult<()> {
+        self.ensure_writable()?;
         if !self.catalog.tables.contains_key(&meta.table) {
             return Err(CasError::NotFound(meta.table.clone()));
         }
@@ -701,6 +842,7 @@ impl StorageManager {
     }
 
     pub fn drop_index(&mut self, name: &str) -> CasResult<()> {
+        self.ensure_writable()?;
         if self.indexes.remove(name).is_none() {
             return Err(CasError::NotFound(name.into()));
         }
@@ -756,6 +898,18 @@ impl StorageManager {
             key.push(v.clone());
         }
         Ok(key)
+    }
+
+    // Durante o replay uma cópia posterior da mesma chave pode já estar em outra página.
+    pub fn restore_wal_indexes(&mut self, table: &str, vals: &[SqlValue], rid: RowId) -> CasResult<()> {
+        if self.indexes.values().any(|idx| idx.meta.table == table) {
+            self.mark_indexes_dirty()?;
+            for idx in self.indexes.values_mut().filter(|idx| idx.meta.table == table) {
+                let key = Self::extract_index_key(&idx.meta, vals)?;
+                idx.insert_unchecked(&key, rid)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn maintain_indexes_on_insert(
@@ -865,6 +1019,7 @@ impl StorageManager {
     }
 
     pub fn checkpoint(&mut self) -> CasResult<()> {
+        self.ensure_writable()?;
         self.bp.lock().unwrap().flush()?;
         self.save_catalog()?;
         self.catalog_dirty = false;
@@ -882,6 +1037,9 @@ impl StorageManager {
 
 impl Drop for StorageManager {
     fn drop(&mut self) {
+        if self.recovery_required {
+            return;
+        }
         // PERF: encerramento normal grava o que ficou adiado (queda abrupta e coberta por indexes.dirty + WAL).
         if self.indexes_dirty || self.catalog_dirty {
             let _ = self.checkpoint();
@@ -926,6 +1084,83 @@ mod tests {
             name,
             uuid::Uuid::new_v4()
         ))
+    }
+
+    #[test]
+    fn raft_delete_reserva_sobrevive_a_compactacao_slots_e_eviction() {
+        use crate::page::{PAGE_HEADER_SIZE, SLOT_SIZE};
+
+        let mut sm = StorageManager::open_with_buffer_pool(temp_dir("raft_delete"), 16).unwrap();
+        sm.create_table(TableDef { name: "t".into(), columns: vec![], pages: vec![] }).unwrap();
+        let insert = |sm: &mut StorageManager, size| sm.insert_row_returning_id("t", vec![1; size]).unwrap();
+        let before = vec![1; 2048];
+        let reserved = insert(&mut sm, before.len());
+        let updated = insert(&mut sm, 2048);
+        let disposable = insert(&mut sm, 2048);
+        let filler = PAGE_SIZE - PAGE_HEADER_SIZE - 4 * SLOT_SIZE - 3 * 2048 - 24;
+        assert_eq!(insert(&mut sm, filler).page_id, reserved.page_id);
+        let owner = TxnId(1);
+        sm.reserve_raft_delete(owner, "t", reserved).unwrap();
+        assert!(sm.get_row(reserved).unwrap().is_none());
+        assert!(sm.delete_row("t", disposable).unwrap());
+        // Sem espaço contíguo: UPDATE compacta, descartando só o DELETE comum.
+        assert_eq!(sm.update_row("t", updated, vec![2; 3072]).unwrap(), updated);
+        let mut last = reserved;
+        while last.page_id == reserved.page_id {
+            last = insert(&mut sm, 1);
+        }
+        for _ in 0..17 {
+            insert(&mut sm, MAX_INLINE_RECORD_SIZE);
+        }
+        let misses = sm.buffer_pool_stats().misses;
+        sm.restore_raft_delete(owner, "t", reserved, &before).unwrap();
+        assert!(sm.buffer_pool_stats().misses > misses);
+        assert_eq!(sm.get_row(reserved).unwrap().unwrap(), before);
+        assert!(sm.get_row(disposable).unwrap().is_none());
+        assert!(!sm.has_raft_delete_reservations());
+        sm.checkpoint().unwrap();
+        assert!(sm.verify_all_pages().unwrap().is_ok());
+    }
+
+    #[test]
+    fn raft_delete_commit_libera_espaco_e_lob_sem_alterar_rowid() {
+        let mut sm = StorageManager::open(temp_dir("raft_delete_lob")).unwrap();
+        sm.create_table(TableDef { name: "t".into(), columns: vec![], pages: vec![] }).unwrap();
+        let before = vec![3; PAGE_SIZE * 2];
+        let lob = sm.insert_row_returning_id("t", before.clone()).unwrap();
+        let inline = sm.insert_row_returning_id("t", vec![2; 2048]).unwrap();
+        let owner = TxnId(1);
+        let ptr = {
+            let page = sm.bp.lock().unwrap().get(lob.page_id).unwrap();
+            LobPointer::from_bytes(&page.read_record(lob.slot_id).unwrap()).unwrap()
+        };
+        sm.reserve_raft_delete(owner, "t", lob).unwrap();
+        sm.restore_raft_delete(owner, "t", lob, &before).unwrap();
+        assert_eq!(sm.get_row(lob).unwrap().unwrap(), before);
+        sm.reserve_raft_delete(owner, "t", lob).unwrap();
+        let other = TxnId(2);
+        sm.reserve_raft_delete(other, "t", inline).unwrap();
+        let free = sm.bp.lock().unwrap().get(lob.page_id).unwrap().free_space();
+        sm.commit_raft_deletes(owner).unwrap();
+        let mut bp = sm.bp.lock().unwrap();
+        let page = bp.get(lob.page_id).unwrap();
+        assert_eq!(page.header.num_slots, 2);
+        assert_eq!(page.free_space(), free + LobPointer::ENCODED_SIZE);
+        assert!(page.has_delete_reservations());
+        assert_ne!(bp.get(ptr.head_page_id).unwrap().header.flags, PAGE_FLAG_LOB);
+        drop(bp);
+        assert!(sm.scan_rows("t").unwrap().is_empty());
+        sm.restore_raft_delete(other, "t", inline, &vec![2; 2048]).unwrap();
+        assert_eq!(sm.scan_rows_with_ids("t").unwrap(), vec![(inline, vec![2; 2048])]);
+        sm.reserve_raft_delete(other, "t", inline).unwrap();
+        sm.commit_raft_deletes(other).unwrap();
+        assert!(!sm.has_raft_delete_reservations());
+        sm.checkpoint().unwrap();
+        let bp = sm.bp.lock().unwrap();
+        let page = bp.read_page_raw_for_verify(lob.page_id).unwrap();
+        assert_eq!(page.free_space(), free + LobPointer::ENCODED_SIZE + 2048);
+        assert!(!page.has_delete_reservations());
+        assert!((0..bp.num_pages()).all(|pid| bp.read_page_raw_for_verify(pid).unwrap().header.flags != PAGE_FLAG_LOB));
     }
 
     #[test]

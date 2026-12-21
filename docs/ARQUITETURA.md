@@ -1,6 +1,6 @@
 # Arquitetura do casSQL
 
-Este documento descreve a arquitetura técnica real do **casSQL** (`v0.1.1`, Rust Edition 2021, licença MIT), um sistema gerenciador de banco de dados relacional (SGBD) nativo em Rust projetado com compatibilidade de protocolo, sintaxe T-SQL, semântica transacional e formato de contêiner de backup voltados ao ecossistema Microsoft SQL Server, com suporte multiplataforma para **Windows x64 (MSVC)**, **macOS (Apple Silicon e Intel)** e **Linux (Docker / `systemd`)**.
+Este documento descreve a arquitetura técnica real do **casSQL** (`0.2.0`, SQL Server 2025, Rust Edition 2021, licença MIT), um sistema gerenciador de banco de dados relacional (SGBD) nativo em Rust projetado com compatibilidade de protocolo, sintaxe T-SQL, semântica transacional e formato de contêiner de backup voltados ao ecossistema Microsoft SQL Server, com suporte multiplataforma para **Windows x64 (MSVC)**, **macOS (Apple Silicon e Intel)** e **Linux (Docker / `systemd`)**.
 
 Todas as afirmações, métricas, estruturas e contratos públicos listados neste documento correspondem diretamente ao código-fonte presente em `crates/` e `tools/`, auditado em **2026-11-30** (**67 arquivos `.rs`**, **107.209 LOC**, **336 testes passando**, **0 warnings de compilação**, **0 warnings de Clippy** e apenas **2 blocos `unsafe`** no workspace inteiro).
 
@@ -132,8 +132,8 @@ flowchart TD
     Types --> Core
 ```
 
-> **Observações Arquiteturais e de Escalabilidade (Transparência `v0.1.1`):**
-> - **Pipeline de Linguagem (`cassql-sql-bind` e `cassql-plan`):** ambos os crates são compilados, mantidos alinhados às evoluções da AST e cobertos por testes unitários dedicados no workspace, permanecendo prontos para evolução do otimizador baseado em custo. Na `v0.1.1`, o `cassql-exec` executa avaliação direta sobre a AST do `cassql-sql-parser` com resolução integrada ao `CatalogManager`.
+> **Observações Arquiteturais e de Escalabilidade (Transparência `0.2.0`):**
+> - **Pipeline de Linguagem (`cassql-sql-bind` e `cassql-plan`):** ambos os crates são compilados, mantidos alinhados às evoluções da AST e cobertos por testes unitários dedicados no workspace, permanecendo prontos para evolução do otimizador baseado em custo. Na `0.2.0`, o `cassql-exec` executa avaliação direta sobre a AST do `cassql-sql-parser` com resolução integrada ao `CatalogManager`.
 > - **Escalabilidade de Índices e Catálogo:** índices B-Tree auxiliares (`indexes.json`) operam em memória com persistência em JSON, e o catálogo multi-database utiliza coordenação via `Mutex<CatalogManager>`. Essa arquitetura entrega excelente desempenho para desenvolvimento, homologação e cargas leves/médias, sendo um ponto mapeado para evolução pós-Alpha em cargas de altíssima concorrência.
 
 ---
@@ -202,7 +202,7 @@ Abaixo estão descritos os objetivos, dependências internas e contratos públic
 
 #### 1. `cassql-core` (`crates/cassql-core`)
 - **Dependências internas:** nenhuma (base de todo o workspace).
-- **Responsabilidade:** contratos fundamentais de erro, configuração segura do servidor, identificadores fortemente tipados e níveis de isolamento.
+- **Responsabilidade:** contratos fundamentais de erro, configuração segura do servidor, identificadores fortemente tipados, níveis de isolamento e a identidade de versão anunciada aos clientes (`version.rs`: SQL Server 2025 RTM 17.0.1000.7, nível de compatibilidade padrão 170).
 - **Contratos públicos principais:**
   - `CasError`, `CasResult<T>`, `SqlError { number, severity, state, message, sqlstate }` e `SqlState`.
   - `ServerConfig { data_dir, log_dir, listen_addr: "127.0.0.1", port: 1433, max_connections: 100, buffer_pool_pages: 1024, page_size: 8192 }` com `load(path) -> CasResult<Self>` (validação estrita retornando `CasError::Invalid` em JSON malformado), `load_or_default` e `save` (retornando `io::Error` sem `unwrap`).
@@ -220,7 +220,7 @@ Abaixo estão descritos os objetivos, dependências internas e contratos públic
 
 #### 3. `cassql-funcs` (`crates/cassql-funcs`)
 - **Dependências internas:** `cassql-core`, `cassql-types`.
-- **Módulos:** `lib`, `string_funcs`, `math_funcs`, `date_funcs`, `json_xml_funcs`, `system_funcs`.
+- **Módulos:** `lib`, `string_funcs`, `math_funcs`, `date_funcs`, `json_xml_funcs`, `system_funcs`, `sql2025_funcs` (`BASE64_*`, `UNISTR`, `EDIT_DISTANCE*`, `JARO_WINKLER_SIMILARITY`, `VECTOR_*`), `regexp_funcs` (`REGEXP_*` escalares e tabulares) e `regex` (motor de expressões regulares próprio, no estilo RE2, com tabelas Unicode 15.1 geradas por `tools/unicode-gen/`; custo, memória e cancelamento limitados).
 - **Responsabilidade:** biblioteca de funções nativas escalares e tabulares T-SQL sensíveis ao contexto de sessão e collation, incluindo `PARSE`/`TRY_PARSE`, `SERVERPROPERTY` completo (sondas SSMS/SMO), `@@MICROSOFTVERSION`, `OBJECTPROPERTY*`, `PARSENAME`, `JSON_*`, `OPENJSON`, `STRING_SPLIT` e funções de data/string/matemática com proteções de overflow e limite de saída (`MAX_REPEAT_OUTPUT_BYTES = 16 MiB`).
 
 ---

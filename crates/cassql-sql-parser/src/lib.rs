@@ -40,7 +40,7 @@ pub const LINE_MARKER_PREFIX: &str = "\u{1}line:";
 
 /// PAR: limites para parser E executor (recursivos) caberem na pilha de 256 MB da runtime do servidor
 /// (main.rs, gancho PAR) mesmo em build debug (~45 KB/nível de parêntese no parser).
-/// NOTE: se o motor rodar em thread de pilha menor, baixar estes limites.
+/// ponytail: se o motor rodar em thread de pilha menor, baixar estes limites.
 const INLINE_MAX_DEPTH: usize = 300;
 const INLINE_MAX_CHAIN: usize = 2000;
 
@@ -429,6 +429,7 @@ impl Parser {
             Token::AmpEq => AssignOp::BitAndEq,
             Token::PipeEq => AssignOp::BitOrEq,
             Token::CaretEq => AssignOp::BitXorEq,
+            Token::ConcatEq => AssignOp::ConcatEq,
             _ => return None,
         };
         self.advance();
@@ -447,6 +448,7 @@ impl Parser {
                 | Token::AmpEq
                 | Token::PipeEq
                 | Token::CaretEq
+                | Token::ConcatEq
         )
     }
 
@@ -1010,9 +1012,31 @@ impl Parser {
                 self.advance();
                 Ok(DataType::Custom(ObjectName::single("json")))
             }
-            Token::Ident(s) if s.eq_ignore_ascii_case("vector") && matches!(self.peek_at(1), Token::LParen) => {
+            // `vector(n)`, `vector(n, float32)` e `[vector](n)` (o SMO do SSMS 21/22 envia e gera o tipo entre colchetes e com
+            // o tipo base). Só `float32` existe; `float16` é preview no SQL Server 2025 e é recusado.
+            Token::Ident(s) | Token::QuotedIdent(s)
+                if s.eq_ignore_ascii_case("vector") && matches!(self.peek_at(1), Token::LParen) =>
+            {
                 self.advance();
-                let n = self.parse_optional_usize_paren()?.unwrap_or(0);
+                self.advance();
+                let n = self.expect_usize()?;
+                if matches!(self.peek(), Token::Comma) {
+                    self.advance();
+                    match self.peek().clone() {
+                        Token::Ident(base) if base.eq_ignore_ascii_case("float32") => {
+                            self.advance();
+                        }
+                        _ => return Err(self.error("vector base type must be float32")),
+                    }
+                }
+                self.expect(&Token::RParen)?;
+                // A página do tipo: float32 vai de 1 a 1998 dimensões; fora disso o erro é o 42203.
+                if !(1..=1998).contains(&n) {
+                    return Err(CasError::Sql {
+                        number: 42203,
+                        message: format!("The provided dimension for the vector ({}) is not within the allowed range [1-1998].", n),
+                    });
+                }
                 Ok(DataType::Custom(ObjectName::single(format!("vector({})", n))))
             }
             Token::Ident(_) | Token::QuotedIdent(_) => {
@@ -1723,7 +1747,7 @@ impl Parser {
         Ok(hints)
     }
 
-    /// PAR: `TABLESAMPLE [SYSTEM] (n [PERCENT|ROWS]) [REPEATABLE (seed)]`. NOTE: lido e ignorado
+    /// PAR: `TABLESAMPLE [SYSTEM] (n [PERCENT|ROWS]) [REPEATABLE (seed)]`. ponytail: lido e ignorado
     /// (devolve todas as linhas; a amostragem do SQL Server é aleatória por página, então qualquer
     /// subconjunto é válido). Implementar no executor se algum teste exigir menos linhas.
     fn skip_tablesample(&mut self) -> CasResult<()> {
@@ -1753,7 +1777,7 @@ impl Parser {
     }
 
     /// PAR: `FOR SYSTEM_TIME {AS OF e | ALL | FROM e TO e | BETWEEN e AND e | CONTAINED IN (e, e)}` (tabela temporal).
-    /// NOTE: lido e ignorado (devolve as linhas correntes); implementar quando houver tabelas temporais.
+    /// ponytail: lido e ignorado (devolve as linhas correntes); implementar quando houver tabelas temporais.
     fn skip_for_system_time(&mut self) -> CasResult<()> {
         if matches!(self.peek(), Token::For)
             && matches!(self.peek_at(1), Token::Ident(s) if s.eq_ignore_ascii_case("system_time"))
@@ -2227,6 +2251,25 @@ impl Parser {
             let op = self
                 .parse_assign_op()
                 .ok_or_else(|| self.error(format!("expected assignment operator, got {:?}", self.peek())))?;
+            // `SET @v = coluna = expressão` (Learn, UPDATE): a variável e a coluna recebem a expressão. Antes virava
+            // `@v = (coluna = expressão)`, a coluna não mudava e `@v` recebia a comparação (NEO5A r19).
+            // ponytail: a expressão é avaliada duas vezes (coluna e variável); com NEWID()/RAND() os dois valores diferem.
+            if target.name().starts_with('@')
+                && op == AssignOp::Eq
+                && matches!(self.peek(), Token::Ident(s) if !s.starts_with('@'))
+                && matches!(self.peek_at(1), Token::Eq)
+            {
+                let coluna = self.parse_object_name()?;
+                self.expect(&Token::Eq)?;
+                let value = self.parse_expr()?;
+                assignments.push(Assignment { target: coluna, op: AssignOp::Eq, value: value.clone() });
+                assignments.push(Assignment { target, op, value });
+                if matches!(self.peek(), Token::Comma) {
+                    self.advance();
+                    continue;
+                }
+                break;
+            }
             let value = self.parse_expr()?;
             assignments.push(Assignment { target, op, value });
             if matches!(self.peek(), Token::Comma) {
@@ -2591,6 +2634,11 @@ impl Parser {
             match self.peek() {
                 Token::LParen => depth += 1,
                 Token::RParen => depth = depth.saturating_sub(1),
+                // C2: COMPATIBILITY_LEVEL não é opção de CREATE DATABASE (só de ALTER DATABASE) => 102 nele.
+                // https://learn.microsoft.com/en-us/sql/t-sql/statements/create-database-transact-sql?view=sql-server-ver17
+                Token::Ident(s) if depth == 0 && s.eq_ignore_ascii_case("compatibility_level") => {
+                    return Err(self.error("COMPATIBILITY_LEVEL is not a CREATE DATABASE option"));
+                }
                 Token::Ident(s)
                     if depth > 0
                         && s.eq_ignore_ascii_case("filename")
@@ -3314,7 +3362,7 @@ impl Parser {
         let body = if matches!(returns, FunctionReturn::Table)
             && !matches!(self.peek(), Token::Begin)
         {
-            vec![self.parse_return()?]
+            vec![self.parse_inline_tvf_return()?]
         } else {
             self.parse_routine_body()?
         };
@@ -3334,6 +3382,12 @@ impl Parser {
         let name = self.parse_object_name()?;
         self.expect(&Token::On)?;
         let table = self.parse_object_name()?;
+        // `WITH ENCRYPTION, EXECUTE AS OWNER` entre a tabela e o FOR/AFTER (ignorados, como nas procedures); antes dava 156 (NEO4B r18)
+        if matches!(self.peek(), Token::With) {
+            while !matches!(self.peek(), Token::After | Token::For | Token::Instead | Token::Eof) {
+                self.advance();
+            }
+        }
 
         let timing = match self.peek() {
             Token::After => {
@@ -3550,7 +3604,7 @@ impl Parser {
     fn parse_alter(&mut self) -> CasResult<Statement> {
         match self.peek() {
             // PAR: `ALTER DATABASE SCOPED CONFIGURATION [FOR SECONDARY] SET|CLEAR ...` (SSMS envia ao criar banco): aceito e ignorado.
-            // NOTE: sys.database_scoped_configurations segue vazio; persistir quando o otimizador usar MAXDOP etc.
+            // ponytail: sys.database_scoped_configurations segue vazio; persistir quando o otimizador usar MAXDOP etc.
             Token::Database
                 if matches!(self.peek_at(1), Token::Ident(s) if s.eq_ignore_ascii_case("scoped"))
                     && matches!(self.peek_at(2), Token::Ident(s) if s.eq_ignore_ascii_case("configuration")) =>
@@ -3716,7 +3770,7 @@ impl Parser {
         if paren {
             self.expect(&Token::RParen)?;
         }
-        // NOTE: um unico no NUMA (0) com todas as CPUs; NUMANODE = 0 equivale a AUTO.
+        // ponytail: um unico no NUMA (0) com todas as CPUs; NUMANODE = 0 equivale a AUTO.
         if numa {
             return Ok(Statement::AlterServerAffinity { cpus: None });
         }
@@ -3790,7 +3844,7 @@ impl Parser {
             return Ok(Statement::AlterTable { name, actions });
         }
         // PAR: `SET (LOCK_ESCALATION = ..., SYSTEM_VERSIONING = ...)` e `SWITCH [PARTITION n] TO t ...`:
-        // aceitos como no-op (sem partições / tabelas temporais no motor). NOTE: SWITCH não move linhas.
+        // aceitos como no-op (sem partições / tabelas temporais no motor). ponytail: SWITCH não move linhas.
         if matches!(self.peek(), Token::Set)
             || matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("switch"))
         {
@@ -4513,6 +4567,17 @@ impl Parser {
         }
     }
 
+    /// Corpo de função de tabela inline: `RETURN [ ( ] select_stmt [ ) ]`. Só aqui `RETURN SELECT ...` sem parênteses é
+    /// um valor (a mesma `Expr::Subquery` de `RETURN (SELECT ...)`); em procedure, trigger e lote, `RETURN` sem valor
+    /// seguido de `SELECT`/`WITH` na linha seguinte são duas instruções (`IF @x = 1 RETURN` + `SELECT ...`).
+    fn parse_inline_tvf_return(&mut self) -> CasResult<Statement> {
+        if matches!(self.peek(), Token::Return) && matches!(self.peek_at(1), Token::Select | Token::With) {
+            self.advance(); // RETURN
+            return Ok(Statement::Return(Some(Expr::Subquery(Box::new(self.parse_query()?)))));
+        }
+        self.parse_return()
+    }
+
     fn parse_exec(&mut self) -> CasResult<ExecStmt> {
         self.advance(); // EXEC or EXECUTE
 
@@ -4647,7 +4712,20 @@ impl Parser {
         let name = self.expect_ident()?;
         let mut password = None;
         let mut options = Vec::new();
+        let mut external = false;
 
+        if matches!(self.peek(), Token::From) {
+            self.advance();
+            let source = self.expect_ident_any()?;
+            external = source.eq_ignore_ascii_case("EXTERNAL");
+            if external {
+                let provider = self.expect_ident_any()?;
+                if !provider.eq_ignore_ascii_case("PROVIDER") {
+                    return Err(self.error("expected PROVIDER after EXTERNAL"));
+                }
+            }
+            options.push(("FROM".into(), source));
+        }
         if matches!(self.peek(), Token::With) {
             self.advance();
             loop {
@@ -4657,7 +4735,14 @@ impl Parser {
                     password = Some(self.expect_string_lit()?);
                 } else {
                     let k = self.expect_ident_any()?;
-                    let v = if matches!(self.peek(), Token::Eq) {
+                    if k.eq_ignore_ascii_case("FROM") {
+                        return Err(self.error("FROM is not a WITH option"));
+                    }
+                    let external_id = external && (k.eq_ignore_ascii_case("TENANT_ID") || k.eq_ignore_ascii_case("OBJECT_ID"));
+                    let v = if external_id {
+                        self.expect(&Token::Eq)?;
+                        self.expect_string_lit()?
+                    } else if matches!(self.peek(), Token::Eq) {
                         self.advance();
                         Self::token_to_display_str(self.advance())
                     } else {
@@ -4677,12 +4762,6 @@ impl Parser {
                 }
             }
         }
-        // PAR: `CREATE LOGIN [dom\u] FROM WINDOWS [WITH ...]` (login do Windows: tratado como login sem senha)
-        if matches!(self.peek(), Token::From) {
-            self.advance();
-            self.skip_to_statement_end();
-        }
-
         Ok(Statement::CreateLogin {
             name,
             password,
@@ -5759,14 +5838,14 @@ impl Parser {
                 }
             }
         }
-        // NOTE: non-aggregate items now see no FROM (constants/variables only), matching SQL Server
+        // ponytail: non-aggregate items now see no FROM (constants/variables only), matching SQL Server
         // where mixing bare columns with aggregates is an error anyway.
         Statement::Query(Box::new(q))
     }
 
     /// W1: `src PIVOT (agg(col) FOR pivot_col IN ([a],[b])) alias` and `src UNPIVOT (val FOR name IN (c1,c2)) alias`,
     /// rewritten to an equivalent derived table (GROUP BY + CASE, resp. UNION ALL).
-    /// NOTE: the source must be a derived table with an explicit column list (the other columns are the
+    /// ponytail: the source must be a derived table with an explicit column list (the other columns are the
     /// grouping columns); add catalog-aware expansion when plain tables are needed.
     fn maybe_pivot(&mut self, source: TableFactor) -> CasResult<TableFactor> {
         let is_pivot = matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("pivot"))
@@ -6030,6 +6109,9 @@ fn is_aggregate_name(n: &str) -> bool {
             | "VARP"
             | "STRING_AGG"
             | "CHECKSUM_AGG"
+            | "PRODUCT"
+            | "JSON_OBJECTAGG"
+            | "JSON_ARRAYAGG"
     )
 }
 
@@ -6144,6 +6226,142 @@ mod tests {
             },
             other => panic!("expected Query, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_sql2025_concat_pipes_and_aggregates() {
+        let first = |sql: &str| match extract_select(parse_one_stmt(sql)).projection.remove(0) {
+            SelectItem::Expr { expr, .. } => expr,
+            other => panic!("{:?}", other),
+        };
+        let op_of = |e: &Expr| match e {
+            Expr::Binary { op, .. } => *op,
+            other => panic!("{:?}", other),
+        };
+        assert_eq!(op_of(&first("SELECT a | b")), BinOp::BitOr);
+        assert_eq!(op_of(&first("SELECT 1 | 2")), BinOp::BitOr);
+        assert_eq!(op_of(&first("SELECT a || b")), BinOp::Concat);
+        assert_eq!(op_of(&first("SELECT 'x' || NULL")), BinOp::Concat);
+        // esquerda para a direita: (a || b) || c
+        match first("SELECT a || b || c") {
+            Expr::Binary { left, op: BinOp::Concat, .. } => assert_eq!(op_of(&left), BinOp::Concat),
+            other => panic!("{:?}", other),
+        }
+        // mesmo nível do `+`: 'total=' || 1 + 2 = ('total=' || 1) + 2
+        match first("SELECT 'total=' || 1 + 2") {
+            Expr::Binary { left, op: BinOp::Add, .. } => assert_eq!(op_of(&left), BinOp::Concat),
+            other => panic!("{:?}", other),
+        }
+        let sel = extract_select(parse_one_stmt("SELECT 'a' || 'b' WHERE 1 | 0 = 1"));
+        assert!(matches!(&sel.projection[0], SelectItem::Expr { expr: Expr::Binary { op: BinOp::Concat, .. }, .. }));
+        match sel.where_clause.unwrap() {
+            Expr::Binary { left, op: BinOp::Eq, .. } => assert_eq!(op_of(&left), BinOp::BitOr),
+            other => panic!("{:?}", other),
+        }
+        let d = format!("{:?}", first("SELECT CURRENT_DATE"));
+        assert!(d.contains("Identifier(\"CURRENT_DATE\")"), "{d}");
+
+        // PRODUCT / JSON_OBJECTAGG / JSON_ARRAYAGG
+        let d = format!("{:?}", first("SELECT PRODUCT(DISTINCT x)"));
+        assert!(d.contains("distinct: true"), "{d}");
+        ok("SELECT PRODUCT(1 + r) OVER (PARTITION BY f) FROM t");
+        let d = format!("{:?}", first("SELECT JSON_OBJECTAGG('key':NULL)"));
+        assert!(d.contains("JSON_OBJECTAGG") && !d.contains("ON NULL"), "{d}");
+        let d = format!("{:?}", first("SELECT JSON_OBJECTAGG(c1:c2 ABSENT ON NULL RETURNING JSON)"));
+        assert!(d.contains("ABSENT ON NULL"), "{d}");
+        let d = format!("{:?}", first("SELECT JSON_ARRAYAGG(c1 ORDER BY c1 DESC NULL ON NULL)"));
+        assert!(d.contains("NULL ON NULL") && d.contains("asc: Some(false)"), "{d}");
+        ok("SELECT JSON_ARRAYAGG(1 RETURNING JSON)");
+        let sel = extract_select(parse_one_stmt("SELECT id FROM t GROUP BY id HAVING PRODUCT(v) > 1"));
+        assert!(sel.having.is_some());
+
+        // `||=` (a página documenta só `variable ||= expression`) e `|=` continua BitOrEq
+        let d = format!("{:?}", ok("SET @v1 ||= 'b'; SET @i |= 2"));
+        assert!(d.contains("ConcatEq") && d.contains("BitOrEq"), "{d}");
+    }
+
+    /// R15-I: `+ - & ^ |` e `||` no mesmo nível, da esquerda para a direita (Learn: Operator precedence, nível 3).
+    #[test]
+    fn r15i_precedencia_bitwise_com_concat() {
+        let topo = |sql: &str| match extract_select(parse_one_stmt(sql)).projection.remove(0) {
+            SelectItem::Expr { expr: Expr::Binary { left, op, .. }, .. } => (op, match *left { Expr::Binary { op, .. } => Some(op), _ => None }),
+            other => panic!("{:?}", other),
+        };
+        assert_eq!(topo("SELECT 4 | 1 || '0'"), (BinOp::Concat, Some(BinOp::BitOr)));
+        assert_eq!(topo("SELECT 2 ^ 3 || '1'"), (BinOp::Concat, Some(BinOp::BitXor)));
+        assert_eq!(topo("SELECT 6 & 3 + 1"), (BinOp::Add, Some(BinOp::BitAnd)));
+        assert_eq!(topo("SELECT 1 + 2 | 4"), (BinOp::BitOr, Some(BinOp::Add)));
+    }
+
+    /// R15-I: DISTINCT com OVER é o erro 10759 (o DISTINCT era ignorado).
+    #[test]
+    fn r15i_distinct_com_over_e_10759() {
+        for sql in ["SELECT PRODUCT(DISTINCT x) OVER () FROM t", "SELECT SUM(DISTINCT x) OVER (PARTITION BY y) FROM t"] {
+            assert!(matches!(parse_sql(sql), Err(CasError::Sql { number: 10759, .. })), "{sql}");
+        }
+        assert!(parse_sql("SELECT PRODUCT(ALL x) OVER () FROM t").is_ok());
+        assert!(parse_sql("SELECT COUNT(DISTINCT x) FROM t").is_ok());
+    }
+
+    /// R15-I: só a OPÇÃO `COMPATIBILITY_LEVEL` é recusada no CREATE DATABASE, não um nome lógico de arquivo.
+    #[test]
+    fn r15i_create_database_nome_compatibility_level() {
+        assert!(parse_sql("CREATE DATABASE d ON PRIMARY (NAME = compatibility_level, FILENAME = 'x.mdf')").is_ok());
+        assert!(matches!(parse_sql("CREATE DATABASE d WITH COMPATIBILITY_LEVEL = 150"), Err(CasError::Sql { number: 102, .. })));
+    }
+
+    /// R15-I P0: 60 mil `COLLATE` (ou `|`, `&`, `^`) em cadeia montavam uma árvore sem teto e a pilha do servidor estourava,
+    /// derrubando o processo. Agora dão 8631, como o `+`. Pilha de 16 MiB, a mesma dos workers do servidor.
+    #[test]
+    fn r15i_cadeia_longa_de_sufixo_e_bitwise_da_8631() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                for (rotulo, sql) in [
+                    ("collate", format!("SELECT 'a'{}", " COLLATE Latin1_General_CI_AS".repeat(60_000))),
+                    ("pipe", format!("SELECT 1{}", "|1".repeat(60_000))),
+                    ("amp", format!("SELECT 1{}", "&1".repeat(60_000))),
+                    ("caret", format!("SELECT 1{}", "^1".repeat(60_000))),
+                ] {
+                    assert!(matches!(parse_sql(&sql), Err(CasError::Sql { number: 8631, .. })), "{rotulo}");
+                }
+                assert!(parse_sql(&format!("SELECT 'a'{}", " COLLATE Latin1_General_CI_AS".repeat(3))).is_ok());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// SQL Server 2025: o SMO do SSMS 21/22 envia `[vector](3)` e gera `[vector](3, float32)`.
+    #[test]
+    fn test_sql2025_vector_type_forms() {
+        // tipo da coluna `v` de `CREATE TABLE t (v <tipo>)`
+        let tipo = |t: &str| -> CasResult<String> {
+            match parse_sql(&format!("CREATE TABLE t (v {t})"))?.remove(0) {
+                Statement::CreateTable { mut columns, .. } => Ok(format!("{:?}", columns.remove(0).data_type)),
+                other => panic!("{:?}", other),
+            }
+        };
+        for t in ["vector(3)", "[vector](3)", "VECTOR ( 3 )", "vector(3, float32)", "[vector](3, FLOAT32)"] {
+            let d = tipo(t).unwrap_or_else(|e| panic!("{t}: {e}"));
+            assert!(d.contains("vector(3)"), "{t}: {d}");
+        }
+        assert!(tipo("[vector](1536, float32)").unwrap().contains("vector(1536)"));
+        // `float16` é preview no SQL Server 2025 e fica de fora; base desconhecida e dimensão ausente são erro de sintaxe.
+        for t in ["vector(3, float16)", "vector(3, int)", "vector(3,)", "vector()", "[vector](x)"] {
+            assert!(tipo(t).is_err(), "{t} deveria falhar");
+        }
+        // Dimensão fora de 1..1998 é o erro 42203 (e 1 e 1998 passam).
+        for t in ["vector(0)", "[vector](1999)", "vector(99999)", "vector(0, float32)"] {
+            let e = tipo(t).unwrap_err();
+            assert!(matches!(&e, CasError::Sql { number: 42203, .. }), "{t}: {e:?}");
+        }
+        assert!(tipo("vector(1)").is_ok() && tipo("[vector](1998, float32)").is_ok());
+        // Os outros tipos entre colchetes e os tipos de usuário seguem como antes.
+        assert!(tipo("[nvarchar](10)").is_ok());
+        assert!(tipo("[dbo].[meu_tipo]").unwrap().contains("Custom"));
+        ok("DECLARE @v [vector](3)");
+        ok("SELECT CAST(x AS [vector](3, float32))");
     }
 
     #[test]
@@ -6494,6 +6712,10 @@ mod tests {
         assert!(matches!(stmts[7], Statement::Permission { action: PermissionAction::Grant, with_grant_option: true, .. }));
         assert!(matches!(stmts[8], Statement::Permission { action: PermissionAction::Deny, .. }));
         assert!(matches!(stmts[9], Statement::Permission { action: PermissionAction::Revoke, cascade: true, .. }));
+        assert!(matches!(parse_one_stmt("CREATE LOGIN [DOMINIO\\usuario] FROM WINDOWS WITH DEFAULT_DATABASE=master"),
+            Statement::CreateLogin { password: None, options, .. } if options.iter().any(|(key, value)| key == "FROM" && value.eq_ignore_ascii_case("WINDOWS"))));
+        assert!(matches!(parse_one_stmt("CREATE LOGIN [conta] FROM EXTERNAL PROVIDER"),
+            Statement::CreateLogin { password: None, options, .. } if options.iter().any(|(key, value)| key == "FROM" && value.eq_ignore_ascii_case("EXTERNAL"))));
     }
 
     #[test]

@@ -6,7 +6,7 @@
 /// the low 7 bits identify the locale of a Windows collation. Rule and tables come from the 5030
 /// collations that accept `varchar` on SQL Server 2019 and 2025, compared with
 /// `COLLATIONPROPERTY(name, 'CodePage')`: no mismatch.
-/// NOTE: an id outside those tables is read as 1252; add it here when a newer server brings one.
+/// ponytail: an id outside those tables is read as 1252; add it here when a newer server brings one.
 pub fn of_collation(id: u32) -> u16 {
     if id & 0x80 != 0 {
         return 65001;
@@ -42,7 +42,7 @@ pub fn of_collation(id: u32) -> u16 {
 }
 
 /// Text of `bytes` in `code_page`, or `None` when this platform cannot decode that code page.
-/// NOTE: only 1252 and UTF-8 are decoded here; other code pages go through the operating
+/// ponytail: only 1252 and UTF-8 are decoded here; other code pages go through the operating
 /// system (Windows). Elsewhere their non-ASCII values are refused, so the caller imports NULL and
 /// reports the count: embed the tables (or `encoding_rs`) if that matters off Windows.
 pub fn decode(code_page: u16, bytes: &[u8]) -> Option<String> {

@@ -55,6 +55,10 @@ export function alterSoDoQueMudou() {
   ]);
   assert.throws(() => S.alterOptionsSql('db', cur, { ...cur, pageVerify: 'X; DROP' }), /inválido/);
 }
+export function alterCompat170() {
+  const cur = { recovery: 'FULL', compat: 160, autoShrink: 'OFF', readOnly: false, userAccess: 'MULTI_USER', pageVerify: 'CHECKSUM' };
+  assert.deepEqual(S.alterOptionsSql('db', cur, { ...cur, compat: 170 }), ['ALTER DATABASE [db] SET COMPATIBILITY_LEVEL = 170']);
+}
 export function optionsFromRowNormaliza() {
   const o = S.optionsFromRow({ is_auto_shrink_on: '1', is_auto_close_on: '0', page_verify_option_desc: 'CHECKSUM', is_read_only: '0', user_access_desc: 'MULTI_USER',
     snapshot_isolation_state_desc: 'ON', is_parameterization_forced: '0', is_local_cursor_default: '1', target_recovery_time_in_seconds: '60' });

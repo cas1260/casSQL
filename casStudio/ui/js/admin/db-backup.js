@@ -1,4 +1,4 @@
-// Fazer Backup, Verificar Mídia e Conteúdo do backup. Área: ADMIN-DB.
+// Fazer Backup, Verificar Mídia e Conteúdo do backup. Dono: agente ADMIN-DB.
 import { studio } from '../studio.js';
 import { qs } from '../sql.js';
 import { h, clear, showDialog, alertBox, confirmBox, checkbox, radio, select, simpleTable, listBox } from '../ui.js';

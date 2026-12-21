@@ -1,4 +1,4 @@
-// Anexar, Desanexar, Reduzir, Offline/Online, Verificar Integridade e Dispositivos de Backup. Área: ADMIN-DB.
+// Anexar, Desanexar, Reduzir, Offline/Online, Verificar Integridade e Dispositivos de Backup. Dono: agente ADMIN-DB.
 import { studio } from '../studio.js';
 import { api } from '../api.js';
 import { qs, qn } from '../sql.js';

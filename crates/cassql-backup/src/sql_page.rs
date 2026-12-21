@@ -479,7 +479,9 @@ impl BootPageInfo {
     /// Human-readable SQL Server release corresponding to internal `dbi_version`.
     pub fn sql_server_version_name(&self) -> &'static str {
         match self.db_version {
-            957..=u16::MAX => "SQL Server 2022+",
+            // o 2022 grava 957 e lê até 958; 959..997 são builds de pré-lançamento do 2025 (CTP 1.5 = 997) (R15-E)
+            959..=u16::MAX => "SQL Server 2025",
+            957..=958 => "SQL Server 2022",
             904..=956 => "SQL Server 2019",
             869..=903 => "SQL Server 2017",
             852..=868 => "SQL Server 2016",
@@ -527,7 +529,7 @@ impl BootPageInfo {
         };
         let db_id = read_u16_le(dbi, 308);
         let compatibility_level = read_u16_le(dbi, 310).min(u8::MAX as u16) as u8;
-        // NOTE: dbi_createLSN is not located in public docs; use the boot page's m_lsn.
+        // ponytail: dbi_createLSN is not located in public docs; use the boot page's m_lsn.
         let create_lsn = page.header.lsn;
 
         Ok(Self {

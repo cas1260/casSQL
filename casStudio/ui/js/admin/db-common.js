@@ -1,11 +1,11 @@
-// Utilitários compartilhados dos diálogos de banco de dados. Área: ADMIN-DB.
+// Utilitários compartilhados dos diálogos de banco de dados. Dono: agente ADMIN-DB.
 import { studio } from '../studio.js';
 import { api } from '../api.js';
 import { h, icon, clear, showDialog, alertBox, errText, simpleTable } from '../ui.js';
 import { qn } from '../sql.js';
 
-export const COMPAT_LEVELS = [100, 110, 120, 130, 140, 150, 160];
-const COMPAT_NAME = { 100: 'SQL Server 2008', 110: 'SQL Server 2012', 120: 'SQL Server 2014', 130: 'SQL Server 2016', 140: 'SQL Server 2017', 150: 'SQL Server 2019', 160: 'SQL Server 2022' };
+export const COMPAT_LEVELS = [100, 110, 120, 130, 140, 150, 160, 170];
+const COMPAT_NAME = { 100: 'SQL Server 2008', 110: 'SQL Server 2012', 120: 'SQL Server 2014', 130: 'SQL Server 2016', 140: 'SQL Server 2017', 150: 'SQL Server 2019', 160: 'SQL Server 2022', 170: 'SQL Server 2025' };
 export const compatOptions = () => COMPAT_LEVELS.map((l) => [String(l), `${COMPAT_NAME[l]} (${l})`]);
 export const RECOVERY = [['FULL', 'Completo'], ['BULK_LOGGED', 'Bulk-logged'], ['SIMPLE', 'Simples']];
 

@@ -338,6 +338,9 @@ fn is_aggr_name(name: &str) -> bool {
             | "GROUPING"
             | "GROUPING_ID"
             | "APPROX_COUNT_DISTINCT"
+            | "PRODUCT"
+            | "JSON_OBJECTAGG"
+            | "JSON_ARRAYAGG"
     )
 }
 

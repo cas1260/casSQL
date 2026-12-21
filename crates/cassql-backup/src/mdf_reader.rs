@@ -13,7 +13,7 @@ use cassql_core::{CasError, CasResult};
 use cassql_types::SqlValue;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 const OBJ_SYSRSCOLS: u32 = 3;
@@ -112,6 +112,8 @@ pub struct MdfProbe {
 pub struct PageFile {
     file_id: u16,
     src: BufReader<File>,
+    /// Second handle for random reads (LOB fragments): using `src` would throw its buffer away.
+    random: File,
     /// Position of `src`: pages are mostly read in file order, so the buffer is rarely thrown away.
     pos: u64,
     /// Byte offset of each page in `src` (`NO_PAGE` = not stored). `None`: page `n` is at `n * 8192`.
@@ -132,26 +134,36 @@ impl PageFile {
             return Err(CasError::Invalid(format!("'{}' is not a SQL Server data file", path.display())));
         }
         let file_id = u16le(&head, 36);
-        Ok(Self { map: None, pages: len / SQL_PAGE_SIZE as u64, ..Self::mapped(file_id, File::open(path)?, Vec::new()) })
+        Ok(Self { map: None, pages: len / SQL_PAGE_SIZE as u64, ..Self::mapped(file_id, path, Vec::new())? })
     }
 
-    /// Pages of data file `file_id` scattered inside `src`: `map[page_id]` is the byte offset.
-    pub fn mapped(file_id: u16, src: File, map: Vec<u64>) -> Self {
-        Self { file_id, src: BufReader::with_capacity(1 << 20, src), pos: 0, pages: map.len() as u64, map: Some(map), pfs: Vec::new() }
+    /// Pages of data file `file_id` scattered inside the file at `path`: `map[page_id]` is the byte offset.
+    pub fn mapped(file_id: u16, path: &Path, map: Vec<u64>) -> CasResult<Self> {
+        // two opens, not try_clone: a cloned handle shares the file position with the buffered one
+        let (src, random) = (File::open(path)?, File::open(path)?);
+        Ok(Self { file_id, src: BufReader::with_capacity(1 << 20, src), random, pos: 0, pages: map.len() as u64, map: Some(map), pfs: Vec::new() })
+    }
+
+    fn offset(&self, page_id: u64) -> Option<u64> {
+        let off = match &self.map {
+            _ if page_id >= self.pages => NO_PAGE,
+            Some(m) => m[page_id as usize],
+            None => page_id * SQL_PAGE_SIZE as u64,
+        };
+        (off != NO_PAGE).then_some(off)
+    }
+
+    /// Reads page `page_id` without disturbing the sequential scan buffer.
+    fn read_random(&mut self, page_id: u64, buf: &mut [u8]) -> CasResult<bool> {
+        let Some(off) = self.offset(page_id) else { return Ok(false) };
+        self.random.seek(SeekFrom::Start(off))?;
+        self.random.read_exact(buf)?;
+        Ok(true)
     }
 
     /// Reads page `page_id` into `buf`; `false` when the source does not hold it.
     fn read(&mut self, page_id: u64, buf: &mut [u8]) -> CasResult<bool> {
-        if page_id >= self.pages {
-            return Ok(false);
-        }
-        let off = match &self.map {
-            Some(m) => m[page_id as usize],
-            None => page_id * SQL_PAGE_SIZE as u64,
-        };
-        if off == NO_PAGE {
-            return Ok(false);
-        }
+        let Some(off) = self.offset(page_id) else { return Ok(false) };
         if off != self.pos {
             self.src.seek_relative(off as i64 - self.pos as i64)?;
         }
@@ -165,7 +177,7 @@ impl PageFile {
     }
 
     /// Reads every PFS page into one byte per file page.
-    /// NOTE: a PFS page that fails its checksum is still trusted; verify it if that ever bites.
+    /// ponytail: a PFS page that fails its checksum is still trusted; verify it if that ever bites.
     fn load_pfs(&mut self) -> CasResult<()> {
         let mut pfs = vec![0u8; self.pages as usize];
         let mut buf = vec![0u8; SQL_PAGE_SIZE];
@@ -214,7 +226,7 @@ impl Pages {
         let Some(f) = self.files.iter_mut().find(|f| f.file_id == file_id) else {
             return Ok(None);
         };
-        if !f.read(page_id, &mut buf)? {
+        if !f.read_random(page_id, &mut buf)? {
             return Ok(None);
         }
         SqlPage::decode(&buf).ok().map(|p| checked(p, file_id, page_id)).transpose()
@@ -389,7 +401,7 @@ fn parse_identity(b: &[u8]) -> Option<MdfIdentity> {
             4 => i32::from_le_bytes(v.try_into().ok()?) as i64,
             8 => i64::from_le_bytes(v.try_into().ok()?),
             // decimal / numeric: length, precision, scale, sign (1 = positive), 16-byte magnitude
-            // NOTE: sign 0 = negative as in a data record; no negative decimal identity was captured.
+            // ponytail: sign 0 = negative as in a data record; no negative decimal identity was captured.
             _ => {
                 let mag = i64::try_from(u128::from_le_bytes(v[4..].try_into().ok()?)).ok()?;
                 if v[3] == 0 { -mag } else { mag }
@@ -401,25 +413,59 @@ fn parse_identity(b: &[u8]) -> Option<MdfIdentity> {
 
 impl MdfReader {
     /// Opens the data files of a database for `FOR ATTACH`. The first name is the primary file;
-    /// the others are secondary files (anything that is not a data file, like the log, is ignored:
-    /// a table left incomplete by a missing file shows up in the row count check of the caller).
+    /// every other name must be a data file of the same database (the caller leaves the log out).
+    /// As SQL Server does, a data file the primary file records (`sysfiles1`) but no name gives is
+    /// opened at its recorded path, error 5120 when it is not there. A named file the primary does
+    /// not record is still read, and when `sysfiles1` cannot be read only the named files are.
     pub fn open(files: &[String]) -> CasResult<Self> {
-        let Some((primary, rest)) = files.split_first() else {
+        if files.is_empty() {
             return Err(CasError::Invalid("FOR ATTACH requires at least one FILENAME".into()));
-        };
-        let mut all = vec![PageFile::plain(Path::new(primary))?];
-        all.extend(rest.iter().filter_map(|f| PageFile::plain(Path::new(f)).ok()));
-        Self::from_files(all)
+        }
+        let mut pages: Vec<PageFile> = files.iter().map(|f| PageFile::plain(Path::new(f))).collect::<CasResult<_>>()?;
+        let mut ids: Vec<u16> = pages.iter().map(|p| p.file_id).collect();
+        ids.sort_unstable();
+        if let Some(w) = ids.windows(2).find(|w| w[0] == w[1]) {
+            return Err(CasError::Invalid(format!("data file id {} was given more than once", w[0])));
+        }
+        let primary = files.iter().zip(&pages).find(|(_, p)| p.file_id == 1).map(|(f, _)| f);
+        let recorded = primary.and_then(|f| Self::probe(Path::new(f)).ok()).map(|p| p.files).unwrap_or_default();
+        for r in recorded.iter().filter(|r| r.status & 0x40 == 0) {
+            let path = Path::new(&r.filename);
+            // ponytail: a FILESTREAM folder holds no pages; untested, LocalDB has no FILESTREAM.
+            if pages.iter().any(|p| p.file_id == r.file_id as u16) || path.is_dir() {
+                continue;
+            }
+            if !path.is_file() {
+                return Err(CasError::Sql {
+                    number: 5120,
+                    message: format!(
+                        "Unable to open the physical file \"{}\". Operating system error 2: \"2(The system cannot find the file specified.)\".",
+                        r.filename
+                    ),
+                });
+            }
+            let file = PageFile::plain(path)?;
+            if file.file_id != r.file_id as u16 {
+                return Err(CasError::Sql {
+                    number: 5173,
+                    message: format!("One or more files do not match the primary file of the database: '{}' is not data file {}.", r.filename, r.file_id),
+                });
+            }
+            pages.push(file);
+        }
+        Self::from_files(pages, &[])
     }
 
     pub fn open_path(path: &Path) -> CasResult<Self> {
-        Self::from_files(vec![PageFile::plain(path)?])
+        Self::from_files(vec![PageFile::plain(path)?], &[])
     }
 
     /// Reads the catalog of a database given all its data files (file id 1 is the primary one).
-    pub fn from_files(files: Vec<PageFile>) -> CasResult<Self> {
+    /// `missing`: filegroups `(id, name)` whose files the source does not hold (a partial backup);
+    /// their tables are left out with a note instead of coming back empty.
+    pub fn from_files(files: Vec<PageFile>, missing: &[(u32, String)]) -> CasResult<Self> {
         let mut me = Self::boot(files)?;
-        me.read_catalog()?;
+        me.read_catalog(missing)?;
         Ok(me)
     }
 
@@ -427,6 +473,9 @@ impl MdfReader {
         files.sort_by_key(|f| f.file_id);
         if files.first().map(|f| f.file_id) != Some(1) {
             return Err(CasError::Invalid("the primary data file (file id 1) is missing".into()));
+        }
+        if let Some(w) = files.windows(2).find(|w| w[0].file_id == w[1].file_id) {
+            return Err(CasError::Invalid(format!("data file id {} was given more than once", w[0].file_id)));
         }
         for f in &mut files {
             f.load_pfs()?;
@@ -465,6 +514,12 @@ impl MdfReader {
                 continue;
             }
             let text = |b: &[u8]| utf16(b).trim_end_matches(['\0', ' ']).to_string();
+            // ponytail: status 0x4 was only seen on a file removed from the database (0x6), which
+            // sysfiles1 keeps; left out as RESTORE FILELISTONLY does. What the server's own
+            // CHECKPRIMARYFILE prints for it was not captured.
+            if u32le(&r.fixed, 0) & 0x4 != 0 {
+                continue;
+            }
             files.push(MdfFileEntry {
                 status: u32le(&r.fixed, 0) as i32,
                 file_id: u16le(&r.fixed, 4) as i16,
@@ -543,7 +598,7 @@ impl MdfReader {
         Ok(out)
     }
 
-    fn read_catalog(&mut self) -> CasResult<()> {
+    fn read_catalog(&mut self, missing: &[(u32, String)]) -> CasResult<()> {
         let heads = self.chain_heads(&[
             OBJ_SYSRSCOLS,
             OBJ_SYSROWSETS,
@@ -596,12 +651,19 @@ impl MdfReader {
         }
 
         // sysallocunits: in-row data allocation unit (type 1) of each rowset -> (object id, unit id).
+        // `fgid` (+21) is the filegroup of every unit (in-row, LOB, row-overflow) of the table.
         let mut in_row: Vec<(u32, u64)> = Vec::new();
+        let mut in_missing: HashMap<u32, &str> = HashMap::new();
         for r in recs(OBJ_SYSALLOCUNITS)? {
-            if r.fixed.len() >= 17 && r.fixed[8] == 1 {
-                if let Some(&obj) = owner_of.get(&u64le(&r.fixed, 9)) {
-                    in_row.push((obj, u64le(&r.fixed, 0)));
-                }
+            if r.fixed.len() < 23 {
+                continue;
+            }
+            let Some(&obj) = owner_of.get(&u64le(&r.fixed, 9)) else { continue };
+            if r.fixed[8] == 1 {
+                in_row.push((obj, u64le(&r.fixed, 0)));
+            }
+            if let Some((_, g)) = missing.iter().find(|(id, _)| *id == u16le(&r.fixed, 21) as u32) {
+                in_missing.insert(obj, g);
             }
         }
 
@@ -695,6 +757,10 @@ impl MdfReader {
             if compressed.contains(&obj) || !same_layout {
                 let why = if same_layout { "ROW/PAGE data compression" } else { "partitions with different record layouts" };
                 notes.push(format!("table {schema}.{name} not imported ({why})"));
+                continue;
+            }
+            if let Some(g) = in_missing.get(&obj) {
+                notes.push(format!("table {schema}.{name} not imported (it is in filegroup {g}, which is not in this backup)"));
                 continue;
             }
             columns.sort_by_key(|c| c.column_id);

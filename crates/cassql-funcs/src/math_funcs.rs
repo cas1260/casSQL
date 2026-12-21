@@ -1,5 +1,5 @@
 use cassql_core::{CasError, CasResult};
-use cassql_types::{overflow_error, SqlDecimal, SqlValue};
+use cassql_types::{cast, divide_by_zero_error, overflow_error, SqlDecimal, SqlType, SqlValue};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
@@ -212,18 +212,27 @@ fn fn_power(args: &[SqlValue]) -> CasResult<SqlValue> {
     if args[0].is_null() || args[1].is_null() {
         return Ok(SqlValue::Null);
     }
-    let is_int = |v: &SqlValue| matches!(v, SqlValue::I8(_) | SqlValue::I16(_) | SqlValue::I32(_));
-    if is_int(&args[0]) && is_int(&args[1]) {
-        // SQL Server: POWER(int, int) returns int.
-        let e = args[1].to_i64()?;
-        if e >= 0 {
-            return args[0]
-                .to_i64()?
-                .checked_pow(e.min(64) as u32)
-                .and_then(|v| i32::try_from(v).ok())
-                .map(SqlValue::I32)
-                .ok_or_else(|| overflow_error("int"));
-        }
+    let target = match args[0] {
+        SqlValue::I8(_) | SqlValue::I16(_) | SqlValue::I32(_) => SqlType::Int,
+        SqlValue::I64(_) => SqlType::BigInt,
+        SqlValue::Decimal { scale, .. } => SqlType::Decimal { precision: 38, scale },
+        _ => SqlType::Float { n: 53 },
+    };
+    if matches!(target, SqlType::Int | SqlType::BigInt)
+        && matches!(args[1], SqlValue::I8(_) | SqlValue::I16(_) | SqlValue::I32(_) | SqlValue::I64(_))
+    {
+        let base = args[0].to_i64()?;
+        let exponent = args[1].to_i64()?;
+        let value = match base {
+            0 if exponent < 0 => return Err(divide_by_zero_error()),
+            -1 => if exponent % 2 == 0 { 1 } else { -1 },
+            1 => 1,
+            _ if exponent < 0 => 0,
+            _ => base.checked_pow(exponent.min(64) as u32).ok_or_else(|| {
+                overflow_error(if matches!(target, SqlType::BigInt) { "bigint" } else { "int" })
+            })?,
+        };
+        return cast(&SqlValue::I64(value), &target);
     }
     let base = args[0].to_f64()?;
     let exp = args[1].to_f64()?;
@@ -234,7 +243,21 @@ fn fn_power(args: &[SqlValue]) -> CasResult<SqlValue> {
     if !res.is_finite() {
         return Err(overflow_error("float"));
     }
-    Ok(SqlValue::F64(res))
+    cast(&SqlValue::F64(res), &target)
+}
+
+#[test]
+fn power_tipo_da_base() {
+    use SqlValue::{Decimal, F64, I16, I32, I64};
+    let power = |base, exp| eval_math_func("POWER", &[base, exp]).unwrap();
+    assert_eq!(power(I32(2), I32(-1)).unwrap(), I32(0));
+    assert_eq!(power(I16(2), F64(-1.0)).unwrap(), I32(0));
+    assert_eq!(power(I64(-1), I64(i64::MAX)).unwrap(), I64(-1));
+    assert_eq!(power(I64(2), I32(32)).unwrap(), I64(1 << 32));
+    assert_eq!(power(F64(2.0), I32(-1)).unwrap(), F64(0.5));
+    assert_eq!(power(Decimal { value: 20, scale: 1 }, I32(-1)).unwrap(), Decimal { value: 5, scale: 1 });
+    assert!(matches!(power(I32(2), I32(31)), Err(CasError::Sql { number: 8115, .. })));
+    assert!(matches!(power(I64(2), I32(63)), Err(CasError::Sql { number: 8115, .. })));
 }
 
 fn fn_sqrt(args: &[SqlValue]) -> CasResult<SqlValue> {
@@ -291,7 +314,7 @@ fn fn_sign(args: &[SqlValue]) -> CasResult<SqlValue> {
 fn fn_rand(args: &[SqlValue]) -> CasResult<SqlValue> {
     expect_args_range("RAND", args, 0, 1)?;
     if args.is_empty() {
-        let v: f64 = rand::random();
+        let v = cassql_core::det::random_f64();
         return Ok(SqlValue::F64(v));
     }
     if args[0].is_null() {

@@ -30,6 +30,7 @@ fn creds(db: &str) -> Creds {
         ca_cert: String::new(),
         app_name: "casstudio-test".into(),
         timeout_s: 15,
+        auth_method: "sql".into(),
     }
 }
 
@@ -391,6 +392,37 @@ async fn tls_strict() {
     if let Some(e) = e {
         let m = e.to_string();
         assert!(m.contains("TLS") || m.contains("CA") || m.contains("certificado"), "{m}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "executado pelo E2E FEDAUTH com emissor OIDC e instância TLS isolados"]
+async fn fedauth_oidc_local() {
+    let port: u16 = std::env::var("CASSTUDIO_TEST_FEDAUTH_PORT").unwrap().parse().unwrap();
+    let host = std::env::var("CASSTUDIO_TEST_FEDAUTH_HOST").unwrap();
+    assert!((17672..=17699).contains(&port) && host == "localhost");
+    let mut creds = Creds {
+        host, port, user: String::new(), password: String::new(), database: "master".into(),
+        encrypt: "strict".into(), trust_cert: false, ca_cert: std::env::var("CASSTUDIO_TEST_CA").unwrap(),
+        app_name: "casStudio FEDAUTH fixture".into(), timeout_s: 10, auth_method: "entra_default".into(),
+    };
+
+    for (kind, login) in [("valid", "qa_fedauth"), ("app", "qa_app")] {
+        creds.user = kind.into();
+        let conn = tds::open(&creds, 1).await.expect("logon FEDAUTH da fixture");
+        let allowed = sql(&conn, "SELECT SUSER_SNAME(), id FROM dbo.pt05_publico").await;
+        assert_eq!(allowed["has_errors"], false, "{}", s(&allowed));
+        assert_eq!(rows(&allowed, 0)[0], [json!(login), json!("17689")]);
+        let refused = sql(&conn, "SELECT id FROM dbo.pt05_privado").await;
+        assert_eq!(refused["has_errors"], true, "{}", s(&refused));
+        assert!(msgs(&refused, "error").iter().any(|message| message["number"] == 229));
+        println!("PT-05 local: casStudio {kind} aceito, permissões conferidas");
+    }
+    for kind in ["expired", "signature", "tenant", "audience", "issuer", "disabled", "unbound"] {
+        creds.user = kind.into();
+        let Some(error) = tds::open(&creds, 1).await.err() else { panic!("casStudio aceitou {kind}"); };
+        assert_eq!(error.to_string(), "O servidor recusou o logon Microsoft Entra.", "{kind}");
+        println!("PT-05 local: casStudio {kind} recusado pelo servidor");
     }
 }
 // ---------------------------------------------------------------- reconexao transparente

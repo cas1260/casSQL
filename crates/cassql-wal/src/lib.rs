@@ -25,6 +25,15 @@ pub enum WalRecordType {
         before: Vec<u8>,
         after: Vec<u8>,
     },
+    Relocate {
+        table: String,
+        from_page_id: u64,
+        from_slot_id: u16,
+        to_page_id: u64,
+        to_slot_id: u16,
+        before: Vec<u8>,
+        after: Vec<u8>,
+    },
     Delete {
         table: String,
         page_id: u64,
@@ -78,6 +87,7 @@ pub struct WalManager {
     approx_len: u64,
     // PERF: ha bytes anexados que ainda nao passaram por fsync (flush() sem novidade nao paga fsync).
     unsynced: bool,
+    recovery_required: Option<String>,
 }
 
 impl WalManager {
@@ -108,6 +118,7 @@ impl WalManager {
             writer,
             approx_len,
             unsynced: false,
+            recovery_required: None,
         })
     }
 
@@ -184,7 +195,31 @@ impl WalManager {
         }
     }
 
+    pub fn ensure_ready(&self) -> CasResult<()> {
+        if let Some(message) = &self.recovery_required {
+            return Err(CasError::Storage(message.clone()));
+        }
+        Ok(())
+    }
+
+    pub fn require_recovery(&mut self, message: String) {
+        self.recovery_required.get_or_insert(message);
+    }
+
+    pub fn commit(&mut self, txn_id: u64) -> CasResult<()> {
+        self.flush()?;
+        // A partir do envio do marcador, o disco pode contê-lo mesmo se o SO retornar erro.
+        if let Err(err) = self.append(txn_id, WalRecordType::Commit).and_then(|_| self.flush()) {
+            self.require_recovery(format!(
+                "COMMIT da transação {txn_id} com resultado indeterminado: {err}. Reinicie o motor para recuperar o WAL."
+            ));
+            return self.ensure_ready();
+        }
+        Ok(())
+    }
+
     pub fn append(&mut self, txn_id: u64, rtype: WalRecordType) -> CasResult<u64> {
+        self.ensure_ready()?;
         let lsn = self.next_lsn;
         self.next_lsn += 1;
         let rec = WalRecord { lsn, txn_id, rtype };
@@ -203,6 +238,7 @@ impl WalManager {
     /// PERF: entrega o buffer ao SO (sem fsync). Protocolo WAL: chamado antes de uma pagina suja ir ao arquivo de
     /// dados, para que o undo de transacoes nao confirmadas exista mesmo se o processo morrer.
     pub fn flush_buffer(&mut self) -> CasResult<()> {
+        self.ensure_ready()?;
         self.writer.flush()?;
         Ok(())
     }
@@ -213,6 +249,7 @@ impl WalManager {
     }
 
     pub fn flush(&mut self) -> CasResult<()> {
+        self.ensure_ready()?;
         self.writer.flush()?;
         // PERF: sem bytes novos desde o ultimo fsync nao ha o que sincronizar.
         if self.unsynced {
@@ -247,6 +284,7 @@ impl WalManager {
     }
 
     pub fn truncate(&mut self) -> CasResult<()> {
+        self.ensure_ready()?;
         let f = OpenOptions::new().write(true).truncate(true).open(&self.path)?;
         f.sync_all()?;
         let append_file = open_append(&self.path)?;
@@ -280,6 +318,55 @@ mod tests {
             std::process::id(),
             n
         ))
+    }
+
+    #[test]
+    fn commit_sem_permissao_bloqueia_wal_ate_reabertura() {
+        let path = temp_wal("commit");
+        let mut wal = WalManager::open(path.clone()).unwrap();
+        wal.append(1, WalRecordType::Begin).unwrap();
+        wal.flush().unwrap();
+        wal.writer = BufWriter::new(File::open(&path).unwrap());
+        let err = wal.commit(1).unwrap_err();
+        assert!(err.to_string().contains("indeterminado"));
+        assert!(wal.append(1, WalRecordType::Abort).is_err());
+        assert!(wal.append(2, WalRecordType::Begin).is_err());
+        assert!(wal.truncate().is_err());
+        drop(wal);
+        let mut wal = WalManager::open(path.clone()).unwrap();
+        assert_eq!(wal.read_all().unwrap().len(), 1);
+        wal.ensure_ready().unwrap();
+        wal.commit(1).unwrap();
+        drop(wal);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn test_wal_relocate_and_legacy_update() {
+        let legacy = br#"{"Update":{"table":"t","page_id":0,"slot_id":0,"before":[97],"after":[98]}}"#;
+        let update: WalRecordType = serde_json::from_slice(legacy).unwrap();
+        assert_eq!(serde_json::to_vec(&update).unwrap(), legacy);
+        let relocate = WalRecordType::Relocate {
+            table: "t".into(),
+            from_page_id: 0,
+            from_slot_id: 0,
+            to_page_id: 1,
+            to_slot_id: 2,
+            before: b"b".to_vec(),
+            after: b"xyz".to_vec(),
+        };
+        let path = temp_wal("relocate");
+        {
+            let mut wal = WalManager::open(path.clone()).unwrap();
+            wal.append(1, update.clone()).unwrap();
+            wal.append(1, relocate.clone()).unwrap();
+            wal.flush().unwrap();
+        }
+        let records = WalManager::open(path.clone()).unwrap().read_all().unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].rtype, update);
+        assert_eq!(records[1].rtype, relocate);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

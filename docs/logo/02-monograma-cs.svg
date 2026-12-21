@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>casSQL</title>
+  <desc>Monograma cS: o c envolve o S no perfil de um cilindro de dados.</desc>
+  <rect width="1024" height="1024" fill="#0A1426"/>
+  <g transform="translate(9 0)" fill="none" stroke="#E7F2FF" stroke-width="36" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M681 285C649 250 583 226 508 226C402 226 316 271 316 327V507C316 563 402 608 508 608C583 608 649 584 681 549"/>
+    <path d="M691 356C662 335 620 324 574 324C516 324 474 344 474 373C474 402 516 416 574 422C632 428 674 442 674 471C674 500 632 520 574 520C528 520 486 509 457 488"/>
+  </g>
+  <text x="512" y="782" fill="#E7F2FF" text-anchor="middle" font-family="'Segoe UI Variable Display','Segoe UI',Inter,Arial,sans-serif" font-size="116" font-weight="700" letter-spacing="-3">casSQL</text>
+</svg>

@@ -128,13 +128,13 @@ fn decode_decimal(precision: u8, scale: u8, bytes: &[u8]) -> CasResult<SqlValue>
     if mag > i128::MAX as u128 {
         return Err(invalid("decimal: magnitude exceeds i128".into()));
     }
-    // NOTE: sign byte 1 = positive, 0 = negative (as TDS); any non-zero read as positive.
+    // ponytail: sign byte 1 = positive, 0 = negative (as TDS); any non-zero read as positive.
     let value = if bytes[0] == 0 { -(mag as i128) } else { mag as i128 };
     Ok(SqlValue::Decimal { value, scale })
 }
 
 fn decode_xml(b: &[u8]) -> CasResult<SqlValue> {
-    // NOTE: only textual XML (UTF-16LE, with/without BOM, or UTF-8); SQL Server's internal
+    // ponytail: only textual XML (UTF-16LE, with/without BOM, or UTF-8); SQL Server's internal
     // binary XML format is returned as raw `Bytes`.
     if b.starts_with(&[0xFF, 0xFE]) {
         return Ok(SqlValue::String(utf16le(&b[2..], "xml")?));
@@ -182,7 +182,7 @@ pub fn decode_value(xtype: u8, precision: u8, scale: u8, bytes: &[u8]) -> CasRes
             Ok(SqlValue::F32(f32::from_le_bytes(bytes.try_into().unwrap())))
         }
         106 | 108 => decode_decimal(precision, scale, bytes),
-        // NOTE: on-disk money is a plain little-endian i64 (TDS sends hi/lo dwords instead).
+        // ponytail: on-disk money is a plain little-endian i64 (TDS sends hi/lo dwords instead).
         60 => {
             exact(bytes, 8, "money")?;
             Ok(SqlValue::Decimal { value: i64::from_le_bytes(bytes.try_into().unwrap()) as i128, scale: 4 })

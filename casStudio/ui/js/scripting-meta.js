@@ -155,11 +155,11 @@ SELECT u.name FROM sys.database_role_members m JOIN sys.database_principals r ON
 }
 
 export async function loadLogin(server, name) {
-  const [l, roles] = await qa(server, `SELECT sp.name, sp.is_disabled, sp.default_database_name, sp.default_language_name, sl.is_policy_checked, sl.is_expiration_checked FROM sys.server_principals sp LEFT JOIN sys.sql_logins sl ON sl.name = sp.name WHERE sp.name = ${qs(name)};
+  const [l, roles] = await qa(server, `SELECT sp.name, sp.type, sp.is_disabled, sp.default_database_name, sp.default_language_name, sl.is_policy_checked, sl.is_expiration_checked FROM sys.server_principals sp LEFT JOIN sys.sql_logins sl ON sl.name = sp.name WHERE sp.name = ${qs(name)};
 SELECT r.name FROM sys.server_role_members m JOIN sys.server_principals r ON r.principal_id = m.role_principal_id JOIN sys.server_principals l ON l.principal_id = m.member_principal_id WHERE l.name = ${qs(name)} ORDER BY r.name`, 'master');
   if (!l.length) throw new Error(`O logon ${name} não existe.`);
   const x = l[0];
-  return { name, disabled: isTrue(x.is_disabled), defaultDb: str(x.default_database_name), defaultLanguage: str(x.default_language_name), checkPolicy: isTrue(x.is_policy_checked), checkExpiration: isTrue(x.is_expiration_checked), roles: roles.map((r) => r.name).filter((r) => r !== 'public') };
+  return { name, windows: x.type === 'U', disabled: isTrue(x.is_disabled), defaultDb: str(x.default_database_name), defaultLanguage: str(x.default_language_name), checkPolicy: isTrue(x.is_policy_checked), checkExpiration: isTrue(x.is_expiration_checked), roles: roles.map((r) => r.name).filter((r) => r !== 'public') };
 }
 
 export async function loadDatabase(server, name) {

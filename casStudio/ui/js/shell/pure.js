@@ -124,7 +124,7 @@ export function parseExtraParams(text) {
 export const secretKey = (host, port, user) => `pwd:${String(host).toLowerCase()},${port || 1433}:${user}`;
 
 export function mruAdd(list, entry, max = 20) {
-  const id = (e) => `${String(e.host).toLowerCase()},${e.port || 1433},${String(e.user || '').toLowerCase()}`;
+  const id = (e) => `${String(e.host).toLowerCase()},${e.port || 1433},${String(e.user || '').toLowerCase()},${e.auth_method || 'sql'}`;
   return [entry, ...list.filter((e) => id(e) !== id(entry))].slice(0, max);
 }
 

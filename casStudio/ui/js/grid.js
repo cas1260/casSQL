@@ -1,5 +1,5 @@
 // Grade de resultados do casStudio (somente leitura, virtualizada) + funções puras de exportação/texto.
-// Contrato: casStudio/README.md (DataGrid). Área: QUERY. Não toca o DOM ao carregar (testes em Node).
+// Contrato: casStudio/README.md (DataGrid). Dono: agente QUERY. Não toca o DOM ao carregar (testes em Node).
 import { studio } from './studio.js';
 import { qn, sqlLiteral, formatSqlMessage } from './sql.js';
 

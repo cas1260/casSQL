@@ -11,9 +11,10 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::Notify;
+use tokio::sync::{oneshot, Notify};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+type EntraAttempts = Mutex<HashMap<String, Option<oneshot::Sender<()>>>>;
 
 #[derive(Default)]
 pub struct Pending {
@@ -24,6 +25,7 @@ pub struct Pending {
 pub struct App {
     pub store: Store,
     conns: Mutex<HashMap<u64, Arc<Conn>>>,
+    entra_attempts: EntraAttempts,
     next_conn: AtomicU64,
     jobs: Mutex<HashMap<String, Arc<Job>>>,
     next_job: AtomicU64,
@@ -68,6 +70,7 @@ impl App {
         Arc::new(App {
             store,
             conns: Mutex::new(HashMap::new()),
+            entra_attempts: Mutex::new(HashMap::new()),
             next_conn: AtomicU64::new(1),
             jobs: Mutex::new(HashMap::new()),
             next_job: AtomicU64::new(1),
@@ -90,7 +93,11 @@ impl App {
 
     /// Mantem vivas as conexoes ociosas (o casSQL fecha as ociosas apos 600 s). Chamado a cada ~30 s.
     pub fn keepalive(&self) {
-        let due: Vec<Arc<Conn>> = lock(&self.conns).values().filter(|c| !c.dead.load(SeqCst) && !c.active.load(SeqCst) && c.idle_for() >= exec::KEEPALIVE_AFTER).cloned().collect();
+        let due: Vec<Arc<Conn>> = lock(&self.conns).values().filter(|c| !c.dead.load(SeqCst) && !c.active.load(SeqCst)
+            // O método interativo renova só no próximo pedido do usuário, para não abrir o navegador em segundo plano.
+            && (c.idle_for() >= exec::KEEPALIVE_AFTER || (c.entra_renewal_due()
+                && tds::AuthMethod::parse(&c.creds.auth_method).is_ok_and(|m| m != tds::AuthMethod::EntraInteractive))))
+            .cloned().collect();
         for c in due {
             tokio::spawn(exec::keepalive(c));
         }
@@ -104,7 +111,39 @@ impl App {
     // ------------------------------------------------------------ conexao
 
     async fn connect(&self, b: &Value) -> Result<Value> {
+        let Some(attempt) = b.get("entra_attempt").and_then(Value::as_str) else {
+            return self.open_connection(b).await;
+        };
+        if attempt.len() != 36 || !attempt.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+            || !tds::AuthMethod::parse(b.get("auth_method").and_then(Value::as_str).unwrap_or(""))?.is_entra()
+        {
+            bail!("Tentativa de logon Microsoft Entra inválida.");
+        }
+        let (send, cancel) = oneshot::channel();
+        {
+            let mut attempts = lock(&self.entra_attempts);
+            if attempts.len() >= 16 || attempts.contains_key(attempt) {
+                bail!("Já há uma tentativa Microsoft Entra em andamento ou o limite foi atingido.");
+            }
+            attempts.insert(attempt.into(), Some(send));
+        }
+        struct Attempt<'a> { active: &'a EntraAttempts, id: &'a str }
+        impl Drop for Attempt<'_> {
+            fn drop(&mut self) { lock(self.active).remove(self.id); }
+        }
+        let _attempt = Attempt { active: &self.entra_attempts, id: attempt };
+        tokio::select! {
+            biased;
+            _ = cancel => Err(anyhow!("Autenticação Microsoft Entra cancelada.")),
+            result = self.open_connection(b) => result,
+        }
+    }
+
+    async fn open_connection(&self, b: &Value) -> Result<Value> {
         let mut c = if let Some(like) = b.get("like").filter(|v| !v.is_null()) {
+            if b.get("entra_attempt").is_some() {
+                bail!("Uma tentativa Microsoft Entra exige configuração própria de conexão.");
+            }
             let base = self.conn(&json!({"conn": like}))?;
             let mut c = base.creds.clone();
             if let Some(d) = opt_s(b, "database").filter(|d| !d.is_empty()) {
@@ -119,30 +158,47 @@ impl App {
             if host.is_empty() {
                 bail!("Informe o nome do servidor.");
             }
+            let auth_method = match b.get("auth_method") {
+                None => "sql".to_string(),
+                Some(Value::String(method)) => method.clone(),
+                Some(_) => bail!("Método de autenticação inválido."),
+            };
+            let auth = tds::AuthMethod::parse(&auth_method)?;
             Creds {
                 host,
                 port: u_(b, "port", 1433).clamp(1, 65535) as u16,
-                user: s_(b, "user"),
-                password: s_(b, "password"),
-                database: opt_s(b, "database").filter(|d| !d.is_empty()).unwrap_or_else(|| "master".into()),
+                user: if auth == tds::AuthMethod::Windows { String::new() } else { s_(b, "user") },
+                password: if matches!(auth, tds::AuthMethod::Sql | tds::AuthMethod::EntraPassword | tds::AuthMethod::EntraServicePrincipal) {
+                    s_(b, "password")
+                } else { String::new() },
+                // vazio: o servidor aplica o DEFAULT_DATABASE do logon
+                database: opt_s(b, "database").unwrap_or_default(),
                 encrypt: opt_s(b, "encrypt").unwrap_or_else(|| "off".into()),
                 trust_cert: bool_(b, "trust_cert"),
                 ca_cert: s_(b, "ca_cert"),
                 app_name: opt_s(b, "app_name").filter(|a| !a.is_empty()).unwrap_or_else(|| "cas Management Studio".into()),
                 timeout_s: u_(b, "timeout_s", 15),
+                auth_method,
             }
         };
-        if !c.encrypt.eq_ignore_ascii_case("strict") {
+        if tds::AuthMethod::parse(&c.auth_method)? != tds::AuthMethod::Sql {
+            c.encrypt = "strict".into();
+        } else if !c.encrypt.eq_ignore_ascii_case("strict") {
             c.encrypt = "off".into();
         }
         let id = self.next_conn.fetch_add(1, SeqCst);
         let conn = tds::open(&c, id).await?;
-        lock(&self.conns).insert(id, conn.clone());
 
         let job = Job::new(id);
         let sql = "SELECT @@SPID, @@SERVERNAME, @@VERSION, CAST(SERVERPROPERTY('ProductVersion') AS NVARCHAR(128)), \
                    CAST(SERVERPROPERTY('Edition') AS NVARCHAR(128)), CAST(SERVERPROPERTY('EngineEdition') AS INT), SUSER_SNAME(), DB_NAME()";
-        exec::run(conn.clone(), sql.into(), Opts::default(), job.clone()).await;
+        if tds::AuthMethod::parse(&c.auth_method)?.is_entra() {
+            let seconds = if c.timeout_s == 0 { 15 } else { c.timeout_s.min(600) };
+            tokio::time::timeout(Duration::from_secs(seconds), exec::run(conn.clone(), sql.into(), Opts::default(), job.clone()))
+                .await.map_err(|_| anyhow!("Tempo limite ao ler as propriedades do servidor."))?;
+        } else {
+            exec::run(conn.clone(), sql.into(), Opts::default(), job.clone()).await;
+        }
         let row = first_row(&job);
         let g = |i: usize| row.as_ref().and_then(|r| r.get(i).cloned().flatten()).unwrap_or_default();
         let database = {
@@ -161,10 +217,10 @@ impl App {
         };
         if row.is_none() {
             let why = job.with_messages().into_iter().find(|m| m["kind"] == "error").map(|m| m["text"].as_str().unwrap_or("").to_string()).unwrap_or_default();
-            lock(&self.conns).remove(&id);
             bail!("Conectado, mas não foi possível ler as propriedades do servidor. {why}");
         }
         *conn.info.write().unwrap_or_else(|e| e.into_inner()) = info.clone();
+        lock(&self.conns).insert(id, conn);
         Ok(json!({
             "conn": id, "spid": info.spid, "database": database, "server": info.server, "version": info.version,
             "product_version": info.product_version, "edition": info.edition, "engine_edition": info.engine_edition,
@@ -260,9 +316,13 @@ impl App {
         let files = std::mem::take(&mut p.files);
         let connect = p.connect.take();
         let info = cassql_platform::PlatformInfo::current();
+        let entra_methods: Vec<_> = ["entra_interactive", "entra_password", "entra_integrated", "entra_service_principal",
+            "entra_managed_identity", "entra_default"].into_iter()
+            .filter(|method| tds::AuthMethod::parse(method).is_ok_and(tds::AuthMethod::entra_available)).collect();
         json!({
             "files": files, "connect": connect, "version": VERSION, "os": info.os, "arch": info.arch,
             "hostname": info.hostname, "home": store::home_dir().to_string_lossy(), "config_dir": self.store.dir.to_string_lossy(),
+            "entra_methods": entra_methods,
         })
     }
 
@@ -372,6 +432,14 @@ async fn route_call(app: &Arc<App>, route: &str, b: &Value) -> Result<Value> {
     let str_ = |k: &str| need_s(b, k);
     match route {
         "connect" => app.connect(b).await,
+        "connect/cancel" => {
+            let id = str_("entra_attempt")?;
+            let mut attempts = lock(&app.entra_attempts);
+            if let Some(cancel) = attempts.get_mut(&id).and_then(Option::take) {
+                let _ = cancel.send(());
+            }
+            Ok(json!({}))
+        }
         "disconnect" => {
             if let Some(id) = b.get("conn").and_then(Value::as_u64) {
                 let c = lock(&app.conns).remove(&id);

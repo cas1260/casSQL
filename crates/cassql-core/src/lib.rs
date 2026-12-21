@@ -1,8 +1,10 @@
 pub mod config;
+pub mod det;
 pub mod error;
 pub mod ids;
+pub mod version;
 
-pub use config::ServerConfig;
+pub use config::{ClusterConfig, ClusterMode, ClusterPeer, ServerConfig};
 pub use error::{CasError, CasResult};
 pub use ids::{DatabaseId, ObjectId, PageId, SessionId, TxnId, Lsn};
 

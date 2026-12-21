@@ -1,4 +1,4 @@
-// Testes das partes puras da área PLAN: layout do plano, formatação do tooltip, parâmetros de modelo,
+// Testes das partes puras do agente PLAN: layout do plano, formatação do tooltip, parâmetros de modelo,
 // soluções/projetos. Só importam toolslib.js e templatedata.js (sem DOM).
 import assert from 'node:assert/strict';
 import {

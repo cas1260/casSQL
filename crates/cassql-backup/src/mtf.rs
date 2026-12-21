@@ -1419,8 +1419,8 @@ impl<W: Write + Seek> MtfWriter<W> {
 /// Compute the MTF 1.0 16-bit XOR checksum over an even-length byte slice.
 pub fn compute_xor16_checksum(bytes: &[u8]) -> u16 {
     let mut acc: u16 = 0;
-    for &chunk in bytes.as_chunks::<2>().0 {
-        let word = u16::from_le_bytes(chunk);
+    for chunk in bytes.as_chunks::<2>().0 {
+        let word = u16::from_le_bytes(*chunk);
         acc ^= word;
     }
     acc
@@ -1514,12 +1514,7 @@ fn read_mtf_string(buf: &[u8], addr: TapeAddress, string_type: u8) -> String {
     }
     let slice = &buf[start..end];
     if string_type == MTF_STRING_UNICODE {
-        let units: Vec<u16> = slice
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&c| u16::from_le_bytes(c))
-            .collect();
+        let units: Vec<u16> = slice.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
         String::from_utf16_lossy(&units)
             .trim_end_matches('\0')
             .to_string()

@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>casSQL</title>
+  <desc>Cilindro de banco de dados cortado por um raio diagonal âmbar, sobre fundo preto.</desc>
+  <defs>
+    <radialGradient id="background" cx="50%" cy="42%" r="67%">
+      <stop stop-color="#191a20"/>
+      <stop offset="1" stop-color="#08090b"/>
+    </radialGradient>
+    <linearGradient id="body">
+      <stop stop-color="#303239"/>
+      <stop offset=".46" stop-color="#23252b"/>
+      <stop offset="1" stop-color="#17191e"/>
+    </linearGradient>
+    <linearGradient id="top" x2=".78" y2="1">
+      <stop stop-color="#383a43"/>
+      <stop offset="1" stop-color="#25272e"/>
+    </linearGradient>
+    <linearGradient id="rim" x2="0" y2="1">
+      <stop stop-color="#696c77"/>
+      <stop offset="1" stop-color="#484b55"/>
+    </linearGradient>
+    <linearGradient id="amber" gradientUnits="userSpaceOnUse" x1="668" y1="153" x2="373" y2="650">
+      <stop stop-color="#fff0a0"/>
+      <stop offset=".43" stop-color="#ffd347"/>
+      <stop offset="1" stop-color="#ffa814"/>
+    </linearGradient>
+    <path id="bolt" d="M668 153 387 421h123L373 650l281-268H531Z"/>
+    <mask id="cut" maskUnits="userSpaceOnUse" x="270" y="140" width="484" height="524">
+      <rect x="270" y="140" width="484" height="524" fill="#fff"/>
+      <use href="#bolt" fill="#000" stroke="#000" stroke-width="24" stroke-linejoin="round"/>
+    </mask>
+    <filter id="glow" filterUnits="userSpaceOnUse" x="320" y="100" width="400" height="604">
+      <feGaussianBlur stdDeviation="12"/>
+    </filter>
+  </defs>
+  <rect width="1024" height="1024" fill="url(#background)"/>
+  <g mask="url(#cut)">
+    <path d="M292 247a220 85 0 0 1 440 0v312a220 85 0 0 1-440 0Z" fill="url(#body)" stroke="url(#rim)" stroke-width="8"/>
+    <path d="M292 351a220 85 0 0 0 440 0M292 455a220 85 0 0 0 440 0" fill="none" stroke="#484b55" stroke-width="6"/>
+    <ellipse cx="512" cy="247" rx="220" ry="85" fill="url(#top)" stroke="url(#rim)" stroke-width="8"/>
+  </g>
+  <use href="#bolt" fill="#ffb521" opacity=".28" filter="url(#glow)"/>
+  <use href="#bolt" fill="url(#amber)"/>
+  <text x="512" y="850" text-anchor="middle" fill="#f3f3f5" font-family="'Segoe UI Variable Display','Segoe UI',Inter,Arial,sans-serif" font-size="166" font-weight="700" letter-spacing="-5">casSQL</text>
+</svg>

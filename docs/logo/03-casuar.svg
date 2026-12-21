@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>casSQL</title>
+  <desc>Cabeça geométrica de casuar azul, com crista de banco de dados turquesa e barbela coral.</desc>
+  <defs>
+    <radialGradient id="fundo" gradientUnits="userSpaceOnUse" cx="512" cy="410" r="700">
+      <stop stop-color="#152E4B"/>
+      <stop offset="1" stop-color="#080F1E"/>
+    </radialGradient>
+    <linearGradient id="cilindro" gradientUnits="userSpaceOnUse" x1="370" y1="260" x2="602" y2="260">
+      <stop stop-color="#1775DC"/>
+      <stop offset=".43" stop-color="#23C4EF"/>
+      <stop offset="1" stop-color="#2059D5"/>
+    </linearGradient>
+    <linearGradient id="tampa" gradientUnits="userSpaceOnUse" x1="417" y1="176" x2="548" y2="241">
+      <stop stop-color="#A1F9F5"/>
+      <stop offset="1" stop-color="#32CCEF"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" fill="url(#fundo)"/>
+  <g transform="translate(12 0)">
+    <path fill="#12437E" d="M372.1 315.9 600.6 356.2 628 390 658 413 742 455 697 477 631 483 586 517 553 570 514 629 422 690 326 651 361 554 302 497 303 425 330 367Z"/>
+    <path fill="#1379F2" d="M372.1 315.9 600.6 356.2 628 390 613 447 581 480 499 508 428 553 361 554 302 497 303 425 330 367Z"/>
+    <path fill="#1AA2FD" d="M372.1 315.9 600.6 356.2 628 390 574 391 515 417 414 434 330 367Z"/>
+    <path fill="#49DCED" d="M467 368 600.6 356.2 628 390 574 391 515 417 414 434Z"/>
+    <path fill="#185DC3" d="M330 367 414 434 380 491 302 497 303 425Z"/>
+    <path fill="#0B4197" d="M302 497 380 491 428 553 361 554Z"/>
+    <path fill="#258CFB" d="M414 434 515 417 574 391 628 390 613 447 581 480 499 508 380 491Z"/>
+    <path fill="#0D61D6" d="M380 491 499 508 581 480 548 517 511 566 428 553Z"/>
+    <path fill="#1760B8" d="M428 553 511 566 548 517H586L553 570 514 629 422 690 446 607Z"/>
+    <path fill="#103974" d="M361 554 428 553 446 607 422 690 326 651Z"/>
+    <path fill="#FF5A67" d="M581 480 631 483 586 517 574 576 545 614 529 622 542 579 536 549 548 517Z"/>
+    <path fill="#C63051" d="M581 480 602 489 570 529 557 580 529 622 542 579 536 549 548 517Z"/>
+    <path fill="#4984AB" d="M628 390 658 413 742 455 665 458 601 472 581 480 613 447Z"/>
+    <path fill="#21517B" d="M613 447 650 443 742 455 665 458 601 472 581 480Z"/>
+    <path fill="#17375B" d="M601 472 665 458 742 455 697 477 631 483 581 480Z"/>
+    <path fill="#17375B" d="M648 423 665 429 658 433 647 428Z"/>
+    <path fill="#0C2D57" d="M530 422 562 404 594 411 606 426 567 440Z"/>
+    <path fill="#DAFCFF" d="M549 421 568 412 586 417 574 429 562 431Z"/>
+    <circle cx="570" cy="420" r="5" fill="#0C2D57"/>
+    <g transform="rotate(10 486 338)">
+      <path fill="url(#cilindro)" d="M370 207H602V336C602 356.43 550.06 373 486 373S370 356.43 370 336Z"/>
+      <path fill="#143F9D" fill-opacity=".82" d="M370 250C370 270.43 421.94 287 486 287S602 270.43 602 250V258C602 278.43 550.06 295 486 295S370 278.43 370 258ZM370 293C370 313.43 421.94 330 486 330S602 313.43 602 293V301C602 321.43 550.06 338 486 338S370 321.43 370 301Z"/>
+      <ellipse cx="486" cy="207" rx="116" ry="37" fill="url(#tampa)"/>
+    </g>
+  </g>
+  <text x="512" y="824" text-anchor="middle" fill="#F1F8FF" font-family="'Segoe UI Variable Display','Segoe UI',Inter,Arial,sans-serif" font-size="130" font-weight="700" letter-spacing="-4">casSQL</text>
+</svg>

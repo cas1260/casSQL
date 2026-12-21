@@ -1,5 +1,5 @@
 // Casca do casStudio: monta o singleton `studio` (contrato em studio.js e README) e a janela principal.
-// Área: SHELL. Partes em js/shell/ (puro.js = funções testáveis em Node).
+// Dono: agente SHELL. Partes em js/shell/ (puro.js = funções testáveis em Node).
 //
 // Eventos do barramento (studio.on / studio.emit) além dos do README:
 //   'query-status' {doc, query, text, state, server, login, db, spid, elapsed, rows}   (QUERY → casca; state: connected|running|

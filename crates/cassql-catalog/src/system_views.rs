@@ -448,7 +448,7 @@ fn extra_columns() -> Vec<(&'static str, SqlValue)> {
         ("generated_always_type_desc", s("NOT_APPLICABLE")),
         ("is_hidden", b0()),
         ("is_masked", b0()),
-        // NOTE: colunas lidas pelo SMO como enum precisam de tipo int; com NULL o tipo inferido vira nvarchar
+        // ponytail: colunas lidas pelo SMO como enum precisam de tipo int; com NULL o tipo inferido vira nvarchar
         // e Table.Script()/Create() falham ("deve ser uma base de enum"). Valor 0 = não aplicável.
         ("encryption_type", nul()),
         ("encryption_type_desc", nul()),
@@ -462,6 +462,27 @@ fn extra_columns() -> Vec<(&'static str, SqlValue)> {
         ("is_data_deletion_filter_column", nul()),
         ("is_dropped_ledger_column", b0()),
     ]
+}
+
+/// SQL Server 2025: `vector_dimensions` / `vector_base_type` / `vector_base_type_desc` de `sys.columns`.
+/// O SMO 181 (SSMS 21/22) as consulta sem `IF EXISTS` quando o servidor é 17.x. Só o `float32` existe aqui
+/// (`float16` é preview no 2025 e fica fora do escopo).
+fn vector_dimensions(type_name: &str) -> Option<i32> {
+    // sem alocar: roda para cada coluna de `sys.columns`, que o SMO consulta muito
+    let (base, rest) = type_name.trim().split_once('(')?;
+    if !base.trim().eq_ignore_ascii_case("vector") {
+        return None;
+    }
+    // `vector(3)` ou `vector(3, float32)`: a dimensão é o primeiro número entre parênteses.
+    rest.split(')').next()?.split(',').next()?.trim().parse().ok()
+}
+
+/// As 3 colunas `vector_*` de `sys.columns` (NULL nas colunas que não são `vector`).
+fn vector_cols(type_name: &str) -> [SqlValue; 3] {
+    match vector_dimensions(type_name) {
+        Some(d) => [i32v(d), i8v(0), s("float32")],
+        None => [nul(), nul(), nul()],
+    }
 }
 
 fn extra_indexes() -> Vec<(&'static str, SqlValue)> {
@@ -647,7 +668,7 @@ pub fn query_system_tvf(name: &str) -> Option<ViewData> {
     match name.to_ascii_lowercase().as_str() {
         "fn_helpcollations" => Some(fn_helpcollations()),
         "fn_listextendedproperty" => Some(empty_view(&["objtype", "objname", "name", "value"])),
-        // CAT2 NOTE: sem rastreio de dependências (texto de views/procs não é analisado): sempre vazio.
+        // CAT2 ponytail: sem rastreio de dependências (texto de views/procs não é analisado): sempre vazio.
         "dm_sql_referencing_entities" => Some(empty_view(&["referencing_schema_name", "referencing_entity_name", "referencing_id", "referencing_class", "referencing_class_desc", "is_caller_dependent"])),
         "fn_my_permissions" => Some((
             cols(&["entity_name", "subentity_name", "permission_name"]),
@@ -694,7 +715,7 @@ fn query_system_view_raw(
         ("sys", "dm_os_schedulers") => Some(sys_dm_os_schedulers()),
         ("information_schema", "parameters") => Some(info_schema_parameters(catalog, db)),
         ("information_schema", "constraint_table_usage") => Some(info_schema_constraint_table_usage(catalog, db)),
-        // NOTE: sem rastreio de dependências entre views/tabelas; devolvem vazio (sem erro 208).
+        // ponytail: sem rastreio de dependências entre views/tabelas; devolvem vazio (sem erro 208).
         ("information_schema", "view_table_usage") => Some(empty_view(&["VIEW_CATALOG", "VIEW_SCHEMA", "VIEW_NAME", "TABLE_CATALOG", "TABLE_SCHEMA", "TABLE_NAME"])),
         ("information_schema", "view_column_usage") => Some(empty_view(&["VIEW_CATALOG", "VIEW_SCHEMA", "VIEW_NAME", "TABLE_CATALOG", "TABLE_SCHEMA", "TABLE_NAME", "COLUMN_NAME"])),
         ("information_schema", "domains") => Some(empty_view(&["DOMAIN_CATALOG", "DOMAIN_SCHEMA", "DOMAIN_NAME", "DATA_TYPE", "CHARACTER_MAXIMUM_LENGTH", "CHARACTER_OCTET_LENGTH", "COLLATION_CATALOG", "COLLATION_SCHEMA", "COLLATION_NAME", "NUMERIC_PRECISION", "NUMERIC_PRECISION_RADIX", "NUMERIC_SCALE", "DATETIME_PRECISION", "DOMAIN_DEFAULT"])),
@@ -1046,6 +1067,7 @@ fn sys_databases(catalog: &CatalogManager) -> (Vec<String>, Vec<Vec<SqlValue>>) 
         "is_data_retention_enabled",
         "is_change_feed_enabled",
         "is_event_stream_enabled",
+        "is_optimized_locking_on",
     ]);
     let rows = catalog
         .list_databases()
@@ -1143,6 +1165,7 @@ fn sys_databases(catalog: &CatalogManager) -> (Vec<String>, Vec<Vec<SqlValue>>) 
                 SqlValue::Bool(false), // is_data_retention_enabled
                 SqlValue::Bool(false), // is_change_feed_enabled
                 SqlValue::Bool(false), // is_event_stream_enabled
+                SqlValue::Bool(false), // is_optimized_locking_on (SQL Server 2025; o motor não tem bloqueio otimizado)
             ]
         })
         .collect();
@@ -1444,6 +1467,9 @@ fn sys_columns(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec<SqlV
         "is_computed",
         "is_filestream",
         "default_object_id",
+        "vector_dimensions",
+        "vector_base_type",
+        "vector_base_type_desc",
     ]);
     let mut rows = Vec::new();
 
@@ -1490,6 +1516,7 @@ fn sys_columns(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec<SqlV
                 .and_then(|u| catalog.list_user_types_in_db(db).into_iter().find(|x| x.name.eq_ignore_ascii_case(u)))
                 .map(|x| x.object_id)
                 .unwrap_or_else(|| user_type_id_for_name(&col.type_name));
+            let [vd, vbt, vbtd] = vector_cols(&col.type_name);
             rows.push(vec![
                 SqlValue::I32(t.object_id),
                 s(col.name.clone()),
@@ -1507,6 +1534,9 @@ fn sys_columns(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec<SqlV
                 SqlValue::Bool(col.computed_expr.is_some()),
                 SqlValue::Bool(false),
                 SqlValue::I32(default_oid),
+                vd,
+                vbt,
+                vbtd,
             ]);
         }
     }
@@ -1535,6 +1565,7 @@ fn sys_columns(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec<SqlV
             } else {
                 s(col.collation.clone())
             };
+            let [vd, vbt, vbtd] = vector_cols(&col.type_name);
             rows.push(vec![
                 SqlValue::I32(v.object_id),
                 s(col.name.clone()),
@@ -1552,6 +1583,9 @@ fn sys_columns(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec<SqlV
                 SqlValue::Bool(false),
                 SqlValue::Bool(false),
                 SqlValue::I32(0),
+                vd,
+                vbt,
+                vbtd,
             ]);
         }
     }
@@ -1561,6 +1595,7 @@ fn sys_columns(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec<SqlV
         for (idx, col) in ut.columns.iter().enumerate() {
             let type_id = system_type_id_for_name(&col.type_name) as i32;
             let (pl, pp, ps) = parse_type_attributes(&col.type_name);
+            let [vd, vbt, vbtd] = vector_cols(&col.type_name);
             rows.push(vec![
                 SqlValue::I32(ut.table_object_id),
                 s(col.name.clone()),
@@ -1578,6 +1613,9 @@ fn sys_columns(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec<SqlV
                 SqlValue::Bool(col.computed_expr.is_some()),
                 SqlValue::Bool(false),
                 SqlValue::I32(0),
+                vd,
+                vbt,
+                vbtd,
             ]);
         }
     }
@@ -1634,6 +1672,25 @@ fn sys_types(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec<SqlVal
             ]
         })
         .collect();
+    // `sysname`: tipo de sistema próprio (user_type_id 256 sobre nvarchar(128), NOT NULL), como no SQL Server. Sem a linha,
+    // `TYPE_ID('sysname')` = 256 não achava nada em `sys.types` (QA SMO r18).
+    rows.push(vec![
+        s("sysname"),
+        SqlValue::I32(231),
+        SqlValue::I32(256),
+        SqlValue::I32(4),
+        SqlValue::Null,
+        SqlValue::I16(256),
+        SqlValue::I16(0),
+        SqlValue::I16(0),
+        s(db_collation.clone()),
+        SqlValue::Bool(false),
+        SqlValue::Bool(false),
+        SqlValue::Bool(false),
+        SqlValue::I32(0),
+        SqlValue::I32(0),
+        SqlValue::Bool(false),
+    ]);
     // CAT2: user-defined types (alias + table types)
     for ut in catalog.list_user_types_in_db(db) {
         let sid = schema_id_of(catalog, db, &ut.schema);
@@ -2794,7 +2851,7 @@ fn info_schema_constraint_column_usage(catalog: &CatalogManager, db: &str) -> Vi
                     (ref_schema.clone(), ref_table.clone(), ref_columns.clone())
                 }
                 ConstraintKind::Default { column, .. } => (t.schema.clone(), t.name.clone(), vec![column.clone()]),
-                // NOTE: CHECK column list not extracted from the expression; reports no columns.
+                // ponytail: CHECK column list not extracted from the expression; reports no columns.
                 ConstraintKind::Check { .. } => continue,
             };
             for col in cols_of {
@@ -3504,7 +3561,7 @@ fn sys_parameters(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec<S
         }
     }
     // CAT: funções também têm parâmetros (SMO UserDefinedFunction.Parameters).
-    // NOTE: sem a linha parameter_id=0 do retorno de função escalar.
+    // ponytail: sem a linha parameter_id=0 do retorno de função escalar.
     for f in catalog.list_functions_in_db(db, None) {
         for (idx, param) in f.params.iter().enumerate() {
             let tid = system_type_id_for_name(&param.type_name) as i32;
@@ -3699,7 +3756,7 @@ fn sys_sysdatabases(catalog: &CatalogManager) -> (Vec<String>, Vec<Vec<SqlValue>
                 s(format_timestamp_ms(d.created_at_ms)),
                 SqlValue::I16(d.compatibility_level as i16),
                 s(format!("{}/casdata.db", data_dir)),
-                SqlValue::I16(957),
+                SqlValue::I16(cassql_core::version::DATABASE_INTERNAL_VERSION as i16),
             ]
         })
         .collect();
@@ -3867,7 +3924,7 @@ fn sys_dm_db_partition_stats(catalog: &CatalogManager, db: &str) -> (Vec<String>
 }
 
 /// Os 34 idiomas do SQL Server 2022 (`langid`, `dateformat`, `datefirst`, `name`, `alias`, `lcid`).
-/// NOTE: sem `months`/`days` localizados (vazios); o SSMS so usa nome/alias/id na lista de idiomas.
+/// ponytail: sem `months`/`days` localizados (vazios); o SSMS so usa nome/alias/id na lista de idiomas.
 pub const SQL_LANGUAGES: &[(i16, &str, u8, &str, &str, i32)] = &[
     (0, "mdy", 7, "us_english", "English", 1033),
     (1, "dmy", 1, "Deutsch", "German", 1031),
@@ -4238,6 +4295,42 @@ mod driver_compat_tests {
         let s = cat.get_sequence("dbo", "q").unwrap();
         assert_eq!((s.increment, s.is_cycling), (2, true));
         assert_eq!(cat.next_sequence_value("dbo", "q").unwrap(), 9);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// SQL Server 2025: o SMO 181 (SSMS 21/22) consulta estas colunas sem `IF EXISTS` quando o servidor é 17.x.
+    #[test]
+    fn sql2025_colunas_de_vetor_e_bloqueio_otimizado() {
+        let dir = tmp_dir("sql2025_cols");
+        let mut cat = CatalogManager::open(dir.clone()).unwrap();
+        cat.create_table(
+            "dbo",
+            "Docs",
+            vec![
+                ColumnMeta::new("Id", "int", false, true),
+                ColumnMeta::new("Emb", "vector(3)", true, false),
+                ColumnMeta::new("Emb2", "vector(1536, float32)", true, false),
+            ],
+        )
+        .unwrap();
+
+        let (c, rows) = query_system_view(&cat, "master", "sys", "columns").unwrap();
+        let pos = |n: &str| c.iter().position(|x| x == n).unwrap_or_else(|| panic!("sys.columns sem {n}"));
+        let (name, dims, bt, desc) = (pos("name"), pos("vector_dimensions"), pos("vector_base_type"), pos("vector_base_type_desc"));
+        let linha = |n: &str| rows.iter().find(|r| r[name] == SqlValue::String(n.into())).unwrap();
+        assert_eq!((linha("Id")[dims].clone(), linha("Id")[bt].clone(), linha("Id")[desc].clone()), (SqlValue::Null, SqlValue::Null, SqlValue::Null));
+        assert_eq!((linha("Emb")[dims].clone(), linha("Emb")[bt].clone(), linha("Emb")[desc].clone()), (SqlValue::I32(3), SqlValue::I8(0), SqlValue::String("float32".into())));
+        assert_eq!(linha("Emb2")[dims], SqlValue::I32(1536));
+        // `sys.all_columns` usa a mesma origem; toda linha tem o mesmo número de valores que de colunas.
+        let (ca, ra) = query_system_view(&cat, "master", "sys", "all_columns").unwrap();
+        assert!(ca.iter().any(|x| x == "vector_dimensions"));
+        assert!(ra.iter().all(|r| r.len() == ca.len()));
+        assert!(rows.iter().all(|r| r.len() == c.len()));
+
+        let (dc, dr) = query_system_view(&cat, "master", "sys", "databases").unwrap();
+        let lock = dc.iter().position(|x| x == "is_optimized_locking_on").expect("sys.databases sem is_optimized_locking_on");
+        assert!(dr.iter().all(|r| r.len() == dc.len() && r[lock] == SqlValue::Bool(false)));
+        assert!(!dr.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

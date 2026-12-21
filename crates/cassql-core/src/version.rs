@@ -1,0 +1,54 @@
+//! Identidade de versão anunciada aos clientes: SQL Server 2025 RTM (17.0.1000.7). Único ponto de edição.
+
+pub const PRODUCT_MAJOR: u8 = 17;
+pub const PRODUCT_MINOR: u8 = 0;
+pub const PRODUCT_BUILD: u16 = 1000;
+pub const PRODUCT_REVISION: u16 = 7;
+
+/// `SERVERPROPERTY('ProductVersion')`, PreLogin e LOGINACK.
+pub const PRODUCT_VERSION: &str = "17.0.1000.7";
+/// `SERVERPROPERTY('ResourceVersion')`.
+pub const RESOURCE_VERSION: &str = "17.00.1000";
+/// `@@MICROSOFTVERSION`: `(major << 24) | (minor << 16) | build`.
+pub const MICROSOFT_VERSION: i32 =
+    ((PRODUCT_MAJOR as i32) << 24) | ((PRODUCT_MINOR as i32) << 16) | PRODUCT_BUILD as i32;
+
+/// Versão interna do banco (`sys.sysdatabases.version`, `dbi_version` da boot page): 957 = 2022, 998 = 2025.
+pub const DATABASE_INTERNAL_VERSION: u16 = 998;
+/// Versão interna gravada pelo SQL Server 2022 (e pelo casSQL até a v0.1.1).
+pub const LEGACY_DATABASE_INTERNAL_VERSION: u16 = 957;
+
+/// `SERVERPROPERTY('Edition')` (EditionID -2117995310): no SQL Server 2025 o Developer passou a se chamar "Enterprise
+/// Developer" (Learn: SERVERPROPERTY, tabela de EditionID; "Developer Edition" vale até o 2022).
+pub const EDITION: &str = "Enterprise Developer Edition (64-bit)";
+
+/// Nível de compatibilidade padrão dos bancos novos (SQL Server 2025).
+pub const DEFAULT_COMPATIBILITY_LEVEL: u8 = 170;
+/// Nível assumido para um banco gravado sem o campo (catálogos anteriores à versão 2025).
+pub const LEGACY_COMPATIBILITY_LEVEL: u8 = 160;
+
+/// Texto de `@@VERSION`.
+pub fn banner(engine_version: &str) -> String {
+    format!(
+        "Microsoft SQL Server 2025 (RTM) - {} (X64) \n\tcasSQL compatible engine ({})",
+        PRODUCT_VERSION, engine_version
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identidade_de_versao_e_consistente() {
+        assert_eq!(
+            PRODUCT_VERSION,
+            format!("{}.{}.{}.{}", PRODUCT_MAJOR, PRODUCT_MINOR, PRODUCT_BUILD, PRODUCT_REVISION)
+        );
+        assert_eq!(RESOURCE_VERSION, format!("{}.{:02}.{}", PRODUCT_MAJOR, PRODUCT_MINOR, PRODUCT_BUILD));
+        assert_eq!(MICROSOFT_VERSION, 285_213_672);
+        assert_eq!(DATABASE_INTERNAL_VERSION, 998);
+        assert_eq!(DEFAULT_COMPATIBILITY_LEVEL, 170);
+        assert!(banner("0.1.1").starts_with("Microsoft SQL Server 2025 (RTM) - 17.0.1000.7 (X64)"));
+    }
+}

@@ -6,8 +6,7 @@ use cassql_types::{SqlType, SqlValue};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Write;
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
 
 pub use system_views::{
     is_system_view, list_system_views, query_system_tvf, query_system_view, system_type_id_for_name,
@@ -16,7 +15,8 @@ pub use system_views::{
 };
 
 pub const DEFAULT_COLLATION: &str = "SQL_Latin1_General_CP1_CI_AS";
-pub const DEFAULT_COMPATIBILITY_LEVEL: u8 = 160;
+/// Nível dos bancos novos (CREATE DATABASE, sistema recém-criado): 170 no SQL Server 2025.
+pub const DEFAULT_COMPATIBILITY_LEVEL: u8 = cassql_core::version::DEFAULT_COMPATIBILITY_LEVEL;
 const FIRST_USER_DATABASE_ID: i32 = 5;
 const FIRST_USER_SCHEMA_ID: i32 = 5;
 const FIRST_USER_OBJECT_ID: i32 = 100_001;
@@ -25,8 +25,9 @@ fn default_collation() -> String {
     DEFAULT_COLLATION.to_string()
 }
 
-fn default_compatibility_level() -> u8 {
-    DEFAULT_COMPATIBILITY_LEVEL
+/// Default do serde: banco gravado sem o campo vem de versão anterior e mantém o nível dela (160).
+fn legacy_compatibility_level() -> u8 {
+    cassql_core::version::LEGACY_COMPATIBILITY_LEVEL
 }
 
 fn default_identity_seed() -> i64 {
@@ -62,10 +63,7 @@ fn default_next_object_id() -> i32 {
 }
 
 pub fn now_epoch_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    cassql_core::det::now_utc().timestamp_millis().max(0)
 }
 
 /// Formats a Unix epoch millisecond timestamp as UTC `YYYY-MM-DD HH:MM:SS.mmm` using std only.
@@ -301,7 +299,7 @@ fn default_principal_id() -> i32 {
 pub struct DatabaseMeta {
     pub database_id: i32,
     pub name: String,
-    #[serde(default = "default_compatibility_level")]
+    #[serde(default = "legacy_compatibility_level")]
     pub compatibility_level: u8,
     #[serde(default = "default_collation")]
     pub collation_name: String,
@@ -811,6 +809,72 @@ pub struct TableMeta {
     pub created_at_ms: i64,
     #[serde(default)]
     pub modified_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition_map: Option<Box<TablePartitionMap>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TablePartitionMap {
+    pub version: u64,
+    pub key_column: String,
+    pub ranges: Vec<PartitionRange>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PartitionRange {
+    pub start: i64,
+    pub end: i64,
+    pub group_id: u64,
+}
+
+impl TablePartitionMap {
+    /// Seleciona um grupo somente para a versão de catálogo usada pela operação.
+    pub fn group_for_key(&self, version: u64, key: i32) -> Option<u64> {
+        if version != self.version {
+            return None;
+        }
+        let key = i64::from(key);
+        self.ranges.iter()
+            .find(|range| range.start <= key && key < range.end)
+            .map(|range| range.group_id)
+    }
+
+    fn uses_column(&self, name: &str) -> bool {
+        self.key_column.eq_ignore_ascii_case(name)
+    }
+
+    fn validate<'a>(&self, table: &'a TableMeta) -> CasResult<&'a str> {
+        let end = i64::from(i32::MAX) + 1;
+        let mut next = i64::from(i32::MIN);
+        for range in &self.ranges {
+            if range.start != next || range.end <= range.start || range.end > end || range.group_id == 0 {
+                return Err(CasError::Invalid("Mapa de partição exige intervalos contíguos, ordenados e grupos positivos".into()));
+            }
+            next = range.end;
+        }
+        if self.version == 0 || next != end {
+            return Err(CasError::Invalid("Mapa de partição exige versão positiva e cobertura de todo o domínio INT".into()));
+        }
+        let column = table.columns.iter()
+            .find(|column| {
+                column.name.eq_ignore_ascii_case(&self.key_column)
+                    && SqlType::from_name(&column.type_name) == Some(SqlType::Int)
+                    && !column.nullable
+                    && !column.is_identity
+                    && column.computed_expr.is_none()
+            })
+            .filter(|column| {
+                table.constraints.iter().any(|constraint| {
+                    !constraint.is_disabled && matches!(&constraint.kind,
+                        ConstraintKind::PrimaryKey { columns, .. }
+                        if matches!(columns.as_slice(), [name] if name.eq_ignore_ascii_case(&column.name)))
+                })
+            })
+            .ok_or_else(|| CasError::Invalid("Partição exige chave primária INT simples, não nula e informada pelo cliente".into()))?;
+        Ok(&column.name)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1065,8 +1129,14 @@ pub struct ExtendedPropertyMeta {
     pub value: String,
 }
 
+/// Versão do formato lógico do `catalog_meta.json`. 0 = gravado antes do SQL Server 2025 (campo ausente);
+/// 1 = `tempdb`/`model`/`msdb` já foram levados ao nível de compatibilidade padrão. A v0.1.1 ignora o campo.
+const CATALOG_VERSION: u32 = 1;
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct CatalogFile {
+    #[serde(default)]
+    catalog_version: u32,
     #[serde(default)]
     extended_properties: Vec<ExtendedPropertyMeta>,
     #[serde(default)]
@@ -1091,6 +1161,116 @@ struct CatalogFile {
     next_database_id: i32,
     #[serde(default = "default_next_object_id")]
     next_object_id: i32,
+}
+
+pub const PENDING_RESTORE: &str = "restore.pending.json";
+pub const RESTORE_FILES: [&str; 4] = ["casdata.db", "catalog.json", "indexes.json", "catalog_meta.json"];
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingRestoreSwap {
+    pub id: uuid::Uuid,
+    pub files: Vec<(String, bool)>,
+}
+
+pub fn sync_restore_dir(_dir: &Path) -> CasResult<()> {
+    #[cfg(unix)]
+    std::fs::File::open(_dir)?.sync_all()?;
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn move_restore_file(src: &Path, dst: &Path, replace: bool) -> CasResult<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
+    }
+    const MOVEFILE_WRITE_THROUGH: u32 = 8;
+    const MOVEFILE_REPLACE_EXISTING: u32 = 1;
+    let wide = |path: &Path| -> CasResult<Vec<u16>> {
+        let mut buf: Vec<_> = path.as_os_str().encode_wide().collect();
+        if buf.contains(&0) {
+            return Err(CasError::Invalid("Caminho de RESTORE inválido".into()));
+        }
+        buf.push(0);
+        Ok(buf)
+    };
+    let (src, dst) = (wide(src)?, wide(dst)?);
+    let flags = MOVEFILE_WRITE_THROUGH | if replace { MOVEFILE_REPLACE_EXISTING } else { 0 };
+    // SAFETY: os dois buffers UTF-16 terminados em zero continuam vivos durante a chamada síncrona.
+    if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), flags) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn move_restore_file(src: &Path, dst: &Path, _replace: bool) -> CasResult<()> {
+    std::fs::rename(src, dst)?;
+    Ok(())
+}
+
+fn regular_file(path: &Path) -> CasResult<bool> {
+    match path.symlink_metadata() {
+        Ok(m) if m.is_file() => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Ok(_) => Err(CasError::Storage("Arquivo de RESTORE inválido".into())),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// O marcador existe até o ponto de confirmação. Antes disso prevalece a versão anterior.
+pub fn recover_pending_restore(dir: &Path) -> CasResult<()> {
+    let marker = dir.join(PENDING_RESTORE);
+    if !regular_file(&marker)? {
+        return Ok(());
+    }
+    let guard = std::fs::File::open(&marker)?;
+    guard.try_lock().map_err(|e| CasError::Storage(format!("RESTORE em andamento: {e}")))?;
+    let pending: PendingRestoreSwap = serde_json::from_reader(&guard)?;
+    let rollback = dir.join(format!(".restore-rollback-{}", pending.id));
+    if !rollback.symlink_metadata()?.is_dir() {
+        return Err(CasError::Storage("Diretório de reversão inválido".into()));
+    }
+    let names: Vec<_> = pending.files.iter().map(|(name, _)| name.as_str()).collect();
+    let valid = names.split_last().is_some_and(|(state, rest)| {
+        state.strip_prefix("restore_state_").and_then(|s| s.strip_suffix(".json"))
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+            && (rest == ["casdata.db", "catalog.json", "catalog_meta.json", "extended_catalog.json"]
+                || rest == ["casdata.db", "catalog.json", "indexes.json", "catalog_meta.json", "extended_catalog.json"])
+    });
+    if !valid {
+        return Err(CasError::Storage("Lista de arquivos de RESTORE inválida".into()));
+    }
+    for (name, existed) in pending.files.iter().rev() {
+        let dst = dir.join(name);
+        let saved = rollback.join(name);
+        let present = regular_file(&dst)?;
+        if *existed {
+            if regular_file(&saved)? {
+                move_restore_file(&saved, &dst, true)?;
+            } else if !present {
+                return Err(CasError::Storage(format!("Original ausente no RESTORE: {name}")));
+            }
+        } else if present {
+            move_restore_file(&dst, &saved, false)?;
+        }
+    }
+    sync_restore_dir(dir)?;
+    move_restore_file(&marker, &rollback.join(PENDING_RESTORE), false)?;
+    drop(guard);
+    sync_restore_dir(dir)?;
+    for (name, existed) in &pending.files {
+        if !existed {
+            let _ = std::fs::remove_file(rollback.join(name));
+        }
+    }
+    let _ = std::fs::remove_file(rollback.join(PENDING_RESTORE));
+    if let Err(e) = std::fs::remove_dir(&rollback) {
+        tracing::warn!(error = %e, "Falha ao limpar reversão do RESTORE");
+    }
+    Ok(())
 }
 
 pub struct CatalogManager {
@@ -1124,8 +1304,8 @@ impl CatalogManager {
     /// PERF: grava catalog_meta.json se houver contador IDENTITY adiado (chamado no COMMIT do motor).
     pub fn flush_pending(&mut self) -> CasResult<()> {
         if self.identity_dirty {
-            self.identity_dirty = false;
             self.persist()?;
+            self.identity_dirty = false;
         }
         Ok(())
     }
@@ -1134,14 +1314,43 @@ impl CatalogManager {
         Self::open_with_buffer_pool(data_dir, 256)
     }
 
+    pub fn open_for_restore(data_dir: PathBuf, buffer_pool_pages: usize) -> CasResult<Self> {
+        let path = data_dir.join("catalog_meta.json");
+        if path.try_exists()? {
+            serde_json::from_slice::<CatalogFile>(&std::fs::read(path)?)?;
+        }
+        let catalog = Self::open_catalog(data_dir.clone(), buffer_pool_pages)?;
+        for table in catalog.tables.values() {
+            catalog.storage.table_columns(&table.storage_key)?;
+        }
+        for (name, field, count) in [
+            ("catalog.json", "tables", catalog.storage.list_tables().len()),
+            ("indexes.json", "indexes", catalog.storage.list_indexes().len()),
+        ] {
+            let path = data_dir.join(name);
+            if path.try_exists()? {
+                let file: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+                if file[field].as_object().map(|m| m.len()) != Some(count) {
+                    return Err(CasError::Storage(format!("Catálogo inválido no RESTORE: {name}")));
+                }
+            }
+        }
+        Ok(catalog)
+    }
+
     pub fn open_with_buffer_pool(data_dir: PathBuf, buffer_pool_pages: usize) -> CasResult<Self> {
+        recover_pending_restore(&data_dir)?;
+        Self::open_catalog(data_dir, buffer_pool_pages)
+    }
+
+    fn open_catalog(data_dir: PathBuf, buffer_pool_pages: usize) -> CasResult<Self> {
         std::fs::create_dir_all(&data_dir)?;
         let storage = StorageManager::open_with_buffer_pool(data_dir.clone(), buffer_pool_pages)?;
         let path = data_dir.join("catalog_meta.json");
         let existed = path.exists();
         let cf = if existed {
             let s = std::fs::read_to_string(&path)?;
-            serde_json::from_str::<CatalogFile>(&s).unwrap_or_default()
+            serde_json::from_str::<CatalogFile>(&s)?
         } else {
             CatalogFile {
                 next_database_id: FIRST_USER_DATABASE_ID,
@@ -1170,17 +1379,23 @@ impl CatalogManager {
         };
 
         // Re-index databases with lowercase keys
+        let from_version = cf.catalog_version;
         for (_, mut db) in cf.databases {
             db.ensure_builtin_schemas();
             mgr.databases.insert(db.name.to_ascii_lowercase(), db);
         }
 
-        // Bootstrap system databases: master(1), tempdb(2), model(3), msdb(4)
-        mgr.bootstrap_system_databases();
+        // Bootstrap system databases: master(1), tempdb(2), model(3), msdb(4). A migração de nível (tempdb/model/msdb
+        // -> padrão) vale só para catálogo anterior ao SQL Server 2025: depois de gravado com `catalog_version` 1, o
+        // nível escolhido pelo usuário com ALTER DATABASE é respeitado.
+        mgr.bootstrap_system_databases(from_version < CATALOG_VERSION);
 
         // Re-index tables with normalized db.schema.name keys (migrating legacy catalog_meta.json)
         let mut max_obj_id = mgr.next_object_id - 1;
         for (_, mut tbl) in cf.tables {
+            if let Some(map) = &tbl.partition_map {
+                map.validate(&tbl)?;
+            }
             if tbl.database.is_empty() {
                 tbl.database = "master".to_string();
             }
@@ -1280,6 +1495,8 @@ impl CatalogManager {
             mgr.next_database_id = max_db_id + 1;
         }
 
+        // A migração de nível fica só em memória: abrir (checkdb, restore offline, outro processo) não regrava o
+        // arquivo; ela é gravada na primeira gravação normal, junto com `catalog_version`.
         if !existed {
             mgr.persist()?;
         }
@@ -1287,7 +1504,9 @@ impl CatalogManager {
         Ok(mgr)
     }
 
-    fn bootstrap_system_databases(&mut self) {
+    /// Cria os bancos de sistema que faltam e, se `migrate`, sobe tempdb/model/msdb para o nível padrão
+    /// (master e bancos de usuário mantêm o nível).
+    fn bootstrap_system_databases(&mut self, migrate: bool) {
         let now = now_epoch_ms();
         let system_dbs = [
             (1, "master", RecoveryModel::Simple),
@@ -1311,6 +1530,9 @@ impl CatalogManager {
             entry.database_id = id;
             entry.is_system = true;
             entry.ensure_builtin_schemas();
+            if migrate && name != "master" && entry.compatibility_level < DEFAULT_COMPATIBILITY_LEVEL {
+                entry.compatibility_level = DEFAULT_COMPATIBILITY_LEVEL;
+            }
         }
     }
 
@@ -1459,6 +1681,9 @@ impl CatalogManager {
             });
         }
         let db_canon = db_meta.name.clone();
+        if self.tables.values().any(|table| table.database.eq_ignore_ascii_case(&db_canon) && table.partition_map.is_some()) {
+            return Err(CasError::Invalid("O banco com tabelas particionadas não pode ser removido localmente".into()));
+        }
         // Drop all storage tables belonging to this database
         let table_keys: Vec<(String, String)> = self
             .tables
@@ -1659,7 +1884,23 @@ impl CatalogManager {
         Ok(meta)
     }
 
-    pub fn alter_database_compatibility_level(&mut self, name: &str, level: u8) -> CasResult<()> {
+    /// O SQL Server 2025 aceita 100, 110, ..., 170 (Learn: ALTER DATABASE compatibility level); o resto é 15048. `level`
+    /// chega como `i64` para que 256, 1000 ou -170 também caiam no 15048 (não cabem em `u8`). Público para o `ALTER
+    /// DATABASE` validar ANTES de aplicar as outras opções do mesmo comando.
+    pub fn validate_compatibility_level(level: i64) -> CasResult<u8> {
+        // ponytail: a página de erros só traz o modelo de 5 valores ("%d, %d, %d, %d or %d"); o texto com os 8 valores
+        // de 2025 é extrapolado desse modelo.
+        match u8::try_from(level) {
+            Ok(l) if (100..=170).contains(&l) && l.is_multiple_of(10) => Ok(l),
+            _ => Err(CasError::Sql {
+                number: 15048,
+                message: "Valid values of the database compatibility level are 100, 110, 120, 130, 140, 150, 160 or 170.".into(),
+            }),
+        }
+    }
+
+    pub fn alter_database_compatibility_level(&mut self, name: &str, level: i64) -> CasResult<()> {
+        let level = Self::validate_compatibility_level(level)?;
         let key = Self::db_key(name);
         let db = self
             .databases
@@ -2064,6 +2305,7 @@ impl CatalogManager {
             storage_key,
             created_at_ms: now,
             modified_at_ms: now,
+            partition_map: None,
         };
         let key = Self::obj_key(&db_canon, &schema_canon, name);
         self.tables.insert(key, meta.clone());
@@ -2078,6 +2320,9 @@ impl CatalogManager {
 
     pub fn drop_table_in_db(&mut self, db: &str, schema: &str, name: &str) -> CasResult<()> {
         let key = Self::obj_key(db, schema, name);
+        if self.tables.get(&key).is_some_and(|table| table.partition_map.is_some()) {
+            return Err(CasError::Invalid("A tabela particionada não pode ser removida localmente".into()));
+        }
         if let Some(removed) = self.tables.remove(&key) {
             let _ = self.storage.drop_table(&removed.storage_key);
             // Also drop triggers attached to this table
@@ -2099,6 +2344,49 @@ impl CatalogManager {
 
     pub fn get_table_in_db(&self, db: &str, schema: &str, name: &str) -> Option<&TableMeta> {
         self.tables.get(&Self::obj_key(db, schema, name))
+    }
+
+    /// Persiste a decisão de catálogo já confirmada pelo chamador. Não move dados entre shards.
+    pub fn set_partition_map_in_db(
+        &mut self,
+        db: &str,
+        schema: &str,
+        name: &str,
+        object_id: i32,
+        mut map: TablePartitionMap,
+    ) -> CasResult<()> {
+        cassql_core::det::ensure_writable()?;
+        self.storage.ensure_writable()?;
+        let key = Self::obj_key(db, schema, name);
+        let table = self.tables.get(&key)
+            .ok_or_else(|| CasError::NotFound(format!("Tabela '{schema}.{name}' não encontrada")))?;
+        if object_id <= 0 || table.object_id != object_id {
+            return Err(CasError::Invalid("A identidade da tabela diverge da decisão de partição".into()));
+        }
+        map.key_column = map.validate(table)?.to_owned();
+        if let Some(previous) = &table.partition_map {
+            if previous.as_ref() == &map {
+                return Ok(());
+            }
+            if map.version <= previous.version || map.key_column != previous.key_column {
+                return Err(CasError::Invalid("A versão do mapa deve avançar sem trocar a chave de partição".into()));
+            }
+        }
+
+        let mut catalog = self.catalog_file();
+        catalog.tables.get_mut(&key).unwrap().partition_map = Some(Box::new(map));
+        let (staged, target) = self.stage_catalog(&catalog)?;
+        if let Err(error) = move_restore_file(&staged, &target, true) {
+            self.storage.require_recovery();
+            return Err(error);
+        }
+        self.tables = catalog.tables;
+        if let Err(error) = sync_restore_dir(&self.data_dir) {
+            self.storage.require_recovery();
+            return Err(error);
+        }
+        self.identity_dirty = false;
+        Ok(())
     }
 
     pub fn list_tables(&self, schema: Option<&str>) -> Vec<TableMeta> {
@@ -2301,6 +2589,9 @@ impl CatalogManager {
             .tables
             .get_mut(&key)
             .ok_or_else(|| CasError::NotFound(format!("table '{}.{}' not found", schema, table)))?;
+        if tbl.partition_map.as_ref().is_some_and(|map| map.uses_column(old_col)) {
+            return Err(CasError::Invalid("A chave de partição não pode ser renomeada localmente".into()));
+        }
 
         if tbl
             .columns
@@ -2576,6 +2867,9 @@ impl CatalogManager {
             .tables
             .get_mut(&key)
             .ok_or_else(|| CasError::NotFound(format!("table '{}.{}'", schema, table)))?;
+        if tbl.partition_map.as_ref().is_some_and(|map| map.uses_column(column_name)) {
+            return Err(CasError::Invalid("A chave de partição não pode ser removida localmente".into()));
+        }
         let pos = tbl
             .columns
             .iter()
@@ -2626,6 +2920,9 @@ impl CatalogManager {
             .tables
             .get_mut(&key)
             .ok_or_else(|| CasError::NotFound(format!("table '{}.{}'", schema, table)))?;
+        if tbl.partition_map.as_ref().is_some_and(|map| map.uses_column(&column.name)) {
+            return Err(CasError::Invalid("A chave de partição não pode ser alterada localmente".into()));
+        }
         let target = tbl
             .columns
             .iter_mut()
@@ -2903,6 +3200,9 @@ impl CatalogManager {
                 number: 3728,
                 message: format!("'{}' is not a constraint.", constraint_name),
             })?;
+        if tbl.partition_map.is_some() && matches!(tbl.constraints[pos].kind, ConstraintKind::PrimaryKey { .. }) {
+            return Err(CasError::Invalid("A chave primária da tabela particionada não pode ser removida localmente".into()));
+        }
         let removed = tbl.constraints.remove(pos);
         match removed.kind {
             ConstraintKind::PrimaryKey { .. } | ConstraintKind::Unique { .. } => {
@@ -3794,6 +4094,7 @@ impl CatalogManager {
         schema: &str,
         name: &str,
     ) -> CasResult<i64> {
+        cassql_core::det::ensure_writable()?;
         let key = Self::obj_key(db, schema, name);
         let seq = self
             .sequences
@@ -4101,7 +4402,7 @@ impl CatalogManager {
     }
 
     /// Resolves `@level0type/@level0name .. @level2type/@level2name` of `sp_*extendedproperty` to `(class, major_id, minor_id)`.
-    /// NOTE: level2 só COLUMN tem minor_id real; INDEX/CONSTRAINT/TRIGGER/PARAMETER caem em minor 0 (class 1).
+    /// ponytail: level2 só COLUMN tem minor_id real; INDEX/CONSTRAINT/TRIGGER/PARAMETER caem em minor 0 (class 1).
     pub fn resolve_extended_property_target(
         &self,
         db: &str,
@@ -4181,6 +4482,9 @@ impl CatalogManager {
         target_db_name: Option<&str>,
         replace: bool,
     ) -> CasResult<()> {
+        if snapshot.tables.iter().any(|table| table.partition_map.is_some()) {
+            return Err(CasError::Invalid("A importação lógica local não aceita mapas de partição de outro catálogo".into()));
+        }
         let target_name = target_db_name
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
@@ -4198,6 +4502,9 @@ impl CatalogManager {
                 });
             }
             let existing_name = existing.name.clone();
+            if self.tables.values().any(|table| table.database.eq_ignore_ascii_case(&existing_name) && table.partition_map.is_some()) {
+                return Err(CasError::Invalid("A importação local não pode substituir um catálogo particionado".into()));
+            }
             let existing_is_system = existing.is_system;
             // Remove existing tables & objects in target database
             let old_tables: Vec<(String, String)> = self
@@ -4208,7 +4515,7 @@ impl CatalogManager {
                 .collect();
             for (k, sk) in old_tables {
                 self.tables.remove(&k);
-                let _ = self.storage.drop_table(&sk);
+                self.storage.drop_table(&sk)?;
             }
             self.views
                 .retain(|_, v| !v.database.eq_ignore_ascii_case(&existing_name));
@@ -4289,7 +4596,6 @@ impl CatalogManager {
                     nullable: c.nullable,
                 })
                 .collect();
-            let _ = self.storage.drop_table(&tbl.storage_key);
             self.storage.create_table(TableDef {
                 name: tbl.storage_key.clone(),
                 columns: cols_def,
@@ -4369,7 +4675,7 @@ impl CatalogManager {
     }
 
     // RT2: snapshots granulares para DDL transacional (ROLLBACK de DROP/ALTER/CREATE ...).
-    // NOTE: restaura so o objeto capturado (e os triggers da tabela); identity de tabela volta ao valor da captura.
+    // ponytail: restaura so o objeto capturado (e os triggers da tabela); identity de tabela volta ao valor da captura.
     pub fn ddl_capture(&self, db: &str, schema: &str, name: &str) -> Vec<u8> {
         let key = Self::obj_key(db, schema, name);
         let table = self.tables.get(&key).cloned();
@@ -4509,8 +4815,9 @@ impl CatalogManager {
     // Atomic Persistence
     // -------------------------------------------------------------------------
 
-    fn persist(&self) -> CasResult<()> {
-        let cf = CatalogFile {
+    fn catalog_file(&self) -> CatalogFile {
+        CatalogFile {
+            catalog_version: CATALOG_VERSION,
             extended_properties: self.extended_properties.clone(),
             databases: self.databases.clone(),
             tables: self.tables.clone(),
@@ -4523,9 +4830,12 @@ impl CatalogManager {
             user_types: self.user_types.clone(),
             next_database_id: self.next_database_id,
             next_object_id: self.next_object_id,
-        };
+        }
+    }
+
+    fn stage_catalog(&self, catalog: &CatalogFile) -> CasResult<(PathBuf, PathBuf)> {
         let payload =
-            serde_json::to_string_pretty(&cf).map_err(|e| CasError::Serde(e.to_string()))?;
+            serde_json::to_string_pretty(catalog).map_err(|e| CasError::Serde(e.to_string()))?;
         let final_path = self.data_dir.join("catalog_meta.json");
         let tmp_path = self.data_dir.join("catalog_meta.json.tmp");
         {
@@ -4533,7 +4843,14 @@ impl CatalogManager {
             file.write_all(payload.as_bytes())?;
             file.sync_all()?;
         }
-        std::fs::rename(&tmp_path, &final_path)?;
+        Ok((tmp_path, final_path))
+    }
+
+    fn persist(&self) -> CasResult<()> {
+        cassql_core::det::ensure_writable()?;
+        self.storage.ensure_writable()?;
+        let (staged, target) = self.stage_catalog(&self.catalog_file())?;
+        std::fs::rename(staged, target)?;
         Ok(())
     }
 }
@@ -4564,6 +4881,55 @@ mod tests {
     }
 
     #[test]
+    fn mapa_de_particao_int_valida_limites_versao_e_reabertura() {
+        let dir = temp_dir("partition_map");
+        let mut catalog = CatalogManager::open(dir.clone()).unwrap();
+        catalog.create_table("dbo", "Pedidos", vec![ColumnMeta::new("Id", "int", false, true)]).unwrap();
+        let table = catalog.get_table("dbo", "Pedidos").unwrap();
+        let object_id = table.object_id;
+        assert!(table.partition_map.is_none());
+
+        let map = TablePartitionMap { version: 1, key_column: "id".into(), ranges: vec![
+            PartitionRange { start: i32::MIN.into(), end: 0, group_id: 1 },
+            PartitionRange { start: 0, end: i64::from(i32::MAX) + 1, group_id: 2 },
+        ] };
+        let mut invalid = map.clone();
+        invalid.ranges[0].end = -1;
+        assert!(catalog.set_partition_map_in_db("master", "dbo", "Pedidos", object_id, invalid.clone()).is_err());
+        invalid.ranges[0].end = 1;
+        assert!(catalog.set_partition_map_in_db("master", "dbo", "Pedidos", object_id, invalid).is_err());
+        assert!(catalog.set_partition_map_in_db("master", "dbo", "Pedidos", object_id + 1, map.clone()).is_err());
+        catalog.set_partition_map_in_db("master", "dbo", "Pedidos", object_id, map.clone()).unwrap();
+        catalog.set_partition_map_in_db("master", "dbo", "Pedidos", object_id, map.clone()).unwrap();
+
+        let mut conflict = map.clone();
+        conflict.ranges[0].group_id = 3;
+        assert!(catalog.set_partition_map_in_db("master", "dbo", "Pedidos", object_id, conflict.clone()).is_err());
+        assert!(catalog.alter_table_drop_column("dbo", "Pedidos", "Id").is_err());
+        assert!(catalog.drop_table("dbo", "Pedidos").is_err());
+        catalog.set_partition_map_in_db("master", "dbo", "Pedidos", object_id, TablePartitionMap {
+            version: 2,
+            ..map
+        }).unwrap();
+
+        // Uma falha antes da troca do arquivo mantém a versão visível intacta.
+        std::fs::create_dir(dir.join("catalog_meta.json.tmp")).unwrap();
+        conflict.version = 3;
+        assert!(catalog.set_partition_map_in_db("master", "dbo", "Pedidos", object_id, conflict).is_err());
+        drop(catalog);
+
+        let catalog = CatalogManager::open(dir).unwrap();
+        let map = catalog.get_table("dbo", "Pedidos").unwrap().partition_map.as_ref().unwrap();
+        assert_eq!(map.key_column, "Id");
+        assert_eq!(map.group_for_key(2, i32::MIN), Some(1));
+        assert_eq!(map.group_for_key(2, -1), Some(1));
+        assert_eq!(map.group_for_key(2, 0), Some(2));
+        assert_eq!(map.group_for_key(2, i32::MAX), Some(2));
+        assert_eq!(map.group_for_key(1, 0), None);
+        assert_eq!(map.group_for_key(3, 0), None);
+    }
+
+    #[test]
     fn test_system_databases_bootstrap_and_user_db_crud() {
         let dir = temp_dir("sysdb");
         let mut cat = CatalogManager::open(dir.clone()).expect("open catalog");
@@ -4572,7 +4938,7 @@ mod tests {
         assert_eq!(dbs.len(), 4);
         assert_eq!(dbs[0].name, "master");
         assert_eq!(dbs[0].database_id, 1);
-        assert_eq!(dbs[0].compatibility_level, 160);
+        assert_eq!(dbs[0].compatibility_level, 170);
         assert_eq!(dbs[0].collation_name, DEFAULT_COLLATION);
         assert_eq!(dbs[0].state, DatabaseState::Online);
         assert!(dbs[0].is_system);
@@ -4595,9 +4961,10 @@ mod tests {
 
         // Create user database
         let sales = cat
-            .create_database_with_options("SalesDB", None, Some(RecoveryModel::Full), Some(160))
+            .create_database_with_options("SalesDB", None, Some(RecoveryModel::Full), None)
             .expect("create SalesDB");
         assert_eq!(sales.database_id, 5);
+        assert_eq!(sales.compatibility_level, 170);
         assert!(!sales.is_system);
         assert!(cat.database_exists("salesdb"));
 
@@ -4620,6 +4987,90 @@ mod tests {
         cat.drop_database("SALESDB").unwrap();
         assert!(!cat.database_exists("SalesDB"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Catálogo gravado pela v0.1.1: sem `catalog_version`, todos os bancos em 160 (tira o campo do JSON atual).
+    fn catalogo_da_v011(dir: &std::path::Path) {
+        {
+            let mut cat = CatalogManager::open(dir.to_path_buf()).unwrap();
+            cat.create_database("AppDB").unwrap();
+            for db in ["master", "tempdb", "model", "msdb", "AppDB"] {
+                cat.alter_database_compatibility_level(db, 160).unwrap();
+            }
+        }
+        let p = dir.join("catalog_meta.json");
+        let mut j: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert!(j.as_object_mut().unwrap().remove("catalog_version").is_some());
+        std::fs::write(&p, serde_json::to_string_pretty(&j).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn test_upgrade_2022_para_2025_sobe_so_tempdb_model_msdb() {
+        // Learn: tempdb, model e msdb vão para o nível padrão; master e bancos de usuário mantêm o seu.
+        let dir = temp_dir("upgrade2025");
+        catalogo_da_v011(&dir);
+        let antes = std::fs::read(dir.join("catalog_meta.json")).unwrap();
+        {
+            let cat = CatalogManager::open(dir.clone()).unwrap();
+            let nivel = |n: &str| cat.get_database(n).unwrap().compatibility_level;
+            assert_eq!(
+                [nivel("tempdb"), nivel("model"), nivel("msdb"), nivel("master"), nivel("AppDB")],
+                [170, 170, 170, 160, 160]
+            );
+            // Abrir NÃO regrava o arquivo (checkdb offline, restore e outro processo só leem).
+            assert_eq!(std::fs::read(dir.join("catalog_meta.json")).unwrap(), antes);
+        }
+        // Primeira gravação normal: a migração e `catalog_version` vão juntos para o disco.
+        {
+            let mut cat = CatalogManager::open(dir.clone()).unwrap();
+            cat.create_database("Outro").unwrap();
+        }
+        let cf: CatalogFile = serde_json::from_str(&std::fs::read_to_string(dir.join("catalog_meta.json")).unwrap()).unwrap();
+        assert_eq!(cf.catalog_version, CATALOG_VERSION);
+        let n = |d: &str| cf.databases.values().find(|x| x.name == d).unwrap().compatibility_level;
+        assert_eq!([n("msdb"), n("master"), n("AppDB")], [170, 160, 160]);
+
+        // Banco gravado sem o campo (catálogo antigo) assume 160, não 170.
+        let antigo: DatabaseMeta = serde_json::from_str(r#"{"database_id":7,"name":"Velho"}"#).unwrap();
+        assert_eq!(antigo.compatibility_level, 160);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Neo P2: o SQL Server 2025 só aceita 100, 110, ..., 170; o resto é erro 15048 e o nível não muda.
+    #[test]
+    fn test_alter_compatibility_level_valida_a_faixa() {
+        let dir = temp_dir("compat_faixa");
+        let mut cat = CatalogManager::open(dir.clone()).unwrap();
+        cat.create_database("AppDB").unwrap();
+        for ok in [100u8, 110, 120, 130, 140, 150, 160, 170] {
+            cat.alter_database_compatibility_level("AppDB", ok.into()).unwrap();
+            assert_eq!(cat.get_database("AppDB").unwrap().compatibility_level, ok);
+        }
+        for ruim in [0i64, 80, 90, 99, 101, 165, 171, 175, 180, 255, 256, 1000, -170, i64::MIN, i64::MAX] {
+            let e = cat.alter_database_compatibility_level("AppDB", ruim).unwrap_err();
+            assert!(matches!(&e, CasError::Sql { number: 15048, .. }), "{ruim}: {e:?}");
+            assert_eq!(cat.get_database("AppDB").unwrap().compatibility_level, 170, "{ruim} não pode alterar o nível");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Neo P1-1: a migração é única; o nível que o usuário escolhe com ALTER DATABASE sobrevive a reabrir.
+    #[test]
+    fn test_nivel_escolhido_pelo_usuario_sobrevive_a_reabrir() {
+        let dir = temp_dir("nivel_estavel");
+        {
+            let mut cat = CatalogManager::open(dir.clone()).unwrap();
+            cat.alter_database_compatibility_level("model", 150).unwrap();
+            cat.alter_database_compatibility_level("msdb", 160).unwrap();
+            cat.alter_database_compatibility_level("tempdb", 140).unwrap();
+        }
+        for _ in 0..2 {
+            let cat = CatalogManager::open(dir.clone()).unwrap();
+            let nivel = |n: &str| cat.get_database(n).unwrap().compatibility_level;
+            assert_eq!([nivel("model"), nivel("msdb"), nivel("tempdb")], [150, 160, 140]);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

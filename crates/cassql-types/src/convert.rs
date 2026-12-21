@@ -91,12 +91,12 @@ pub fn convert(val: &SqlValue, target: &SqlType, style: Option<i32>) -> CasResul
             Ok(rescaled.to_sql_value())
         }
         SqlType::Money => {
-            let dec = val.to_decimal()?;
+            let dec = money_operand(val)?;
             let m = dec.to_money()?;
             Ok(m.to_sql_value())
         }
         SqlType::SmallMoney => {
-            let dec = val.to_decimal()?;
+            let dec = money_operand(val)?;
             let sm = dec.to_smallmoney()?;
             Ok(sm.to_sql_value())
         }
@@ -604,13 +604,21 @@ fn to_cp1252_repr(s: String) -> String {
         .collect()
 }
 
+/// SQL Server converte `''` (ou só espaços) em money/smallmoney como `0.00`; em decimal/numeric dá erro 8114.
+fn money_operand(val: &SqlValue) -> CasResult<crate::decimal::SqlDecimal> {
+    match val {
+        SqlValue::String(s) if s.trim().is_empty() => crate::decimal::SqlDecimal::new(0, 1, 0),
+        other => other.to_decimal(),
+    }
+}
+
 fn convert_to_bit(val: &SqlValue) -> CasResult<SqlValue> {
     Ok(SqlValue::Bool(val.to_bool()?))
 }
 
 fn convert_to_tinyint(val: &SqlValue) -> CasResult<SqlValue> {
     let n = val.to_i64()?;
-    // NOTE: tinyint 0..=255 guardado em I8 como o mesmo byte (reinterpretado via `as u8`).
+    // ponytail: tinyint 0..=255 guardado em I8 como o mesmo byte (reinterpretado via `as u8`).
     let b = u8::try_from(n).map_err(|_| overflow_error("tinyint"))?;
     Ok(SqlValue::I8(b as i8))
 }
@@ -688,7 +696,7 @@ fn convert_to_string(val: &SqlValue, style: Option<i32>) -> CasResult<String> {
                 let dt = ticks_to_naive_datetime(*us)?;
                 format_datetime_with_style(dt, st, None)
             } else if us % 10_000 == 0 {
-                // NOTE: o valor nao distingue datetime de datetime2; resolucao de ms => datetime
+                // ponytail: o valor nao distingue datetime de datetime2; resolucao de ms => datetime
                 // ('Nov 25 2026  7:50AM'); sub-ms => datetime2 (ISO).
                 let dt = ticks_to_naive_datetime(*us)?;
                 format_datetime_with_style(dt, 100, None)
@@ -731,7 +739,7 @@ pub fn convert_to_vector(val: &SqlValue, dims: Option<usize>) -> CasResult<SqlVa
     }
 }
 
-/// C-style `%.{sig}g` with SQL Server's exponent text (`e+010`). NOTE: um expoente de 2 digitos so
+/// C-style `%.{sig}g` with SQL Server's exponent text (`e+010`). ponytail: um expoente de 2 digitos so
 /// quando a mantissa e de 1 digito (`1e+10`), senao 3 digitos (`1.23457e+006`), como nos exemplos do SQL Server.
 fn format_float_g(v: f64, sig: usize, force_sci: bool) -> String {
     if v == 0.0 {

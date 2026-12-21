@@ -14,6 +14,7 @@ cassql-exec = { path = "../cassql-exec" }
 cassql-auth = { path = "../cassql-auth" }
 cassql-crypto = { path = "../cassql-crypto" }
 cassql-diag = { path = "../cassql-diag" }
+cassql-platform = { path = "../cassql-platform" }
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -21,3 +22,4 @@ tokio-rustls.workspace = true
 rustls.workspace = true
 bytes.workspace = true
 uuid.workspace = true
+serde.workspace = true

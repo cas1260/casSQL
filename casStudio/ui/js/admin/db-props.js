@@ -1,4 +1,4 @@
-// Novo Banco de Dados, Propriedades do Banco de Dados e Excluir. Área: ADMIN-DB.
+// Novo Banco de Dados, Propriedades do Banco de Dados e Excluir. Dono: agente ADMIN-DB.
 import { studio } from '../studio.js';
 import { qs, qn } from '../sql.js';
 import { h, clear, icon, alertBox, confirmBox, checkbox, simpleTable, formatBytes } from '../ui.js';

@@ -550,8 +550,22 @@ pub enum Tok {
     Done { token: u8, status: u16, cmd: u16, count: u64 },
     Env(Env),
     LoginAck { tds_version: u32, prog: String },
+    FedAuthAck,
+    #[cfg(windows)]
+    Sspi(SspiToken),
     ReturnStatus(i32),
     Ignored,
+}
+
+#[cfg(windows)]
+#[derive(Clone, PartialEq)]
+pub struct SspiToken(pub Vec<u8>);
+
+#[cfg(windows)]
+impl std::fmt::Debug for SspiToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[SSPI]")
+    }
 }
 
 fn msg(p: &[u8]) -> PR<ServerMsg> {
@@ -649,22 +663,29 @@ pub fn next_token(buf: &[u8], cols: &[Column]) -> PR<(Tok, usize)> {
             read_value(&mut r, &ty)?;
             Tok::Ignored
         }
-        0xA9 | 0xA5 | 0xA4 | 0xED => {
-            // ORDER, COLINFO, TABNAME, SSPI: so pular
+        #[cfg(windows)]
+        login::TOKEN_SSPI => Tok::Sspi(SspiToken(r.sized()?.to_vec())),
+        0xA9 | 0xA5 | 0xA4 => {
+            // ORDER, COLINFO e TABNAME: só pular
             r.sized()?;
             Tok::Ignored
         }
         0xAE => {
             // FEATUREEXTACK: (id u8, len u32, dados)* ate 0xFF
+            let mut fedauth = false;
             loop {
                 let id = r.u8()?;
                 if id == 0xFF {
                     break;
                 }
                 let n = r.u32()? as usize;
+                if id == login::FEATURE_FEDAUTH {
+                    if fedauth || n != 0 { return bad("FEATUREEXTACK FEDAUTH inválido"); }
+                    fedauth = true;
+                }
                 r.take(n)?;
             }
-            Tok::Ignored
+            if fedauth { Tok::FedAuthAck } else { Tok::Ignored }
         }
         o => return bad(format!("token TDS desconhecido 0x{o:02X}")),
     };
@@ -799,7 +820,7 @@ mod tests {
         assert_eq!(next_token(&encode_envchange_commit_tran([1; 8]), &[]).unwrap().0, Tok::Env(Env::CommitTran));
         assert_eq!(next_token(&encode_envchange_rollback_tran([1; 8]), &[]).unwrap().0, Tok::Env(Env::RollbackTran));
         assert_eq!(next_token(&encode_returnstatus(-3), &[]).unwrap().0, Tok::ReturnStatus(-3));
-        let la = encode_login_ack_full(TDS_7_4, "casSQL", 16, 0, 1000);
+        let la = encode_login_ack_full(TDS_7_4, "casSQL", 17, 0, 1000);
         assert!(matches!(next_token(&la, &[]).unwrap().0, Tok::LoginAck { tds_version: TDS_7_4, .. }));
         let rv = encode_returnvalue("@x", &cassql_types::SqlValue::I32(5));
         assert_eq!(next_token(&rv, &[]).unwrap().0, Tok::Ignored);

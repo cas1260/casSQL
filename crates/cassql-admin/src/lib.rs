@@ -176,7 +176,7 @@ pub struct AdminManager {
 }
 
 /// Per-database access settings set by `ALTER DATABASE ... SET READ_ONLY | SINGLE_USER | COLLATE`.
-// NOTE: só em memória (perde-se ao reiniciar); persistir em server_config.json quando o catálogo ganhar campos próprios.
+// ponytail: só em memória (perde-se ao reiniciar); persistir em server_config.json quando o catálogo ganhar campos próprios.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DbAccess {
     pub read_only: bool,
@@ -280,6 +280,7 @@ impl AdminManager {
     }
 
     fn persist_config(&self) -> CasResult<()> {
+        cassql_core::det::ensure_writable()?;
         let Some(dir) = &self.data_dir else {
             return Ok(());
         };
@@ -410,6 +411,7 @@ impl AdminManager {
                 Ok(AdminTable::new(cols, vec![option_to_row(opt)]))
             }
             (Some(name), Some(val)) => {
+                cassql_core::det::ensure_writable()?;
                 let idx = self.resolve_option_index(name)?;
                 let opt = &self.options[idx];
                 if opt.is_advanced && !show_adv {
@@ -441,6 +443,7 @@ impl AdminManager {
     /// Implements `RECONFIGURE` / `RECONFIGURE WITH OVERRIDE`: applies pending `config_value`
     /// changes to `run_value` for dynamic options (returns count of applied options).
     pub fn reconfigure(&mut self, with_override: bool) -> CasResult<usize> {
+        cassql_core::det::ensure_writable()?;
         // Sanity-check cross-option constraints unless WITH OVERRIDE is set
         if !with_override {
             let min_mem = self
@@ -480,6 +483,7 @@ impl AdminManager {
     /// `ALTER SERVER CONFIGURATION SET PROCESS AFFINITY`: grava as CPUs em 'affinity mask' /
     /// 'affinity64 mask' (config e run, como no SQL Server). `None` = AUTO (mascaras zeradas).
     pub fn set_process_affinity(&mut self, cpus: Option<&[u32]>) -> CasResult<()> {
+        cassql_core::det::ensure_writable()?;
         let mut mask = 0u128;
         for &c in cpus.unwrap_or(&[]) {
             if c < 128 {
@@ -910,6 +914,7 @@ impl AdminManager {
         db_name: Option<&str>,
     ) -> CasResult<AdminTable> {
         let space = self.space_used(catalog, None)?;
+        let cl = |n: &str| catalog.get_database(n).map_or(cassql_catalog::DEFAULT_COMPATIBILITY_LEVEL, |d| d.compatibility_level);
         let default_dbs = vec![
             (
                 "master",
@@ -917,7 +922,7 @@ impl AdminManager {
                 "sa",
                 1,
                 "Status=ONLINE, Recovery=SIMPLE",
-                160,
+                cl("master"),
             ),
             (
                 "tempdb",
@@ -925,7 +930,7 @@ impl AdminManager {
                 "sa",
                 2,
                 "Status=ONLINE, Recovery=SIMPLE",
-                160,
+                cl("tempdb"),
             ),
             (
                 "model",
@@ -933,7 +938,7 @@ impl AdminManager {
                 "sa",
                 3,
                 "Status=ONLINE, Recovery=FULL",
-                160,
+                cl("model"),
             ),
             (
                 "msdb",
@@ -941,7 +946,7 @@ impl AdminManager {
                 "sa",
                 4,
                 "Status=ONLINE, Recovery=SIMPLE",
-                160,
+                cl("msdb"),
             ),
         ];
 
@@ -980,7 +985,7 @@ impl AdminManager {
                         "sa".to_string(),
                         "5".to_string(),
                         "Status=ONLINE, Recovery=FULL".to_string(),
-                        "160".to_string(),
+                        cl(&self.database_name).to_string(),
                     ]);
                 } else {
                     return Err(CasError::NotFound(format!(
@@ -1420,7 +1425,7 @@ fn default_config_options() -> Vec<ConfigOption> {
     // (name, min, max, default, is_dynamic, is_advanced)
     const EXTRA: &[(&str, i64, i64, i64, bool, bool)] = &[
         ("access check cache bucket count", 0, 65536, 0, true, true),
-        // NOTE: afinidade so e registrada (o motor nao fixa threads em CPUs).
+        // ponytail: afinidade so e registrada (o motor nao fixa threads em CPUs).
         ("affinity I/O mask", -2147483648, 2147483647, 0, false, true),
         ("affinity mask", -2147483648, 2147483647, 0, true, true),
         ("affinity64 I/O mask", -2147483648, 2147483647, 0, false, true),

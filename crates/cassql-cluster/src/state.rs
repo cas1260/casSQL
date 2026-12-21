@@ -1,0 +1,896 @@
+use std::future::poll_fn;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Seek, Write};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+
+use cassql_core::{CasError, CasResult};
+use cassql_crypto::Aes256GcmCipher;
+use futures_core::Stream;
+use openraft::storage::{EntryResponder, RaftStateMachine};
+use openraft::type_config::alias::{SnapshotMetaOf, SnapshotOf, StoredMembershipOf};
+use openraft::{EntryPayload, RaftSnapshotBuilder, Snapshot, SnapshotMeta};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::disk::{covers, invalid, read_metadata, replace_file, write_metadata, DirectoryLock, LogStore};
+use crate::{storage_error, Applier, Entry, LeaderEpoch, LogId, Payload, RecordedReplacement, Types};
+
+const STATE_AAD: &[u8] = b"casSQL raft applied state v1";
+pub(crate) const STATE_FILE: &str = "state.raft";
+pub(crate) const SNAPSHOT_CHUNK: usize = 256 * 1024;
+pub(crate) const MAX_SNAPSHOT_BYTES: u64 = 1024 * 1024 * 1024;
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct SnapshotManifest {
+    pub(crate) meta: SnapshotMetaOf<Types>,
+    pub(crate) len: u64,
+    pub(crate) digest: [u8; 32],
+    pub(crate) format: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) replacements: Vec<RecordedReplacement>,
+    #[serde(default, skip_serializing_if = "ShardRecords::is_empty")]
+    pub(crate) shard_records: ShardRecords,
+}
+
+impl SnapshotManifest {
+    pub(crate) fn validate(&self) -> io::Result<LogId> {
+        let last = self.meta.last_log_id.ok_or_else(|| invalid("snapshot Raft sem fronteira"))?;
+        if self.format != 1 || self.len == 0 || self.len > MAX_SNAPSHOT_BYTES || self.replacements.len() > MAX_REPLACEMENTS
+            || self.shard_records.len() > MAX_SHARD_RECORDS
+            || self.shard_records.iter().any(|(id, record)| id.is_nil() || !valid_shard_record(record))
+            || !self.meta.last_membership.log_id().is_some_and(|member| {
+                covers(Some(last), member) && member.committed_leader_id() <= last.committed_leader_id()
+            })
+        {
+            return Err(invalid("manifesto de snapshot Raft inválido"));
+        }
+        Ok(last)
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct PublishedSnapshot {
+    generation: Uuid,
+    manifest: SnapshotManifest,
+}
+
+/// Handle da imagem imutável. Recepção e captura usam arquivos temporários de nome local.
+pub(crate) struct SnapshotFile {
+    pub(crate) file: File,
+    path: PathBuf,
+    temporary: bool,
+    pub(crate) manifest: Option<SnapshotManifest>,
+    pub(crate) prepared: Option<Box<dyn crate::PreparedSnapshot>>,
+    // A instalação pode continuar no core depois que a sessão de rede for cancelada.
+    pub(crate) receipt_slot: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+}
+
+impl SnapshotFile {
+    pub(crate) fn stage(dir: &Path) -> io::Result<Self> {
+        let path = dir.join(format!("snapshot-{}.stage", Uuid::new_v4()));
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let file = opts.open(&path)?;
+        Ok(Self { file, path, temporary: true, manifest: None, prepared: None, receipt_slot: None })
+    }
+
+    fn open(dir: &Path, published: &PublishedSnapshot) -> io::Result<Self> {
+        let path = snapshot_path(dir, published.generation);
+        Ok(Self { file: File::open(&path)?, path, temporary: false, manifest: Some(published.manifest.clone()), prepared: None, receipt_slot: None })
+    }
+
+    fn verify(&mut self) -> io::Result<SnapshotManifest> {
+        let manifest = self.manifest.clone().ok_or_else(|| invalid("snapshot Raft sem manifesto"))?;
+        manifest.validate()?;
+        if self.file.metadata()?.len() != manifest.len || hash(&mut self.file, manifest.len)? != manifest.digest {
+            return Err(invalid("imagem de snapshot Raft não confere com manifesto"));
+        }
+        Ok(manifest)
+    }
+
+    fn publish(&mut self, dir: &Path, manifest: SnapshotManifest) -> io::Result<PublishedSnapshot> {
+        let generation = Uuid::new_v4();
+        self.file.sync_all()?;
+        replace_file(&self.path, &snapshot_path(dir, generation))?;
+        self.temporary = false;
+        Ok(PublishedSnapshot { generation, manifest })
+    }
+}
+
+impl Drop for SnapshotFile {
+    fn drop(&mut self) {
+        if self.temporary {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn snapshot_path(dir: &Path, generation: Uuid) -> PathBuf {
+    dir.join(format!("snapshot-{generation}.raft"))
+}
+
+fn hash(file: &mut File, len: u64) -> io::Result<[u8; 32]> {
+    file.rewind()?;
+    let mut remaining = len;
+    let mut buffer = vec![0; SNAPSHOT_CHUNK];
+    let mut hash = Sha256::new();
+    while remaining != 0 {
+        let size = remaining.min(SNAPSHOT_CHUNK as u64) as usize;
+        file.read_exact(&mut buffer[..size])?;
+        hash.update(&buffer[..size]);
+        remaining -= size as u64;
+    }
+    file.rewind()?;
+    Ok(hash.finalize().into())
+}
+
+struct BoundedSnapshotWriter<'a> {
+    file: &'a mut File,
+    remaining: u64,
+}
+
+impl Write for BoundedSnapshotWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() as u64 > self.remaining { return Err(invalid("snapshot Raft excede 1 GiB")); }
+        let written = self.file.write(bytes)?;
+        self.remaining -= written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> { self.file.flush() }
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+struct Progress {
+    last_applied: Option<LogId>,
+    membership: StoredMembershipOf<Types>,
+    applying: Option<u64>,
+    #[serde(default)]
+    snapshot: Option<PublishedSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery: Option<RecoveryCheckpoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    replacements: Vec<RecordedReplacement>,
+    #[serde(default, skip_serializing_if = "ShardRecords::is_empty")]
+    shard_records: ShardRecords,
+}
+
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+struct RecoveryCheckpoint {
+    boundary: LogId,
+    proof: crate::RecoveryProof,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replacements: Option<Vec<RecordedReplacement>>,
+}
+
+const MAX_REPLACEMENTS: usize = 1024;
+const MAX_SHARD_RECORDS: usize = 2048;
+const MAX_SHARD_SNAPSHOT_METADATA: usize = 512 * 1024;
+const MAX_SHARD_PLAN_BYTES: usize = 32 * 1024;
+pub(crate) type ShardRecords = std::collections::BTreeMap<Uuid, ShardRecord>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub enum ShardDecision { Commit, Abort }
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShardRecord {
+    pub coordinator: u64,
+    pub participants: std::collections::BTreeSet<u64>,
+    pub prepared: std::collections::BTreeSet<u64>,
+    pub finalized: std::collections::BTreeSet<u64>,
+    pub decision: Option<ShardDecision>,
+    pub released: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShardTransition {
+    pub shard_transaction: Uuid,
+    pub expected: Option<ShardRecord>,
+    pub next: ShardRecord,
+}
+
+fn valid_shard_record(record: &ShardRecord) -> bool {
+    record.coordinator != 0 && !record.participants.is_empty()
+        && record.participants.len() <= 16 && !record.participants.contains(&0)
+        && record.prepared.is_subset(&record.participants) && record.finalized.is_subset(&record.participants)
+        && (record.decision != Some(ShardDecision::Commit) || record.prepared == record.participants)
+        && (record.decision.is_some() || (record.finalized.is_empty() && !record.released))
+        && (!record.released || record.finalized == record.participants)
+        && match record.plan.as_deref() {
+            None => record.released,
+            Some(plan) => !record.released && !plan.is_empty() && plan.len() <= MAX_SHARD_PLAN_BYTES,
+        }
+}
+
+fn apply_shard_transition(records: &mut ShardRecords, change: ShardTransition) {
+    let ShardTransition { shard_transaction, expected, next } = change;
+    if shard_transaction.is_nil() || !valid_shard_record(&next) { return; }
+    let current = records.get(&shard_transaction);
+    if current == Some(&next) || current != expected.as_ref() { return; }
+    if let Some(current) = current {
+        if current.coordinator != next.coordinator || current.participants != next.participants
+            || !current.prepared.is_subset(&next.prepared) || !current.finalized.is_subset(&next.finalized)
+            || (current.decision.is_some() && current.decision != next.decision)
+            || (current.decision.is_some() && current.prepared != next.prepared)
+            || (current.decision.is_none() && (!next.finalized.is_empty() || next.released))
+            || (next.released && current.finalized != current.participants)
+            || (!next.released && next.plan != current.plan)
+            || current.released
+        { return; }
+    } else {
+        if records.len() >= MAX_SHARD_RECORDS || !next.prepared.is_empty() || next.decision.is_some()
+            || records.values().any(|record| !record.released) { return; }
+        let mut largest = next.clone();
+        largest.prepared = next.participants.clone();
+        largest.finalized = next.participants.clone();
+        largest.decision = Some(ShardDecision::Commit);
+        let size = |record: &ShardRecord| serde_json::to_vec(record).map_or(usize::MAX, |bytes| bytes.len() + 48);
+        if records.values().map(size).fold(size(&largest), usize::saturating_add) > MAX_SHARD_SNAPSHOT_METADATA {
+            return;
+        }
+    }
+    records.insert(shard_transaction, next);
+}
+
+fn record_replacement(
+    replacements: &mut Vec<RecordedReplacement>, membership: &StoredMembershipOf<Types>, record: RecordedReplacement,
+) {
+    let intent = &record.replacement;
+    let membership = membership.membership();
+    if replacements.len() >= MAX_REPLACEMENTS || replacements.iter().map(|record| &record.replacement)
+        .any(|existing| existing.request == intent.request || existing.retired_id == intent.new_id || existing.new_id == intent.new_id)
+        || membership.get_joint_config().len() != 1
+        || !membership.voter_ids().any(|id| id == intent.retired_id)
+        || membership.nodes().any(|(&id, _)| id == intent.new_id)
+        || replacements.last().is_some_and(|previous| membership.voter_ids().any(|id| id == previous.replacement.retired_id))
+    {
+        return;
+    }
+    replacements.push(record);
+}
+
+impl Progress {
+    fn read(path: &Path, cipher: &Aes256GcmCipher) -> CasResult<Self> {
+        let progress: Self = read_metadata(&path.join(STATE_FILE), cipher, STATE_AAD).map_err(storage_error)?;
+        if let Some(index) = progress.applying {
+            return Err(CasError::Storage(format!(
+                "nó do cluster precisa de ressincronização: entrada {index} pode ter sido aplicada parcialmente"
+            )));
+        }
+        Ok(progress)
+    }
+}
+
+pub(crate) struct StateMachine {
+    directory: Arc<DirectoryLock>,
+    cipher: Arc<Aes256GcmCipher>,
+    applier: Arc<dyn Applier>,
+    progress: Progress,
+    snapshot_publication_failed: bool,
+}
+
+impl StateMachine {
+    pub(crate) fn recover(
+        directory: Arc<DirectoryLock>, cipher: Arc<Aes256GcmCipher>, applier: Arc<dyn Applier>,
+        members: &std::collections::BTreeMap<u64, openraft::BasicNode>, dynamic: bool,
+    ) -> CasResult<(Self, LogStore)> {
+        let result = (|| -> io::Result<_> {
+            let path = directory.path.join(STATE_FILE);
+            let mut progress: Progress = read_metadata(&path, &cipher, STATE_AAD)?;
+            if progress.shard_records.values().any(|record| applier.shard_group() != Some(record.coordinator)) {
+                return Err(invalid("metadados de shard incompatíveis com o motor local"));
+            }
+            if !dynamic && !progress.replacements.is_empty() {
+                return Err(invalid("filiação reconfigurada exige manter transporte TLS por nó"));
+            }
+            let applied = progress.last_applied.ok_or_else(|| invalid("progresso aplicado ausente"))?;
+            let published = progress.snapshot.as_ref().ok_or_else(|| invalid("recuperação exige snapshot Raft local publicado"))?;
+            let mut image = SnapshotFile::open(&directory.path, published)?;
+            let manifest = image.verify()?;
+            if manifest.shard_records.values().any(|record| applier.shard_group() != Some(record.coordinator)) {
+                return Err(invalid("snapshot de shard incompatível com o motor local"));
+            }
+            let boundary = manifest.validate()?;
+            let membership = manifest.meta.last_membership.membership();
+            let config = membership.get_joint_config();
+            if !applier.snapshots_enabled() || (!dynamic && (progress.membership != manifest.meta.last_membership
+                || config.len() != 1 || !config[0].iter().eq(members.keys())
+                || !membership.nodes().eq(members.iter())))
+            {
+                return Err(invalid("snapshot não corresponde aos membros fixos do Raft"));
+            }
+            let logs = LogStore::open_for_recovery(directory.clone(), cipher.clone(), applied)?;
+            // Revalida o sufixo antes de criar o candidato; nunca abre o heap original.
+            let mut restored_membership = manifest.meta.last_membership.clone();
+            let mut replacements = manifest.replacements.clone();
+            let mut shard_records = manifest.shard_records.clone();
+            if applied == boundary && (restored_membership != progress.membership || replacements != progress.replacements
+                || shard_records != progress.shard_records) {
+                return Err(invalid("snapshot não corresponde à filiação aplicada"));
+            }
+            let target = logs.replay_recovery(boundary, applied, progress.applying, |entry| {
+                match entry.payload {
+                    EntryPayload::Membership(membership) if dynamic => {
+                        restored_membership = StoredMembershipOf::<Types>::new(Some(entry.log_id), membership);
+                    }
+                    EntryPayload::Membership(_) => return Err(invalid("mudança de membros no sufixo de recuperação Raft")),
+                    EntryPayload::Normal(Payload::Shard(change)) => {
+                        if applier.shard_group() != Some(change.next.coordinator) { return Err(invalid("transição de shard fora do grupo coordenador")); }
+                        apply_shard_transition(&mut shard_records, change);
+                    }
+                    _ => {}
+                }
+                if entry.log_id == applied && (restored_membership != progress.membership || shard_records != progress.shard_records) {
+                    return Err(invalid("filiação não corresponde ao progresso aplicado"));
+                }
+                Ok(())
+            })?;
+            let epoch = |id: LogId| {
+                let leader = id.committed_leader_id();
+                LeaderEpoch { term: leader.term, node_id: leader.node_id }
+            };
+            let resumable = progress.recovery.as_ref().filter(|checkpoint| checkpoint.boundary == target);
+            let resumed = if let Some(checkpoint) = resumable {
+                replacements = checkpoint.replacements.clone().unwrap_or_else(|| progress.replacements.clone());
+                applier.resume_recovery(&checkpoint.proof, target.index, epoch(target))?
+            } else { false };
+            if resumed {
+                tracing::info!(index = target.index, "Retomada de geração SQL comprovada pelo checkpoint de recuperação");
+            } else {
+                replacements = manifest.replacements.clone();
+                let mut membership = manifest.meta.last_membership.clone();
+                let mut candidate = applier.prepare_recovery(image.file.try_clone()?, epoch(boundary))?;
+                let id = logs.replay_recovery(boundary, applied, progress.applying, |entry| {
+                    let payload = match &entry.payload { EntryPayload::Normal(Payload::Sql(payload)) => Some(payload.as_slice()), _ => None };
+                    candidate.apply(entry.log_id.index, epoch(entry.log_id), payload);
+                    match entry.payload {
+                        EntryPayload::Membership(config) => membership = StoredMembershipOf::<Types>::new(Some(entry.log_id), config),
+                        EntryPayload::Normal(Payload::ReplaceNode(record)) if candidate.authorize_replacement(&record.operator) => {
+                            record_replacement(&mut replacements, &membership, record);
+                        }
+                        _ => {}
+                    }
+                    if entry.log_id == applied && replacements != progress.replacements {
+                        return Err(invalid("pedidos de substituição divergem do progresso aplicado"));
+                    }
+                    Ok(())
+                })?;
+                progress.recovery = candidate.checkpoint()?.map(|proof| RecoveryCheckpoint {
+                    boundary: id, proof, replacements: dynamic.then(|| replacements.clone()),
+                });
+                if let Some(checkpoint) = &progress.recovery {
+                    if let Err(error) = write_metadata(&path, &cipher, STATE_AAD, &progress) {
+                        // Se a substituição ficou visível (ou não pode ser verificada),
+                        // o registro pode ainda referenciar o candidato.
+                        if !matches!(read_metadata::<Progress>(&path, &cipher, STATE_AAD),
+                            Ok(stored) if stored.recovery.as_ref() != Some(checkpoint))
+                        {
+                            candidate.preserve_checkpoint();
+                        }
+                        return Err(error);
+                    }
+                    candidate.preserve_checkpoint();
+                } else {
+                    // Não deixar uma prova antiga disponível ao publicar undo em memória.
+                    write_metadata(&path, &cipher, STATE_AAD, &progress)?;
+                }
+                candidate.publish(id.index, epoch(id))?;
+            }
+            progress.last_applied = Some(target);
+            progress.membership = restored_membership;
+            progress.replacements = replacements;
+            progress.shard_records = shard_records;
+            progress.applying = None;
+            write_metadata(&path, &cipher, STATE_AAD, &progress)?;
+            Ok((Self { directory, cipher, applier, progress, snapshot_publication_failed: false }, logs))
+        })();
+        result.map_err(storage_error)
+    }
+
+    pub(crate) fn initialize(directory: &DirectoryLock, cipher: &Aes256GcmCipher) -> io::Result<()> {
+        write_metadata(&directory.path.join(STATE_FILE), cipher, STATE_AAD, &Progress::default())
+    }
+
+    pub(crate) fn open(
+        directory: Arc<DirectoryLock>,
+        cipher: Arc<Aes256GcmCipher>,
+        applier: Arc<dyn Applier>,
+    ) -> CasResult<Self> {
+        let progress = Progress::read(&directory.path, &cipher)?;
+        if progress.shard_records.values().any(|record| applier.shard_group() != Some(record.coordinator)) {
+            return Err(storage_error(invalid("metadados de shard incompatíveis com o motor local")));
+        }
+        if let Some(snapshot) = &progress.snapshot {
+            if !applier.snapshots_enabled() {
+                return Err(storage_error(invalid("motor Raft não suporta o snapshot persistido")));
+            }
+            SnapshotFile::open(&directory.path, snapshot).and_then(|mut data| data.verify()).map_err(storage_error)?;
+            if !covers(progress.last_applied, snapshot.manifest.validate().map_err(storage_error)?) {
+                return Err(storage_error(invalid("snapshot Raft adiante da materialização")));
+            }
+        }
+        applier.verify_snapshot_startup(progress.last_applied.map(|last| {
+            let leader = last.committed_leader_id();
+            (last.index, LeaderEpoch { term: leader.term, node_id: leader.node_id })
+        })).map_err(storage_error)?;
+        Ok(Self { directory, cipher, applier, progress, snapshot_publication_failed: false })
+    }
+
+    fn ensure_snapshot_publication(&self) -> io::Result<()> {
+        if self.snapshot_publication_failed {
+            return Err(io::Error::other("publicação de snapshot Raft com resultado indeterminado"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verified_snapshot_boundary(directory: &DirectoryLock, cipher: &Aes256GcmCipher) -> io::Result<Option<LogId>> {
+        let _snapshot = directory.snapshots.lock().map_err(|_| io::Error::other("snapshot Raft indisponível"))?;
+        let path = &directory.path;
+        let progress: Progress = read_metadata(&path.join(STATE_FILE), cipher, STATE_AAD)?;
+        // A escrita pode coincidir com apply de uma entrada posterior. A imagem selecionada
+        // é imutável e já durável; o marcador de aplicação não invalida esse prefixo.
+        progress.snapshot.map(|snapshot| SnapshotFile::open(path, &snapshot)?.verify()?.validate()).transpose()
+    }
+
+    pub(crate) fn verify_installed_snapshot(directory: &DirectoryLock, cipher: &Aes256GcmCipher, applied: LogId) -> io::Result<()> {
+        let progress: Progress = read_metadata(&directory.path.join(STATE_FILE), cipher, STATE_AAD)?;
+        let published = progress.snapshot.as_ref().filter(|snapshot| {
+            progress.applying.is_none() && progress.last_applied == Some(applied)
+                && snapshot.manifest.meta.last_log_id == Some(applied)
+                && snapshot.manifest.meta.last_membership == progress.membership
+        }).ok_or_else(|| invalid("estado do snapshot Raft não comprova instalação concluída"))?;
+        SnapshotFile::open(&directory.path, published)?.verify()?;
+        Ok(())
+    }
+
+    pub(crate) fn verify_shutdown(path: &Path, cipher: &Aes256GcmCipher, committed: Option<LogId>) -> CasResult<()> {
+        let progress = Progress::read(path, cipher)?;
+        if let Some(snapshot) = &progress.snapshot {
+            SnapshotFile::open(path, snapshot).and_then(|mut file| file.verify()).map_err(storage_error)?;
+        }
+        if let Some(committed) = committed {
+            if progress.last_applied.is_some_and(|applied| applied == committed || applied.index > committed.index) {
+                return Ok(());
+            }
+            return Err(CasError::Storage(format!(
+                "encerramento Raft incompleto: aplicação não cobre o commit local {committed}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn last_applied(&self) -> Option<LogId> {
+        self.progress.last_applied
+    }
+
+    pub(crate) fn shard_record(path: &Path, cipher: &Aes256GcmCipher, transaction: Uuid) -> io::Result<Option<ShardRecord>> {
+        let progress: Progress = read_metadata(&path.join(STATE_FILE), cipher, STATE_AAD)?;
+        if progress.applying.is_some() { return Err(invalid("estado de shard ainda em aplicação")); }
+        Ok(progress.shard_records.get(&transaction).cloned())
+    }
+
+    pub(crate) fn unreleased_shard_records(path: &Path, cipher: &Aes256GcmCipher) -> io::Result<Vec<(Uuid, ShardRecord)>> {
+        let progress: Progress = read_metadata(&path.join(STATE_FILE), cipher, STATE_AAD)?;
+        if progress.applying.is_some() { return Err(invalid("estado de shard ainda em aplicação")); }
+        Ok(progress.shard_records.into_iter().filter(|(_, record)| !record.released).collect())
+    }
+
+    pub(crate) fn requires_peer_tls(&self) -> bool {
+        !self.progress.replacements.is_empty()
+    }
+
+    pub(crate) fn replacements(directory: &Path, cipher: &Aes256GcmCipher) -> io::Result<Vec<RecordedReplacement>> {
+        read_metadata::<Progress>(&directory.join(STATE_FILE), cipher, STATE_AAD).map(|progress| progress.replacements)
+    }
+
+    pub(crate) fn awaiting_first_snapshot(directory: &Path, cipher: &Aes256GcmCipher) -> io::Result<bool> {
+        let progress: Progress = read_metadata(&directory.join(STATE_FILE), cipher, STATE_AAD)?;
+        Ok(progress.last_applied.is_none() && progress.snapshot.is_none() && progress.applying.is_none()
+            && progress.membership.log_id().is_none() && progress.replacements.is_empty())
+    }
+
+    fn persist_snapshot(directory: &DirectoryLock, cipher: &Aes256GcmCipher, progress: &mut Progress, snapshot: PublishedSnapshot) -> io::Result<()> {
+        let _snapshot = directory.snapshots.lock().map_err(|_| io::Error::other("snapshot Raft indisponível"))?;
+        let dir = &directory.path;
+        let retired = progress.snapshot.replace(snapshot);
+        write_metadata(&dir.join(STATE_FILE), cipher, STATE_AAD, progress)?;
+        if let Some(retired) = retired {
+            if let Err(error) = std::fs::remove_file(snapshot_path(dir, retired.generation)) {
+                tracing::warn!(%error, "imagem Raft anterior ainda retida");
+            }
+        }
+        Ok(())
+    }
+
+    async fn capture(&mut self) -> io::Result<Option<SnapshotBuilder>> {
+        if !self.applier.snapshots_enabled() || self.progress.last_applied.is_none() || self.progress.membership.log_id().is_none()
+            || self.progress.snapshot.as_ref().is_some_and(|snapshot| snapshot.manifest.meta.last_log_id == self.progress.last_applied)
+        {
+            return Ok(None);
+        }
+        let directory = self.directory.clone();
+        let cipher = self.cipher.clone();
+        let applier = self.applier.clone();
+        let mut progress = self.progress.clone();
+        let discard_recovery = progress.recovery.is_some();
+        let captured = tokio::task::spawn_blocking(move || -> io::Result<_> {
+            let dir = &directory.path;
+            if progress.recovery.take().is_some() {
+                // O checkpoint do motor pode gravar WAL/catálogo mesmo sem novo apply.
+                write_metadata(&dir.join(STATE_FILE), &cipher, STATE_AAD, &progress)?;
+            }
+            let mut image = SnapshotFile::stage(dir)?;
+            if !applier.capture_snapshot(&mut BoundedSnapshotWriter { file: &mut image.file, remaining: MAX_SNAPSHOT_BYTES })? {
+                return Ok(None);
+            }
+            let len = image.file.metadata()?.len();
+            let manifest = SnapshotManifest {
+                meta: SnapshotMeta { last_log_id: progress.last_applied, last_membership: progress.membership.clone() },
+                len, digest: hash(&mut image.file, len)?, format: 1,
+                replacements: progress.replacements.clone(),
+                shard_records: progress.shard_records.clone(),
+            };
+            manifest.validate()?;
+            let published = image.publish(dir, manifest)?;
+            let snapshot = SnapshotFile::open(dir, &published)?;
+            let persisted = Self::persist_snapshot(&directory, &cipher, &mut progress, published);
+            // Após a tentativa de trocar o seletor, não voltar a gravar progresso com a
+            // geração anterior: a troca pode ter sido visível antes de um erro de sync.
+            Ok(Some((progress, persisted.map(|()| snapshot))))
+        }).await.map_err(io::Error::other)?;
+        if discard_recovery {
+            self.progress.recovery = None;
+        }
+        let captured = captured?;
+        let Some((progress, snapshot)) = captured else { return Ok(None); };
+        if snapshot.is_ok() {
+            self.progress = progress;
+        } else {
+            self.snapshot_publication_failed = true;
+        }
+        Ok(Some(SnapshotBuilder(snapshot)))
+    }
+
+    async fn apply_entry(&mut self, entry: Entry) -> io::Result<()> {
+        self.ensure_snapshot_publication()?;
+        let index = entry.log_id.index;
+        if self.progress.last_applied.map_or(Some(0), |id| id.index.checked_add(1)) != Some(index) {
+            return Err(invalid("entrada Raft aplicada fora de ordem"));
+        }
+
+        let directory = self.directory.clone();
+        let cipher = self.cipher.clone();
+        let applier = self.applier.clone();
+        let mut next = self.progress.clone();
+        self.progress = tokio::task::spawn_blocking(move || {
+            let path = directory.path.join(STATE_FILE);
+            let leader = entry.log_id.committed_leader_id();
+            let epoch = LeaderEpoch { term: leader.term, node_id: leader.node_id };
+            next.recovery = None;
+            next.applying = Some(index);
+            write_metadata(&path, &cipher, STATE_AAD, &next)?;
+            match entry.payload {
+                EntryPayload::Normal(Payload::Sql(payload)) => applier.apply_committed(index, epoch, Some(&payload)),
+                EntryPayload::Normal(Payload::ReplaceNode(record)) => {
+                    applier.apply_committed(index, epoch, None);
+                    if applier.authorize_replacement(&record.operator) {
+                        record_replacement(&mut next.replacements, &next.membership, record);
+                    }
+                }
+                EntryPayload::Normal(Payload::Shard(change)) => {
+                    if applier.shard_group() != Some(change.next.coordinator) { return Err(invalid("transição de shard fora do grupo coordenador")); }
+                    applier.apply_committed(index, epoch, None);
+                    apply_shard_transition(&mut next.shard_records, change);
+                }
+                EntryPayload::Membership(membership) => {
+                    applier.apply_committed(index, epoch, None);
+                    next.membership = StoredMembershipOf::<Types>::new(Some(entry.log_id), membership);
+                }
+                EntryPayload::Blank => applier.apply_committed(index, epoch, None),
+            }
+            next.applying = None;
+            next.last_applied = Some(entry.log_id);
+            write_metadata(&path, &cipher, STATE_AAD, &next)?;
+            Ok::<_, io::Error>(next)
+        }).await.map_err(|_| io::Error::other("aplicação Raft interrompida"))??;
+        Ok(())
+    }
+}
+
+impl RaftStateMachine<Types> for StateMachine {
+    type SnapshotData = SnapshotFile;
+    type SnapshotBuilder = SnapshotBuilder;
+
+    async fn applied_state(&mut self) -> io::Result<(Option<LogId>, StoredMembershipOf<Types>)> {
+        self.ensure_snapshot_publication()?;
+        Ok((self.progress.last_applied, self.progress.membership.clone()))
+    }
+
+    async fn apply<S>(&mut self, mut entries: S) -> io::Result<()>
+    where S: Stream<Item = io::Result<EntryResponder<Types>>> + Unpin + Send {
+        while let Some(entry) = poll_fn(|cx| Pin::new(&mut entries).poll_next(cx)).await {
+            let (entry, responder) = entry?;
+            self.apply_entry(entry).await?;
+            if let Some(responder) = responder {
+                responder.send(());
+            }
+        }
+        Ok(())
+    }
+
+    async fn try_create_snapshot_builder(&mut self, force: bool) -> Option<Self::SnapshotBuilder> {
+        if let Err(error) = self.ensure_snapshot_publication() { return Some(SnapshotBuilder(Err(error))); }
+        match self.capture().await {
+            Ok(Some(builder)) => Some(builder),
+            Ok(None) if force => Some(self.get_snapshot_builder().await),
+            Ok(None) => None,
+            Err(error) => {
+                tracing::warn!(%error, "captura de snapshot Raft interrompida");
+                if force { Some(self.get_snapshot_builder().await) } else { None }
+            }
+        }
+    }
+
+    async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
+        SnapshotBuilder(self.ensure_snapshot_publication().and_then(|()| {
+            self.progress.snapshot.as_ref().ok_or_else(snapshot_unsupported)
+                .and_then(|published| SnapshotFile::open(&self.directory.path, published))
+        }))
+    }
+
+    async fn install_snapshot(&mut self, meta: &SnapshotMetaOf<Types>, mut snapshot: SnapshotFile) -> io::Result<()> {
+        self.ensure_snapshot_publication()?;
+        if !self.applier.snapshots_enabled() { return Err(snapshot_unsupported()); }
+        let directory = self.directory.clone();
+        let cipher = self.cipher.clone();
+        let applier = self.applier.clone();
+        let mut progress = self.progress.clone();
+        let meta = meta.clone();
+        let (progress, mut prepared, receipt_slot) = tokio::task::spawn_blocking(move || {
+            let dir = &directory.path;
+            let manifest = snapshot.verify()?;
+            if manifest.shard_records.values().any(|record| applier.shard_group() != Some(record.coordinator)) {
+                return Err(invalid("snapshot de shard incompatível com o motor local"));
+            }
+            let last = manifest.validate()?;
+            if meta != manifest.meta || progress.last_applied.is_some_and(|prev| prev.index >= last.index) {
+                return Err(invalid("fronteira inválida para instalar snapshot Raft"));
+            }
+            if let Some(prepared) = snapshot.prepared.as_mut() { prepared.begin_publication(); }
+            let published = snapshot.publish(dir, manifest)?;
+            progress.recovery = None;
+            progress.applying = Some(last.index);
+            write_metadata(&dir.join(STATE_FILE), &cipher, STATE_AAD, &progress)?;
+            let leader = last.committed_leader_id();
+            let epoch = LeaderEpoch { term: leader.term, node_id: leader.node_id };
+            if let Some(prepared) = snapshot.prepared.as_mut() {
+                prepared.install(last.index, epoch)?;
+            } else {
+                applier.restore_snapshot(last.index, epoch, &mut snapshot.file)?;
+            }
+            progress.applying = None;
+            progress.last_applied = Some(last);
+            progress.membership = meta.last_membership;
+            progress.replacements = published.manifest.replacements.clone();
+            progress.shard_records = published.manifest.shard_records.clone();
+            Self::persist_snapshot(&directory, &cipher, &mut progress, published)?;
+            Ok::<_, io::Error>((progress, snapshot.prepared.take(), snapshot.receipt_slot.take()))
+        }).await.map_err(io::Error::other)??;
+        self.progress = progress;
+        if let Some(prepared) = prepared.as_mut() { prepared.complete(); }
+        drop(prepared);
+        drop(receipt_slot);
+        Ok(())
+    }
+
+    async fn get_current_snapshot(&mut self) -> io::Result<Option<SnapshotOf<Types, SnapshotFile>>> {
+        self.ensure_snapshot_publication()?;
+        self.progress.snapshot.as_ref().map(|published| {
+            let snapshot = SnapshotFile::open(&self.directory.path, published)?;
+            Ok(Snapshot { meta: published.manifest.meta.clone(), snapshot })
+        }).transpose()
+    }
+}
+
+pub(crate) struct SnapshotBuilder(io::Result<SnapshotFile>);
+
+impl RaftSnapshotBuilder<Types> for SnapshotBuilder {
+    type SnapshotData = SnapshotFile;
+
+    async fn build_snapshot(&mut self) -> io::Result<SnapshotOf<Types, SnapshotFile>> {
+        let snapshot = std::mem::replace(&mut self.0, Err(snapshot_unsupported()))?;
+        let meta = snapshot.manifest.as_ref().ok_or_else(snapshot_unsupported)?.meta.clone();
+        Ok(Snapshot { meta, snapshot })
+    }
+}
+
+pub(crate) fn snapshot_unsupported() -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, "instalação de snapshot Raft desativada; use o log para recuperar o nó")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use openraft::entry::RaftEntry;
+    use openraft::vote::RaftLeaderId;
+    use openraft::{BasicNode, Membership};
+
+    use super::*;
+    use crate::Vote;
+
+    #[test]
+    fn decisao_de_shard_exige_preparo_e_release_exige_finalizacao() {
+        let id = Uuid::new_v4();
+        let initial = ShardRecord { coordinator: 1, participants: [1, 2].into(), prepared: Default::default(),
+            finalized: Default::default(), decision: None, released: false, plan: Some("plano de fixture".into()) };
+        let mut records = ShardRecords::new();
+        let transition = |records: &mut ShardRecords, expected: Option<&ShardRecord>, next: &ShardRecord| {
+            apply_shard_transition(records, ShardTransition { shard_transaction: id, expected: expected.cloned(), next: next.clone() });
+        };
+        transition(&mut records, None, &initial);
+        transition(&mut records, None, &initial);
+        assert_eq!(records.len(), 1);
+
+        let mut commit = initial.clone();
+        commit.decision = Some(ShardDecision::Commit);
+        transition(&mut records, Some(&initial), &commit);
+        assert_eq!(records[&id], initial);
+
+        let mut prepared = initial.clone();
+        prepared.prepared = prepared.participants.clone();
+        transition(&mut records, Some(&initial), &prepared);
+        commit.prepared = prepared.prepared.clone();
+        transition(&mut records, Some(&prepared), &commit);
+        let mut opposite = commit.clone();
+        opposite.decision = Some(ShardDecision::Abort);
+        transition(&mut records, Some(&commit), &opposite);
+        assert_eq!(records[&id], commit);
+
+        let mut done = commit.clone();
+        done.finalized = done.participants.clone();
+        let mut released = done.clone();
+        released.released = true;
+        released.plan = None;
+        transition(&mut records, Some(&commit), &released);
+        assert_eq!(records[&id], commit);
+        transition(&mut records, Some(&commit), &done);
+        transition(&mut records, Some(&done), &released);
+        transition(&mut records, Some(&done), &released);
+        assert_eq!(records[&id], released);
+    }
+
+    #[tokio::test]
+    async fn reabre_instalacao_concluida_antes_da_troca_do_log() {
+        use openraft::storage::{IOFlushed, RaftLogStorage};
+        use openraft::RaftLogReader;
+
+        struct Fixture(PathBuf);
+        impl Applier for Fixture {
+            fn apply(&self, _index: u64, _payload: &[u8]) {}
+            fn snapshots_enabled(&self) -> bool { true }
+            fn restore_snapshot(&self, _index: u64, _epoch: LeaderEpoch, input: &mut dyn Read) -> io::Result<()> {
+                let mut file = File::create_new(&self.0)?;
+                io::copy(input, &mut file)?;
+                file.sync_all()
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("cassql_snapshot_install_{}", Uuid::new_v4()));
+        let (release, _) = tokio::sync::oneshot::channel();
+        let directory = Arc::new(DirectoryLock::open(&dir, release).unwrap());
+        let cipher = Arc::new(Aes256GcmCipher::generate());
+        directory.bootstrap(1, &cipher).unwrap();
+        let (mut log, _) = crate::LogStore::open(directory.clone(), cipher.clone(), None).unwrap();
+        let applier = Arc::new(Fixture(dir.join("applied.fixture")));
+        let mut state = StateMachine::open(directory.clone(), cipher.clone(), applier.clone()).unwrap();
+        let old_vote = Vote::new_committed(1, 1);
+        let old = LogId::new(old_vote.leader_id().to_committed(), 0);
+        let newer = Vote::new_committed(2, 1);
+        let applied = LogId::new(newer.leader_id().to_committed(), 4);
+        let members = Membership::new(vec![[1].into_iter().collect()],
+            std::collections::BTreeMap::from([(1, BasicNode::default())])).unwrap();
+        let meta = SnapshotMeta { last_log_id: Some(applied), last_membership: StoredMembershipOf::<Types>::new(Some(old), members) };
+        log.append([Entry::new_blank(old)], IOFlushed::noop()).await.unwrap();
+        log.save_vote(&newer).await.unwrap();
+        log.save_committed(Some(old)).await.unwrap();
+
+        let mut snapshot = SnapshotFile::stage(&dir).unwrap();
+        let bytes = b"checkpoint";
+        snapshot.file.write_all(bytes).unwrap();
+        snapshot.manifest = Some(SnapshotManifest { meta: meta.clone(), len: bytes.len() as u64, digest: Sha256::digest(bytes).into(), format: 1, replacements: Vec::new(), shard_records: Default::default() });
+        state.install_snapshot(&meta, snapshot).await.unwrap();
+        // A nova geração pode chegar ao disco, mas a troca de hard.raft falha.
+        let selector_stage = dir.join("hard.tmp");
+        std::fs::create_dir(&selector_stage).unwrap();
+        let hard_before = std::fs::read(dir.join("hard.raft")).unwrap();
+        assert!(log.purge(applied).await.is_err());
+        assert!(dir.join("log-alt.raft").is_file());
+        assert_eq!(std::fs::read(dir.join("hard.raft")).unwrap(), hard_before);
+        assert_eq!(log.get_log_state().await.unwrap().last_log_id, Some(old));
+        std::fs::rename(selector_stage, dir.join("selector-block.fixture")).unwrap();
+        drop(log);
+        drop(state);
+
+        let state = StateMachine::open(directory.clone(), cipher.clone(), applier).unwrap();
+        let mut pending = state.progress.clone();
+        pending.applying = Some(applied.index);
+        write_metadata(&dir.join(STATE_FILE), &cipher, STATE_AAD, &pending).unwrap();
+        let log_before = std::fs::read(dir.join("log.raft")).unwrap();
+        assert!(crate::LogStore::open(directory.clone(), cipher.clone(), Some(applied)).is_err());
+        assert_eq!(std::fs::read(dir.join("log.raft")).unwrap(), log_before);
+        assert_eq!(std::fs::read(dir.join("hard.raft")).unwrap(), hard_before);
+        write_metadata(&dir.join(STATE_FILE), &cipher, STATE_AAD, &state.progress).unwrap();
+
+        let open = || crate::LogStore::open(directory.clone(), cipher.clone(), state.last_applied()).unwrap().0;
+        let (mut old_log, _) = crate::LogStore::open(directory.clone(), cipher.clone(), Some(old)).unwrap();
+        old_log.save_vote(&old_vote).await.unwrap();
+        drop(old_log);
+        assert!(crate::LogStore::open(directory.clone(), cipher.clone(), Some(applied)).is_err());
+        let (mut old_log, _) = crate::LogStore::open(directory.clone(), cipher.clone(), Some(old)).unwrap();
+        old_log.save_vote(&newer).await.unwrap();
+        let missing = LogId::new(old_vote.leader_id().to_committed(), old.index + 1);
+        old_log.save_committed(Some(missing)).await.unwrap();
+        drop(old_log);
+        assert!(crate::LogStore::open(directory.clone(), cipher.clone(), Some(applied)).is_err());
+        assert_eq!(std::fs::read(dir.join("log.raft")).unwrap(), log_before);
+        std::fs::write(dir.join("hard.raft"), hard_before).unwrap();
+
+        let mut log = open();
+        assert_eq!(log.get_log_state().await.unwrap().last_purged_log_id, Some(applied));
+        assert_eq!(log.read_vote().await.unwrap(), Some(newer));
+        assert_eq!(log.read_committed().await.unwrap(), Some(old));
+        let suffix = LogId::new(newer.leader_id().to_committed(), applied.index + 1);
+        log.append([Entry::new_blank(suffix)], IOFlushed::noop()).await.unwrap();
+        drop(log);
+        let entries = open().try_get_log_entries(..).await.unwrap();
+        assert_eq!(entries.iter().map(|entry| entry.log_id).collect::<Vec<_>>(), vec![suffix]);
+        assert_eq!(std::fs::read(dir.join("applied.fixture")).unwrap(), bytes);
+    }
+
+    #[tokio::test]
+    async fn captura_interrompida_preserva_snapshot_anterior() {
+        struct Fixture(AtomicBool);
+        impl Applier for Fixture {
+            fn apply(&self, _index: u64, _payload: &[u8]) {}
+            fn snapshots_enabled(&self) -> bool { true }
+            fn capture_snapshot(&self, output: &mut dyn Write) -> io::Result<bool> {
+                output.write_all(b"checkpoint")?;
+                if self.0.load(Ordering::Relaxed) { return Err(io::Error::other("captura interrompida na fixture")); }
+                Ok(true)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("cassql_snapshot_capture_{}", Uuid::new_v4()));
+        let (release, _) = tokio::sync::oneshot::channel();
+        let directory = Arc::new(DirectoryLock::open(&dir, release).unwrap());
+        let cipher = Arc::new(Aes256GcmCipher::generate());
+        directory.bootstrap(1, &cipher).unwrap();
+        let applier = Arc::new(Fixture(AtomicBool::new(false)));
+        let mut state = StateMachine::open(directory.clone(), cipher.clone(), applier.clone()).unwrap();
+        let leader = Vote::new_committed(1, 1).leader_id().to_committed();
+        let first = LogId::new(leader, 0);
+        let members = Membership::new(vec![[1].into_iter().collect()],
+            std::collections::BTreeMap::from([(1, BasicNode::default())])).unwrap();
+        state.apply_entry(Entry::new_membership(first, members)).await.unwrap();
+        state.capture().await.unwrap().unwrap().build_snapshot().await.unwrap();
+
+        state.apply_entry(Entry::new_blank(LogId::new(leader, 1))).await.unwrap();
+        applier.0.store(true, Ordering::Relaxed);
+        assert!(state.try_create_snapshot_builder(false).await.is_none());
+        assert_eq!(StateMachine::verified_snapshot_boundary(&directory, &cipher).unwrap(), Some(first));
+        let mut previous = state.get_current_snapshot().await.unwrap().unwrap();
+        let mut image = Vec::new();
+        previous.snapshot.file.read_to_end(&mut image).unwrap();
+        assert_eq!(image, b"checkpoint");
+    }
+}

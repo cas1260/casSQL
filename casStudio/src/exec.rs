@@ -173,11 +173,8 @@ struct Ctx {
     result_sets: u64,
     transactions: u64,
     batches: u64,
-    tokens: u64,
     /// Algum lote deste pedido ja chegou ao servidor (ele pode ter executado parte).
     any_sent: bool,
-    /// A conexao estava ociosa ha tempo quando o pedido comecou.
-    stale: bool,
     /// Erro 596 (sessao em estado KILL): o servidor recusou o lote sem executa-lo e fechou a conexao.
     killed: Option<Value>,
 }
@@ -281,10 +278,7 @@ async fn read_message(sess: &mut Session, job: &Job, c: &mut Ctx) -> Option<Stri
     let mut cols: Vec<Column> = Vec::new();
     loop {
         match sess.reader.next(&cols).await {
-            Ok(Some(t)) => {
-                c.tokens += 1;
-                handle(job, sess, &mut cols, c, t);
-            }
+            Ok(Some(t)) => handle(job, sess, &mut cols, c, t),
             Ok(None) => return None,
             Err(e) => return Some(e.downcast_ref::<IoLost>().map(|l| l.0.clone()).unwrap_or_else(|| format!("{LOST_MSG} ({e})"))),
         }
@@ -342,7 +336,7 @@ async fn revive(conn: &Conn, sess: &mut Session, job: &Job, c: &mut Ctx) -> bool
 
 enum Out {
     Done,
-    /// O servidor nao chegou a executar o lote (socket ja fechado, escrita falhou, sessao em KILL).
+    /// Socket fechado antes do envio ou recusa explicita do servidor (596).
     NotDelivered(String, Option<Value>),
     /// A conexao caiu com o lote em execucao: nao ha como saber o que foi feito.
     Lost(String),
@@ -356,10 +350,9 @@ async fn attempt(conn: &Conn, sess: &mut Session, job: &Job, c: &mut Ctx, text: 
     }
     let payload = utf16_batch(sess.txn_desc, text);
     if let Err(e) = conn.writer.lock().await.send(PacketType::SqlBatch as u8, &payload).await {
-        return Out::NotDelivered(e.to_string(), None);
+        return Out::Lost(e.to_string());
     }
     c.any_sent = true;
-    let (tok0, b0, t0) = (c.tokens, conn.counters.b_recv.load(SeqCst), Instant::now());
     let failed = read_message(sess, job, c).await;
     if let Some(m) = c.killed.take() {
         let t = m["text"].as_str().unwrap_or(LOST_MSG).to_string();
@@ -367,8 +360,6 @@ async fn attempt(conn: &Conn, sess: &mut Session, job: &Job, c: &mut Ctx, text: 
     }
     match failed {
         None => Out::Done,
-        // nenhum byte de resposta, logo apos o envio, numa conexao ociosa ha tempo: o socket ja estava fechado
-        Some(t) if c.stale && c.tokens == tok0 && conn.counters.b_recv.load(SeqCst) == b0 && t0.elapsed() < Duration::from_millis(500) => Out::NotDelivered(t, None),
         Some(t) => Out::Lost(t),
     }
 }
@@ -402,7 +393,7 @@ async fn run_batch(conn: &Conn, sess: &mut Session, job: &Job, c: &mut Ctx, text
                 return;
             }
             Out::Lost(t) => {
-                fail(conn, sess, job, c, &t, None);
+                fail(conn, sess, job, c, &format!("{t} Resultado do lote desconhecido. Verifique antes de executar novamente."), None);
                 return;
             }
         }
@@ -458,7 +449,9 @@ pub async fn run(conn: Arc<Conn>, sql: String, opts: Opts, job: Arc<Job>) {
 /// que informa o novo spid.
 pub async fn keepalive(conn: Arc<Conn>) {
     let mut sess = conn.session.lock().await;
-    if conn.dead.load(SeqCst) || conn.idle_for() < KEEPALIVE_AFTER {
+    if conn.dead.load(SeqCst) || (conn.idle_for() < KEEPALIVE_AFTER && !conn.entra_renewal_due())
+        || (conn.entra_renewal_due() && tds::AuthMethod::parse(&conn.creds.auth_method).is_ok_and(|m| m == tds::AuthMethod::EntraInteractive))
+    {
         return;
     }
     if sess.reader.is_closed().await {
@@ -476,9 +469,14 @@ async fn run_locked(conn: &Arc<Conn>, mut sess: tokio::sync::MutexGuard<'_, Sess
         s.database = sess.database.clone();
         s.in_txn = sess.in_txn;
     });
-    let mut c = Ctx { stale: conn.idle_for() >= Duration::from_secs(5), ..Ctx::default() };
+    let mut c = Ctx::default();
     // o servidor fecha conexoes ociosas (casSQL: 600 s): detecta o FIN/RST antes de enviar e reabre sem o usuario notar
     if !conn.dead.load(SeqCst) && sess.reader.is_closed().await {
+        conn.dead.store(true, SeqCst);
+    }
+    // Token Entra perto do fim: nova sessão com token renovado. Com transação aberta não há troca possível;
+    // o servidor encerra a conexão na expiração e a perda da transação é informada.
+    if !conn.dead.load(SeqCst) && !sess.in_txn && conn.entra_renewal_due() {
         conn.dead.store(true, SeqCst);
     }
     if conn.dead.load(SeqCst) {

@@ -115,6 +115,8 @@ pub enum BinOp {
     BitAnd,
     BitOr,
     BitXor,
+    // String (SQL Server 2025 `||`)
+    Concat,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +138,8 @@ pub enum AssignOp {
     BitAndEq,
     BitOrEq,
     BitXorEq,
+    // SQL Server 2025 `||=`
+    ConcatEq,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

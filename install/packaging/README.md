@@ -208,10 +208,10 @@ Para assinar os artefatos macOS no CI, defina o secret `CASSQL_CODESIGN_ID`.
 ## Verificação
 
 ```bash
-sha256sum -c dist/cassql_0.1.1_amd64.deb.sha256   # Linux / macOS (shasum -a 256 -c)
+sha256sum -c dist/cassql_0.2.0_amd64.deb.sha256   # Linux / macOS (shasum -a 256 -c)
 ```
 
 ```powershell
-(Get-FileHash dist\casSQL-0.1.1-x86_64-setup.exe -Algorithm SHA256).Hash
-Get-Content dist\casSQL-0.1.1-x86_64-setup.exe.sha256
+(Get-FileHash dist\casSQL-0.2.0-x86_64-setup.exe -Algorithm SHA256).Hash
+Get-Content dist\casSQL-0.2.0-x86_64-setup.exe.sha256
 ```

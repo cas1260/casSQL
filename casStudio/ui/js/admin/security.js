@@ -28,7 +28,7 @@ export const listDatabases = (s) => rowsOf(s, "SELECT name FROM sys.databases WH
 // ---------------------------------------------------------------------------------------------
 async function loadLogin(s, name) {
   const [p] = await rowsOf(s, `SELECT p.name, p.principal_id, p.is_disabled, p.default_database_name, p.default_language_name, p.credential_id,
-    l.is_policy_checked, l.is_expiration_checked, p.create_date, p.modify_date
+    p.type, l.is_policy_checked, l.is_expiration_checked, p.create_date, p.modify_date
     FROM sys.server_principals p LEFT JOIN sys.sql_logins l ON l.principal_id = p.principal_id WHERE p.name = ${qs(name)}`);
   if (!p) throw new Error(`O logon '${name}' não existe.`);
   const [cred, roles, perms, locked] = await Promise.all([
@@ -39,7 +39,7 @@ async function loadLogin(s, name) {
     rowsOf(s, `SELECT CAST(LOGINPROPERTY(${qs(name)}, 'IsLocked') AS int) AS v`).catch(() => []),
   ]);
   return {
-    name: p.name, id: num(p.principal_id), disabled: num(p.is_disabled) === 1, defaultDb: str(p.default_database_name), defaultLang: str(p.default_language_name),
+    name: p.name, id: num(p.principal_id), windows: p.type === 'U', disabled: num(p.is_disabled) === 1, defaultDb: str(p.default_database_name), defaultLang: str(p.default_language_name),
     checkPolicy: num(p.is_policy_checked) === 1, checkExpiration: num(p.is_expiration_checked) === 1, credential: cred[0]?.name || '',
     roles: roles.map((r) => r.name), perms, locked: num(locked[0]?.v) === 1, created: p.create_date, modified: p.modify_date,
   };
@@ -93,7 +93,10 @@ export async function loginProperties(s, name = null) {
     useCred: checkbox('Mapeado para credencial', !!orig.credential),
     cred: select(['', ...creds.map((c) => c.name)], orig.credential),
     unlock: checkbox('O logon está bloqueado (marque para desbloquear)', false),
+    kind: select([['sql', 'Autenticação do SQL Server'], ['windows', 'Autenticação do Windows']], 'sql', { 'aria-label': 'Tipo de autenticação' }),
   };
+  const sqlBox = h('div', { class: 'asec-sub' });
+  f.kind.onchange = () => { sqlBox.hidden = f.kind.value === 'windows'; };
   f.oldPassword.disabled = true;
   f.useOld.input.onchange = () => { f.oldPassword.disabled = !f.useOld.checked; if (!f.useOld.checked) f.oldPassword.value = ''; };
   f.mustChange.input.onchange = () => { if (f.mustChange.checked) { f.policy.checked = true; f.expiration.checked = true; } };
@@ -117,16 +120,16 @@ export async function loginProperties(s, name = null) {
       title: 'Geral', icon: 'login', render: (c) => {
         c.append(
           h('div', { class: 'asec-form' },
-            field('Nome de logon:', h('div', { class: 'asec-inline' }, f.name, h('button', { class: 'btn', disabled: true, title: 'Procurar não está disponível: o casSQL só tem logons do SQL Server.' }, 'Pesquisar...'))),
-            h('div', { class: 'asec-radio' }, h('label', { class: 'chk' }, h('input', { type: 'radio', checked: true, disabled: true }), h('span', null, 'Autenticação do SQL Server'))),
-            h('div', { class: 'asec-sub' },
+            field('Nome de logon:', f.name),
+            isNew ? field('Autenticação:', f.kind)
+              : h('div', { class: 'asec-note' }, orig.windows ? 'Autenticação do Windows. Senha e política são administradas pelo sistema operacional.' : 'Autenticação do SQL Server'),
+            !orig.windows ? (sqlBox.append(
               field('Senha:', f.password), field('Confirmar senha:', f.confirm),
-              !isNew ? h('div', { class: 'asec-inline2' }, f.useOld, field('Senha antiga:', f.oldPassword)) : null,
-              f.policy, f.expiration, f.mustChange, !isNew ? f.unlock : null),
-            h('div', { class: 'asec-radio' }, h('label', { class: 'chk' }, h('input', { type: 'radio', disabled: true }), h('span', null, 'Autenticação do Windows (indisponível no casSQL)'))),
+              ...(!isNew ? [h('div', { class: 'asec-inline2' }, f.useOld, field('Senha antiga:', f.oldPassword))] : []),
+              f.policy, f.expiration, f.mustChange, ...(!isNew ? [f.unlock] : [])), sqlBox) : null,
             h('div', { class: 'asec-sub' }, f.useCred, field('Credencial:', f.cred)),
             field('Banco de dados padrão:', f.defDb), field('Idioma padrão:', f.defLang),
-            !isNew && f.password.value === '' ? h('div', { class: 'asec-note' }, 'Deixe a senha em branco para mantê-la.') : null));
+            !isNew && !orig.windows && f.password.value === '' ? h('div', { class: 'asec-note' }, 'Deixe a senha em branco para mantê-la.') : null));
       },
     },
     {
@@ -208,7 +211,7 @@ export async function loginProperties(s, name = null) {
       name: (isNew ? f.name.value : orig.name).trim(), password: f.password.value, confirm: f.confirm.value,
       oldPassword: f.useOld.checked ? f.oldPassword.value : '', checkPolicy: f.policy.checked, checkExpiration: f.expiration.checked,
       mustChange: f.mustChange.checked, defaultDb: f.defDb.value, defaultLang: f.defLang.value, credential: f.useCred.checked ? f.cred.value : '',
-      disabled: state.status.disabled, unlock: f.unlock.checked,
+      disabled: state.status.disabled, unlock: f.unlock.checked, windows: isNew ? f.kind.value === 'windows' : orig.windows,
     };
     const bad = S.validateLogin(cur, isNew);
     if (bad) { dlg.showPage(0); throw new Error(bad); }

@@ -81,6 +81,7 @@ export function mruESegredo() {
   let l = mruAdd([], { host: 'a', port: 1433, user: 'sa' });
   l = mruAdd(l, { host: 'b', port: 1433, user: 'sa' });
   l = mruAdd(l, { host: 'A', port: 1433, user: 'SA', database: 'x' });
+  assert.equal(mruAdd(l, { host: 'a', port: 1433, user: 'sa', auth_method: 'windows' }).length, 3);
   assert.deepEqual(l.map((e) => e.host), ['A', 'b'], 'duplicata sobe ao topo, sem diferenciar maiúsculas');
   assert.equal(mruAdd(Array.from({ length: 25 }, (_, i) => ({ host: 'h' + i, port: 1, user: 'u' })), { host: 'novo', port: 1, user: 'u' }).length, 20);
   assert.deepEqual(recentAdd(['C:\\a.sql', 'C:\\b.sql'], 'c:\\A.sql'), ['c:\\A.sql', 'C:\\b.sql']);

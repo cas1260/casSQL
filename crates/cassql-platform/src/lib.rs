@@ -3,6 +3,62 @@ use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
+/// Executa somente o binário local configurado, com dados do pedido pelos pipes.
+pub async fn entra_helper<T: serde::de::DeserializeOwned>(
+    executable: &Path, request: &impl Serialize, limit: std::time::Duration,
+) -> CasResult<T> {
+    use std::process::Stdio;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const MAX_MESSAGE: usize = 128 * 1024;
+    struct Message(Vec<u8>);
+    impl Drop for Message {
+        fn drop(&mut self) { self.0.fill(0); }
+    }
+    let failure = || cassql_core::CasError::Protocol("Auxiliar Microsoft Entra indisponível ou resposta inválida.".into());
+    if !executable.is_absolute() || !executable.is_file() {
+        return Err(failure());
+    }
+    let request = Message(serde_json::to_vec(request).map_err(|_| failure())?);
+    if request.0.len() > MAX_MESSAGE {
+        return Err(failure());
+    }
+    let mut command = tokio::process::Command::new(executable);
+    command.kill_on_drop(true).env_remove("CASSQL_SA_PASSWORD")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = command.spawn().map_err(|_| failure())?;
+    let mut input = child.stdin.take().ok_or_else(failure)?;
+    let mut output = child.stdout.take().ok_or_else(failure)?.take((MAX_MESSAGE + 1) as u64);
+    let mut response = Message(Vec::new());
+    let result = tokio::time::timeout(limit, async {
+        let write = async move {
+            let written = input.write_all(&request.0).await;
+            drop(input);
+            written
+        };
+        tokio::try_join!(write, output.read_to_end(&mut response.0)).map_err(|_| failure())?;
+        if response.0.len() > MAX_MESSAGE {
+            return Err(failure());
+        }
+        let status = child.wait().await.map_err(|_| failure())?;
+        if !status.success() {
+            #[derive(Deserialize)]
+            struct Rejection { error: String }
+            let reason = serde_json::from_slice::<Rejection>(&response.0).map_err(|_| failure())?;
+            let message = match reason.error.as_str() {
+                "cancelled" => "Autenticação Microsoft Entra cancelada ou expirada.",
+                "interaction_required" => "O Microsoft Entra exige interação. Selecione o método interativo.",
+                "unavailable" => "Método Microsoft Entra indisponível neste ambiente.",
+                "rejected" => "Autenticação recusada pelo Microsoft Entra.",
+                _ => return Err(failure()),
+            };
+            return Err(cassql_core::CasError::Protocol(message.into()));
+        }
+        serde_json::from_slice(&response.0).map_err(|_| failure())
+    }).await;
+    result.map_err(|_| cassql_core::CasError::Protocol("Tempo limite na integração Microsoft Entra.".into()))?
+}
+
 /// Resolved default directory paths for a target platform.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DefaultPaths {
@@ -340,6 +396,16 @@ pub fn generate_systemd_unit(
     log_dir: &Path,
     port: u16,
 ) -> SystemdServiceSpec {
+    generate_systemd_unit_in(binary_path, data_dir, log_dir, port, None)
+}
+
+pub fn generate_systemd_unit_in(
+    binary_path: &Path,
+    data_dir: &Path,
+    log_dir: &Path,
+    port: u16,
+    output_dir: Option<&Path>,
+) -> SystemdServiceSpec {
     let service_name = "cassql.service".to_string();
     let unit_path = PathBuf::from("/etc/systemd/system/cassql.service");
     let bin_raw = binary_path.to_string_lossy();
@@ -381,14 +447,31 @@ WantedBy=multi-user.target
     );
 
     let unit_path_str = unit_path.to_string_lossy().to_string();
-    let install_commands = vec![
+    let mut install_commands = vec![
         "sudo id -u cassql >/dev/null 2>&1 || sudo useradd --system --no-create-home --shell /usr/sbin/nologin cassql".to_string(),
         format!("sudo mkdir -p \"{}\" \"{}\" /etc/cassql", data_raw, log_raw),
         format!("sudo chown -R cassql:cassql \"{}\" \"{}\"", data_raw, log_raw),
-        format!("sudo install -m 0644 {} \"{}\"", service_name, unit_path_str),
+    ];
+    if let Some(dir) = output_dir {
+        for (source, dest, mode) in [
+            (dir.join("cassql.env"), Path::new("/etc/cassql/cassql.env"), "0600"),
+            (dir.join(&service_name), unit_path.as_path(), "0644"),
+        ] {
+            if source != dest {
+                let quoted = source.to_string_lossy().replace('\'', "'\\''");
+                install_commands.push(format!(
+                    "sudo install -m {mode} -- '{quoted}' \"{}\"",
+                    dest.display()
+                ));
+            }
+        }
+    } else {
+        install_commands.push(format!("sudo install -m 0644 {} \"{}\"", service_name, unit_path_str));
+    }
+    install_commands.extend([
         "sudo systemctl daemon-reload".to_string(),
         format!("sudo systemctl enable --now {}", service_name),
-    ];
+    ]);
     let uninstall_commands = vec![
         format!("sudo systemctl disable --now {}", service_name),
         format!("sudo rm -f \"{}\"", unit_path_str),
@@ -622,7 +705,7 @@ mod winsvc {
             dwWin32ExitCode: if exit_code == 0 { NO_ERROR } else { ERROR_SERVICE_SPECIFIC_ERROR },
             dwServiceSpecificExitCode: exit_code,
             dwCheckPoint: pending as u32,
-            // NOTE: dica fixa de 60 s; se o recovery do WAL passar disso, incrementar dwCheckPoint durante a abertura.
+            // ponytail: dica fixa de 60 s; se o recovery do WAL passar disso, incrementar dwCheckPoint durante a abertura.
             dwWaitHint: if pending { 60_000 } else { 0 },
         };
         // SAFETY: `handle` veio de RegisterServiceCtrlHandlerExW e `status` vive ate o fim da chamada.

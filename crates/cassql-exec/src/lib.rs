@@ -14,7 +14,7 @@ use cassql_admin::AdminManager;
 use cassql_agent::AgentManager;
 use cassql_auth::AuthManager; // SEC: Permission/FromStr/AlterRoleAction/PermissionAction passaram para sec.rs
 use cassql_backup::{
-    backup_database, restore_database_full, restore_filelistonly, restore_headeronly,
+    backup_database, restore_filelistonly, restore_headeronly,
     restore_labelonly, BackupOptions, BackupType, RecoveryMode, RestoreOptions,
 };
 use cassql_catalog::{
@@ -55,7 +55,7 @@ pub type CteMap = HashMap<String, ResultSet>;
 /// PERF: conjunto de chaves (normalizadas pela collation) de uma tabela, valido enquanto `version` for igual a
 /// `StorageManager::table_version`. Qualquer mutacao fora do caminho incremental invalida (reconstroi na proxima
 /// consulta, O(tabela) uma vez). `unique` = no maximo um RowId por chave, suporta remover/trocar em UPDATE/DELETE.
-/// NOTE: sem limite de memoria (uma entrada por tabela/colunas/collation usadas); LRU se isso pesar.
+/// ponytail: sem limite de memoria (uma entrada por tabela/colunas/collation usadas); LRU se isso pesar.
 pub(crate) struct KeySet {
     version: u64,
     table: String,
@@ -88,7 +88,7 @@ fn perf_key_exists(
     unique: bool,
     ignore: Option<RowId>,
 ) -> CasResult<bool> {
-    // NOTE: ordem de locks: nunca segura `perf_keys` junto com o catalogo (os dois lados soltam um antes do outro).
+    // ponytail: ordem de locks: nunca segura `perf_keys` junto com o catalogo (os dois lados soltam um antes do outro).
     let id = perf_key_id(sk, cols, collation, unique);
     let ver = engine.catalog.lock().unwrap().storage_ref().table_version(sk);
     let k = sql_value_group_key(tuple, collation);
@@ -206,6 +206,38 @@ struct RecIdx {
 }
 
 impl RecIdx {
+    fn relocate(
+        &mut self,
+        cat: &mut CatalogManager,
+        table: &str,
+        from: RowId,
+        to: RowId,
+        image: &[u8],
+    ) -> CasResult<()> {
+        let Ok(pages) = cat.storage_ref().table_pages(table) else {
+            return Ok(());
+        };
+        // As duas páginas podem ter sido persistidas independentemente.
+        if let Some(raw) = cat.storage_ref().get_row(from)? {
+            let vals: Vec<SqlValue> = serde_json::from_slice(&raw)?;
+            cat.storage().maintain_indexes_on_delete(table, &vals, from)?;
+            cat.storage().delete_row(table, from)?;
+            self.remove(table, &raw, from);
+        }
+        let current = cat.storage_ref().get_row(to)?;
+        if current.as_deref() != Some(image) || !pages.contains(&to.page_id) {
+            if let Some(raw) = current {
+                let vals: Vec<SqlValue> = serde_json::from_slice(&raw)?;
+                cat.storage().maintain_indexes_on_delete(table, &vals, to)?;
+                self.remove(table, &raw, to);
+            }
+            cat.storage().restore_wal_row(table, to, image)?;
+            self.add(table, image, to);
+        }
+        let vals: Vec<SqlValue> = serde_json::from_slice(image)?;
+        cat.storage().restore_wal_indexes(table, &vals, to)
+    }
+
     /// Redo idempotente com linhas identicas: o n-esimo registro de redo de uma mesma linha so insere se havia
     /// menos de n copias no disco quando o redo comecou (antes: qualquer copia presente bastava e perdia duplicatas).
     fn redo_needs_insert(&mut self, cat: &CatalogManager, table: &str, data: &[u8]) -> bool {
@@ -336,8 +368,8 @@ pub fn classify_error(err: &CasError) -> (i32, u8, u8, String) {
                 _ => 1,
             };
             let sev = match *number {
-                102 | 103 | 105 | 111 | 113 | 128 | 153 | 156 | 170 | 174 | 191 | 195 | 319 => 15, // PAR: +113, +191
-                18456 => 14,
+                102 | 103 | 105 | 111 | 113 | 128 | 153 | 156 | 170 | 174 | 191 | 195 | 319 | 10759 | 4103 | 1074 | 1046 => 15, // PAR: +113, +191
+                18456 | 6102 | 2557 | 2571 => 14,
                 8631 => 17, // PAR
                 1222 => 16,
                 _ => 16,
@@ -459,25 +491,24 @@ pub(crate) fn record_stmt_error(
 
 /// RT: leitura READ COMMITTED sem bloqueio: esconde o que outras transacoes ativas inseriram/alteraram
 /// e devolve o que apagaram (visao do ultimo estado confirmado). READ UNCOMMITTED le tudo.
-/// NOTE: sem bloqueio de leitor (nao espera o escritor); versao simples via undo log das outras transacoes.
+/// ponytail: sem bloqueio de leitor (nao espera o escritor); versao simples via undo log das outras transacoes.
 pub(crate) fn committed_scan(
     engine: &Engine,
     session: &SessionState,
     storage_key: &str,
 ) -> CasResult<Vec<Vec<u8>>> {
-    let rows = {
-        let cat = engine.catalog.lock().unwrap();
-        cat.storage_ref().scan_rows_with_ids(storage_key)?
-    };
-    if session.isolation_level == IsolationLevel::ReadUncommitted {
+    let cat = engine.catalog.lock().unwrap();
+    let rows = cat.storage_ref().scan_rows_with_ids(storage_key)?;
+    if session.isolation_level == IsolationLevel::ReadUncommitted && cassql_core::det::current().is_none() {
+        drop(cat);
         return Ok(rows.into_iter().map(|(_, r)| r).collect());
     }
     let others = engine.txn.lock().unwrap().other_active_undo(session.current_txn);
+    drop(cat);
     if others.is_empty() {
         return Ok(rows.into_iter().map(|(_, r)| r).collect());
     }
     let mut rows: Vec<(RowId, Vec<u8>, bool)> = rows.into_iter().map(|(i, r)| (i, r, true)).collect();
-    let mut restored: Vec<Vec<u8>> = Vec::new();
     // Do mais novo para o mais antigo: o ultimo `old_row` aplicado e o estado confirmado.
     for entry in others.iter().rev() {
         match entry {
@@ -493,15 +524,17 @@ pub(crate) fn committed_scan(
                     r.1 = old_row.clone();
                 }
             }
-            UndoEntry::Delete { table, old_row, .. } if table == storage_key => {
-                restored.push(old_row.clone());
+            UndoEntry::Delete { table, page_id, slot_id, old_row } if table == storage_key => {
+                rows.push((RowId::new(*page_id, *slot_id), old_row.clone(), true));
             }
             _ => {}
         }
     }
-    let mut out: Vec<Vec<u8>> = rows.into_iter().filter(|(_, _, k)| *k).map(|(_, r, _)| r).collect();
-    out.extend(restored);
-    Ok(out)
+    // O Raft usa a mesma ordem física após reconstruir linhas apagadas.
+    if cassql_core::det::current().is_some() {
+        rows.sort_by_key(|(id, _, _)| (id.page_id, id.slot_id));
+    }
+    Ok(rows.into_iter().filter(|(_, _, k)| *k).map(|(_, r, _)| r).collect())
 }
 
 /// RT: nome duplicado em DECLARE dentro do mesmo lote (varre blocos/IF/WHILE/TRY).
@@ -614,12 +647,16 @@ pub struct PreparedStmt {
 #[derive(Debug, Clone)]
 pub struct SessionState {
     pub session_id: u16,
+    /// Identidade SQL autenticada no LOGIN7 de uma conexão Raft.
+    pub cluster_principal_id: Option<i32>,
     pub current_db: String,
     pub login_name: String,
     pub host_name: String,
     pub app_name: String,
     pub isolation_level: IsolationLevel,
     pub current_txn: Option<TxnId>,
+    /// Índice confirmado do BEGIN Raft, usado como descritor da conexão TDS.
+    pub cluster_txn_index: Option<u64>,
     pub trancount: usize,
     pub xact_abort: bool,
     pub nocount: bool,
@@ -627,6 +664,9 @@ pub struct SessionState {
     pub identity_insert_table: Option<String>,
     pub variables: HashMap<String, SqlValue>,
     pub temp_tables: HashMap<String, (TableMeta, Vec<Vec<SqlValue>>)>,
+    /// procedures `#p` da sessão (no SQL Server só a sessão que cria as vê; somem no fim da conexão). Antes iam para o catálogo e
+    /// outras sessões as viam e executavam (NEO3A r17).
+    pub temp_procs: HashMap<String, ProcedureMeta>,
     pub last_rowcount: i64,
     pub last_error: i32,
     pub scope_identity: Option<SqlValue>,
@@ -668,18 +708,24 @@ pub struct SessionState {
     pub cur_line: i32,
     /// RT: linha onde o erro nasceu quando ele cruzou uma procedure (consumida por `exec_error_from`).
     pub err_line: Option<i32>,
+    /// Servidor com `--no-auth`: a sessão não passa pela autorização.
+    pub auth_disabled: bool,
+    /// Método de autenticação do logon (`SQL`, `NTLM`, `KERBEROS`), para `sys.dm_exec_connections`/`CONNECTIONPROPERTY`.
+    pub auth_scheme: String,
 }
 
 impl SessionState {
     pub fn new(session_id: u16) -> Self {
         Self {
             session_id,
+            cluster_principal_id: None,
             current_db: "master".to_string(),
             login_name: "sa".to_string(),
             host_name: "localhost".to_string(),
             app_name: "casSQL".to_string(),
             isolation_level: IsolationLevel::ReadCommitted,
             current_txn: None,
+            cluster_txn_index: None,
             trancount: 0,
             xact_abort: false,
             nocount: false,
@@ -687,6 +733,7 @@ impl SessionState {
             identity_insert_table: None,
             variables: HashMap::new(),
             temp_tables: HashMap::new(),
+            temp_procs: HashMap::new(),
             last_rowcount: 0,
             last_error: 0,
             scope_identity: None,
@@ -713,6 +760,8 @@ impl SessionState {
             trigger_cols: None,
             cur_line: 1,
             err_line: None,
+            auth_disabled: false,
+            auth_scheme: "SQL".to_string(),
         }
     }
 }
@@ -814,6 +863,9 @@ pub struct Engine {
     pub current_txn: Option<TxnId>,
     default_session: Mutex<SessionState>,
     next_spid: AtomicU16,
+    /// spids das sessões vivas: `new_session` nunca entrega um deles (com o contador de 16 bits dando a volta, a conexão nova
+    /// recebia o spid de uma sessão viva e herdava dela EXECUTE AS, cursores e cancelamento).
+    live_spids: Mutex<HashSet<u16>>,
     next_request_id: AtomicU64,
     total_connections: AtomicU64,
     /// CAT2: transaction id -> session id (sys.dm_tran_locks.request_session_id). Pruned on read.
@@ -822,6 +874,10 @@ pub struct Engine {
     pub(crate) perf_keys: Mutex<HashMap<String, KeySet>>,
     pub(crate) perf_exprs: Mutex<HashMap<String, Arc<Expr>>>,
 }
+
+/// Faixa dos spids de sessão de usuário (51 é a sessão padrão do motor; acima de 32767 o `@@SPID` smallint saía negativo).
+const SPID_FIRST: u16 = 52;
+const SPID_LAST: u16 = 32767;
 
 impl Engine {
     pub(crate) fn process_affinity_manual(&self) -> bool {
@@ -838,47 +894,30 @@ impl Engine {
     /// initializing all subsystems and running ARIES-style WAL Crash Recovery before accepting queries.
     pub fn open_with_buffer_pool(data_dir: PathBuf, buffer_pool_pages: usize) -> CasResult<Self> {
         std::fs::create_dir_all(&data_dir)?;
+        Self::open_engine(data_dir, buffer_pool_pages, true)
+    }
+
+    /// Abre um checkpoint Raft já validado pelo chamador, sem replay nem truncamento do WAL.
+    pub fn open_verified_raft_checkpoint(data_dir: PathBuf, buffer_pool_pages: usize) -> CasResult<Self> {
+        for name in ["catalog_meta.json", "casdata.db", "caswal.log", "security.json"] {
+            if !data_dir.join(name).symlink_metadata()?.is_file() {
+                return Err(CasError::Storage("Arquivo obrigatório do checkpoint Raft inválido".into()));
+            }
+        }
+        if data_dir.join(cassql_catalog::PENDING_RESTORE).try_exists()? || data_dir.join("indexes.dirty").try_exists()? {
+            return Err(CasError::Storage("Checkpoint Raft exige recuperação local".into()));
+        }
+        Self::open_engine(data_dir, buffer_pool_pages, false)
+    }
+
+    fn open_engine(data_dir: PathBuf, buffer_pool_pages: usize, recover_wal: bool) -> CasResult<Self> {
         let catalog = Arc::new(Mutex::new(CatalogManager::open_with_buffer_pool(
             data_dir.clone(),
             buffer_pool_pages,
         )?));
         let mut wal = WalManager::open(data_dir.join("caswal.log"))?;
-
-        // Run real WAL Crash Recovery on startup!
-        let _ = wal.repair_tail();
-        // PERF: indice linha->RowId por tabela, mantido durante a recuperacao (antes: scan da tabela por registro).
-        let rec_idx = std::cell::RefCell::new(RecIdx::default());
-        let report = RecoveryEngine::recover_from_wal(
-            &wal,
-            |rec: &WalRecord| {
-                let mut cat = catalog.lock().unwrap();
-                apply_wal_redo(&mut cat, rec, &mut rec_idx.borrow_mut())
-            },
-            |rec: &WalRecord| {
-                let mut cat = catalog.lock().unwrap();
-                apply_wal_undo(&mut cat, rec, &mut rec_idx.borrow_mut())
-            },
-        )?;
-        // PERF: depois de uma sessao anterior encerrada (ou da recuperacao) o log inteiro ja esta aplicado e
-        // gravado em disco: checkpoint + truncate mantem o arquivo e a proxima recuperacao pequenos.
-        {
-            let mut cat = catalog.lock().unwrap();
-            let _ = cat.storage().checkpoint();
-        }
-        if report.redo_applied > 0 || report.undo_applied > 0 {
-            tracing::info!(
-                "WAL crash recovery completed: redo={}, undo={}, scanned={}",
-                report.redo_applied,
-                report.undo_applied,
-                report.records_scanned
-            );
-        }
-        if (report.records_scanned > 0 && wal.truncate().is_ok())
-            || report.redo_applied > 0
-            || report.undo_applied > 0
-        {
-            let _ = wal.append(0, WalRecordType::Checkpoint);
-            let _ = wal.flush();
+        if recover_wal {
+            Self::recover_local_wal(&catalog, &mut wal)?;
         }
 
         // PERF: protocolo WAL: antes de uma pagina suja ir ao arquivo de dados (eviccao/flush), o buffer do log vai
@@ -887,7 +926,7 @@ impl Engine {
         {
             let w = wal.clone();
             let mut cat = catalog.lock().unwrap();
-            // NOTE: ordem de locks catalogo -> wal (nenhum caminho segura o wal e pede o catalogo). `flush()` so
+            // ponytail: ordem de locks catalogo -> wal (nenhum caminho segura o wal e pede o catalogo). `flush()` so
             // paga fsync se houver bytes novos; no commit o log ja foi sincronizado, entao e barato.
             cat.storage().set_pre_write_hook(Arc::new(move || {
                 if let Ok(mut g) = w.lock() {
@@ -899,7 +938,11 @@ impl Engine {
         let txn = TxnManager::new();
         let auth = AuthManager::open(&data_dir)?;
         let admin = AdminManager::open(data_dir.clone())?;
-        let agent = AgentManager::open(data_dir.clone())?;
+        let agent = if recover_wal {
+            AgentManager::open(data_dir.clone())?
+        } else {
+            AgentManager::open_for_raft(data_dir.clone())?
+        };
         let diag = DiagnosticsRegistry::new();
 
         let default_sess = SessionState::new(51);
@@ -931,13 +974,45 @@ impl Engine {
             current_db: "master".to_string(),
             current_txn: None,
             default_session: Mutex::new(default_sess),
-            next_spid: AtomicU16::new(52),
+            next_spid: AtomicU16::new(SPID_FIRST),
+            live_spids: Mutex::new(HashSet::new()),
             next_request_id: AtomicU64::new(1),
             total_connections: AtomicU64::new(1),
             txn_spid: Mutex::new(HashMap::new()),
             perf_keys: Mutex::new(HashMap::new()),
             perf_exprs: Mutex::new(HashMap::new()),
         })
+    }
+
+    fn recover_local_wal(catalog: &Mutex<CatalogManager>, wal: &mut WalManager) -> CasResult<()> {
+        wal.repair_tail()?;
+        // PERF: indice linha->RowId por tabela, mantido durante a recuperacao (antes: scan da tabela por registro).
+        let rec_idx = std::cell::RefCell::new(RecIdx::default());
+        let report = RecoveryEngine::recover_from_wal(
+            wal,
+            |rec| apply_wal_redo(&mut catalog.lock().unwrap(), rec, &mut rec_idx.borrow_mut()),
+            |rec| apply_wal_undo(&mut catalog.lock().unwrap(), rec, &mut rec_idx.borrow_mut()),
+        )?;
+        // O WAL já aplicado é descartado depois de persistir o checkpoint.
+        {
+            let mut cat = catalog.lock().unwrap();
+            cat.flush_pending()?;
+            cat.storage().checkpoint()?;
+        }
+        if report.redo_applied > 0 || report.undo_applied > 0 {
+            tracing::info!(
+                "WAL crash recovery completed: redo={}, undo={}, scanned={}",
+                report.redo_applied,
+                report.undo_applied,
+                report.records_scanned
+            );
+        }
+        if report.records_scanned > 0 {
+            wal.truncate()?;
+            wal.append(0, WalRecordType::Checkpoint)?;
+            wal.flush()?;
+        }
+        Ok(())
     }
 
     /// Cumulative connection / session count since engine startup (used by `@@CONNECTIONS`).
@@ -949,8 +1024,22 @@ impl Engine {
     }
 
     /// Allocates a new SPID and registers a fresh `SessionState` in live diagnostics.
+    /// O spid vai de 52 a 32767 (`KILL` aceita até 32767 e `@@SPID` é smallint), em rodízio, pulando os das sessões vivas.
     pub fn new_session(&self) -> SessionState {
-        let spid = self.next_spid.fetch_add(1, Ordering::SeqCst);
+        let spid = {
+            let mut live = self.live_spids.lock().unwrap_or_else(|e| e.into_inner());
+            let span = SPID_LAST - SPID_FIRST + 1;
+            let start = self.next_spid.load(Ordering::Relaxed) - SPID_FIRST;
+            // ponytail: só falha com 32716 sessões vivas ao mesmo tempo (o padrão de max_connections é 100); dar o erro 17809
+            // exige `new_session` devolver `CasResult` nos 60 chamadores.
+            let spid = (0..span)
+                .map(|i| SPID_FIRST + (start + i) % span)
+                .find(|s| !live.contains(s))
+                .expect("todos os spids de 52 a 32767 estão em uso");
+            live.insert(spid);
+            self.next_spid.store(if spid == SPID_LAST { SPID_FIRST } else { spid + 1 }, Ordering::Relaxed);
+            spid
+        };
         self.total_connections.fetch_add(1, Ordering::Relaxed);
         let sess = SessionState::new(spid);
         let now = Utc::now();
@@ -979,7 +1068,11 @@ impl Engine {
         }
         self.auth.end_session(session.session_id); // SEC
         sec::end_session(session.session_id); // SEC: fecha chaves simetricas abertas
+        procedural::drop_session_cursors(session.session_id);
+        cassql_types::cancel::clear(session.session_id);
         self.diag.unregister_session(session.session_id as i32);
+        // por último: o spid só volta a ser entregue depois de todo o estado dele ter sido limpo
+        self.live_spids.lock().unwrap_or_else(|e| e.into_inner()).remove(&session.session_id);
     }
 
     /// Backward-compatible single-session SQL batch execution using the engine's default session.
@@ -1014,6 +1107,7 @@ impl Engine {
         session: &mut SessionState,
         sql: &str,
     ) -> CasResult<ExecResult> {
+        self.wal.lock().unwrap().ensure_ready()?;
         let started = Instant::now();
         session.partial_out = None;
         cassql_types::datetime::set_session_dateformat(&session.date_format); // RT:
@@ -1059,6 +1153,7 @@ impl Engine {
         let elapsed_us = started.elapsed().as_micros() as u64;
         self.diag.unregister_request(session.session_id as i32, req_id);
 
+        self.wal.lock().unwrap().ensure_ready()?;
         match exec_res {
             Ok(out) => {
                 session.last_error = out
@@ -1148,6 +1243,7 @@ impl Engine {
         proc_name: &str,
         params: &[(Option<String>, SqlValue, bool)],
     ) -> CasResult<ExecResult> {
+        self.wal.lock().unwrap().ensure_ready()?;
         let started = Instant::now();
         session.partial_out = None;
         cassql_types::datetime::set_session_dateformat(&session.date_format); // RT:
@@ -1168,6 +1264,7 @@ impl Engine {
         let elapsed_us = started.elapsed().as_micros() as u64;
         self.diag.unregister_request(session.session_id as i32, req_id);
 
+        self.wal.lock().unwrap().ensure_ready()?;
         match res {
             Ok(out) => {
                 session.last_error = 0;
@@ -1218,6 +1315,11 @@ fn decode_wal_ddl_payload(raw: &str) -> Option<WalDdlPayload> {
 
 fn apply_wal_redo(catalog: &mut CatalogManager, rec: &WalRecord, idx: &mut RecIdx) -> CasResult<()> {
     match &rec.rtype {
+        WalRecordType::Relocate {
+            table, from_page_id, from_slot_id, to_page_id, to_slot_id, after, ..
+        } => idx.relocate(
+            catalog, table, RowId::new(*from_page_id, *from_slot_id), RowId::new(*to_page_id, *to_slot_id), after,
+        )?,
         WalRecordType::CreateTable { table } => {
             if let Some(payload) = decode_wal_ddl_payload(table) {
                 if catalog.find_table_by_storage_key(&payload.storage_key).is_none() {
@@ -1303,6 +1405,11 @@ fn apply_wal_redo(catalog: &mut CatalogManager, rec: &WalRecord, idx: &mut RecId
 
 fn apply_wal_undo(catalog: &mut CatalogManager, rec: &WalRecord, idx: &mut RecIdx) -> CasResult<()> {
     match &rec.rtype {
+        WalRecordType::Relocate {
+            table, from_page_id, from_slot_id, to_page_id, to_slot_id, before, ..
+        } => idx.relocate(
+            catalog, table, RowId::new(*to_page_id, *to_slot_id), RowId::new(*from_page_id, *from_slot_id), before,
+        )?,
         WalRecordType::CreateTable { table } => {
             let sk = decode_wal_ddl_payload(table)
                 .map(|p| p.storage_key)
@@ -1390,6 +1497,7 @@ pub fn exec_non_procedural_statement(
     raw_sql: Option<&str>,
     out: &mut ExecResult,
 ) -> CasResult<()> {
+    engine.wal.lock().unwrap().ensure_ready()?;
     // RT2: DDL dentro de transacao explicita guarda a imagem anterior do catalogo (e das linhas, no DROP TABLE).
     let pre = if session.current_txn.is_some() || session.implicit_transactions {
         ddl_pre_capture(engine, session, stmt)
@@ -1418,7 +1526,7 @@ fn ddl_target(cur: &str, o: &ObjectName) -> Option<(String, String, String)> {
 }
 
 /// RT2: captura imagens para ROLLBACK de DDL. `rows_too` = guarda tambem as linhas (DROP TABLE / sp_rename).
-/// NOTE: snapshot do catalogo por objeto; indices do storage sao reconciliados no restore; DDL nao vai ao WAL
+/// ponytail: snapshot do catalogo por objeto; indices do storage sao reconciliados no restore; DDL nao vai ao WAL
 /// (queda do servidor no meio da transacao nao desfaz DDL). Linhas copiadas na memoria: O(tabela) no DROP.
 fn ddl_capture_targets(
     cat: &CatalogManager,
@@ -1525,6 +1633,69 @@ fn exec_non_procedural_inner(
     out: &mut ExecResult,
 ) -> CasResult<()> {
     sec::check_stmt(engine, session, stmt)?; // SEC: autorizacao (permissoes/roles/GRANT/DENY)
+    match stmt {
+        Statement::Insert { .. }
+        | Statement::Update { .. }
+        | Statement::Delete { .. }
+        | Statement::Merge { .. }
+        | Statement::TruncateTable { .. }
+        | Statement::CreateDatabase { .. }
+        | Statement::AttachDatabase { .. }
+        | Statement::DropDatabase { .. }
+        | Statement::CreateTable { .. }
+        | Statement::AlterTable { .. }
+        | Statement::DropTable { .. }
+        | Statement::CreateIndex { .. }
+        | Statement::AlterIndex { .. }
+        | Statement::DropIndex { .. }
+        | Statement::CreateView { .. }
+        | Statement::AlterView { .. }
+        | Statement::DropView { .. }
+        | Statement::CreateSchema { .. }
+        | Statement::AlterSchema { .. }
+        | Statement::DropSchema { .. }
+        | Statement::CreateProcedure { .. }
+        | Statement::AlterProcedure { .. }
+        | Statement::DropProcedure { .. }
+        | Statement::CreateFunction { .. }
+        | Statement::AlterFunction { .. }
+        | Statement::DropFunction { .. }
+        | Statement::CreateTrigger { .. }
+        | Statement::AlterTrigger { .. }
+        | Statement::DropTrigger { .. }
+        | Statement::EnableDisableTrigger { .. }
+        | Statement::CreateSequence { .. }
+        | Statement::AlterSequence { .. }
+        | Statement::DropSequence { .. }
+        | Statement::CreateSynonym { .. }
+        | Statement::DropSynonym { .. }
+        | Statement::CreateType { .. }
+        | Statement::DropType { .. }
+        | Statement::CreateLogin { .. }
+        | Statement::AlterLogin { .. }
+        | Statement::DropLogin { .. }
+        | Statement::CreateUser { .. }
+        | Statement::AlterUser { .. }
+        | Statement::DropUser { .. }
+        | Statement::CreateRole { .. }
+        | Statement::AlterRole { .. }
+        | Statement::DropRole { .. }
+        | Statement::CreateServerRole { .. }
+        | Statement::AlterServerRole { .. }
+        | Statement::DropServerRole { .. }
+        | Statement::Permission { .. }
+        | Statement::Backup { .. }
+        | Statement::Restore { kind: RestoreKind::Database | RestoreKind::Log, .. }
+        | Statement::Checkpoint { .. } => cassql_core::det::ensure_writable()?,
+        Statement::Query(q) if query::leftmost_select_into(&q.body).is_some() => {
+            cassql_core::det::ensure_writable()?;
+        }
+        _ => {}
+    }
+    // CTE como alvo: o statement reescrito passa de novo pelo `check_stmt` (UPDATE/DELETE na tabela base)
+    if let Some(s) = rewrite_cte_dml(stmt)? {
+        return exec_non_procedural_inner(engine, session, &s, raw_sql, out);
+    }
     // Under SET IMPLICIT_TRANSACTIONS ON (e.g. JDBC setAutoCommit(false)), automatically begin
     // an open transaction before DML or DDL statements when no transaction is currently active.
     if session.implicit_transactions
@@ -1856,6 +2027,18 @@ fn exec_non_procedural_inner(
         Statement::DropProcedure { if_exists, names } => {
             let mut cat = engine.catalog.lock().unwrap();
             for obj in names {
+                if obj.parts.len() == 1 && obj.name().starts_with('#') {
+                    if session.temp_procs.remove(&obj.name().to_ascii_lowercase()).is_none() && !*if_exists {
+                        return Err(CasError::Sql {
+                            number: 3701,
+                            message: format!(
+                                "Cannot drop the procedure '{}', because it does not exist or you do not have permission.",
+                                obj.name()
+                            ),
+                        });
+                    }
+                    continue;
+                }
                 let db = obj.database().unwrap_or(&session.current_db).to_string();
                 let schema = obj.schema().unwrap_or("dbo").to_string();
                 if cat.get_procedure_in_db(&db, &schema, obj.name()).is_none() {
@@ -2061,13 +2244,14 @@ fn exec_non_procedural_inner(
         Statement::Checkpoint { .. } => {
             {
                 let mut cat = engine.catalog.lock().unwrap();
+                engine.wal.lock().unwrap().flush()?;
                 cat.flush_pending()?;
                 cat.storage().checkpoint()?;
-            }
-            {
-                let mut wal = engine.wal.lock().unwrap();
-                wal.append(0, WalRecordType::Checkpoint)?;
-                wal.flush()?;
+                if engine.txn.lock().unwrap().active_txns().is_empty() {
+                    let mut wal = engine.wal.lock().unwrap();
+                    wal.append(0, WalRecordType::Checkpoint)?;
+                    wal.flush()?;
+                }
             }
             out.message = "Checkpoint completed.".into();
             Ok(())
@@ -2125,7 +2309,7 @@ fn exec_non_procedural_inner(
             Ok(())
         }
         // RT: ALTER INDEX ... REBUILD/REORGANIZE: reconstroi as arvores do storage a partir das linhas.
-        // NOTE: DISABLE/SET sao aceitos sem efeito; REBUILD nao compacta paginas, so reindexa.
+        // ponytail: DISABLE/SET sao aceitos sem efeito; REBUILD nao compacta paginas, so reindexa.
         Statement::AlterIndex { table, action, .. } => {
             if matches!(action.as_str(), "REBUILD" | "REORGANIZE") {
                 let mut cat = engine.catalog.lock().unwrap();
@@ -2254,7 +2438,7 @@ fn exec_begin_tran(
     out: &mut ExecResult,
 ) -> CasResult<()> {
     if let Some(tid) = session.current_txn {
-        let level = engine.txn.lock().unwrap().begin_nested(tid)?;
+        let level = engine.txn.lock().unwrap().begin_nested(tid).map_err(deterministic_dml_error)?;
         session.trancount = level as usize;
     } else {
         let tid = engine.txn.lock().unwrap().begin_with_options(
@@ -2283,53 +2467,50 @@ fn exec_commit_tran(
                 .into(),
         });
     };
-    engine.txn.lock().unwrap().commit(tid)?;
-    let remaining = engine.txn.lock().unwrap().trancount(tid) as usize;
-    session.trancount = remaining;
-    if remaining == 0 {
-        commit_durable(engine, tid)?; // PERF
+    session.trancount = commit_durable(engine, tid).map_err(deterministic_dml_error)?;
+    if session.trancount == 0 {
         session.current_txn = None;
     }
     out.message = "Committed.".into();
     Ok(())
 }
 
-/// PERF: ponto de durabilidade do COMMIT: Commit + fsync do WAL, depois UM fsync em lote das paginas sujas (+ IDENTITY),
-/// depois Checkpoint (se sem transacao ativa). Nada de fsync por linha: antes cada linha custava fsync de dados +
-/// gravacao dos JSON de catalogo/indices. Indices vao ao disco em checkpoint (log > `WAL_CHECKPOINT_BYTES`,
-/// encerramento, abertura); o marcador `indexes.dirty` faz a abertura reconstrui-los do heap apos uma queda.
-/// NOTE: sem o Checkpoint por commit o redo reaplicaria o log inteiro sobre paginas ja atualizadas (nao idempotente
-/// para linhas depois alteradas); para 1 fsync so seria preciso LSN por pagina (redo fisiologico).
 const WAL_CHECKPOINT_BYTES: u64 = 32 * 1024 * 1024;
 
-fn commit_durable(engine: &Engine, tid: TxnId) -> CasResult<()> {
-    // 1) ponto de commit: registro Commit + UM fsync do WAL. As paginas de dados podem estar so em memoria: o redo
-    //    do WAL as refaz depois de uma queda (idempotente). Nada de fsync de dados por commit.
-    // 0) lista de paginas das tabelas que cresceram (se houve): antes do Commit, para o redo achar as paginas.
-    engine.catalog.lock().unwrap().storage().commit_catalog()?;
-    {
-        let mut wal = engine.wal.lock().unwrap();
-        wal.append(tid.0, WalRecordType::Commit)?;
-        wal.flush()?;
-    }
-    // 2) force: paginas sujas do commit + contador IDENTITY em disco, UM fsync em lote (log ja duravel acima).
+fn commit_durable(engine: &Engine, tid: TxnId) -> CasResult<usize> {
     let mut cat = engine.catalog.lock().unwrap();
-    cat.storage().commit_flush()?;
-    cat.flush_pending()?;
-    // 3) Checkpoint so DEPOIS das paginas duraveis (um Checkpoint antecipado faria o redo pular dados nao gravados).
-    //    Sem fsync proprio: ele so limita o redo e o proximo commit o sincroniza.
-    // NOTE: ordem de locks catalogo -> txn -> wal; nenhum outro caminho segura txn/wal e pede o catalogo.
     let txn = engine.txn.lock().unwrap();
-    if txn.active_txns().is_empty() {
+    txn.commit_with(tid, || {
+        engine.wal.lock().unwrap().flush()?;
+        cat.storage().commit_catalog()?;
+        cat.storage().commit_flush()?;
+        cat.flush_pending()?;
         let mut wal = engine.wal.lock().unwrap();
-        wal.append(0, WalRecordType::Checkpoint)?;
-        // log grande: checkpoint completo (inclui indices) e truncate
-        if wal.len_bytes() > WAL_CHECKPOINT_BYTES && cat.storage().checkpoint().is_ok() && wal.truncate().is_ok() {
-            let _ = wal.append(0, WalRecordType::Checkpoint);
-            let _ = wal.flush();
+        let result = wal.commit(tid.0);
+        if wal.ensure_ready().is_err() {
+            cat.storage().require_recovery();
+        }
+        result
+    })?;
+    let remaining = txn.trancount(tid) as usize;
+    if remaining == 0 && cassql_core::det::is_active() {
+        cat.storage().commit_raft_deletes(tid)?;
+    }
+    if remaining == 0 && txn.active_txns().is_empty() && !cassql_core::det::is_active() {
+        // O commit já é definitivo. Falha de manutenção não autoriza repetir o lote.
+        let checkpoint = (|| -> CasResult<()> {
+            if engine.wal.lock().unwrap().len_bytes() > WAL_CHECKPOINT_BYTES {
+                cat.storage().checkpoint()?;
+                engine.wal.lock().unwrap().truncate()?;
+            }
+            engine.wal.lock().unwrap().append(0, WalRecordType::Checkpoint)?;
+            Ok(())
+        })();
+        if let Err(e) = checkpoint {
+            tracing::warn!(error = %e, "Falha no checkpoint após commit durável");
         }
     }
-    Ok(())
+    Ok(remaining)
 }
 
 fn exec_save_tran(
@@ -2348,7 +2529,7 @@ fn exec_save_tran(
         .txn
         .lock()
         .unwrap()
-        .savepoint(tid, name.to_string())?;
+        .savepoint(tid, name.to_string()).map_err(deterministic_dml_error)?;
     engine.wal.lock().unwrap().append(
         tid.0,
         WalRecordType::Savepoint {
@@ -2396,9 +2577,11 @@ fn exec_rollback_tran(
                         .cloned()
                 })
                 .unwrap_or_else(|| sp_name.to_string());
-            let entries = engine.txn.lock().unwrap().rollback_to(tid, &exact_name)?;
-            apply_undo_entries(engine, tid, entries)?;
-            engine.catalog.lock().unwrap().storage().commit_flush()?; // PERF: ver rollback_full_txn
+            let mut cat = engine.catalog.lock().unwrap();
+            engine.wal.lock().unwrap().ensure_ready()?;
+            let entries = engine.txn.lock().unwrap().rollback_to(tid, &exact_name).map_err(deterministic_dml_error)?;
+            apply_undo_entries(engine, tid, &mut cat, entries)?;
+            cat.storage().commit_flush().map_err(deterministic_dml_error)?;
             {
                 let mut wal = engine.wal.lock().unwrap();
                 wal.append(tid.0, WalRecordType::RollbackTo { name: exact_name })?;
@@ -2406,6 +2589,9 @@ fn exec_rollback_tran(
             }
             out.message = format!("Rolled back to savepoint '{}'.", sp_name);
             return Ok(());
+        }
+        if cassql_core::det::is_active() {
+            return Err(CasError::Sql { number: 6401, message: "Savepoint não encontrado na transação Raft.".into() });
         }
     }
 
@@ -2418,14 +2604,36 @@ fn exec_rollback_tran(
 }
 
 fn rollback_full_txn(engine: &Engine, tid: TxnId) -> CasResult<()> {
-    let entries = engine.txn.lock().unwrap().rollback(tid)?;
-    apply_undo_entries(engine, tid, entries)?;
+    let mut cat = engine.catalog.lock().unwrap();
+    engine.wal.lock().unwrap().ensure_ready()?;
+    let entries = engine.txn.lock().unwrap().rollback(tid).map_err(deterministic_dml_error)?;
+    apply_undo_entries(engine, tid, &mut cat, entries)?;
     // PERF: o desfazer ja esta em disco antes do registro Abort (sem isso, linhas nao confirmadas ja evictadas para o
     // arquivo de dados ficariam sem undo na recuperacao, pois uma transacao Abort nao e desfeita de novo).
-    engine.catalog.lock().unwrap().storage().commit_flush()?;
+    cat.storage().commit_flush().map_err(deterministic_dml_error)?;
     let mut wal = engine.wal.lock().unwrap();
-    wal.append(tid.0, WalRecordType::Abort)?;
+    wal.append(tid.0, WalRecordType::Abort).map_err(deterministic_dml_error)?;
     wal.flush()?;
+    Ok(())
+}
+
+fn deterministic_dml_error(error: CasError) -> CasError {
+    if cassql_core::det::is_active() && !matches!(error, CasError::Storage(_) | CasError::Io(_)) {
+        return CasError::Storage(format!("Falha de integridade na transação Raft: {error}"));
+    }
+    error
+}
+
+fn undo_insert_strict(cat: &mut CatalogManager, table: &str, rid: RowId) -> CasResult<()> {
+    let missing = || CasError::Storage(format!("Linha ausente no undo de INSERT em {table}: {rid:?}"));
+    let raw = cat.storage_ref().get_row(rid).map_err(deterministic_dml_error)?.ok_or_else(missing)?;
+    let values: Vec<SqlValue> = serde_json::from_slice(&raw)
+        .map_err(|error| deterministic_dml_error(error.into()))?;
+    let storage = cat.storage();
+    storage.maintain_indexes_on_delete(table, &values, rid).map_err(deterministic_dml_error)?;
+    if !storage.delete_row(table, rid).map_err(deterministic_dml_error)? {
+        return Err(missing());
+    }
     Ok(())
 }
 
@@ -2434,16 +2642,39 @@ type SavedTableRows = (String, Vec<(u64, u16, Vec<u8>)>);
 
 /// Replays `UndoEntry`s (already in reverse chronological order) against `StorageManager`
 /// and maintains B-Tree indexes so rolled-back data is truly reverted on disk!
-fn apply_undo_entries(engine: &Engine, tid: TxnId, mut entries: Vec<UndoEntry>) -> CasResult<()> {
+fn apply_undo_entries(engine: &Engine, tid: TxnId, cat: &mut CatalogManager, mut entries: Vec<UndoEntry>) -> CasResult<()> {
     // RT2: desfazer DELETE/UPDATE pode trocar o RowId da linha; as entradas restantes (e as do log da
     // transacao) que apontam para o RowId antigo sao reapontadas, senao a mesma linha tratada duas vezes
     // na transacao deixa fantasma / imagem errada.
     let mut remaps: Vec<RowRemap> = Vec::new();
-    {
-    let mut cat = engine.catalog.lock().unwrap();
     entries.reverse();
     while let Some(entry) = entries.pop() {
         match entry {
+            UndoEntry::Insert { table, page_id, slot_id } if cassql_core::det::is_active() => {
+                undo_insert_strict(cat, &table, RowId::new(page_id, slot_id))?;
+            }
+            UndoEntry::Update { table, page_id, slot_id, old_row } if cassql_core::det::is_active() => {
+                let rid = RowId::new(page_id, slot_id);
+                let current = cat.storage_ref().get_row(rid).map_err(deterministic_dml_error)?
+                    .ok_or_else(|| CasError::Storage("linha ausente no undo de UPDATE Raft".into()))?;
+                let current: Vec<SqlValue> = serde_json::from_slice(&current)?;
+                cat.storage().maintain_indexes_on_delete(&table, &current, rid).map_err(deterministic_dml_error)?;
+                let values: Vec<SqlValue> = serde_json::from_slice(&old_row)?;
+                let restored = cat.storage().update_row(&table, rid, old_row).map_err(deterministic_dml_error)?;
+                cat.storage().maintain_indexes_on_insert(&table, &values, restored).map_err(deterministic_dml_error)?;
+                if restored != rid {
+                    let old = (page_id, slot_id);
+                    let new = (restored.page_id, restored.slot_id);
+                    undo_remap(&mut entries, &table, old, new);
+                    remaps.push((table, old, new));
+                }
+            }
+            UndoEntry::Delete { table, page_id, slot_id, old_row } if cassql_core::det::is_active() => {
+                let rid = RowId::new(page_id, slot_id);
+                let values: Vec<SqlValue> = serde_json::from_slice(&old_row)?;
+                cat.storage().restore_raft_delete(tid, &table, rid, &old_row).map_err(deterministic_dml_error)?;
+                cat.storage().maintain_indexes_on_insert(&table, &values, rid).map_err(deterministic_dml_error)?;
+            }
             UndoEntry::Insert {
                 table,
                 page_id,
@@ -2505,7 +2736,7 @@ fn apply_undo_entries(engine: &Engine, tid: TxnId, mut entries: Vec<UndoEntry>) 
                 for snap in snaps.iter().rev() {
                     if let Ok(r) = cat.ddl_restore(snap) {
                         if let Some(t) = r.table {
-                            for (tb, o, n) in rebuild_after_ddl_restore(&mut cat, &t, &rows, r.recreated) {
+                            for (tb, o, n) in rebuild_after_ddl_restore(cat, &t, &rows, r.recreated) {
                                 undo_remap(&mut entries, &tb, o, n);
                                 remaps.push((tb, o, n));
                             }
@@ -2514,7 +2745,6 @@ fn apply_undo_entries(engine: &Engine, tid: TxnId, mut entries: Vec<UndoEntry>) 
                 }
             }
         }
-    }
     }
     if !remaps.is_empty() {
         let txn = engine.txn.lock().unwrap();
@@ -2655,6 +2885,10 @@ where
     if let Some(tid) = session.current_txn {
         // RT: atomicidade de statement dentro de BEGIN TRAN (erro desfaz so o statement).
         let mark = engine.txn.lock().unwrap().undo_mark(tid);
+        let savepoint = "\u{1}raft_statement";
+        if cassql_core::det::is_active() {
+            engine.wal.lock().unwrap().append(tid.0, WalRecordType::Savepoint { name: savepoint.into() })?;
+        }
         match f(tid, session) {
             Ok(v) => {
                 if session.current_txn.is_none() {
@@ -2667,11 +2901,19 @@ where
                 if session.current_txn.is_none() {
                     return Err(trigger_ended_batch_abort(session, Some(e)));
                 }
-                if session.current_txn.is_some() {
-                    let undone = engine.txn.lock().unwrap().rollback_since(tid, mark);
-                    if let Ok(entries) = undone {
-                        let _ = apply_undo_entries(engine, tid, entries);
-                    }
+                let mut cat = engine.catalog.lock().unwrap();
+                if let Err(wal_error) = engine.wal.lock().unwrap().ensure_ready() {
+                    return Err(if cassql_core::det::is_active() && matches!(e, CasError::Io(_) | CasError::Storage(_)) {
+                        e
+                    } else {
+                        wal_error
+                    });
+                }
+                let entries = engine.txn.lock().unwrap().rollback_since(tid, mark).map_err(deterministic_dml_error)?;
+                apply_undo_entries(engine, tid, &mut cat, entries)?;
+                if cassql_core::det::is_active() {
+                    cat.storage().commit_flush().map_err(deterministic_dml_error)?;
+                    engine.wal.lock().unwrap().append(tid.0, WalRecordType::RollbackTo { name: savepoint.into() })?;
                 }
                 Err(e)
             }
@@ -2696,12 +2938,27 @@ where
         }
         match res {
             Ok(val) => {
-                engine.txn.lock().unwrap().commit(tid)?;
-                commit_durable(engine, tid)?; // PERF
+                if let Err(e) = commit_durable(engine, tid) {
+                    // O WAL pode ter confirmado antes de uma falha ao liberar reservas Raft.
+                    if cassql_core::det::is_active()
+                        && engine.txn.lock().unwrap().state(tid) == Some(cassql_txn::TxnState::Committed)
+                    {
+                        return Err(deterministic_dml_error(e));
+                    }
+                    engine.wal.lock().unwrap().ensure_ready()?;
+                    rollback_full_txn(engine, tid)?;
+                    return Err(deterministic_dml_error(e));
+                }
                 Ok(val)
             }
             Err(err) => {
-                let _ = rollback_full_txn(engine, tid);
+                // WAL indeterminado: preservar a falha original e não publicar Abort.
+                if cassql_core::det::is_active() && matches!(err, CasError::Io(_) | CasError::Storage(_))
+                    && engine.wal.lock().unwrap().ensure_ready().is_err()
+                {
+                    return Err(err);
+                }
+                rollback_full_txn(engine, tid)?;
                 Err(err)
             }
         }
@@ -2874,11 +3131,22 @@ fn exec_insert(
 
     let inserted_rows = with_dml_txn(engine, session, |tid, sess| {
         let lm = engine.txn.lock().unwrap().lock_manager().clone();
+        let deterministic = cassql_core::det::is_active();
+        let record_undo = |rid: RowId| {
+            engine.txn.lock().unwrap().record_undo(
+                tid,
+                UndoEntry::Insert {
+                    table: meta.storage_key.clone(),
+                    page_id: rid.page_id,
+                    slot_id: rid.slot_id,
+                },
+            )
+        };
         lm.acquire(
             tid,
             LockResource::Table(meta.storage_key.clone()),
-            LockMode::IntentExclusive,
-            5000,
+            if deterministic { LockMode::Exclusive } else { LockMode::IntentExclusive },
+            cassql_core::det::lock_timeout_ms(5000),
         )?;
 
         let mut inserted = Vec::with_capacity(source_rows.len());
@@ -2892,12 +3160,22 @@ fn exec_insert(
                 let v_before = cat.storage_ref().table_version(&meta.storage_key);
                 let rid = cat
                     .storage()
-                    .insert_row_returning_id(&meta.storage_key, row_bytes.clone())?;
+                    .insert_row_returning_id(&meta.storage_key, row_bytes.clone())
+                    .map_err(deterministic_dml_error)?;
+                if deterministic {
+                    // Registre o undo antes dos índices, do lock da linha e do WAL.
+                    record_undo(rid).or_else(|error| {
+                        undo_insert_strict(&mut cat, &meta.storage_key, rid)?;
+                        Err(deterministic_dml_error(error))
+                    })?;
+                }
                 if let Err(e) = cat
                     .storage()
                     .maintain_indexes_on_insert(&meta.storage_key, &built, rid)
                 {
-                    let _ = cat.storage().delete_row(&meta.storage_key, rid);
+                    if !deterministic {
+                        let _ = cat.storage().delete_row(&meta.storage_key, rid);
+                    }
                     return Err(e);
                 }
                 (rid, v_before, cat.storage_ref().table_version(&meta.storage_key))
@@ -2909,7 +3187,7 @@ fn exec_insert(
                 tid,
                 LockResource::Row(meta.storage_key.clone(), rid.page_id, rid.slot_id),
                 LockMode::Exclusive,
-                5000,
+                cassql_core::det::lock_timeout_ms(5000),
             )?;
 
             engine.wal.lock().unwrap().append(
@@ -2919,14 +3197,9 @@ fn exec_insert(
                     data: row_bytes,
                 },
             )?;
-            engine.txn.lock().unwrap().record_undo(
-                tid,
-                UndoEntry::Insert {
-                    table: meta.storage_key.clone(),
-                    page_id: rid.page_id,
-                    slot_id: rid.slot_id,
-                },
-            )?;
+            if !deterministic {
+                record_undo(rid)?;
+            }
 
             inserted.push(built);
         }
@@ -3473,6 +3746,59 @@ fn validate_row_constraints(
     Ok(())
 }
 
+fn update_indexed_row(
+    engine: &Engine,
+    tid: TxnId,
+    sk: &str,
+    rid: RowId,
+    old_bytes: &[u8],
+    old_vals: &[SqlValue],
+    new_vals: &[SqlValue],
+) -> CasResult<()> {
+    let new_bytes = serde_json::to_vec(new_vals)?;
+    let mut cat = engine.catalog.lock().unwrap();
+    let v_before = cat.storage_ref().table_version(sk);
+    let new_rid = cat.storage().update_row(sk, rid, new_bytes.clone()).map_err(deterministic_dml_error)?;
+    // Registrar antes dos índices e do WAL: uma falha em qualquer um exige desfazer a linha.
+    let txn = engine.txn.lock().unwrap();
+    if new_rid != rid {
+        txn.remap_undo_rows(tid, sk, (rid.page_id, rid.slot_id), (new_rid.page_id, new_rid.slot_id));
+    }
+    txn.record_undo(tid, UndoEntry::Update {
+        table: sk.to_string(),
+        page_id: new_rid.page_id,
+        slot_id: new_rid.slot_id,
+        old_row: old_bytes.to_vec(),
+    }).map_err(deterministic_dml_error)?;
+    drop(txn);
+    cat.storage().maintain_indexes_on_delete(sk, old_vals, rid).map_err(deterministic_dml_error)?;
+    cat.storage().maintain_indexes_on_insert(sk, new_vals, new_rid).map_err(deterministic_dml_error)?;
+    let record = if new_rid == rid {
+        WalRecordType::Update {
+            table: sk.to_string(),
+            page_id: rid.page_id,
+            slot_id: rid.slot_id,
+            before: old_bytes.to_vec(),
+            after: new_bytes,
+        }
+    } else {
+        WalRecordType::Relocate {
+            table: sk.to_string(),
+            from_page_id: rid.page_id,
+            from_slot_id: rid.slot_id,
+            to_page_id: new_rid.page_id,
+            to_slot_id: new_rid.slot_id,
+            before: old_bytes.to_vec(),
+            after: new_bytes,
+        }
+    };
+    engine.wal.lock().unwrap().append(tid.0, record)?;
+    let v_after = cat.storage_ref().table_version(sk);
+    drop(cat);
+    perf_keys_after_update(engine, sk, v_before, v_after, old_vals, new_vals, rid, new_rid);
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn exec_update(
     engine: &Engine,
@@ -3526,7 +3852,7 @@ fn exec_update(
             };
             // CAT2: `UPDATE #t SET .. FROM outra_tabela x WHERE x.k = #t.k` (SMO DiscoverDependencies):
             // a FROM é avaliada por linha com a linha da #temp como contexto externo; usa a 1ª linha casada.
-            // NOTE: sem produto cartesiano/ordem; várias linhas casadas => só a primeira (como o SQL Server, indeterminado).
+            // ponytail: sem produto cartesiano/ordem; várias linhas casadas => só a primeira (como o SQL Server, indeterminado).
             if !from.is_empty() {
                 let joined = eval_from_and_where(engine, session, from, where_clause, &cte_map, Some(&rctx))?;
                 // a própria #temp listada na FROM (`UPDATE #t1 SET .. FROM #t1 JOIN ..`) deve ser a MESMA linha
@@ -3625,8 +3951,8 @@ fn exec_update(
         lm.acquire(
             tid,
             LockResource::Table(meta.storage_key.clone()),
-            LockMode::IntentExclusive,
-            5000,
+            if cassql_core::det::is_active() { LockMode::Exclusive } else { LockMode::IntentExclusive },
+            cassql_core::det::lock_timeout_ms(5000),
         )?;
 
         let all_target_rows = {
@@ -3655,68 +3981,13 @@ fn exec_update(
                 tid,
                 LockResource::Row(meta.storage_key.clone(), rid.page_id, rid.slot_id),
                 LockMode::Exclusive,
-                5000,
+                cassql_core::det::lock_timeout_ms(5000),
             )?;
 
             let new_vals =
                 apply_update_assignments(engine, sess, &meta, &old_vals, &rctx, assignments, &cte_map)?;
             validate_row_constraints(engine, sess, &meta, &new_vals, Some(rid))?;
-            let new_bytes = serde_json::to_vec(&new_vals)?;
-
-            let (new_rid, v_before, v_after) = {
-                let mut cat = engine.catalog.lock().unwrap();
-                let v_before = cat.storage_ref().table_version(&meta.storage_key);
-                let _ = cat
-                    .storage()
-                    .maintain_indexes_on_delete(&meta.storage_key, &old_vals, rid);
-                let nrid = cat
-                    .storage()
-                    .update_row(&meta.storage_key, rid, new_bytes.clone())?;
-                if let Err(e) = cat
-                    .storage()
-                    .maintain_indexes_on_insert(&meta.storage_key, &new_vals, nrid)
-                {
-                    let _ = cat.storage().update_row(&meta.storage_key, nrid, old_bytes.clone());
-                    let _ = cat
-                        .storage()
-                        .maintain_indexes_on_insert(&meta.storage_key, &old_vals, nrid);
-                    return Err(e);
-                }
-                (nrid, v_before, cat.storage_ref().table_version(&meta.storage_key))
-            };
-            // PERF: conjuntos de chaves UNIQUE seguem em dia (os demais reconstroem na proxima consulta).
-            perf_keys_after_update(
-                engine, &meta.storage_key, v_before, v_after, &old_vals, &new_vals, rid, new_rid,
-            );
-
-            engine.wal.lock().unwrap().append(
-                tid.0,
-                WalRecordType::Update {
-                    table: meta.storage_key.clone(),
-                    page_id: new_rid.page_id,
-                    slot_id: new_rid.slot_id,
-                    before: old_bytes.clone(),
-                    after: new_bytes,
-                },
-            )?;
-            if new_rid != rid {
-                // RT2: linha realocada; entradas anteriores do undo log passam a apontar para o RID novo.
-                engine.txn.lock().unwrap().remap_undo_rows(
-                    tid,
-                    &meta.storage_key,
-                    (rid.page_id, rid.slot_id),
-                    (new_rid.page_id, new_rid.slot_id),
-                );
-            }
-            engine.txn.lock().unwrap().record_undo(
-                tid,
-                UndoEntry::Update {
-                    table: meta.storage_key.clone(),
-                    page_id: new_rid.page_id,
-                    slot_id: new_rid.slot_id,
-                    old_row: old_bytes,
-                },
-            )?;
+            update_indexed_row(engine, tid, &meta.storage_key, rid, &old_bytes, &old_vals, &new_vals)?;
 
             // Enforce incoming FK ON UPDATE referential actions (NO ACTION / CASCADE / SET NULL / SET DEFAULT)
             enforce_incoming_fk_on_update(engine, sess, tid, &meta, &old_vals, &new_vals, 0)?;
@@ -3924,8 +4195,8 @@ fn exec_delete(
         lm.acquire(
             tid,
             LockResource::Table(meta.storage_key.clone()),
-            LockMode::IntentExclusive,
-            5000,
+            if cassql_core::det::is_active() { LockMode::Exclusive } else { LockMode::IntentExclusive },
+            cassql_core::det::lock_timeout_ms(5000),
         )?;
 
         let all_target_rows = {
@@ -3945,39 +4216,58 @@ fn exec_delete(
             limit,
         )?;
 
-        let mut del_out = Vec::with_capacity(matches.len());
-        for (rid, old_bytes, old_vals, _) in matches {
-            // Check incoming foreign key references (enforce NO ACTION or perform CASCADE/SET NULL)
-            enforce_incoming_fk_on_delete(engine, sess, tid, &meta, &old_vals)?;
-
+        let lock_row = |rid: RowId| {
             lm.acquire(
                 tid,
                 LockResource::Row(meta.storage_key.clone(), rid.page_id, rid.slot_id),
                 LockMode::Exclusive,
-                5000,
-            )?;
+                cassql_core::det::lock_timeout_ms(5000),
+            )
+        };
+        let delete_record = |rid: RowId, before: &[u8]| WalRecordType::Delete {
+            table: meta.storage_key.clone(), page_id: rid.page_id, slot_id: rid.slot_id, before: before.to_vec(),
+        };
+        let deterministic = cassql_core::det::is_active();
+        if deterministic && !matches.is_empty() {
+            for (rid, _, _, _) in &matches {
+                lock_row(*rid)?;
+            }
+            let mut wal = engine.wal.lock().unwrap();
+            // Sincroniza a instrução inteira antes de permitir que a página ou o índice mudem.
+            let persisted = matches.iter().try_for_each(|(rid, before, _, _)| {
+                wal.append(tid.0, delete_record(*rid, before)).map(|_| ())
+            }).and_then(|()| wal.flush());
+            if let Err(error) = persisted {
+                wal.require_recovery("WAL de DELETE Raft em estado indeterminado.".into());
+                return Err(deterministic_dml_error(error));
+            }
+        }
 
+        let mut del_out = Vec::with_capacity(matches.len());
+        for (rid, old_bytes, old_vals, _) in matches {
+            // Check incoming foreign key references (enforce NO ACTION or perform CASCADE/SET NULL)
+            enforce_incoming_fk_on_delete(engine, sess, tid, &meta, &old_vals)?;
+            if !deterministic {
+                lock_row(rid)?;
+            }
             let (v_before, v_after) = {
                 let mut cat = engine.catalog.lock().unwrap();
                 let v_before = cat.storage_ref().table_version(&meta.storage_key);
-                let _ = cat
-                    .storage()
-                    .maintain_indexes_on_delete(&meta.storage_key, &old_vals, rid);
-                cat.storage().delete_row(&meta.storage_key, rid)?;
+                let indexed = cat.storage().maintain_indexes_on_delete(&meta.storage_key, &old_vals, rid);
+                if deterministic {
+                    indexed.map_err(deterministic_dml_error)?;
+                    cat.storage().reserve_raft_delete(tid, &meta.storage_key, rid).map_err(deterministic_dml_error)?;
+                } else {
+                    cat.storage().delete_row(&meta.storage_key, rid)?;
+                }
                 (v_before, cat.storage_ref().table_version(&meta.storage_key))
             };
             // PERF: conjuntos de chaves UNIQUE seguem em dia (os demais reconstroem na proxima consulta).
             perf_keys_after_delete(engine, &meta.storage_key, v_before, v_after, &old_vals, rid);
 
-            engine.wal.lock().unwrap().append(
-                tid.0,
-                WalRecordType::Delete {
-                    table: meta.storage_key.clone(),
-                    page_id: rid.page_id,
-                    slot_id: rid.slot_id,
-                    before: old_bytes.clone(),
-                },
-            )?;
+            if !deterministic {
+                engine.wal.lock().unwrap().append(tid.0, delete_record(rid, &old_bytes))?;
+            }
             engine.txn.lock().unwrap().record_undo(
                 tid,
                 UndoEntry::Delete {
@@ -3986,8 +4276,7 @@ fn exec_delete(
                     slot_id: rid.slot_id,
                     old_row: old_bytes,
                 },
-            )?;
-
+            ).map_err(deterministic_dml_error)?;
             del_out.push(old_vals);
         }
 
@@ -4138,28 +4427,29 @@ fn enforce_incoming_fk_on_delete(
                     }
                     CatRefAction::Cascade => {
                         for (crid, craw, cvals) in referencing {
-                            {
-                                let mut cat = engine.catalog.lock().unwrap();
-                                let _ = cat.storage().maintain_indexes_on_delete(
-                                    &child_tbl.storage_key,
-                                    &cvals,
-                                    crid,
-                                );
-                                cat.storage().delete_row(&child_tbl.storage_key, crid)?;
-                            }
+                            let mut cat = engine.catalog.lock().unwrap();
+                            cat.storage().delete_row(&child_tbl.storage_key, crid)?;
                             engine.txn.lock().unwrap().record_undo(
                                 tid,
                                 UndoEntry::Delete {
                                     table: child_tbl.storage_key.clone(),
                                     page_id: crid.page_id,
                                     slot_id: crid.slot_id,
-                                    old_row: craw,
+                                    old_row: craw.clone(),
                                 },
                             )?;
+                            cat.storage().maintain_indexes_on_delete(&child_tbl.storage_key, &cvals, crid)?;
+                            engine.wal.lock().unwrap().append(tid.0, WalRecordType::Delete {
+                                table: child_tbl.storage_key.clone(),
+                                page_id: crid.page_id,
+                                slot_id: crid.slot_id,
+                                before: craw,
+                            })?;
                         }
                     }
                     CatRefAction::SetNull | CatRefAction::SetDefault => {
                         for (crid, craw, mut cvals) in referencing {
+                            let old_cvals = cvals.clone();
                             for &ci in &child_col_idxs {
                                 cvals[ci] = if *on_delete == CatRefAction::SetDefault {
                                     if let Some(ref def_sql) = child_tbl.columns[ci].default_expr {
@@ -4176,24 +4466,8 @@ fn enforce_incoming_fk_on_delete(
                                     SqlValue::Null
                                 };
                             }
-                            let new_bytes = serde_json::to_vec(&cvals)?;
-                            let new_rid = {
-                                let mut cat = engine.catalog.lock().unwrap();
-                                cat.storage().update_row(
-                                    &child_tbl.storage_key,
-                                    crid,
-                                    new_bytes,
-                                )?
-                            };
-                            engine.txn.lock().unwrap().record_undo(
-                                tid,
-                                UndoEntry::Update {
-                                    table: child_tbl.storage_key.clone(),
-                                    page_id: new_rid.page_id,
-                                    slot_id: new_rid.slot_id,
-                                    old_row: craw,
-                                },
-                            )?;
+                            validate_row_constraints(engine, session, &child_tbl, &cvals, Some(crid))?;
+                            update_indexed_row(engine, tid, &child_tbl.storage_key, crid, &craw, &old_cvals, &cvals)?;
                         }
                     }
                 }
@@ -4385,80 +4659,7 @@ fn enforce_incoming_fk_on_update(
                                 };
                             }
                             validate_row_constraints(engine, session, &child_tbl, &cvals, Some(crid))?;
-                            let new_bytes = serde_json::to_vec(&cvals)?;
-                            let (new_rid, v_before, v_after) = {
-                                let mut cat = engine.catalog.lock().unwrap();
-                                let v_before = cat.storage_ref().table_version(&child_tbl.storage_key);
-                                let _ = cat.storage().maintain_indexes_on_delete(
-                                    &child_tbl.storage_key,
-                                    &old_cvals,
-                                    crid,
-                                );
-                                let nrid = cat.storage().update_row(
-                                    &child_tbl.storage_key,
-                                    crid,
-                                    new_bytes.clone(),
-                                )?;
-                                if let Err(e) = cat.storage().maintain_indexes_on_insert(
-                                    &child_tbl.storage_key,
-                                    &cvals,
-                                    nrid,
-                                ) {
-                                    let _ = cat.storage().update_row(
-                                        &child_tbl.storage_key,
-                                        nrid,
-                                        craw.clone(),
-                                    );
-                                    let _ = cat.storage().maintain_indexes_on_insert(
-                                        &child_tbl.storage_key,
-                                        &old_cvals,
-                                        nrid,
-                                    );
-                                    return Err(e);
-                                }
-                                (
-                                    nrid,
-                                    v_before,
-                                    cat.storage_ref().table_version(&child_tbl.storage_key),
-                                )
-                            };
-                            perf_keys_after_update(
-                                engine,
-                                &child_tbl.storage_key,
-                                v_before,
-                                v_after,
-                                &old_cvals,
-                                &cvals,
-                                crid,
-                                new_rid,
-                            );
-                            engine.wal.lock().unwrap().append(
-                                tid.0,
-                                WalRecordType::Update {
-                                    table: child_tbl.storage_key.clone(),
-                                    page_id: new_rid.page_id,
-                                    slot_id: new_rid.slot_id,
-                                    before: craw.clone(),
-                                    after: new_bytes,
-                                },
-                            )?;
-                            if new_rid != crid {
-                                engine.txn.lock().unwrap().remap_undo_rows(
-                                    tid,
-                                    &child_tbl.storage_key,
-                                    (crid.page_id, crid.slot_id),
-                                    (new_rid.page_id, new_rid.slot_id),
-                                );
-                            }
-                            engine.txn.lock().unwrap().record_undo(
-                                tid,
-                                UndoEntry::Update {
-                                    table: child_tbl.storage_key.clone(),
-                                    page_id: new_rid.page_id,
-                                    slot_id: new_rid.slot_id,
-                                    old_row: craw,
-                                },
-                            )?;
+                            update_indexed_row(engine, tid, &child_tbl.storage_key, crid, &craw, &old_cvals, &cvals)?;
                             // Recursively propagate multi-level cascading updates
                             enforce_incoming_fk_on_update(
                                 engine,
@@ -4757,8 +4958,8 @@ fn exec_merge(
         lm.acquire(
             tid,
             LockResource::Table(meta.storage_key.clone()),
-            LockMode::IntentExclusive,
-            5000,
+            LockMode::Exclusive,
+            cassql_core::det::lock_timeout_ms(5000),
         )?;
 
         let existing_rows = {
@@ -4784,6 +4985,52 @@ fn exec_merge(
         let mut del_rows: Vec<Vec<SqlValue>> = Vec::new();
         let mut actions: Vec<&'static str> = Vec::new();
         let mut affected = 0usize;
+
+        let sk = &meta.storage_key;
+        let apply_action = |sess: &mut SessionState,
+                            action: &MergeMatchedAction,
+                            rid: RowId,
+                            old_bytes: &[u8],
+                            tvals: &[SqlValue],
+                            ctx: &RowContext<'_>|
+         -> CasResult<(&'static str, Vec<SqlValue>)> {
+            match action {
+                MergeMatchedAction::Update(assigns) => {
+                    let new_vals = apply_update_assignments(engine, sess, &meta, tvals, ctx, assigns, &cte_map)?;
+                    validate_row_constraints(engine, sess, &meta, &new_vals, Some(rid))?;
+                    update_indexed_row(engine, tid, sk, rid, old_bytes, tvals, &new_vals)?;
+                    enforce_incoming_fk_on_update(engine, sess, tid, &meta, tvals, &new_vals, 0)?;
+                    Ok(("UPDATE", new_vals))
+                }
+                MergeMatchedAction::Delete => {
+                    enforce_incoming_fk_on_delete(engine, sess, tid, &meta, tvals)?;
+                    let mut cat = engine.catalog.lock().unwrap();
+                    if !cat.storage().delete_row(sk, rid)? {
+                        return Err(CasError::NotFound(format!("row {:?}", rid)));
+                    }
+                    engine.txn.lock().unwrap().record_undo(
+                        tid,
+                        UndoEntry::Delete {
+                            table: sk.clone(),
+                            page_id: rid.page_id,
+                            slot_id: rid.slot_id,
+                            old_row: old_bytes.to_vec(),
+                        },
+                    )?;
+                    cat.storage().maintain_indexes_on_delete(sk, tvals, rid)?;
+                    engine.wal.lock().unwrap().append(
+                        tid.0,
+                        WalRecordType::Delete {
+                            table: sk.clone(),
+                            page_id: rid.page_id,
+                            slot_id: rid.slot_id,
+                            before: old_bytes.to_vec(),
+                        },
+                    )?;
+                    Ok(("DELETE", vec![SqlValue::Null; meta.columns.len()]))
+                }
+            }
+        };
 
         for srow in &src_rel.rows {
             let mut src_matched_any = false;
@@ -4811,100 +5058,11 @@ fn exec_merge(
                         if !cond_ok {
                             continue;
                         }
-                        match action {
-                            MergeMatchedAction::Update(assigns) => {
-                                let new_vals = apply_update_assignments(
-                                    engine, sess, &meta, tvals, &rctx, assigns, &cte_map,
-                                )?;
-                                validate_row_constraints(engine, sess, &meta, &new_vals, Some(*rid))?;
-                                let new_bytes = serde_json::to_vec(&new_vals)?;
-                                let new_rid = {
-                                    let mut cat = engine.catalog.lock().unwrap();
-                                    let _ = cat.storage().maintain_indexes_on_delete(
-                                        &meta.storage_key,
-                                        tvals,
-                                        *rid,
-                                    );
-                                    let nrid = cat.storage().update_row(
-                                        &meta.storage_key,
-                                        *rid,
-                                        new_bytes.clone(),
-                                    )?;
-                                    cat.storage().maintain_indexes_on_insert(
-                                        &meta.storage_key,
-                                        &new_vals,
-                                        nrid,
-                                    )?;
-                                    nrid
-                                };
-                                engine.wal.lock().unwrap().append(
-                                    tid.0,
-                                    WalRecordType::Update {
-                                        table: meta.storage_key.clone(),
-                                        page_id: new_rid.page_id,
-                                        slot_id: new_rid.slot_id,
-                                        before: old_bytes.clone(),
-                                        after: new_bytes,
-                                    },
-                                )?;
-                                if new_rid != *rid {
-                                    // RT2: ver exec_update.
-                                    engine.txn.lock().unwrap().remap_undo_rows(
-                                        tid,
-                                        &meta.storage_key,
-                                        (rid.page_id, rid.slot_id),
-                                        (new_rid.page_id, new_rid.slot_id),
-                                    );
-                                }
-                                engine.txn.lock().unwrap().record_undo(
-                                    tid,
-                                    UndoEntry::Update {
-                                        table: meta.storage_key.clone(),
-                                        page_id: new_rid.page_id,
-                                        slot_id: new_rid.slot_id,
-                                        old_row: old_bytes.clone(),
-                                    },
-                                )?;
-                                del_rows.push(tvals.clone());
-                                ins_rows.push(new_vals);
-                                actions.push("UPDATE");
-                                affected += 1;
-                            }
-                            MergeMatchedAction::Delete => {
-                                enforce_incoming_fk_on_delete(engine, sess, tid, &meta, tvals)?;
-                                {
-                                    let mut cat = engine.catalog.lock().unwrap();
-                                    let _ = cat.storage().maintain_indexes_on_delete(
-                                        &meta.storage_key,
-                                        tvals,
-                                        *rid,
-                                    );
-                                    cat.storage().delete_row(&meta.storage_key, *rid)?;
-                                }
-                                engine.wal.lock().unwrap().append(
-                                    tid.0,
-                                    WalRecordType::Delete {
-                                        table: meta.storage_key.clone(),
-                                        page_id: rid.page_id,
-                                        slot_id: rid.slot_id,
-                                        before: old_bytes.clone(),
-                                    },
-                                )?;
-                                engine.txn.lock().unwrap().record_undo(
-                                    tid,
-                                    UndoEntry::Delete {
-                                        table: meta.storage_key.clone(),
-                                        page_id: rid.page_id,
-                                        slot_id: rid.slot_id,
-                                        old_row: old_bytes.clone(),
-                                    },
-                                )?;
-                                del_rows.push(tvals.clone());
-                                ins_rows.push(vec![SqlValue::Null; meta.columns.len()]);
-                                actions.push("DELETE");
-                                affected += 1;
-                            }
-                        }
+                        let (name, values) = apply_action(sess, action, *rid, old_bytes, tvals, &rctx)?;
+                        del_rows.push(tvals.clone());
+                        ins_rows.push(values);
+                        actions.push(name);
+                        affected += 1;
                         break;
                     }
                 }
@@ -4950,33 +5108,23 @@ fn exec_merge(
                             build_row_for_insert(engine, sess, &meta, columns, &eval_vals, false)?;
                         validate_row_constraints(engine, sess, &meta, &built, None)?;
                         let row_bytes = serde_json::to_vec(&built)?;
-                        let rid = {
+                        {
                             let mut cat = engine.catalog.lock().unwrap();
-                            let rid = cat
-                                .storage()
-                                .insert_row_returning_id(&meta.storage_key, row_bytes.clone())?;
-                            cat.storage().maintain_indexes_on_insert(
-                                &meta.storage_key,
-                                &built,
-                                rid,
+                            let rid = cat.storage().insert_row_returning_id(sk, row_bytes.clone())?;
+                            engine.txn.lock().unwrap().record_undo(
+                                tid,
+                                UndoEntry::Insert {
+                                    table: sk.clone(),
+                                    page_id: rid.page_id,
+                                    slot_id: rid.slot_id,
+                                },
                             )?;
-                            rid
-                        };
-                        engine.wal.lock().unwrap().append(
-                            tid.0,
-                            WalRecordType::Insert {
-                                table: meta.storage_key.clone(),
-                                data: row_bytes,
-                            },
-                        )?;
-                        engine.txn.lock().unwrap().record_undo(
-                            tid,
-                            UndoEntry::Insert {
-                                table: meta.storage_key.clone(),
-                                page_id: rid.page_id,
-                                slot_id: rid.slot_id,
-                            },
-                        )?;
+                            cat.storage().maintain_indexes_on_insert(sk, &built, rid)?;
+                            engine.wal.lock().unwrap().append(
+                                tid.0,
+                                WalRecordType::Insert { table: sk.clone(), data: row_bytes },
+                            )?;
+                        }
                         ins_rows.push(built);
                         del_rows.push(vec![SqlValue::Null; meta.columns.len()]);
                         actions.push("INSERT");
@@ -5006,80 +5154,11 @@ fn exec_merge(
                     if !cond_ok {
                         continue;
                     }
-                    match action {
-                        MergeMatchedAction::Delete => {
-                            enforce_incoming_fk_on_delete(engine, sess, tid, &meta, tvals)?;
-                            {
-                                let mut cat = engine.catalog.lock().unwrap();
-                                let _ = cat.storage().maintain_indexes_on_delete(
-                                    &meta.storage_key,
-                                    tvals,
-                                    *rid,
-                                );
-                                cat.storage().delete_row(&meta.storage_key, *rid)?;
-                            }
-                            engine.txn.lock().unwrap().record_undo(
-                                tid,
-                                UndoEntry::Delete {
-                                    table: meta.storage_key.clone(),
-                                    page_id: rid.page_id,
-                                    slot_id: rid.slot_id,
-                                    old_row: old_bytes.clone(),
-                                },
-                            )?;
-                            del_rows.push(tvals.clone());
-                            ins_rows.push(vec![SqlValue::Null; meta.columns.len()]);
-                            actions.push("DELETE");
-                            affected += 1;
-                        }
-                        MergeMatchedAction::Update(assigns) => {
-                            let new_vals = apply_update_assignments(
-                                engine, sess, &meta, tvals, &tctx, assigns, &cte_map,
-                            )?;
-                            validate_row_constraints(engine, sess, &meta, &new_vals, Some(*rid))?;
-                            let new_bytes = serde_json::to_vec(&new_vals)?;
-                            let new_rid = {
-                                let mut cat = engine.catalog.lock().unwrap();
-                                let _ = cat.storage().maintain_indexes_on_delete(
-                                    &meta.storage_key,
-                                    tvals,
-                                    *rid,
-                                );
-                                let nrid =
-                                    cat.storage()
-                                        .update_row(&meta.storage_key, *rid, new_bytes)?;
-                                cat.storage().maintain_indexes_on_insert(
-                                    &meta.storage_key,
-                                    &new_vals,
-                                    nrid,
-                                )?;
-                                nrid
-                            };
-                            if new_rid != *rid {
-                                // RT2: ver exec_update.
-                                engine.txn.lock().unwrap().remap_undo_rows(
-                                    tid,
-                                    &meta.storage_key,
-                                    (rid.page_id, rid.slot_id),
-                                    (new_rid.page_id, new_rid.slot_id),
-                                );
-                            }
-                            engine.txn.lock().unwrap().record_undo(
-                                tid,
-                                UndoEntry::Update {
-                                    table: meta.storage_key.clone(),
-                                    page_id: new_rid.page_id,
-                                    slot_id: new_rid.slot_id,
-                                    old_row: old_bytes.clone(),
-                                },
-                            )?;
-                            enforce_incoming_fk_on_update(engine, sess, tid, &meta, tvals, &new_vals, 0)?;
-                            del_rows.push(tvals.clone());
-                            ins_rows.push(new_vals);
-                            actions.push("UPDATE");
-                            affected += 1;
-                        }
-                    }
+                    let (name, values) = apply_action(sess, action, *rid, old_bytes, tvals, &tctx)?;
+                    del_rows.push(tvals.clone());
+                    ins_rows.push(values);
+                    actions.push(name);
+                    affected += 1;
                     break;
                 }
             }
@@ -5155,7 +5234,7 @@ fn exec_truncate(
 
     drop(cat);
     // RT: TRUNCATE passa pelo undo/WAL (linha a linha) para ser desfeito por ROLLBACK.
-    // NOTE: custo O(linhas) em vez de desalocar paginas; otimizar com log de desalocacao se ficar lento.
+    // ponytail: custo O(linhas) em vez de desalocar paginas; otimizar com log de desalocacao se ficar lento.
     let in_explicit_txn = session.current_txn.is_some();
     with_dml_txn(engine, session, |tid, _sess| {
         let rows = {
@@ -5193,7 +5272,7 @@ fn exec_truncate(
         Ok(())
     })?;
     // Reset IDENTITY column back to seed (next insert will generate seed!).
-    // NOTE: dentro de BEGIN TRAN o contador nao e revertido por ROLLBACK, entao nao reiniciamos nesse caso.
+    // ponytail: dentro de BEGIN TRAN o contador nao e revertido por ROLLBACK, entao nao reiniciamos nesse caso.
     if !in_explicit_txn {
         if let Some(id_col) = meta.columns.iter().find(|c| c.is_identity) {
             let reset_val = id_col.identity_seed - id_col.identity_increment;
@@ -5348,12 +5427,50 @@ fn emit_output_clause_ex(
     }
 
     if let Some(ref into_tbl) = output.into_table {
-        // Insert output rows into target table / @table_var / #temp
+        // Linhas do OUTPUT no destino pelas colunas de `INTO t (c1, c2)` (ou todas, na ordem), convertidas ao tipo de cada coluna
+        // como num INSERT (245, 2628). Antes iam por posição e sem conversão: `OUTPUT inserted.id INTO log(s)` gravava número em
+        // `varchar`, e `'abcdef'` entrava em `varchar(3)` (NEO4B r18).
+        let to_dest = |dm: &TableMeta, rows: Vec<Vec<SqlValue>>| -> CasResult<Vec<Vec<SqlValue>>> {
+            let idx: Vec<usize> = if output.into_columns.is_empty() {
+                (0..dm.columns.len()).collect()
+            } else {
+                output
+                    .into_columns
+                    .iter()
+                    .map(|c| {
+                        dm.columns.iter().position(|m| m.name.eq_ignore_ascii_case(c)).ok_or_else(|| CasError::Sql {
+                            number: 207,
+                            message: format!("Invalid column name '{}'.", c),
+                        })
+                    })
+                    .collect::<CasResult<_>>()?
+            };
+            if rows.first().is_some_and(|r| r.len() != idx.len()) {
+                return Err(CasError::Sql {
+                    number: 404,
+                    message: "The column reference \"inserted\" or \"deleted\" in the OUTPUT INTO clause does not match the number of columns of the target table.".into(),
+                });
+            }
+            rows.into_iter()
+                .map(|r| {
+                    let mut full = vec![SqlValue::Null; dm.columns.len()];
+                    for (v, &i) in r.into_iter().zip(&idx) {
+                        let ty = parse_sql_type_str(&dm.columns[i].type_name);
+                        if !v.is_null() {
+                            check_truncation(dm, &dm.columns[i].name, &v, &ty)?;
+                            full[i] = implicit_convert(&v, &ty)?;
+                        }
+                    }
+                    Ok(full)
+                })
+                .collect()
+        };
         let raw = into_tbl.name();
         if into_tbl.parts.len() == 1 && (raw.starts_with('#') || raw.starts_with('@')) {
             let tkey = raw.to_ascii_lowercase();
-            if let Some((_, rows_vec)) = session.temp_tables.get_mut(&tkey) {
-                rows_vec.extend(out_rows);
+            if let Some((dm, _)) = session.temp_tables.get(&tkey) {
+                let conv = to_dest(dm, out_rows)?;
+                session.temp_tables.get_mut(&tkey).unwrap().1.extend(conv);
             }
         } else {
             let cat_meta = {
@@ -5363,6 +5480,7 @@ fn emit_output_clause_ex(
                 cat.get_table_in_db(&db, &schema, &name).cloned()
             };
             if let Some(cm) = cat_meta {
+                let out_rows = to_dest(&cm, out_rows)?;
                 let mut cat = engine.catalog.lock().unwrap();
                 for r in out_rows {
                     let bytes = serde_json::to_vec(&r)?;
@@ -5500,7 +5618,7 @@ pub(crate) fn check_database_open(
 }
 
 /// RT: DML sobre view. Devolve Ok(true) se tratou (INSTEAD OF ou reescrita para a tabela base).
-/// NOTE: reescrita so para view de UMA tabela sem DISTINCT/GROUP BY/TOP/JOIN; colunas com alias
+/// ponytail: reescrita so para view de UMA tabela sem DISTINCT/GROUP BY/TOP/JOIN; colunas com alias
 /// sao mapeadas em INSERT/SET, mas o WHERE do usuario nao e remapeado (use os nomes da tabela base).
 fn exec_view_dml(
     engine: &Engine,
@@ -5559,6 +5677,7 @@ fn exec_view_dml(
         storage_key: String::new(),
         created_at_ms: 0,
         modified_at_ms: 0,
+        partition_map: None,
     };
 
     if has_triggers(engine, &view_meta, event, CatTriggerTiming::InsteadOf) {
@@ -5802,6 +5921,109 @@ fn check_view_option(
         }
     }
     Ok(())
+}
+
+/// `WITH c AS (SELECT .. FROM t WHERE ..) UPDATE/DELETE c ...`: reescreve para a tabela base com o WHERE da CTE, como a view
+/// simples. Antes `UPDATE c` dava 208 e, com a CTE de mesmo nome da tabela, a CTE era ignorada e a tabela inteira mudava (NEO4B r18).
+/// ponytail: como em `exec_view_dml`, o WHERE do usuário não é remapeado (use os nomes da tabela base); CTE com join, TOP, DISTINCT
+/// ou GROUP BY dá 4405.
+fn rewrite_cte_dml(stmt: &Statement) -> CasResult<Option<Statement>> {
+    let (ctes, target, from) = match stmt {
+        Statement::Update { ctes, target, from, .. } | Statement::Delete { ctes, target, from, .. } => (ctes, target, from),
+        _ => return Ok(None),
+    };
+    if target.parts.len() != 1 || !from.is_empty() {
+        return Ok(None);
+    }
+    let Some(pos) = ctes.iter().position(|c| c.name.eq_ignore_ascii_case(target.name())) else {
+        return Ok(None);
+    };
+    let cte = &ctes[pos];
+    let SetExpr::Select(sel) = &cte.query.body else {
+        return Err(not_updatable(&cte.name));
+    };
+    let simple = cte.query.ctes.is_empty()
+        && !sel.distinct
+        && sel.top.is_none()
+        && sel.group_by.is_empty()
+        && sel.having.is_none()
+        && sel.from.len() == 1
+        && sel.from[0].joins.is_empty();
+    let base = match (&sel.from.first().map(|f| &f.relation), simple) {
+        (Some(TableFactor::Table { name, .. }), true) => name.clone(),
+        _ => return Err(not_updatable(&cte.name)),
+    };
+    if base.parts.len() == 1 && ctes.iter().any(|c| c.name.eq_ignore_ascii_case(base.name())) {
+        if base.name().eq_ignore_ascii_case(&cte.name) {
+            return Err(CasError::Sql {
+                number: 252,
+                message: format!(
+                    "Recursive common table expression '{}' does not contain a top-level UNION ALL operator.",
+                    cte.name
+                ),
+            });
+        }
+        return Err(not_updatable(&cte.name));
+    }
+    // nome na CTE -> nome na tabela base (lista de colunas da CTE, ou apelido da projeção)
+    let mut map: Vec<(String, String)> = Vec::new();
+    for (i, item) in sel.projection.iter().enumerate() {
+        match item {
+            SelectItem::Wildcard if cte.columns.is_empty() => {}
+            SelectItem::Expr { expr: Expr::Identifier(b), alias } => {
+                map.push((cte.columns.get(i).or(alias.as_ref()).unwrap_or(b).clone(), b.clone()))
+            }
+            SelectItem::Expr { expr: Expr::CompoundIdentifier(p), alias } => {
+                let b = p.last().cloned().unwrap_or_default();
+                map.push((cte.columns.get(i).or(alias.as_ref()).cloned().unwrap_or_else(|| b.clone()), b))
+            }
+            _ => return Err(not_updatable(&cte.name)),
+        }
+    }
+    let to_base = |n: &str| {
+        map.iter().find(|(v, _)| v.eq_ignore_ascii_case(n)).map(|(_, b)| b.clone()).unwrap_or_else(|| n.to_string())
+    };
+    let and = |a: Option<Expr>, b: &Option<Expr>| match (a, b) {
+        (Some(x), Some(y)) => Some(Expr::Binary {
+            left: Box::new(x),
+            op: cassql_sql_parser::BinOp::And,
+            right: Box::new(y.clone()),
+        }),
+        (x, y) => x.or_else(|| y.clone()),
+    };
+    let mut rest = ctes.clone();
+    rest.remove(pos);
+    Ok(Some(match stmt {
+        Statement::Update { top, assignments, output, where_clause, .. } => Statement::Update {
+            ctes: rest,
+            top: top.clone(),
+            target: base,
+            assignments: assignments
+                .iter()
+                .map(|a| Assignment {
+                    target: if a.target.name().starts_with('@') {
+                        a.target.clone()
+                    } else {
+                        ObjectName::single(to_base(a.target.name()))
+                    },
+                    op: a.op,
+                    value: a.value.clone(),
+                })
+                .collect(),
+            output: output.clone(),
+            from: Vec::new(),
+            where_clause: and(sel.where_clause.clone(), where_clause),
+        },
+        Statement::Delete { top, output, where_clause, .. } => Statement::Delete {
+            ctes: rest,
+            top: top.clone(),
+            target: base,
+            output: output.clone(),
+            from: Vec::new(),
+            where_clause: and(sel.where_clause.clone(), where_clause),
+        },
+        _ => return Ok(None),
+    }))
 }
 
 fn not_updatable(view: &str) -> CasError {
@@ -6190,6 +6412,7 @@ pub fn build_temp_table_meta(
         storage_key: name.to_ascii_lowercase(),
         created_at_ms: 0,
         modified_at_ms: 0,
+        partition_map: None,
     }
 }
 
@@ -6301,6 +6524,77 @@ fn exec_alter_table(
     let schema = name.schema().unwrap_or("dbo").to_string();
     let tbl_name = name.name();
 
+    // `#temp` vive na sessão, não no catálogo: antes todo `ALTER TABLE #t` dava 208 (NEO5B r19).
+    // ponytail: só ADD/DROP de coluna e de constraint; ALTER COLUMN, CHECK/NOCHECK e REBUILD em `#temp` seguem dando 208.
+    let key = tbl_name.to_ascii_lowercase();
+    if name.parts.len() == 1 && tbl_name.starts_with('#') && session.temp_tables.contains_key(&key) {
+        for act in actions {
+            match act {
+                AlterTableAction::AddColumn(cdef) => {
+                    let (cols, cons) = convert_column_defs("dbo", tbl_name, std::slice::from_ref(cdef), &[]);
+                    let Some(col) = cols.into_iter().next() else { continue };
+                    let (meta, rows) = session.temp_tables.get(&key).unwrap();
+                    if meta.columns.iter().any(|c| c.name.eq_ignore_ascii_case(&col.name)) {
+                        return Err(CasError::Sql {
+                            number: 2705,
+                            message: format!("Column names in each table must be unique. Column name '{}' in table '{}' is specified more than once.", col.name, tbl_name),
+                        });
+                    }
+                    // linhas existentes: o DEFAULT só entra em coluna NOT NULL (sem `WITH VALUES`, como no SQL Server)
+                    let fill = match (&col.default_expr, col.nullable) {
+                        (Some(d), false) => eval_sql_scalar_expr(engine, session, d, &RowContext::empty())?,
+                        (None, false) if !rows.is_empty() => {
+                            return Err(CasError::Sql {
+                                number: 4901,
+                                message: format!("ALTER TABLE only allows columns to be added that can contain nulls, or have a DEFAULT definition specified, or the column being added is an identity or timestamp column, or alternatively if none of the previous conditions are satisfied the table must be empty to allow addition of this last column. Column '{}' cannot be added to non-empty table '{}' because it does not satisfy these conditions.", col.name, tbl_name),
+                            });
+                        }
+                        _ => SqlValue::Null,
+                    };
+                    let (meta, rows) = session.temp_tables.get_mut(&key).unwrap();
+                    meta.columns.push(col);
+                    meta.constraints.extend(cons);
+                    rows.iter_mut().for_each(|r| r.push(fill.clone()));
+                }
+                AlterTableAction::AddConstraint(tc) => {
+                    let con = convert_table_constraint("dbo", tbl_name, 0, tc);
+                    let meta = &mut session.temp_tables.get_mut(&key).unwrap().0;
+                    // o INSERT lê o DEFAULT da coluna, não da constraint (como o catálogo faz em `add_constraint_in_db`)
+                    if let ConstraintKind::Default { column, expr_sql } = &con.kind {
+                        if let Some(c) = meta.columns.iter_mut().find(|c| c.name.eq_ignore_ascii_case(column)) {
+                            c.default_expr = Some(expr_sql.clone());
+                        }
+                    }
+                    meta.constraints.push(con);
+                }
+                AlterTableAction::DropColumn(cols) => {
+                    let (meta, rows) = session.temp_tables.get_mut(&key).unwrap();
+                    for c in cols {
+                        let Some(i) = meta.columns.iter().position(|m| m.name.eq_ignore_ascii_case(c)) else {
+                            return Err(CasError::Sql {
+                                number: 4924,
+                                message: format!("ALTER TABLE DROP COLUMN failed because column '{}' does not exist in table '{}'.", c, tbl_name),
+                            });
+                        };
+                        meta.columns.remove(i);
+                        rows.iter_mut().filter(|r| i < r.len()).for_each(|r| {
+                            r.remove(i);
+                        });
+                    }
+                }
+                AlterTableAction::DropConstraint(cons) => {
+                    let meta = &mut session.temp_tables.get_mut(&key).unwrap().0;
+                    meta.constraints.retain(|m| !cons.iter().any(|c| c.eq_ignore_ascii_case(&m.name)));
+                }
+                _ => {
+                    return Err(CasError::Sql { number: 208, message: format!("Invalid object name '{}'.", tbl_name) });
+                }
+            }
+        }
+        out.message = format!("Temp table '{}' altered.", tbl_name);
+        return Ok(());
+    }
+
     let mut cat = engine.catalog.lock().unwrap();
     for act in actions {
         match act {
@@ -6345,7 +6639,7 @@ fn exec_alter_table(
             // CHECK/NOCHECK CONSTRAINT, ENABLE/DISABLE TRIGGER and REBUILD are accepted as no-ops for now.
             AlterTableAction::Rebuild => {}
             // RT: CHECK/NOCHECK CONSTRAINT com efeito real (is_disabled lido por validate_row_constraints).
-            // NOTE: recria a constraint (object_id novo) porque cassql-catalog nao expoe setter; FK/CHECK nao tem indice.
+            // ponytail: recria a constraint (object_id novo) porque cassql-catalog nao expoe setter; FK/CHECK nao tem indice.
             AlterTableAction::CheckConstraint { names, enable } => {
                 let all: Vec<ConstraintMeta> = cat
                     .list_constraints_in_db(&db, Some(&schema), Some(tbl_name))
@@ -6394,7 +6688,7 @@ fn exec_alter_table(
             }
             AlterTableAction::DropColumnIfExists(cols) => {
                 for c in cols {
-                    // NOTE: existence probed by attempting the drop; "not found" errors are swallowed.
+                    // ponytail: existence probed by attempting the drop; "not found" errors are swallowed.
                     let _ = cat.alter_table_drop_column_in_db(&db, &schema, tbl_name, c);
                 }
             }
@@ -6484,7 +6778,7 @@ fn exec_create_index(
     let tbl_name = table.name();
 
     // CAT2: CREATE INDEX sobre #temp / @tabela (escopo da sessão).
-    // NOTE: o índice só é registrado no metadado da tabela temporária; as linhas ficam em memória sem B-Tree
+    // ponytail: o índice só é registrado no metadado da tabela temporária; as linhas ficam em memória sem B-Tree
     // e UNIQUE não é imposto. Subir para índice real se alguém depender de unicidade em #temp.
     if table.parts.len() == 1 && (tbl_name.starts_with('#') || tbl_name.starts_with('@')) {
         let key = tbl_name.to_ascii_lowercase();
@@ -6673,11 +6967,16 @@ fn extract_body_after_as(raw_sql: Option<&str>) -> String {
         return sql.to_string();
     };
     let mut paren_depth = 0i32;
+    let mut prev_exec = false;
     for st in &toks {
+        // o `AS` de `WITH EXECUTE AS OWNER` não abre o corpo: antes o corpo gravado era `OWNER AS ...` e todo `EXEC` dava 156
+        // (NEO5A r19)
+        let exec_as = prev_exec;
+        prev_exec = matches!(st.token, Token::Exec | Token::Execute);
         match st.token {
             Token::LParen => paren_depth += 1,
             Token::RParen => paren_depth = (paren_depth - 1).max(0),
-            Token::As if paren_depth == 0 => {
+            Token::As if paren_depth == 0 && !exec_as => {
                 let pos = st.span.offset + st.span.len;
                 if pos <= sql.len() {
                     return sql[pos..].trim().to_string();
@@ -6741,7 +7040,7 @@ fn exec_create_or_alter_view(
 #[allow(clippy::too_many_arguments)]
 fn exec_create_or_alter_proc(
     engine: &Engine,
-    session: &SessionState,
+    session: &mut SessionState,
     or_alter: bool,
     is_alter: bool,
     name: &ObjectName,
@@ -6764,6 +7063,22 @@ fn exec_create_or_alter_proc(
         created_at_ms: 0,
         modified_at_ms: 0,
     };
+    if name.parts.len() == 1 && name.name().starts_with('#') {
+        let key = name.name().to_ascii_lowercase();
+        let exists = session.temp_procs.contains_key(&key);
+        if exists && !is_alter && !or_alter {
+            return Err(CasError::Sql {
+                number: 2714,
+                message: format!("There is already an object named '{}' in the database.", name.name()),
+            });
+        }
+        if is_alter && !exists {
+            return Err(CasError::Sql { number: 208, message: format!("Invalid object name '{}'.", name.name()) });
+        }
+        session.temp_procs.insert(key, pmeta);
+        out.message = format!("Procedure '{}' {}.", name.name(), if exists { "altered" } else { "created" });
+        return Ok(());
+    }
     let mut cat = engine.catalog.lock().unwrap();
     let exists = cat.get_procedure_in_db(&db, &schema, name.name()).is_some();
     if is_alter || (or_alter && exists) {
@@ -7088,7 +7403,7 @@ fn exec_backup(
             BackupOption::Disk(d) => extra.push(d.clone()),
             BackupOption::MirrorDisk(d) => mirrors.push(d.clone()),
             BackupOption::FileSpec(..) => {
-                // NOTE: backup parcial (FILE/FILEGROUP): casSQL has one logical filegroup, so it is a full copy
+                // ponytail: backup parcial (FILE/FILEGROUP): casSQL has one logical filegroup, so it is a full copy
             }
             BackupOption::Custom(k, v) => match k.to_ascii_lowercase().as_str() {
                 "medianame" => opts.media_name = Some(bak_opt_str(v)),
@@ -7118,7 +7433,7 @@ fn exec_backup(
         }
     }
     if let Some(d) = expire_days {
-        opts.expire_date = Some((Utc::now() + chrono::Duration::days(d)).to_rfc3339());
+        opts.expire_date = Some((cassql_core::det::now_utc() + chrono::Duration::days(d)).to_rfc3339());
     }
     // RECOVERY: SQL Server's default for BACKUP is NO_CHECKSUM
     if opts.backup_type == BackupType::Full && opts.copy_only {
@@ -7143,7 +7458,7 @@ fn exec_backup(
         let mut cat = engine.catalog.lock().unwrap();
         let canon = cassql_backup::validate_backup_request(&cat, database, opts.backup_type, opts.copy_only)?;
         cat.storage().checkpoint()?;
-        let guid = uuid::Uuid::new_v4().to_string();
+        let guid = cassql_core::det::uuid_v4().to_string();
         let n = devices.len() as u32;
         let mut first_hdr = None;
         for (i, dpath) in devices.iter().enumerate() {
@@ -7199,7 +7514,7 @@ fn exec_backup(
 
 // BAK: derives the backup encryption key from a server certificate of the SEC key hierarchy.
 fn cassql_exec_backup_cert_key(engine: &Engine, cert: &str) -> CasResult<Vec<u8>> {
-    // NOTE: opens its own KeyHierarchy (same keystore file as SEC); share SEC's cache if it becomes pub.
+    // ponytail: opens its own KeyHierarchy (same keystore file as SEC); share SEC's cache if it becomes pub.
     let kh = cassql_crypto::KeyHierarchy::open(&engine.data_dir, None)?;
     let meta = kh.list_certificates("master").into_iter().find(|c| c.name.eq_ignore_ascii_case(cert));
     match meta {
@@ -7237,6 +7552,28 @@ fn exec_restore(
     options: &[RestoreOption],
     out: &mut ExecResult,
 ) -> CasResult<()> {
+    let prepare = |cat: &mut CatalogManager| -> CasResult<usize> {
+        if !engine.txn.lock().unwrap().active_txns().is_empty() {
+            return Err(CasError::Storage("RESTORE requer ausência de transações ativas".into()));
+        }
+        engine.wal.lock().unwrap().flush()?;
+        // O Drop do catálogo substituído não pode regravar IDENTITY, páginas ou índices antigos.
+        cat.flush_pending()?;
+        cat.storage().checkpoint()?;
+        let mut wal = engine.wal.lock().unwrap();
+        wal.append(0, WalRecordType::Checkpoint)?;
+        wal.flush()?;
+        Ok(cat.storage_ref().buffer_pool_stats().capacity)
+    };
+    let install = |cat: &mut CatalogManager, mut restored: CatalogManager| {
+        let wal = engine.wal.clone();
+        restored.storage().set_pre_write_hook(Arc::new(move || {
+            if let Ok(mut g) = wal.lock() {
+                let _ = g.flush();
+            }
+        }));
+        *cat = restored;
+    };
     // BAK: `RESTORE DATABASE x [WITH RECOVERY]` without FROM => bring a RESTORING/STANDBY database ONLINE
     if from_disk.is_empty() && matches!(kind, RestoreKind::Database | RestoreKind::Log) {
         let db = database.unwrap_or_default().to_string();
@@ -7255,9 +7592,10 @@ fn exec_restore(
         };
         {
             let mut cat_guard = engine.catalog.lock().unwrap();
-            cat_guard.storage().checkpoint()?;
+            let capacity = prepare(&mut cat_guard)?;
             cassql_backup::complete_recovery_db(&engine.data_dir, &canon)?;
-            *cat_guard = CatalogManager::open(engine.data_dir.clone())?;
+            let restored = CatalogManager::open_for_restore(engine.data_dir.clone(), capacity)?;
+            install(&mut cat_guard, restored);
         }
         {
             let mut adm = engine.admin.lock().unwrap();
@@ -7369,7 +7707,7 @@ fn exec_restore(
                         SqlValue::String(h.user_name),
                         SqlValue::String(h.server_name.clone()),
                         SqlValue::String(h.database_name),
-                        SqlValue::I32(if h.database_version == 0 { 957 } else { h.database_version as i32 }),
+                        SqlValue::I32(if h.database_version == 0 { cassql_core::version::LEGACY_DATABASE_INTERNAL_VERSION as i32 } else { h.database_version as i32 }),
                         SqlValue::datetime_micros(h.database_creation_ms.saturating_mul(1000)),
                         bak_lsn(h.backup_size_bytes),
                         bak_lsn(h.first_lsn),
@@ -7465,9 +7803,9 @@ fn exec_restore(
                         SqlValue::Null,
                         bak_lsn(0),
                         bak_lsn(0),
-                        bak_lsn(f.size_bytes),
+                        bak_lsn(if f.is_present { f.size_bytes } else { 0 }),
                         SqlValue::I32(512),
-                        SqlValue::I32(if f.file_type == "L" { 0 } else { 1 }),
+                        SqlValue::I32(f.file_group_id as i32),
                         SqlValue::Null,
                         bak_lsn(0),
                         SqlValue::Null,
@@ -7620,13 +7958,19 @@ fn exec_restore(
             // Hold catalog lock during restore & reload live CatalogManager immediately after!
             let (report, hist) = {
                 let mut cat_guard = engine.catalog.lock().unwrap();
-                cat_guard.storage().checkpoint()?;
-                let rep = restore_database_full(path, &engine.data_dir, &opts)?;
-                let model_catalog = CatalogManager::open(engine.data_dir.clone())?;
-                *cat_guard = model_catalog;
+                let capacity = prepare(&mut cat_guard)?;
+                let restored = cassql_backup::engine::restore_database_live(
+                    path, &engine.data_dir, &opts, capacity,
+                );
+                if let Err(CasError::Sql { number: 3414, message }) = &restored {
+                    cat_guard.storage().require_recovery();
+                    engine.wal.lock().unwrap().require_recovery(message.clone());
+                }
+                let (rep, model_catalog) = restored?;
+                install(&mut cat_guard, model_catalog);
                 let hist = cassql_backup::history::RestoreRecord {
                     restore_history_id: 0,
-                    restore_date: Utc::now().to_rfc3339(),
+                    restore_date: cassql_core::det::now_utc().to_rfc3339(),
                     destination_database_name: rep.db_name.clone(),
                     user_name: session.login_name.clone(),
                     backup_set_uuid: rep.backup_set_guid.clone(),
@@ -7692,6 +8036,203 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_cluster_delete_falha_de_flush_preserva_pagina_indice_e_wal() {
+        use cassql_core::det::{self, DetSeed};
+
+        for explicit in [false, true] {
+            let mut engine = Engine::open(temp_engine_dir("raft_delete_wal_flush")).unwrap();
+            engine.execute("CREATE TABLE t(v int); INSERT t VALUES (1), (2); CREATE INDEX ix_t_v ON t(v)").unwrap();
+            let mut session = SessionState::default();
+            let execute = |session: &mut SessionState, sql: &str| {
+                let stmt = cassql_sql_parser::parse_batches(sql).unwrap().pop().unwrap().pop().unwrap();
+                det::scope(DetSeed::fresh(), || procedural::execute_scalar_rpc(&engine, session, &stmt))
+            };
+            if explicit {
+                execute(&mut session, "BEGIN TRANSACTION").unwrap();
+            }
+
+            let table = engine.catalog.lock().unwrap().storage_key_for("master", "dbo", "t").unwrap();
+            let snapshot = || {
+                let catalog = engine.catalog.lock().unwrap();
+                let storage = catalog.storage_ref();
+                let indexes = storage.list_table_indexes(&table);
+                let index = &indexes.first().unwrap().name;
+                let keys: Vec<_> = [1, 2].map(|v| storage.index_seek(index, &[SqlValue::I32(v)]).unwrap()).into();
+                assert!(keys.iter().all(|rows| rows.len() == 1));
+                assert!(!storage.has_raft_delete_reservations());
+                (storage.scan_rows_with_ids(&table).unwrap(), keys, storage.table_version(&table))
+            };
+            let before = snapshot();
+            let (path, next_lsn) = {
+                let mut wal = engine.wal.lock().unwrap();
+                wal.flush().unwrap();
+                (wal.path().to_path_buf(), wal.next_lsn())
+            };
+            let disk_before = std::fs::read(&path).unwrap();
+
+            // No Windows, o lock exclusivo bloqueia a escrita por outro handle no flush.
+            let lock = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            lock.try_lock().unwrap();
+            let result = execute(&mut session, "DELETE FROM t");
+            drop(lock);
+
+            assert!(matches!(result, Err(CasError::Io(ref error)) if error.raw_os_error() == Some(33)), "{result:?}");
+            assert_eq!(snapshot(), before);
+            assert_eq!(std::fs::read(path).unwrap(), disk_before);
+            let mut wal = engine.wal.lock().unwrap();
+            // Somente BEGIN ou savepoint interno, mais os dois DELETEs; nenhum encerramento.
+            assert_eq!(wal.next_lsn(), next_lsn + 3);
+            assert!(wal.flush().is_err());
+        }
+    }
+
+    #[test]
+    fn test_cluster_insert_rollback_on_row_lock_timeout() {
+        use cassql_core::det::{self, DetSeed};
+
+        let mut engine = Engine::open(temp_engine_dir("raft_insert_lock")).unwrap();
+        engine.execute("CREATE TABLE t(v int NOT NULL)").unwrap();
+        let (table, page_id) = {
+            let cat = engine.catalog.lock().unwrap();
+            let table = cat.storage_key_for("master", "dbo", "t").unwrap();
+            let page_id = cat.storage_ref().table_pages(&table).unwrap()[0];
+            (table, page_id)
+        };
+        let holder = engine.txn.lock().unwrap().begin();
+        let locks = engine.txn.lock().unwrap().lock_manager().clone();
+        locks.acquire(holder, LockResource::Table(table.clone()), LockMode::IntentExclusive, 0).unwrap();
+        locks.acquire(holder, LockResource::Row(table, page_id, 0), LockMode::Exclusive, 0).unwrap();
+
+        let result = det::scope(DetSeed::fresh(), || engine.execute("INSERT t VALUES (1)"));
+        assert!(matches!(result, Err(CasError::Sql { number: 1222, .. })), "{result:?}");
+        assert!(engine.execute("SELECT v FROM t").unwrap().result_sets[0].rows.is_empty());
+
+        engine.txn.lock().unwrap().rollback(holder).unwrap();
+        let result = det::scope(DetSeed::fresh(), || engine.execute("INSERT t VALUES (1), (NULL)"));
+        assert!(matches!(result, Err(CasError::Sql { number: 515, .. })), "{result:?}");
+        assert!(engine.execute("SELECT v FROM t").unwrap().result_sets[0].rows.is_empty());
+    }
+
+    #[test]
+    fn test_cluster_insert_rollback_missing_row_leaves_wal_unaborted() {
+        use cassql_core::det::{self, DetSeed};
+
+        let mut engine = Engine::open(temp_engine_dir("raft_insert_undo")).unwrap();
+        engine.execute("CREATE TABLE t(v int NOT NULL)").unwrap();
+        let mut session = SessionState::default();
+        engine.execute_in_session_strict(&mut session, "BEGIN TRAN; INSERT t VALUES (1)").unwrap();
+        let tid = session.current_txn.unwrap();
+        {
+            let mut cat = engine.catalog.lock().unwrap();
+            let table = cat.storage_key_for("master", "dbo", "t").unwrap();
+            let rows = cat.storage_ref().scan_rows_with_ids(&table).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert!(cat.storage().delete_row(&table, rows[0].0).unwrap());
+        }
+
+        let result = det::scope(DetSeed::fresh(), || rollback_full_txn(&engine, tid));
+        assert!(matches!(result, Err(CasError::Storage(ref message)) if message.contains("Linha ausente")), "{result:?}");
+        let mut wal = engine.wal.lock().unwrap();
+        wal.flush().unwrap();
+        let records = wal.read_all().unwrap();
+        assert!(records.iter().any(|record| record.txn_id == tid.0 && matches!(record.rtype, WalRecordType::Insert { .. })));
+        assert!(!records.iter().any(|record| record.txn_id == tid.0 && matches!(record.rtype, WalRecordType::Abort)));
+    }
+
+    #[test]
+    fn test_cluster_update_undo_falha_sem_gravar_abort() {
+        use cassql_core::det::{self, DetSeed};
+
+        let dir = temp_engine_dir("raft_update_undo");
+        let mut engine = Engine::open(dir.clone()).unwrap();
+        engine.execute("CREATE TABLE t(v int); INSERT t VALUES (1)").unwrap();
+        let mut session = SessionState::default();
+        det::scope(DetSeed::fresh(), || {
+            engine.execute_in_session_strict(&mut session, "BEGIN TRANSACTION").unwrap();
+            engine.execute_in_session_strict(&mut session, "UPDATE t SET v = 2").unwrap();
+        });
+        let tid = session.current_txn.unwrap();
+        {
+            let mut cat = engine.catalog.lock().unwrap();
+            let table = cat.storage_key_for("master", "dbo", "t").unwrap();
+            let rid = cat.storage_ref().scan_rows_with_ids(&table).unwrap()[0].0;
+            assert!(cat.storage().delete_row(&table, rid).unwrap());
+        }
+        let result = det::scope(DetSeed::fresh(), || rollback_full_txn(&engine, tid));
+        assert!(matches!(result, Err(CasError::Storage(message)) if message.contains("undo de UPDATE")));
+        {
+            let mut wal = engine.wal.lock().unwrap();
+            wal.flush().unwrap();
+            assert!(!wal.read_all().unwrap().iter().any(|record| record.txn_id == tid.0 && matches!(record.rtype, WalRecordType::Abort)));
+        }
+        drop(engine);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn test_cluster_replays_values_and_security_files() {
+        use cassql_core::det::{self, DetSeed};
+
+        let bootstrap_seed = DetSeed::fresh();
+        let query_seed = DetSeed::fresh();
+        let security_seed = DetSeed::fresh();
+        let mut expected = None;
+        for _ in 0..2 {
+            let dir = temp_engine_dir("det_cluster");
+            let mut eng = det::scope(bootstrap_seed, || Engine::open(dir.clone())).unwrap();
+            let (functions, defaults) = det::scope(query_seed, || {
+                let functions = eng.execute(
+                    "SELECT NEWID(), GETDATE(), SYSDATETIMEOFFSET(), RAND(), CRYPT_GEN_RANDOM(16), NEWSEQUENTIALID()",
+                ).unwrap().result_sets;
+                eng.execute("CREATE TABLE t(id uniqueidentifier DEFAULT NEWID(), d datetime2 DEFAULT SYSDATETIME())").unwrap();
+                assert_eq!(eng.execute("INSERT t DEFAULT VALUES").unwrap().rows_affected, 1);
+                (functions, eng.execute("SELECT * FROM t").unwrap().result_sets)
+            });
+            assert_eq!(functions[0].rows[0].len(), 6);
+            assert!(!functions[0].rows[0].iter().any(SqlValue::is_null));
+            assert_eq!(defaults[0].rows.len(), 1);
+            assert!(!defaults[0].rows[0].iter().any(SqlValue::is_null));
+
+            det::scope(security_seed, || {
+                eng.execute("CREATE LOGIN x WITH PASSWORD='Abc!12345678'").unwrap();
+                eng.execute("CREATE MASTER KEY ENCRYPTION BY PASSWORD='Mk!StrongPass2026'").unwrap();
+            });
+            let security = std::fs::read(dir.join("security.json")).unwrap();
+            let keys = std::fs::read(dir.join("keystore.json")).unwrap();
+            det::read_only_scope(|| {
+                let result = eng.execute("INSERT t DEFAULT VALUES");
+                assert!(matches!(result, Err(CasError::Sql { number: 3906, .. })), "{result:?}");
+                let result = eng.execute("DROP TABLE t");
+                assert!(matches!(result, Err(CasError::Sql { number: 3906, .. })), "{result:?}");
+                assert_eq!(eng.execute("SELECT * FROM t").unwrap().result_sets, defaults);
+            });
+
+            let mut holder = eng.new_session();
+            let mut waiter = eng.new_session();
+            eng.execute_in_session_strict(&mut holder, "BEGIN TRAN; UPDATE t SET d = SYSDATETIME()").unwrap();
+            let result = det::scope(DetSeed::fresh(), || {
+                eng.execute_in_session_strict(&mut waiter, "UPDATE t SET d = SYSDATETIME()")
+            });
+            assert!(matches!(result, Err(CasError::Sql { number: 1222, .. })), "{result:?}");
+            eng.execute_in_session_strict(&mut holder, "ROLLBACK").unwrap();
+            eng.close_session(&mut holder);
+            eng.close_session(&mut waiter);
+
+            if let Some((expected_functions, expected_defaults, expected_security, expected_keys)) = &expected {
+                assert_eq!(&functions, expected_functions);
+                assert_eq!(&defaults, expected_defaults);
+                assert!(security == *expected_security, "security.json divergiu entre os nós");
+                assert!(keys == *expected_keys, "keystore.json divergiu entre os nós");
+            } else {
+                expected = Some((functions, defaults, security, keys));
+            }
+            drop(eng);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
@@ -8100,6 +8641,77 @@ mod tests {
         drop(eng);
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn test_wal_relocate_reopen() {
+        use cassql_storage::PAGE_SIZE;
+
+        let dir = temp_engine_dir("relocate");
+        let db_path = dir.join("casdata.db");
+        let wal_path = dir.join("caswal.log");
+        let mut eng = Engine::open(dir.clone()).unwrap();
+        eng.execute(
+            "CREATE TABLE g1(id INT PRIMARY KEY, v VARCHAR(7000)); \
+             CREATE UNIQUE INDEX ux_g1 ON g1(id); \
+             INSERT g1 VALUES (1,'a'),(2,REPLICATE('b',5900)),(3,REPLICATE('c',3900))",
+        ).unwrap();
+        eng.catalog.lock().unwrap().storage().checkpoint().unwrap();
+        let initial = std::fs::read(&db_path).unwrap();
+        // Outra transação aberta impede o checkpoint automático após o COMMIT.
+        let mut other = eng.new_session();
+        eng.execute_in_session_strict(&mut other, "BEGIN TRAN").unwrap();
+        eng.execute(
+            "BEGIN TRAN; UPDATE g1 SET v='aa' WHERE id=1; \
+             UPDATE g1 SET v=REPLICATE('d',3000) WHERE id=1; \
+             UPDATE g1 SET v=REPLICATE('e',5500) WHERE id=1; \
+             UPDATE g1 SET v=REPLICATE('f',5400) WHERE id=1",
+        ).unwrap();
+        eng.wal.lock().unwrap().flush().unwrap();
+        let pending = std::fs::read(&wal_path).unwrap();
+        let records = eng.wal.lock().unwrap().read_all().unwrap();
+        let moves: Vec<_> = records.iter().filter_map(|rec| match rec.rtype {
+            WalRecordType::Relocate { from_page_id, from_slot_id, to_page_id, to_slot_id, .. } =>
+                Some((RowId::new(from_page_id, from_slot_id), RowId::new(to_page_id, to_slot_id))),
+            _ => None,
+        }).collect();
+        assert_eq!(moves.len(), 2);
+        assert_eq!(moves[0].1, moves[1].0);
+        eng.execute("COMMIT").unwrap();
+        let committed = std::fs::read(&wal_path).unwrap();
+        let final_pages = std::fs::read(&db_path).unwrap();
+        drop(eng);
+
+        for (wal, expected, expected_rid) in [
+            (&pending, "1", moves[0].0),
+            (&committed, "5400", moves[1].1),
+        ] {
+            for (keep_origin, keep_destination) in [(false, true), (true, false), (true, true), (false, false)] {
+                let mut pages = final_pages.clone();
+                if keep_origin {
+                    let offset = moves[0].0.page_id as usize * PAGE_SIZE;
+                    pages[offset..offset + PAGE_SIZE].copy_from_slice(&initial[offset..offset + PAGE_SIZE]);
+                }
+                if !keep_destination {
+                    let pid = moves[1].1.page_id;
+                    let offset = pid as usize * PAGE_SIZE;
+                    pages[offset..offset + PAGE_SIZE].copy_from_slice(&cassql_storage::Page::new(pid).data);
+                }
+                std::fs::write(&db_path, pages).unwrap();
+                for _ in 0..2 {
+                    std::fs::write(&wal_path, wal).unwrap();
+                    std::fs::write(dir.join("indexes.dirty"), []).unwrap();
+                    let mut reopened = Engine::open(dir.clone()).unwrap();
+                    let rows = reopened.execute("SELECT id,LEN(v) FROM g1 ORDER BY id").unwrap().rows;
+                    assert_eq!(rows, vec![vec!["1", expected], vec!["2", "5900"], vec!["3", "3900"]]);
+                    let cat = reopened.catalog.lock().unwrap();
+                    let sk = cat.storage_key_for("master", "dbo", "g1").unwrap();
+                    let hits = cat.storage_ref().index_seek(&format!("{sk}::ux_g1"), &[SqlValue::I32(1)]).unwrap();
+                    assert_eq!(hits, vec![expected_rid]);
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn test_real_acid_rollback_savepoint_undo_and_wal_recovery() {
         let dir = temp_engine_dir("acid_wal");
@@ -8623,10 +9235,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(r.rows.len(), 1);
-        assert_eq!(r.rows[0][0], "268436456"); // (16 << 24) | 1000
+        assert_eq!(r.rows[0][0], "285213672"); // (17 << 24) | 1000
         assert_eq!(r.rows[0][1], "3");
-        assert_eq!(r.rows[0][2], "16.00.1000");
-        assert_eq!(r.rows[0][3], "16");
+        assert_eq!(r.rows[0][2], "17.00.1000");
+        assert_eq!(r.rows[0][3], "17");
         assert_eq!(r.rows[0][4], "0");
         assert_eq!(r.rows[0][5], "1");
         assert_eq!(r.rows[0][6], "1");
@@ -8680,7 +9292,7 @@ mod tests {
         assert_eq!(smo.typed_rows[0][1], SqlValue::Null);
         assert_eq!(smo.typed_rows[0][2], SqlValue::I32(1));
         assert_eq!(smo.typed_rows[0][3], SqlValue::I32(0));
-        assert_eq!(smo.typed_rows[0][4], SqlValue::I32(16));
+        assert_eq!(smo.typed_rows[0][4], SqlValue::I32(17));
         assert_eq!(smo.typed_rows[0][5], SqlValue::I32(0));
         assert_eq!(smo.typed_rows[0][6], SqlValue::I32(1000));
         assert_eq!(smo.typed_rows[0][7], SqlValue::Bool(false));
@@ -9167,6 +9779,101 @@ mod tests {
             .unwrap_or_default()
     }
 
+    #[test]
+    fn test_merge_wal_by_source_and_committed_scan() {
+        let dir = temp_engine_dir("merge_wal");
+        let mut eng = Engine::open(dir.clone()).unwrap();
+        eng.execute("CREATE TABLE g1(id INT PRIMARY KEY, v INT); INSERT g1 VALUES (1,10),(2,20)").unwrap();
+        let mut s = eng.new_session();
+        eng.execute_in_session_strict(
+            &mut s,
+            "BEGIN TRAN; MERGE g1 AS t USING (SELECT 2 AS id) AS s ON t.id=s.id \
+             WHEN NOT MATCHED BY SOURCE THEN UPDATE SET v=99; \
+             INSERT g1 VALUES (3,30); \
+             MERGE g1 AS t USING (SELECT 2 AS id) AS s ON t.id=s.id \
+             WHEN NOT MATCHED BY SOURCE THEN DELETE;",
+        )
+        .unwrap();
+        let tid = s.current_txn.unwrap();
+        let records = {
+            let mut wal = eng.wal.lock().unwrap();
+            wal.flush_buffer().unwrap();
+            wal.read_all().unwrap()
+        };
+        let changes: Vec<_> = records.iter().filter(|r| r.txn_id == tid.0).map(|r| &r.rtype).collect();
+        assert!(matches!(
+            changes.as_slice(),
+            [WalRecordType::Begin, WalRecordType::Update { before, after, .. }, WalRecordType::Insert { .. },
+             WalRecordType::Delete { before: deleted, .. }, WalRecordType::Delete { .. }]
+                if before != after && after == deleted
+        ));
+        let sql = "SELECT id,v FROM g1 ORDER BY id";
+        assert_eq!(eng.execute_in_session(&mut s, sql).unwrap().rows, vec![vec!["2", "20"]]);
+        assert_eq!(eng.execute(sql).unwrap().rows, vec![vec!["1", "10"], vec!["2", "20"]]);
+        eng.execute_in_session(&mut s, "ROLLBACK").unwrap();
+        assert_eq!(eng.execute(sql).unwrap().rows, vec![vec!["1", "10"], vec!["2", "20"]]);
+        eng.close_session(&mut s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_merge_matched_update_fk() {
+        let dir = temp_engine_dir("merge_fk");
+        let mut eng = Engine::open(dir.clone()).unwrap();
+        let mut s = eng.new_session();
+        for (parent, child, action, expected) in [
+            ("p_cas", "c_cas", "CASCADE", "2"),
+            ("p_null", "c_null", "SET NULL", "NULL"),
+            ("p_def", "c_def", "SET DEFAULT", "0"),
+            ("p_noact", "c_noact", "NO ACTION", "1"),
+        ] {
+            eng.execute(&format!(
+                "CREATE TABLE {parent}(id INT PRIMARY KEY); \
+                 CREATE TABLE {child}(id INT PRIMARY KEY, pid INT NULL DEFAULT 0 REFERENCES {parent}(id) ON UPDATE {action}); \
+                 INSERT {parent} VALUES (0),(1); INSERT {child} VALUES (10,1)"
+            ))
+            .unwrap();
+            let result = eng.execute_in_session_strict(&mut s, &format!(
+                "MERGE {parent} AS t USING (SELECT 1 AS id) AS s ON t.id=s.id WHEN MATCHED THEN UPDATE SET id=2;"
+            ));
+            if action == "NO ACTION" {
+                assert!(matches!(result, Err(CasError::Sql { number: 547, .. })));
+                assert_eq!(eng.execute("SELECT id FROM p_noact WHERE id=1").unwrap().rows, vec![vec!["1"]]);
+            } else {
+                result.unwrap();
+            }
+            assert_eq!(eng.execute(&format!("SELECT pid FROM {child}")).unwrap().rows, vec![vec![expected]]);
+        }
+        eng.close_session(&mut s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_merge_unique_index_rollback() {
+        let dir = temp_engine_dir("merge_unique");
+        let mut eng = Engine::open(dir.clone()).unwrap();
+        eng.execute(
+            "CREATE TABLE g1(id INT PRIMARY KEY, v INT); CREATE UNIQUE INDEX ux_v ON g1(v); \
+             INSERT g1 VALUES (1,10),(2,20)",
+        )
+        .unwrap();
+        let mut s = eng.new_session();
+        for sql in [
+            "MERGE g1 AS t USING (SELECT 3 AS id) AS s ON t.id=s.id \
+             WHEN NOT MATCHED THEN INSERT (id,v) VALUES (s.id,10);",
+            "MERGE g1 AS t USING (SELECT 1 AS id) AS s ON t.id=s.id WHEN MATCHED THEN UPDATE SET v=20;",
+            "MERGE g1 AS t USING (SELECT 2 AS id) AS s ON t.id=s.id WHEN NOT MATCHED BY SOURCE THEN UPDATE SET v=20;",
+        ] {
+            let err = eng.execute_in_session_strict(&mut s, sql).unwrap_err();
+            assert!(matches!(err, CasError::Sql { number: 2601, .. }), "{err:?}");
+            assert_eq!(eng.execute("SELECT id,v FROM g1 ORDER BY id").unwrap().rows, vec![vec!["1", "10"], vec!["2", "20"]]);
+            assert_eq!(eng.execute("SELECT id FROM g1 WHERE v=10").unwrap().rows, vec![vec!["1"]]);
+            assert_eq!(eng.execute("SELECT id FROM g1 WHERE v=20").unwrap().rows, vec![vec!["2"]]);
+        }
+        eng.close_session(&mut s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// RT2 item 1a: UPDATE+DELETE / INSERT+DELETE da mesma linha, SAVE TRAN, tabela sem PK.
     #[test]
     fn test_rt2_rollback_same_row_multiple_times() {
@@ -9439,6 +10146,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// R15-J P0: o spid de 16 bits dava a volta e a conexão nova recebia o spid de uma sessão viva (herdava EXECUTE AS,
+    /// cursores e cancelamento; ao sair, derrubava a outra com 596). Agora o spid nunca repete o de uma sessão viva, fica em
+    /// 52..=32767 (`@@SPID` smallint) e o fim da sessão apaga os cursores e o cancelamento dela.
+    #[test]
+    fn spid_nunca_repete_sessao_viva_e_fim_da_sessao_limpa_o_estado() {
+        let dir = temp_engine_dir("spid_wrap");
+        let eng = Engine::open_with_buffer_pool(dir.clone(), 64).unwrap();
+        let mut a = eng.new_session();
+        eng.execute_in_session(&mut a, "DECLARE segredo CURSOR FOR SELECT 1 AS x; OPEN segredo").unwrap();
+        assert_eq!(procedural::cursor_status(a.session_id, "segredo"), 1);
+        for _ in 0..66_000 {
+            let mut b = eng.new_session();
+            assert_ne!(b.session_id, a.session_id);
+            assert!((52..=32767).contains(&b.session_id), "{}", b.session_id);
+            eng.close_session(&mut b);
+        }
+        let sa = a.session_id;
+        cassql_types::cancel::request(sa);
+        eng.close_session(&mut a);
+        assert_eq!(procedural::cursor_status(sa, "segredo"), -3);
+        assert!(!cassql_types::cancel::requested(sa));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn test_eval_expr_recursion_guard_returns_8631() {
         let dir = temp_engine_dir("eval_depth_8631");
@@ -9474,6 +10205,16 @@ mod tests {
         let val = eval_expr(&eng, &mut sess, &ok_expr, &row, &ctes, None).unwrap();
         assert_eq!(val.to_i64().unwrap(), 5);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classify_error_severidade_de_permissao_e_ddl_temporario() {
+        // view e função temporárias (4103, 1074) e DISTINCT com OVER (10759) são severidade 15; DBCC sem permissão (2557, 2571) e
+        // KILL (6102) são 14, como no SQL Server
+        for (n, sev) in [(4103, 15), (1074, 15), (10759, 15), (2557, 14), (2571, 14), (6102, 14)] {
+            let (num, _, got, _) = classify_error(&CasError::Sql { number: n, message: String::new() });
+            assert_eq!((num, got), (n, sev), "erro {n}");
+        }
     }
 
     #[test]
@@ -9555,6 +10296,30 @@ mod tests {
             .unwrap();
         assert!(c2 >= c1, "expected @@CONNECTIONS to stay monotonic after close ({} -> {})", c1, c2);
         eng.close_session(&mut s2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_user_rollback_immediate_libera_drop_database() {
+        let dir = temp_engine_dir("kill_database");
+        let eng = Engine::open(dir.clone()).unwrap();
+        let mut admin = eng.new_session();
+        let mut held = eng.new_session();
+        eng.execute_in_session(&mut admin, "CREATE DATABASE alvo_kill").unwrap();
+        eng.execute_in_session(&mut held, "USE alvo_kill").unwrap();
+        let kills = eng.diag.subscribe_kills();
+        let busy = eng.execute_in_session(&mut admin, "DROP DATABASE alvo_kill");
+        assert!(matches!(busy, Err(CasError::Sql { number: 3702, .. })), "{busy:?}");
+        eng.execute_in_session(&mut admin, "ALTER DATABASE alvo_kill SET SINGLE_USER WITH ROLLBACK IMMEDIATE").unwrap();
+        assert!(kills.has_changed().unwrap(), "a conexão dona deve ser acordada");
+        assert!(!eng.diag.has_session(held.session_id as i32));
+        // Enquanto a conexão encerrada não termina, o DROP continua recusado (após a espera limitada).
+        assert!(eng.diag.killed_in_database("alvo_kill"));
+        eng.close_session(&mut held);
+        assert!(!eng.diag.killed_in_database("alvo_kill"));
+        eng.execute_in_session(&mut admin, "DROP DATABASE alvo_kill").unwrap();
+        eng.close_session(&mut admin);
+        drop(eng);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

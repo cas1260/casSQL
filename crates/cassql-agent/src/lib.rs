@@ -1,10 +1,10 @@
-use cassql_core::{CasError, CasResult};
+use cassql_core::{CasError, CasResult, det};
 use chrono::{
     DateTime, Datelike, Duration as ChronoDuration, NaiveDate, NaiveDateTime, NaiveTime,
     TimeZone, Timelike, Utc,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -112,6 +112,8 @@ pub enum ScheduleKind {
     Once { run_at: DateTime<Utc> },
     /// W8: recurrence described by `JobSchedule::spec` (msdb `sp_add_schedule` freq_* columns, local time).
     Spec,
+    /// Agenda de cluster: calendário UTC, sem rearmar no startup.
+    SpecUtc,
 }
 
 /// W8: raw `sp_add_schedule` frequency columns (what `sysschedules` shows).
@@ -157,7 +159,7 @@ fn ymd_to_date(v: i32) -> Option<NaiveDate> {
 
 impl ScheduleSpec {
     /// First wall-clock instant strictly after `after` matching this recurrence (None = never again).
-    /// NOTE: freq_type 32 (monthly relative), 64 (agent start) and 128 (idle) are stored but never fire.
+    /// ponytail: freq_type 32 (monthly relative), 64 (agent start) and 128 (idle) are stored but never fire.
     pub fn next_after(&self, created: NaiveDate, after: NaiveDateTime) -> Option<NaiveDateTime> {
         let start = ymd_to_date(self.active_start_date).unwrap_or(created);
         let end = ymd_to_date(self.active_end_date).unwrap_or(NaiveDate::MAX);
@@ -266,16 +268,16 @@ impl JobSchedule {
             ));
         }
         Ok(Self {
-            schedule_id: Uuid::new_v4(),
+            schedule_id: det::uuid_v4(),
             name: name.into(),
             kind: ScheduleKind::Interval { interval_secs },
             enabled: true,
             next_run_at: Some(first_run_at),
             last_run_at: None,
-            created_at: Utc::now(),
+            created_at: det::now_utc(),
             schedule_no: 0,
             spec: ScheduleSpec::default(),
-            modified_at: Utc::now(),
+            modified_at: det::now_utc(),
         })
     }
 
@@ -293,7 +295,7 @@ impl JobSchedule {
             )));
         }
         let mut sched = Self {
-            schedule_id: Uuid::new_v4(),
+            schedule_id: det::uuid_v4(),
             name: name.into(),
             kind: ScheduleKind::Daily {
                 hour,
@@ -306,7 +308,7 @@ impl JobSchedule {
             created_at: reference_now,
             schedule_no: 0,
             spec: ScheduleSpec::default(),
-            modified_at: Utc::now(),
+            modified_at: det::now_utc(),
         };
         sched.next_run_at = sched.compute_initial_run(reference_now);
         Ok(sched)
@@ -314,26 +316,26 @@ impl JobSchedule {
 
     pub fn once(name: impl Into<String>, run_at: DateTime<Utc>) -> Self {
         Self {
-            schedule_id: Uuid::new_v4(),
+            schedule_id: det::uuid_v4(),
             name: name.into(),
             kind: ScheduleKind::Once { run_at },
             enabled: true,
             next_run_at: Some(run_at),
             last_run_at: None,
-            created_at: Utc::now(),
+            created_at: det::now_utc(),
             schedule_no: 0,
             spec: ScheduleSpec::default(),
-            modified_at: Utc::now(),
+            modified_at: det::now_utc(),
         }
     }
 
     /// W8: first run of a `sp_add_schedule`-style schedule (also used after `sp_update_schedule`).
     pub fn from_spec(name: impl Into<String>, spec: ScheduleSpec, enabled: bool) -> Self {
-        let now = Utc::now();
+        let now = det::now_utc();
         let mut s = Self {
-            schedule_id: Uuid::new_v4(),
+            schedule_id: det::uuid_v4(),
             name: name.into(),
-            kind: ScheduleKind::Spec,
+            kind: if det::is_active() { ScheduleKind::SpecUtc } else { ScheduleKind::Spec },
             enabled,
             next_run_at: None,
             last_run_at: None,
@@ -348,7 +350,7 @@ impl JobSchedule {
 
     fn compute_initial_run(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
         match self.kind {
-            ScheduleKind::Spec => self.compute_next_run(now),
+            ScheduleKind::Spec | ScheduleKind::SpecUtc => self.compute_next_run(now),
             ScheduleKind::Interval { .. } => self.next_run_at.or(Some(now)),
             ScheduleKind::Once { run_at } => Some(run_at),
             ScheduleKind::Daily {
@@ -372,6 +374,7 @@ impl JobSchedule {
     /// Computes the next run timestamp strictly after `after`.
     pub fn compute_next_run(&self, after: DateTime<Utc>) -> Option<DateTime<Utc>> {
         match self.kind {
+            ScheduleKind::SpecUtc => self.spec.next_after(self.created_at.date_naive(), after.naive_utc()).map(|time| time.and_utc()),
             ScheduleKind::Spec => {
                 let created = self.created_at.with_timezone(&chrono::Local).date_naive();
                 let local_after = after.with_timezone(&chrono::Local).naive_local();
@@ -566,6 +569,28 @@ struct AgentStore {
     /// AGT: (alert name, operator name, notification_method) rows of `sysnotifications`.
     #[serde(default)]
     notifications: Vec<(String, String, i32)>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    raft_owners: BTreeMap<Uuid, i32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    raft_runs: BTreeMap<Uuid, RaftRun>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RaftRun {
+    id: Uuid,
+    next_step: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RaftJobWork {
+    Start { job: Uuid, schedule: Uuid, due: DateTime<Utc> },
+    Step { job: Uuid, run: Uuid, step: u32 },
+}
+
+pub struct RaftJobStep {
+    pub owner: String,
+    pub principal_id: i32,
+    pub command: String,
 }
 
 // AGT: T-SQL surface (msdb tables, sp_* procedures, job runner).
@@ -583,6 +608,13 @@ pub struct AgentManager {
 impl AgentManager {
     /// Opens or initializes an `AgentManager` persisted in `<data_dir>/msdb_agent.json`.
     pub fn open(data_dir: PathBuf) -> CasResult<Self> {
+        let mut manager = Self::open_for_raft(data_dir)?;
+        manager.arm_startup_schedules();
+        Ok(manager)
+    }
+
+    /// Reabre exatamente o estado persistido; só o log Raft avança agendas.
+    pub fn open_for_raft(data_dir: PathBuf) -> CasResult<Self> {
         std::fs::create_dir_all(&data_dir)?;
         let path = data_dir.join(AGENT_FILE_NAME);
         let store = if path.exists() {
@@ -591,13 +623,11 @@ impl AgentManager {
         } else {
             AgentStore::default()
         };
-        let mut mgr = Self {
+        Ok(Self {
             data_dir: Some(data_dir),
             store,
             invoker: "User sa".to_string(),
-        };
-        mgr.arm_startup_schedules();
-        Ok(mgr)
+        })
     }
 
     /// Creates an in-memory `AgentManager` (useful for ephemeral instances or unit tests).
@@ -614,12 +644,13 @@ impl AgentManager {
     }
 
     fn persist(&self) -> CasResult<()> {
+        det::ensure_writable()?;
         let Some(dir) = &self.data_dir else {
             return Ok(());
         };
         std::fs::create_dir_all(dir)?;
         let target = dir.join(AGENT_FILE_NAME);
-        let tmp = dir.join(format!("{}.tmp.{}", AGENT_FILE_NAME, Uuid::new_v4()));
+        let tmp = dir.join(format!("{}.tmp.{}", AGENT_FILE_NAME, det::uuid_v4()));
         let json = serde_json::to_string_pretty(&self.store)?;
         write_atomic(&tmp, &target, json.as_bytes())?;
         Ok(())
@@ -644,9 +675,9 @@ impl AgentManager {
         {
             return Err(CasError::Invalid(format!("job '{}' already exists", name)));
         }
-        let now = Utc::now();
+        let now = det::now_utc();
         let job = Job {
-            job_id: Uuid::new_v4(),
+            job_id: det::uuid_v4(),
             name,
             description: description.into(),
             owner: owner.into(),
@@ -713,7 +744,7 @@ impl AgentManager {
         }
         job.steps.push(step);
         job.steps.sort_by_key(|s| s.step_id);
-        job.modified_at = Utc::now();
+        job.modified_at = det::now_utc();
         self.persist()
     }
 
@@ -730,7 +761,7 @@ impl AgentManager {
             .get_mut(&job_id)
             .ok_or_else(|| CasError::NotFound(format!("job {}", job_id)))?;
         job.schedules.push(schedule);
-        job.modified_at = Utc::now();
+        job.modified_at = det::now_utc();
         self.persist()
     }
 
@@ -742,7 +773,7 @@ impl AgentManager {
             .get_mut(&job_id)
             .ok_or_else(|| CasError::NotFound(format!("job {}", job_id)))?;
         job.enabled = enabled;
-        job.modified_at = Utc::now();
+        job.modified_at = det::now_utc();
         self.persist()
     }
 
@@ -790,7 +821,7 @@ impl AgentManager {
         let no = self.store.operators.values().map(|o| o.no).max().unwrap_or(0) + 1;
         let op = Operator {
             no,
-            operator_id: Uuid::new_v4(),
+            operator_id: det::uuid_v4(),
             name,
             enabled: true,
             email_address,
@@ -847,7 +878,7 @@ impl AgentManager {
         message_id: Option<i32>,
         database: Option<&str>,
     ) -> CasResult<Vec<Alert>> {
-        let now = Utc::now();
+        let now = det::now_utc();
         let mut triggered = Vec::new();
         for alert in self.store.alerts.values_mut() {
             if !alert.enabled {
@@ -881,8 +912,81 @@ impl AgentManager {
             .filter(|j| j.enabled && j.schedules.iter().any(|s| s.is_due(now)))
             .cloned()
             .collect();
-        due.sort_by_key(|a| a.name.to_lowercase());
+        due.sort_by_key(|job| (job.name.to_lowercase(), job.job_id));
         due
+    }
+
+    pub fn next_raft_work(&self, now: DateTime<Utc>) -> Option<RaftJobWork> {
+        if let Some((&job, run)) = self.store.raft_runs.first_key_value() {
+            return Some(RaftJobWork::Step { job, run: run.id, step: run.next_step });
+        }
+        self.due_jobs(now).into_iter().filter(|job| self.store.raft_owners.contains_key(&job.job_id) && !job.steps.is_empty())
+            .find_map(|job| job.schedules.iter().filter(|schedule| schedule.kind == ScheduleKind::SpecUtc && schedule.is_due(now))
+                .filter_map(|schedule| Some((schedule.next_run_at?, schedule.schedule_id))).min()
+                .map(|(due, schedule)| RaftJobWork::Start { job: job.job_id, schedule, due }))
+    }
+
+    pub fn raft_job_owner(&self, job: Uuid) -> Option<(&str, i32)> {
+        Some((&self.store.jobs.get(&job)?.owner, *self.store.raft_owners.get(&job)?))
+    }
+
+    pub fn start_raft_job(&mut self, job: Uuid, run: Uuid, scheduled: Option<(Uuid, DateTime<Utc>)>, now: DateTime<Utc>, authorized: bool) -> CasResult<()> {
+        if self.store.raft_runs.values().any(|active| active.id == run)
+            || self.store.history.iter().any(|entry| entry.run_id == run)
+        { return Ok(()); }
+        let current = self.store.jobs.get(&job).filter(|job| self.store.raft_owners.contains_key(&job.job_id))
+            .ok_or_else(|| raft_agent_error("Job não configurado para Raft."))?;
+        if scheduled.is_some_and(|(id, due)| !current.schedules.iter().any(|schedule| schedule.schedule_id == id
+            && schedule.kind == ScheduleKind::SpecUtc && schedule.next_run_at == Some(due) && schedule.is_due(now)))
+        { return Ok(()); }
+        if !current.enabled || self.store.raft_runs.contains_key(&job) || current.steps.is_empty() {
+            if scheduled.is_some() { return Ok(()); }
+            return Err(raft_agent_error("Job desabilitado, sem passos ou já em execução."));
+        }
+        let current = current.clone();
+        if !authorized {
+            if scheduled.is_none() { return Err(raft_agent_error("Autoridade do proprietário indisponível.")); }
+            return self.finish_scheduled_job(&current, now, vec![JobHistoryEntry {
+                run_id: run, job_id: job, step_id: 0, status: JobRunStatus::Failed,
+                message: "Autoridade do proprietário indisponível.".into(), started_at: now, duration_ms: 0,
+            }]);
+        }
+        let first = current.steps.first().ok_or_else(invalid_raft_cursor)?;
+        self.store.raft_runs.insert(job, RaftRun { id: run, next_step: first.step_id });
+        if scheduled.is_some() {
+            self.finish_scheduled_job(&current, now, Vec::new())
+        } else {
+            self.persist()
+        }
+    }
+
+    pub fn raft_job_step(&self, job: Uuid, run: Uuid, step: u32) -> CasResult<Option<RaftJobStep>> {
+        if !self.store.raft_runs.get(&job).is_some_and(|active| active.id == run && active.next_step == step) {
+            return Ok(None);
+        }
+        let job = self.store.jobs.get(&job).ok_or_else(invalid_raft_cursor)?;
+        let principal_id = *self.store.raft_owners.get(&job.job_id).ok_or_else(invalid_raft_cursor)?;
+        let step = job.steps.iter().find(|item| item.step_id == step).ok_or_else(invalid_raft_cursor)?;
+        Ok(Some(RaftJobStep { owner: job.owner.clone(), principal_id, command: step.command.clone() }))
+    }
+
+    pub fn finish_raft_step(&mut self, job: Uuid, run: Uuid, step: u32, status: JobRunStatus, now: DateTime<Utc>) -> CasResult<()> {
+        if self.raft_job_step(job, run, step)?.is_none() { return Ok(()); }
+        let steps = &self.store.jobs[&job].steps;
+        let position = steps.iter().position(|item| item.step_id == step).ok_or_else(invalid_raft_cursor)?;
+        let next = if status == JobRunStatus::Succeeded && steps[position].on_success == StepAction::GoToNextStep {
+            steps.get(position + 1).map(|item| item.step_id)
+        } else { None };
+        let entry = |step_id| JobHistoryEntry { run_id: run, job_id: job, step_id, status,
+            message: status.to_string(), started_at: now, duration_ms: 0 };
+        let mut entries = vec![entry(step)];
+        if let Some(next_step) = next {
+            self.store.raft_runs.insert(job, RaftRun { id: run, next_step });
+        } else {
+            self.store.raft_runs.remove(&job);
+            entries.push(entry(0));
+        }
+        self.record_run(job, entries)
     }
 
     /// Synchronously executes a job's steps using `executor(database, command)` with full retry
@@ -898,8 +1002,8 @@ impl AgentManager {
             .cloned()
             .ok_or_else(|| CasError::NotFound(format!("job {}", job_id)))?;
 
-        let run_id = Uuid::new_v4();
-        let job_start_time = Utc::now();
+        let run_id = det::uuid_v4();
+        let job_start_time = det::now_utc();
         let job_timer = Instant::now();
         let mut entries = Vec::new();
 
@@ -941,7 +1045,7 @@ impl AgentManager {
             let mut last_msg = String::new();
 
             for attempt in 1..=max_attempts {
-                let started_at = Utc::now();
+                let started_at = det::now_utc();
                 let timer = Instant::now();
                 match executor(&step.database, &step.command) {
                     Ok(msg) => {
@@ -1028,7 +1132,7 @@ impl AgentManager {
     pub async fn run_job_async<F, Fut>(
         &mut self,
         job_id: Uuid,
-        mut executor: F,
+        executor: F,
     ) -> CasResult<Vec<JobHistoryEntry>>
     where
         F: FnMut(String, String) -> Fut,
@@ -1041,8 +1145,20 @@ impl AgentManager {
             .cloned()
             .ok_or_else(|| CasError::NotFound(format!("job {}", job_id)))?;
 
-        let run_id = Uuid::new_v4();
-        let job_start_time = Utc::now();
+        let entries = Self::execute_steps(&job, executor).await;
+        self.store.history.extend(entries.iter().cloned());
+        self.persist()?;
+        Ok(entries)
+    }
+
+    pub async fn execute_steps<F, Fut>(job: &Job, mut executor: F) -> Vec<JobHistoryEntry>
+    where
+        F: FnMut(String, String) -> Fut,
+        Fut: Future<Output = Result<String, String>>,
+    {
+        let job_id = job.job_id;
+        let run_id = det::uuid_v4();
+        let job_start_time = det::now_utc();
         let job_timer = Instant::now();
         let mut entries = Vec::new();
 
@@ -1057,9 +1173,7 @@ impl AgentManager {
                 duration_ms: job_timer.elapsed().as_millis() as u64,
             };
             entries.push(summary);
-            self.store.history.extend(entries.clone());
-            self.persist()?;
-            return Ok(entries);
+            return entries;
         }
 
         let mut current_idx: usize = 0;
@@ -1084,7 +1198,7 @@ impl AgentManager {
             let mut last_msg = String::new();
 
             for attempt in 1..=max_attempts {
-                let started_at = Utc::now();
+                let started_at = det::now_utc();
                 let timer = Instant::now();
                 // AGT: only TSQL steps run (see tsql::unsupported_subsystem).
                 let step_res = match unsupported_subsystem(step) {
@@ -1170,9 +1284,24 @@ impl AgentManager {
             duration_ms: job_timer.elapsed().as_millis() as u64,
         });
 
-        self.store.history.extend(entries.clone());
-        self.persist()?;
-        Ok(entries)
+        entries
+    }
+
+    pub fn finish_scheduled_job(&mut self, job: &Job, now: DateTime<Utc>, entries: Vec<JobHistoryEntry>) -> CasResult<()> {
+        if let Some(stored) = self.store.jobs.get_mut(&job.job_id) {
+            for sched in &mut stored.schedules {
+                if sched.is_due(now) && job.schedules.contains(sched) {
+                    sched.last_run_at = Some(now);
+                    sched.next_run_at = sched.compute_next_run(now);
+                    if sched.next_run_at.is_none() && sched.kind != ScheduleKind::Spec {
+                        sched.enabled = false;
+                    }
+                }
+            }
+            stored.modified_at = stored.modified_at.max(now);
+        }
+        self.store.history.extend(entries);
+        self.persist()
     }
 
     /// Executes all jobs due at `now` using the async `executor(database, command)` callback,
@@ -1189,22 +1318,10 @@ impl AgentManager {
         let due = self.due_jobs(now);
         let mut all_entries = Vec::new();
         for job in due {
-            let entries = self.run_job_async(job.job_id, &mut executor).await?;
-            all_entries.extend(entries);
-            if let Some(stored) = self.store.jobs.get_mut(&job.job_id) {
-                for sched in &mut stored.schedules {
-                    if sched.is_due(now) {
-                        sched.last_run_at = Some(now);
-                        sched.next_run_at = sched.compute_next_run(now);
-                        if sched.next_run_at.is_none() && sched.kind != ScheduleKind::Spec {
-                            sched.enabled = false;
-                        }
-                    }
-                }
-                stored.modified_at = now;
-            }
+            let entries = Self::execute_steps(&job, &mut executor).await;
+            all_entries.extend(entries.iter().cloned());
+            self.finish_scheduled_job(&job, now, entries)?;
         }
-        self.persist()?;
         Ok(all_entries)
     }
 }
@@ -1235,6 +1352,14 @@ fn resolve_next_step(steps: &[JobStep], current_idx: usize, action: StepAction) 
     }
 }
 
+fn raft_agent_error(message: &str) -> CasError {
+    CasError::Sql { number: 40510, message: message.into() }
+}
+
+fn invalid_raft_cursor() -> CasError {
+    CasError::Storage("Cursor persistido do Agent Raft inconsistente.".into())
+}
+
 fn write_atomic(tmp: &Path, target: &Path, bytes: &[u8]) -> std::io::Result<()> {
     {
         let mut f = std::fs::File::create(tmp)?;
@@ -1242,7 +1367,27 @@ fn write_atomic(tmp: &Path, target: &Path, bytes: &[u8]) -> std::io::Result<()> 
         f.write_all(bytes)?;
         f.sync_all()?;
     }
-    std::fs::rename(tmp, target)
+    #[cfg(windows)]
+    if det::is_active() {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
+        }
+        let wide = |path: &Path| path.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+        let (src, dst) = (wide(tmp), wide(target));
+        const REPLACE_EXISTING: u32 = 1;
+        const WRITE_THROUGH: u32 = 8;
+        // SAFETY: os buffers UTF-16 terminados em zero vivem durante a chamada.
+        if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), REPLACE_EXISTING | WRITE_THROUGH) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        return Ok(());
+    }
+    std::fs::rename(tmp, target)?;
+    #[cfg(unix)]
+    if det::is_active() { std::fs::File::open(target.parent().unwrap_or(Path::new(".")))?.sync_all()?; }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1251,6 +1396,49 @@ mod tests {
     use cassql_types::{SqlType, SqlValue};
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn raft_agendas_desempatam_nomes_unicode_e_horarios_iguais() {
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let mut fixture = AgentManager::in_memory();
+        // A unicidade ASCII admite os dois nomes; a ordenação Unicode os iguala.
+        let mut first = fixture.create_job("Árvore", "", "sa").unwrap();
+        let mut second = fixture.create_job("árvore", "", "sa").unwrap();
+        let mut earlier = fixture.create_job("Beta", "", "sa").unwrap();
+        first.job_id = Uuid::from_u128(1);
+        second.job_id = Uuid::from_u128(2);
+        earlier.job_id = Uuid::from_u128(3);
+        for (job, schedule_id) in [(&mut first, 11), (&mut second, 12), (&mut earlier, 13)] {
+            job.steps.push(JobStep::new(1, "Leitura", "master", "SELECT 1"));
+            let mut schedule = JobSchedule::from_spec("Agenda", ScheduleSpec::default(), true);
+            schedule.kind = ScheduleKind::SpecUtc;
+            schedule.next_run_at = Some(now);
+            schedule.schedule_id = Uuid::from_u128(schedule_id);
+            job.schedules.push(schedule);
+        }
+        let mut tied_schedule = first.schedules[0].clone();
+        tied_schedule.schedule_id = Uuid::from_u128(10);
+        first.schedules.push(tied_schedule);
+
+        for (jobs, reverse_schedules) in [([&first, &second, &earlier], false), ([&earlier, &second, &first], true)] {
+            let mut replica = AgentManager::in_memory();
+            for job in jobs {
+                let mut job = job.clone();
+                if reverse_schedules {
+                    job.schedules.reverse();
+                }
+                replica.store.raft_owners.insert(job.job_id, 1);
+                replica.store.jobs.insert(job.job_id, job);
+            }
+            let order: Vec<_> = replica.due_jobs(now).into_iter().map(|job| job.job_id).collect();
+            assert_eq!(order, [earlier.job_id, first.job_id, second.job_id]);
+
+            replica.enable_job(earlier.job_id, false).unwrap();
+            assert!(replica.next_raft_work(now) == Some(RaftJobWork::Start {
+                job: first.job_id, schedule: Uuid::from_u128(10), due: now,
+            }));
+        }
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("cassql_agent_{}_{}", tag, Uuid::new_v4()));

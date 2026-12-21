@@ -1,6 +1,6 @@
 //! Interface gráfica do instalador: página local servida em `127.0.0.1` e aberta no navegador.
 //!
-//! NOTE: servidor HTTP mínimo da stdlib em vez de um toolkit nativo (GTK/Win32/Cocoa) ou de
+//! ponytail: servidor HTTP mínimo da stdlib em vez de um toolkit nativo (GTK/Win32/Cocoa) ou de
 //! um framework web. Teto: uma sessão local, um cliente por vez, sem TLS (loopback). Se a GUI
 //! precisar de instalação remota, empacotamento nativo ou multiusuário, troque por um app real.
 

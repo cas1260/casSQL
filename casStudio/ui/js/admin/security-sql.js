@@ -91,7 +91,7 @@ export function permDiffSql(target, principal, orig, cur, cols) {
     if (!b) out.push(permSql({ ...base, action: 'REVOKE', cascade: a === 'W' }));
     else if (b === 'D') out.push(permSql({ ...base, action: 'DENY', cascade: a === 'W' }));
     else if (b === 'W') out.push(permSql({ ...base, action: 'GRANT', grantOption: true }));
-    // NOTE: REVOKE GRANT OPTION FOR do casSQL apaga a permissão inteira (o SQL Server a mantém como GRANT);
+    // ponytail: REVOKE GRANT OPTION FOR do casSQL apaga a permissão inteira (o SQL Server a mantém como GRANT);
     // REVOKE ... CASCADE + GRANT dá o mesmo resultado nos dois.
     else if (a === 'W') out.push(permSql({ ...base, action: 'REVOKE', cascade: true }), permSql({ ...base, action: 'GRANT' }));
     else out.push(permSql({ ...base, action: 'GRANT' }));
@@ -143,6 +143,7 @@ export function roleMembersSql(kind, role, orig, cur) {
 // ---------------------------------------------------------------------------------------------
 export function validateLogin(o, isNew) {
   if (!String(o.name || '').trim()) return 'O nome do logon é obrigatório.';
+  if (o.windows) return /^[^\\]+\\[^\\]+$/.test(String(o.name).trim()) ? null : 'Informe o logon do Windows como DOMÍNIO\\usuário.';
   if (isNew && !o.password) return 'A senha é obrigatória para um logon do SQL Server.';
   if ((o.password || o.confirm) && o.password !== o.confirm) return 'A senha e a confirmação da senha não coincidem.';
   if (o.mustChange && (!o.checkPolicy || !o.checkExpiration)) return 'Para exigir a troca de senha no próximo logon é preciso impor a política e a expiração de senha.';
@@ -153,6 +154,10 @@ export function validateLogin(o, isNew) {
 }
 
 export function createLoginSql(o) {
+  if (o.windows) {
+    const opts = [o.defaultDb && `DEFAULT_DATABASE = ${qn(o.defaultDb)}`, o.defaultLang && `DEFAULT_LANGUAGE = ${qn(o.defaultLang)}`].filter(Boolean);
+    return `CREATE LOGIN ${qn(o.name)} FROM WINDOWS${opts.length ? ' WITH ' + opts.join(', ') : ''}`;
+  }
   const w = [`PASSWORD = ${qs(o.password)}${o.mustChange ? ' MUST_CHANGE' : ''}`];
   if (o.defaultDb) w.push(`DEFAULT_DATABASE = ${qn(o.defaultDb)}`);
   if (o.defaultLang) w.push(`DEFAULT_LANGUAGE = ${qn(o.defaultLang)}`);

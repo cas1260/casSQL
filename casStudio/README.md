@@ -68,7 +68,7 @@ binários `0x0AFF` (maiúsculo); `xml` e `sql_variant` decodificados. Lotes sepa
 
 | Rota | Requisição | Resposta |
 |---|---|---|
-| `/api/connect` | `{host, port=1433, user, password, database="master", encrypt:"off"\|"strict", trust_cert, ca_cert, app_name, timeout_s=15}` **ou** `{like: conn, database?, app_name?}` (nova conexão com as credenciais de outra; a senha nunca volta à UI) | `{conn, spid, database, server, version, product_version, edition, engine_edition, login, host, port, packet_size, encrypt}` |
+| `/api/connect` | `{host, port=1433, auth_method:"sql"\|"windows"\|"entra_interactive"\|"entra_password"\|"entra_integrated"\|"entra_service_principal"\|"entra_managed_identity"\|"entra_default", user?, password?, database="master", encrypt:"off"\|"strict", trust_cert, ca_cert, app_name, timeout_s=15}` **ou** `{like: conn, database?, app_name?}` (a senha nunca volta à UI; os métodos `entra_*` exigem as variáveis `CASSQL_ENTRA_*` e o auxiliar `cassql-entra`; experimental, veja o README principal) | `{conn, spid, database, server, version, product_version, edition, engine_edition, login, host, port, packet_size, encrypt}` |
 | `/api/disconnect` | `{conn}` | `{}` |
 | `/api/exec` | `{conn, sql, db?, max_rows=100000, timeout_s=0, line_offset=0}` síncrono; com `db`, o backend faz `USE` antes se o banco atual for outro | `Response` |
 | `/api/query` | igual a `/api/exec` (editor de consultas; assíncrono) | `{job}` |

@@ -47,6 +47,7 @@ pub enum PacketType {
     SqlBatch = 0x01,
     Attention = 0x06,
     BulkLoad = 0x07,
+    FedAuth = 0x08,
     TransactionManager = 0x0F,
     Rpc = 0x03,
     TabularResult = 0x04,
@@ -62,6 +63,7 @@ impl PacketType {
             0x04 => Some(PacketType::TabularResult),
             0x06 => Some(PacketType::Attention),
             0x07 => Some(PacketType::BulkLoad),
+            0x08 => Some(PacketType::FedAuth),
             0x0E | 0x0F => Some(PacketType::TransactionManager),
             0x10 => Some(PacketType::Login7),
             0x11 => Some(PacketType::Sspi),
@@ -123,11 +125,18 @@ impl PacketHeader {
 }
 
 /// A reassembled TDS message payload.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Packet {
     pub ptype: u8,
     pub status: u8,
     pub data: Vec<u8>,
+}
+
+impl std::fmt::Debug for Packet {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.debug_struct("Packet").field("ptype", &self.ptype).field("status", &self.status)
+            .field("payload_len", &self.data.len()).finish()
+    }
 }
 
 impl Packet {
@@ -194,6 +203,11 @@ pub async fn read_packet_with_limit_async<R: AsyncRead + Unpin>(
             .await
             .map_err(CasError::Io)?;
         let next = PacketHeader::parse(&next_hdr_buf)?;
+        if next.ptype != first.ptype
+            && matches!(PacketType::from_u8(first.ptype), Some(PacketType::Login7 | PacketType::Sspi | PacketType::PreLogin | PacketType::FedAuth))
+        {
+            return Err(CasError::Protocol("Tipo de pacote mudou durante a negociação TDS.".into()));
+        }
         debug!(
             ptype = next.ptype,
             status = next.status,
@@ -373,12 +387,20 @@ pub struct PreLoginVersion {
 }
 
 impl PreLoginVersion {
-    /// SQL Server 2022 compatibility version (16.0.1000.6).
+    /// SQL Server 2022 RTM (16.0.1000.6). Histórica: o servidor anuncia `SQL_SERVER_2025`.
     pub const SQL_SERVER_2022: Self = Self {
         major: 16,
         minor: 0,
         build: 1000,
         subbuild: 6,
+    };
+
+    /// SQL Server 2025 RTM (17.0.1000.7), a versão anunciada pelo casSQL.
+    pub const SQL_SERVER_2025: Self = Self {
+        major: cassql_core::version::PRODUCT_MAJOR,
+        minor: cassql_core::version::PRODUCT_MINOR,
+        build: cassql_core::version::PRODUCT_BUILD,
+        subbuild: cassql_core::version::PRODUCT_REVISION,
     };
 
     pub fn to_bytes(self) -> [u8; 6] {
@@ -412,7 +434,7 @@ impl PreLoginVersion {
 
 impl Default for PreLoginVersion {
     fn default() -> Self {
-        Self::SQL_SERVER_2022
+        Self::SQL_SERVER_2025
     }
 }
 
@@ -502,8 +524,9 @@ pub fn parse_prelogin(data: &[u8]) -> CasResult<PreLoginRequest> {
                 }
             }
             PRELOGIN_FEDAUTHREQUIRED => {
-                if length >= 1 {
-                    fed_auth_required = Some(val[0]);
+                match val {
+                    [value @ (0 | 1)] if fed_auth_required.is_none() => fed_auth_required = Some(*value),
+                    _ => return Err(CasError::Protocol("PRELOGIN FEDAUTHREQUIRED inválido.".into())),
                 }
             }
             _ => {
@@ -536,6 +559,14 @@ pub fn encode_prelogin_response_full(
     thread_id: u32,
     mars: bool,
 ) -> Vec<u8> {
+    encode_prelogin_with_fedauth(version, encryption, instance, thread_id, mars, None)
+}
+
+/// Adiciona FEDAUTHREQUIRED somente quando solicitado; não ativa autenticação.
+pub fn encode_prelogin_with_fedauth(
+    version: PreLoginVersion, encryption: EncryptionMode, instance: &str, thread_id: u32, mars: bool,
+    fed_auth_required: Option<bool>,
+) -> Vec<u8> {
     let ver_bytes = version.to_bytes();
     let enc_bytes = [encryption.as_u8()];
     let mut inst_bytes = Vec::with_capacity(instance.len() + 1);
@@ -543,14 +574,16 @@ pub fn encode_prelogin_response_full(
     inst_bytes.push(0x00);
     let tid_bytes = thread_id.to_be_bytes();
     let mars_bytes = [if mars { 0x01 } else { 0x00 }];
+    let fed_bytes = [u8::from(fed_auth_required.unwrap_or(false))];
 
-    let options: [(u8, &[u8]); 5] = [
+    let mut options: Vec<(u8, &[u8])> = vec![
         (PRELOGIN_VERSION, &ver_bytes),
         (PRELOGIN_ENCRYPTION, &enc_bytes),
         (PRELOGIN_INSTOPT, &inst_bytes),
         (PRELOGIN_THREADID, &tid_bytes),
         (PRELOGIN_MARS, &mars_bytes),
     ];
+    if fed_auth_required.is_some() { options.push((PRELOGIN_FEDAUTHREQUIRED, &fed_bytes)); }
 
     // 5 bytes per option header + 1 terminator byte (0xFF).
     let header_len = options.len() * 5 + 1;
@@ -572,11 +605,11 @@ pub fn encode_prelogin_response_full(
     out
 }
 
-/// Encode a standard PreLogin response with SQL Server 2022 version (`16.0.1000.6`),
+/// Encode a standard PreLogin response with SQL Server 2025 version (`17.0.1000.7`),
 /// the specified `EncryptionMode`, empty instance (`0x00`), thread_id `0`, and `MARS = OFF`.
 pub fn encode_prelogin_response(encryption: EncryptionMode) -> Vec<u8> {
     encode_prelogin_response_full(
-        PreLoginVersion::SQL_SERVER_2022,
+        PreLoginVersion::SQL_SERVER_2025,
         encryption,
         "",
         0,
@@ -587,4 +620,22 @@ pub fn encode_prelogin_response(encryption: EncryptionMode) -> Vec<u8> {
 /// Backward-compatible PreLogin response using `EncryptionMode::NotSup`.
 pub fn prelogin_response() -> Vec<u8> {
     encode_prelogin_response(EncryptionMode::NotSup)
+}
+
+#[cfg(test)]
+mod fedauth_tests {
+    use super::*;
+
+    #[test]
+    fn prelogin_opt_in_preserva_formato_anterior() {
+        let version = PreLoginVersion::SQL_SERVER_2025;
+        let old = encode_prelogin_response_full(version, EncryptionMode::Req, "", 0, false);
+        assert_eq!(old, encode_prelogin_with_fedauth(version, EncryptionMode::Req, "", 0, false, None));
+        for value in [false, true] {
+            let bytes = encode_prelogin_with_fedauth(version, EncryptionMode::Req, "", 0, false, Some(value));
+            assert_eq!(parse_prelogin(&bytes).unwrap().fed_auth_required, Some(u8::from(value)));
+            assert_eq!(&bytes[25..30], &[6, 0, 44, 0, 1]);
+        }
+        assert_eq!(PacketType::from_u8(8), Some(PacketType::FedAuth));
+    }
 }

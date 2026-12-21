@@ -1,5 +1,5 @@
 // Geração pura de T-SQL para administração de bancos (sem DOM; testável no Node).
-// Área: ADMIN-DB. Tudo que vem do usuário passa por qn()/qs().
+// Dono: agente ADMIN-DB. Tudo que vem do usuário passa por qn()/qs().
 import { qn, qs } from '../sql.js';
 
 export const joinGo = (stmts) => stmts.filter(Boolean).join('\nGO\n');
@@ -10,7 +10,7 @@ const ident = (s) => { if (!/^[A-Za-z0-9_]+$/.test(String(s))) throw new Error(`
 
 // ---------------------------------------------------------------------------------------------
 // Arquivos de banco
-// NOTE: file = {name, type:'ROWS'|'LOG', filegroup, sizeMB, growthMode:'none'|'mb'|'percent', growth, maxMB:null=ilimitado, path, fileName}
+// ponytail: file = {name, type:'ROWS'|'LOG', filegroup, sizeMB, growthMode:'none'|'mb'|'percent', growth, maxMB:null=ilimitado, path, fileName}
 // ---------------------------------------------------------------------------------------------
 export const growthClause = (f) => 'FILEGROWTH = ' + (f.growthMode === 'none' || !Number(f.growth) ? '0' : f.growthMode === 'percent' ? `${Number(f.growth)}%` : `${kb(f.growth)}KB`);
 export const maxClause = (f) => 'MAXSIZE = ' + (f.maxMB == null || f.maxMB === '' ? 'UNLIMITED' : Number(f.maxMB) === 2097152 ? '2048GB' : `${kb(f.maxMB)}KB`);

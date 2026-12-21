@@ -86,9 +86,10 @@ export function scriptRole(r, db, o) {
 
 /** A senha nunca é exportada. */
 export function scriptLogin(l, db, o) {
-  const body = [
-    `/* Por segurança, a senha foi substituída */\nCREATE LOGIN ${qn(l.name)} WITH PASSWORD=${templateParam('senha', 'nvarchar', '')}, DEFAULT_DATABASE=${qn(l.defaultDb || 'master')}, DEFAULT_LANGUAGE=${qn(l.defaultLanguage || 'us_english')}, CHECK_EXPIRATION=${l.checkExpiration ? 'ON' : 'OFF'}, CHECK_POLICY=${l.checkPolicy ? 'ON' : 'OFF'}`,
-  ];
+  const defaults = `DEFAULT_DATABASE=${qn(l.defaultDb || 'master')}, DEFAULT_LANGUAGE=${qn(l.defaultLanguage || 'us_english')}`;
+  const body = [l.windows
+    ? `CREATE LOGIN ${qn(l.name)} FROM WINDOWS WITH ${defaults}`
+    : `/* Por segurança, a senha foi substituída */\nCREATE LOGIN ${qn(l.name)} WITH PASSWORD=${templateParam('senha', 'nvarchar', '')}, ${defaults}, CHECK_EXPIRATION=${l.checkExpiration ? 'ON' : 'OFF'}, CHECK_POLICY=${l.checkPolicy ? 'ON' : 'OFF'}`];
   if (l.disabled) body.push(`ALTER LOGIN ${qn(l.name)} DISABLE`);
   for (const r of l.roles || []) body.push(`ALTER SERVER ROLE ${qn(r)} ADD MEMBER ${qn(l.name)}`);
   return frame({ ...o, includeUse: false }, null, 'Login', qn(l.name), body);

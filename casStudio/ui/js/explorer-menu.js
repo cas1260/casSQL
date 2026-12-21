@@ -1,4 +1,4 @@
-// Menus de contexto do Pesquisador de Objetos (e dos Detalhes). Ações chamam módulos de outras áreas via studio.invoke.
+// Menus de contexto do Pesquisador de Objetos (e dos Detalhes). Ações chamam módulos de outros agentes via studio.invoke.
 import { alertBox, copyText, toast, showError, errText, showDialog, select, h, field } from './ui.js';
 import { studio } from './studio.js';
 import * as S from './explorer-sql.js';

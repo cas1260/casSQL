@@ -14,7 +14,7 @@
     casSQL-setup.exe /D=C:\caminho   diretorio de destino
     casSQL-setup.exe /EXTRACT=C:\x   apenas extrai, nao instala
 
-  NOTE: self-extractor em vez de MSI/Inno. Teto: nao aparece em "Adicionar ou
+  ponytail: self-extractor em vez de MSI/Inno. Teto: nao aparece em "Adicionar ou
   remover programas" e nao tem rollback transacional. Instale o Inno Setup 6 e
   rode build-windows.ps1 novamente para obter o instalador nativo completo.
 #>

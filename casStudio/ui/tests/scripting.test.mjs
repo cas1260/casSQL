@@ -1,4 +1,4 @@
-// Testes da área SCRIPTING: geradores puros (sem DOM, sem servidor).
+// Testes do agente SCRIPTING: geradores puros (sem DOM, sem servidor).
 import assert from 'node:assert/strict';
 import { withDefaults, joinBatches, normKind, orderByDependency } from '../js/scripting-gen.js';
 import * as TB from '../js/scripting-table.js';
@@ -137,6 +137,12 @@ export function segurancaNuncaExportaSenha() {
   assert.match(joinBatches(OB.scriptUser({ name: 'u2', login: null, defaultSchema: null }, 'd', opts({ headers: false }))), /CREATE USER \[u2\] WITHOUT LOGIN/);
 }
 
+export function versaoDestino2025() {
+  assert.equal(withDefaults().targetVersion, 'SQL Server 2025');
+  const sql = joinBatches(OB.scriptDatabase({ name: 'db2', collation: null, compat: 170, recovery: 'FULL', readOnly: false, userAccess: 'MULTI_USER', files: [] }, 'master', opts({ headers: false })));
+  assert.match(sql, /ALTER DATABASE \[db2\] SET COMPATIBILITY_LEVEL = 170\nGO/);
+}
+
 export function bancoEJob() {
   const sql = joinBatches(OB.scriptDatabase({ name: 'db1', collation: 'SQL_Latin1_General_CP1_CI_AS', compat: 160, recovery: 'FULL', readOnly: false, userAccess: 'MULTI_USER', files: [
     { name: 'db1', physical: "C:\\d'x\\db1.mdf", type: 'ROWS', sizeKb: 1024, maxKb: null, growthKb: 1024, percent: false },
@@ -215,6 +221,16 @@ export function ordemDoAssistente() {
 }
 
 import * as ED from '../js/editdata-sql.js';
+import { hasOriginalSource } from '../js/editdata.js';
+import { sqlRoles, sqlAppRoles } from '../js/explorer-meta.js';
+
+export function editdataExigeConsultaOriginalComResultadoUnico() {
+  const sql = sqlRoles();
+  assert.equal(hasOriginalSource(sql, sql, 1), true);
+  assert.equal(hasOriginalSource(sqlAppRoles(), sql, 1), false);
+  assert.equal(hasOriginalSource(sql, sql, 2), false);
+}
+
 const edCols = [
   { name: 'Id', type: 'int', identity: true }, { name: 'Nome', type: 'nvarchar(50)' }, { name: 'Ativo', type: 'bit' },
   { name: 'Saldo', type: 'decimal(18,2)' }, { name: 'Dt', type: 'datetime2(3)' }, { name: 'Bin', type: 'varbinary(max)' }, { name: 'Rv', type: 'timestamp' },

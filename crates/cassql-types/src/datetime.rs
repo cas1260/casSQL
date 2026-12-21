@@ -320,7 +320,7 @@ pub fn format_datetime_with_style(
         14 | 114 => format!("{}:{:03}", dt.format("%H:%M:%S"), ms),
         20 | 120 => dt.format("%Y-%m-%d %H:%M:%S").to_string(),
         21 | 121 | 25 => format!("{}.{:03}", dt.format("%Y-%m-%d %H:%M:%S"), ms),
-        // TYP: estilos 130/131 (Hijri em ingles: NOTE: sem calendario Hijri, usa o gregoriano com o formato dd mon yyyy hh:mi:ss:mmmAM).
+        // TYP: estilos 130/131 (Hijri em ingles: ponytail: sem calendario Hijri, usa o gregoriano com o formato dd mon yyyy hh:mi:ss:mmmAM).
         130 | 131 => {
             let h12 = match dt.hour() % 12 {
                 0 => 12,
@@ -699,7 +699,10 @@ fn has_tz_suffix(s: &str) -> bool {
 /// Adds `months` to a `NaiveDate`, clamping the day to the last day of the target month
 /// (SQL Server DATEADD month/year semantics: e.g. Jan 31 + 1 month = Feb 28/29).
 pub fn add_months_clamped(date: NaiveDate, months: i64) -> CasResult<NaiveDate> {
-    let total_months = (date.year() as i64) * 12 + (date.month0() as i64) + months;
+    // `number` é bigint desde o SQL Server 2025: `DATEADD(month, 9223372036854775807, ..)` estourava a soma (pânico em depuração)
+    let total_months = ((date.year() as i64) * 12 + (date.month0() as i64))
+        .checked_add(months)
+        .ok_or_else(|| conversion_date_error("Adding value caused date overflow"))?;
     let new_year = total_months.div_euclid(12);
     let new_month0 = total_months.rem_euclid(12) as u32;
     let new_year_i32 =
@@ -871,8 +874,13 @@ fn add_part_to_naive_dt(dt: NaiveDateTime, part: DatePart, number: i64) -> CasRe
 
 /// SQL Server `DATEDIFF` / `DATEDIFF_BIG`: counts datepart boundary crossings from `start` to `end`.
 pub fn datediff(part: DatePart, start: &SqlValue, end: &SqlValue) -> CasResult<i64> {
-    let (s_dt, _) = sql_value_to_datetime_parts(start)?;
-    let (e_dt, _) = sql_value_to_datetime_parts(end)?;
+    let utc = |val: &SqlValue| {
+        let (dt, offset) = sql_value_to_datetime_parts(val)?;
+        dt.checked_sub_signed(Duration::seconds(i64::from(offset.unwrap_or(0))))
+            .ok_or_else(|| conversion_date_error("DATEDIFF datetime overflow"))
+    };
+    let s_dt = utc(start)?;
+    let e_dt = utc(end)?;
 
     let s_days = naive_date_to_days(s_dt.date()) as i64;
     let e_days = naive_date_to_days(e_dt.date()) as i64;
@@ -931,6 +939,15 @@ pub fn datediff(part: DatePart, start: &SqlValue, end: &SqlValue) -> CasResult<i
         }
     };
     Ok(diff)
+}
+
+#[test]
+fn datediff_fronteiras_utc() {
+    let antes = SqlValue::DateTimeOffset(-1, 7200);
+    let depois = SqlValue::DateTimeOffset(0, -10800);
+    assert_eq!(datediff(DatePart::Day, &antes, &depois).unwrap(), 1);
+    assert_eq!(datediff(DatePart::Nanosecond, &depois, &antes).unwrap(), -100);
+    assert_eq!(datediff(DatePart::Hour, &depois, &SqlValue::DateTime(0)).unwrap(), 0);
 }
 
 /// SQL Server `DATEPART(datepart, date)`.

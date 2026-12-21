@@ -197,7 +197,21 @@ fn encode_error_or_info(
     buf.extend_from_slice(&number.to_le_bytes());
     buf.push(state);
     buf.push(severity);
-    push_us_varchar(&mut buf, message);
+    // O comprimento do token é `u16` em BYTES: uma mensagem que cita um valor enorme (245 com um texto de 40 mil caracteres)
+    // dava a volta no campo e o fluxo TDS saía malformado (o cliente perdia o lote seguinte). Teto em caracteres: ERROR 2047
+    // (o máximo de mensagem do RAISERROR), INFO 8000 (o do PRINT); os dois cabem com folga no `u16`.
+    // O teto conta unidades UTF-16 (o que vai no fio), sem partir um par substituto ao meio. ERROR acima de 2047 sai com as
+    // primeiras 2044 e reticências, como o RAISERROR do SQL Server (Learn: RAISERROR, msg_str); PRINT é só cortado.
+    let (teto, corte, fim) = if token == TOKEN_ERROR { (2047, 2044, "...") } else { (8000, 8000, "") };
+    let message: String = if message.encode_utf16().count() <= teto {
+        message.to_string()
+    } else {
+        let mut unidades = 0;
+        let mut m: String = message.chars().take_while(|c| { unidades += c.len_utf16(); unidades <= corte }).collect();
+        m.push_str(fim);
+        m
+    };
+    push_us_varchar(&mut buf, &message);
     push_b_varchar(&mut buf, server);
     push_b_varchar(&mut buf, proc_name);
     buf.extend_from_slice(&line.to_le_bytes());
@@ -958,7 +972,7 @@ pub fn encode_typed_colmetadata(cols: &[ColumnSpec]) -> Vec<u8> {
             _ => 0,
         };
         buf.extend_from_slice(&user_type.to_le_bytes()); // UserType
-        // NOTE: tipos *N (INTN/BITN/FLTN/MONEYN/DATETIMN/GUID) exigem flag nullable; sem ele o SqlClient lê como tipo fixo sem o byte de tamanho (SELECT * corrompido).
+        // ponytail: tipos *N (INTN/BITN/FLTN/MONEYN/DATETIMN/GUID) exigem flag nullable; sem ele o SqlClient lê como tipo fixo sem o byte de tamanho (SELECT * corrompido).
         let nullable_wire = matches!(
             col.sql_type,
             SqlType::Bit

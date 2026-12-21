@@ -4,7 +4,8 @@ use cassql_types::datetime::{
     naive_time_to_ticks, sql_value_to_datetime_parts, validate_datetime_range, DatePart,
 };
 use cassql_types::SqlValue;
-use chrono::{FixedOffset, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
+use cassql_core::det;
+use chrono::{FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
 
 use crate::{expect_args, expect_args_range};
 
@@ -43,6 +44,10 @@ pub fn eval_date_func_ctx(name: &str, args: &[SqlValue], date_first: u8) -> Opti
     }
     match name {
         "GETDATE" | "CURRENT_TIMESTAMP" => Some(fn_getdate(args)),
+        // SQL Server 2025: CURRENT_DATE = CAST(GETDATE() AS date)
+        "CURRENT_DATE" => Some(expect_args("CURRENT_DATE", args, 0).map(|_| {
+            SqlValue::Date(naive_date_to_days(det::now_local().date_naive()))
+        })),
         "GETUTCDATE" => Some(fn_getutcdate(args)),
         "SYSDATETIME" => Some(fn_sysdatetime(args)),
         "SYSUTCDATETIME" => Some(fn_sysutcdatetime(args)),
@@ -73,7 +78,7 @@ pub fn eval_date_func_ctx(name: &str, args: &[SqlValue], date_first: u8) -> Opti
     }
 }
 
-/// Fixed offsets for the Windows time zone names SSMS/EF commonly use (no DST table;
+/// Fixed offsets for the Windows time zone names SSMS/EF commonly use (no DST table: ponytail,
 /// upgrade to chrono-tz if exact historical offsets are needed).
 fn tz_name_offset_secs(name: &str) -> Option<i32> {
     let n = name.trim().to_ascii_lowercase();
@@ -236,12 +241,14 @@ fn fn_date_bucket(args: &[SqlValue]) -> CasResult<SqlValue> {
             NaiveDate::from_ymd_opt(1900, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap(),
         ))
     };
-    let diff = datetime::datediff(part, &origin, &args[2])?;
+    let inicio = sql_value_to_datetime_parts(&origin)?.0;
+    let data = sql_value_to_datetime_parts(&args[2])?.0;
+    let diff = datetime::datediff(part, &rewrap_like(&origin, inicio), &rewrap_like(&args[2], data))?;
     // floor division so dates before the origin land in an earlier bucket
     let buckets = diff.div_euclid(n);
     let mut res = datetime::dateadd(part, buckets * n, &origin)?;
     // DATEDIFF counts boundaries crossed, so the candidate may overshoot the value by one bucket
-    if sql_value_to_datetime_parts(&res)?.0 > sql_value_to_datetime_parts(&args[2])?.0 {
+    if sql_value_to_datetime_parts(&res)?.0 > data {
         res = datetime::dateadd(part, (buckets - 1) * n, &origin)?;
     }
     match (&args[2], res) {
@@ -254,31 +261,31 @@ fn fn_date_bucket(args: &[SqlValue]) -> CasResult<SqlValue> {
 
 fn fn_getdate(args: &[SqlValue]) -> CasResult<SqlValue> {
     expect_args("GETDATE", args, 0)?;
-    let now = Local::now().naive_local();
+    let now = det::now_local().naive_local();
     Ok(SqlValue::DateTime(naive_datetime_to_ticks(now)))
 }
 
 fn fn_getutcdate(args: &[SqlValue]) -> CasResult<SqlValue> {
     expect_args("GETUTCDATE", args, 0)?;
-    let now = Utc::now().naive_utc();
+    let now = det::now_utc().naive_utc();
     Ok(SqlValue::DateTime(naive_datetime_to_ticks(now)))
 }
 
 fn fn_sysdatetime(args: &[SqlValue]) -> CasResult<SqlValue> {
     expect_args("SYSDATETIME", args, 0)?;
-    let now = Local::now().naive_local();
+    let now = det::now_local().naive_local();
     Ok(SqlValue::DateTime(naive_datetime_to_ticks(now)))
 }
 
 fn fn_sysutcdatetime(args: &[SqlValue]) -> CasResult<SqlValue> {
     expect_args("SYSUTCDATETIME", args, 0)?;
-    let now = Utc::now().naive_utc();
+    let now = det::now_utc().naive_utc();
     Ok(SqlValue::DateTime(naive_datetime_to_ticks(now)))
 }
 
 fn fn_sysdatetimeoffset(args: &[SqlValue]) -> CasResult<SqlValue> {
     expect_args("SYSDATETIMEOFFSET", args, 0)?;
-    let now = Local::now().fixed_offset();
+    let now = det::now_local();
     let (utc_us, off) = fixed_datetime_to_dto(now);
     Ok(SqlValue::DateTimeOffset(utc_us, off))
 }
@@ -313,8 +320,40 @@ fn fn_dateadd(args: &[SqlValue]) -> CasResult<SqlValue> {
         return Ok(SqlValue::Null);
     }
     let part = DatePart::parse(&args[0].to_string_repr())?;
+    // SQL Server 2025: number é bigint (fora dele, 8115 de to_i64).
     let number = args[1].to_i64()?;
-    datetime::dateadd(part, number, &args[2])
+    // ponytail: o valor não distingue datetime de datetime2; DateTime e literal string são anunciados como 'datetime'.
+    let type_name = match &args[2] {
+        // erro de conversão do literal continua 241. O literal "must resolve to a datetime" (Learn: DATEADD): fora de
+        // 1753..9999 é 242 ANTES da soma (`DATEADD(day, 1, '1752-12-31')` passava porque só o resultado era conferido).
+        SqlValue::String(_) => match sql_value_to_datetime_parts(&args[2])? {
+            (_, Some(_)) => "datetimeoffset",
+            (dt, None) => {
+                validate_datetime_range(dt).map_err(|_| CasError::Sql {
+                    number: 242,
+                    message: "The conversion of a varchar data type to a datetime data type resulted in an out-of-range value.".into(),
+                })?;
+                "datetime"
+            }
+        },
+        SqlValue::Date(_) => "date",
+        SqlValue::DateTime(_) => "datetime",
+        SqlValue::DateTimeOffset(..) => "datetimeoffset",
+        _ => return datetime::dateadd(part, number, &args[2]),
+    };
+    let overflow = || CasError::Sql {
+        number: 517,
+        message: format!("Adding a value to a '{}' column caused an overflow.", type_name),
+    };
+    let res = datetime::dateadd(part, number, &args[2]).map_err(|e| match e {
+        CasError::Sql { number: 241, .. } => overflow(),
+        other => other,
+    })?;
+    // Literal string vira datetime (1753-01-01 .. 9999-12-31).
+    if let (SqlValue::String(_), SqlValue::DateTime(t)) = (&args[2], &res) {
+        validate_datetime_range(datetime::ticks_to_naive_datetime(*t)?).map_err(|_| overflow())?;
+    }
+    Ok(res)
 }
 
 fn fn_datediff(args: &[SqlValue], big: bool) -> CasResult<SqlValue> {
@@ -334,6 +373,27 @@ fn fn_datediff(args: &[SqlValue], big: bool) -> CasResult<SqlValue> {
         })?;
         Ok(SqlValue::I32(i))
     }
+}
+
+#[test]
+fn datediff_mesmo_instante() {
+    let args = [
+        SqlValue::String("hour".into()),
+        SqlValue::String("2024-06-15 12:00:00 +02:00".into()),
+        SqlValue::String("2024-06-15 05:00:00 -05:00".into()),
+    ];
+    assert_eq!(eval_date_func("DATEDIFF", &args).unwrap().unwrap(), SqlValue::I32(0));
+    assert_eq!(eval_date_func("DATEDIFF_BIG", &args).unwrap().unwrap(), SqlValue::I64(0));
+}
+
+#[test]
+fn datediff_preserva_horario_local_do_date_bucket() {
+    let args = [
+        SqlValue::String("hour".into()),
+        SqlValue::I32(1),
+        SqlValue::String("2024-06-15 12:00:00 +02:00".into()),
+    ];
+    assert_eq!(fn_date_bucket(&args).unwrap().to_string_repr(), "2024-06-15 12:00:00");
 }
 
 fn fn_datepart(args: &[SqlValue]) -> CasResult<SqlValue> {

@@ -1,5 +1,7 @@
 use crate::{CasError, CasResult};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -11,6 +13,10 @@ pub struct ServerConfig {
     pub max_connections: usize,
     pub buffer_pool_pages: usize,
     pub page_size: usize,
+    #[serde(default)]
+    pub cluster: ClusterConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entra: Option<EntraConfig>,
 }
 
 impl Default for ServerConfig {
@@ -23,8 +29,269 @@ impl Default for ServerConfig {
             max_connections: 100,
             buffer_pool_pages: 1024,
             page_size: 8192,
+            cluster: ClusterConfig::default(),
+            entra: None,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EntraConfig {
+    pub helper: PathBuf,
+    pub tenant_id: uuid::Uuid,
+    pub audience: uuid::Uuid,
+    pub resource: String,
+}
+
+impl EntraConfig {
+    pub fn validate(&self) -> CasResult<()> {
+        if !self.helper.is_absolute() || self.tenant_id.is_nil() || self.audience.is_nil()
+            || !valid_entra_resource(&self.resource)
+        {
+            return Err(CasError::Invalid("Microsoft Entra exige auxiliar absoluto, tenant e audiência UUID e URI de recurso válida.".into()));
+        }
+        Ok(())
+    }
+
+    pub fn authority(&self) -> String {
+        format!("https://login.microsoftonline.com/{}", self.tenant_id)
+    }
+}
+
+pub fn valid_entra_resource(resource: &str) -> bool {
+    let Some(uri) = resource.strip_prefix("api://").or_else(|| resource.strip_prefix("https://")) else {
+        return false;
+    };
+    let host = uri.split('/').next().unwrap_or_default();
+    !host.is_empty() && !host.starts_with('.') && !host.ends_with('.') && resource.len() <= 512
+        && !resource.ends_with('/') && !resource.ends_with("/.default")
+        && host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        && uri.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'/'))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EntraIdentity {
+    pub tenant_id: uuid::Uuid,
+    pub object_id: uuid::Uuid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ClusterMode {
+    #[default]
+    Standalone,
+    Raft,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterPeer {
+    pub id: u64,
+    pub raft_addr: String,
+    pub tds_addr: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ClusterConfig {
+    pub mode: ClusterMode,
+    pub node_id: u64,
+    pub raft_listen: String,
+    pub peers: Vec<ClusterPeer>,
+    pub secret_file: Option<PathBuf>,
+    pub gateway_rw_listen: Option<String>,
+    pub gateway_ro_listen: Option<String>,
+    pub replacement_transport: Option<RaftPeerTlsConfig>,
+    pub replacement_learner: bool,
+    pub routing: Option<TdsRoutingConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sharding: Option<ShardingConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShardingConfig {
+    pub group_id: u64,
+    #[serde(default)]
+    pub groups: Vec<ShardGroup>,
+    #[serde(default)]
+    pub transport: Option<ShardTransportConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShardGroup {
+    pub group_id: u64,
+    pub peers: Vec<ClusterPeer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShardTransportConfig {
+    pub coordinator_group: u64,
+    pub ca_file: PathBuf,
+    pub cert_file: PathBuf,
+    pub key_file: PathBuf,
+    pub peers: Vec<ShardTransportPeer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShardTransportPeer {
+    pub group_id: u64,
+    pub node_id: u64,
+    pub address: SocketAddr,
+    pub server_name: String,
+    pub cert_file: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TdsRoutingConfig {
+    pub rw_listen: Option<String>,
+    pub ro_listen: Option<String>,
+    pub ca_file: PathBuf,
+    pub server_names: BTreeMap<u64, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RaftPeerTlsConfig {
+    pub ca_file: PathBuf,
+    pub cert_file: PathBuf,
+    pub key_file: PathBuf,
+    pub peers: BTreeMap<u64, RaftPeerTlsIdentity>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RaftPeerTlsIdentity {
+    pub server_name: String,
+    pub cert_file: PathBuf,
+}
+
+impl ClusterConfig {
+    pub fn validate(&self) -> CasResult<()> {
+        if self.mode == ClusterMode::Standalone {
+            return if self.sharding.is_none() {
+                Ok(())
+            } else {
+                Err(CasError::Invalid("Sharding exige modo Raft".into()))
+            };
+        }
+        if self.node_id == 0 || self.raft_listen.trim().is_empty() {
+            return Err(CasError::Invalid("cluster Raft exige node_id positivo e raft_listen preenchido".into()));
+        }
+        let mut ids = HashSet::new();
+        for peer in &self.peers {
+            if peer.id == 0 || !ids.insert(peer.id) {
+                return Err(CasError::Invalid("IDs dos nós Raft devem ser positivos e únicos".into()));
+            }
+            if peer.raft_addr.trim().is_empty() || peer.tds_addr.trim().is_empty() {
+                return Err(CasError::Invalid(format!("nó Raft {} exige raft_addr e tds_addr preenchidos", peer.id)));
+            }
+        }
+        if ids.is_empty() || ids.contains(&self.node_id) == self.replacement_learner {
+            return Err(CasError::Invalid("cluster.peers deve incluir o próprio votante e excluir o aprendiz de reposição".into()));
+        }
+        if self.replacement_learner && self.replacement_transport.is_none() {
+            return Err(CasError::Invalid("aprendiz de reposição exige transporte TLS Raft por identidade".into()));
+        }
+        if let Some(tls) = &self.replacement_transport {
+            if [&tls.ca_file, &tls.cert_file, &tls.key_file].iter().any(|path| path.as_os_str().is_empty())
+                || ids.iter().chain(std::iter::once(&self.node_id)).any(|id| !tls.peers.contains_key(id))
+                || tls.peers.iter().any(|(&id, peer)| id == 0 || peer.server_name.trim().is_empty() || peer.cert_file.as_os_str().is_empty())
+            {
+                return Err(CasError::Invalid("transporte TLS Raft exige CA, identidade local e folha por peer".into()));
+            }
+        }
+        if [&self.gateway_rw_listen, &self.gateway_ro_listen]
+            .into_iter().flatten().any(|addr| addr.trim().is_empty())
+        {
+            return Err(CasError::Invalid("endereços configurados do gateway não podem ser vazios".into()));
+        }
+        if let Some(routing) = &self.routing {
+            let listeners = [&routing.rw_listen, &routing.ro_listen];
+            if listeners.iter().all(|addr| addr.is_none()) || routing.ca_file.as_os_str().is_empty()
+                || self.peers.iter().any(|peer| !routing.server_names.contains_key(&peer.id))
+                || routing.server_names.iter().any(|(&id, name)| id == 0 || !routing_dns_name(name))
+            {
+                return Err(CasError::Invalid("Routing exige listener, CA e nomes DNS dos destinos autorizados".into()));
+            }
+        }
+        if let Some(sharding) = &self.sharding {
+            sharding.validate(&self.peers)?;
+        }
+        Ok(())
+    }
+}
+
+impl ShardingConfig {
+    fn validate(&self, local_peers: &[ClusterPeer]) -> CasResult<()> {
+        let mut group_ids = HashSet::new();
+        let mut endpoints = HashSet::new();
+        let mut identities = HashSet::new();
+        let groups = std::iter::once((self.group_id, local_peers))
+            .chain(self.groups.iter().map(|group| (group.group_id, group.peers.as_slice())));
+        for (id, peers) in groups {
+            if id == 0 || !group_ids.insert(id) || peers.is_empty() {
+                return Err(CasError::Invalid("IDs de grupos de shards devem ser positivos, únicos e ter peers".into()));
+            }
+            let mut peer_ids = HashSet::new();
+            for peer in peers {
+                if peer.id == 0 || !peer_ids.insert(peer.id) {
+                    return Err(CasError::Invalid("IDs de peers devem ser positivos e únicos no grupo do shard".into()));
+                }
+                identities.insert((id, peer.id));
+                let raft = shard_endpoint(&peer.raft_addr)?;
+                let tds = shard_endpoint(&peer.tds_addr)?;
+                let ro_port = tds.port().checked_add(1).ok_or_else(|| {
+                    CasError::Invalid("A porta TDS do shard deve permitir uma porta somente leitura".into())
+                })?;
+                let mut ro = tds;
+                ro.set_port(ro_port);
+                if [raft, tds, ro].into_iter().any(|endpoint| !endpoints.insert(endpoint)) {
+                    return Err(CasError::Invalid("Endereços Raft, TDS e somente leitura de shards devem ser distintos".into()));
+                }
+            }
+        }
+        if let Some(transport) = &self.transport {
+            if !group_ids.contains(&transport.coordinator_group)
+                || [&transport.ca_file, &transport.cert_file, &transport.key_file].iter().any(|path| path.as_os_str().is_empty())
+            {
+                return Err(CasError::Invalid("Transporte de shards exige coordenador conhecido e identidade TLS local".into()));
+            }
+            for peer in &transport.peers {
+                let address = shard_endpoint(&peer.address.to_string())?;
+                if !identities.remove(&(peer.group_id, peer.node_id)) || !endpoints.insert(address)
+                    || peer.cert_file.as_os_str().is_empty() || peer.server_name.trim().is_empty()
+                {
+                    return Err(CasError::Invalid("Transporte de shards exige identidade e endpoint distintos para cada peer".into()));
+                }
+            }
+            if !identities.is_empty() {
+                return Err(CasError::Invalid("Transporte de shards não cobre todos os peers anunciados".into()));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn shard_endpoint(value: &str) -> CasResult<SocketAddr> {
+    let addr: SocketAddr = value.parse().map_err(|_| CasError::Invalid("Endpoint de shard exige IP:porta".into()))?;
+    let ip = addr.ip().to_canonical();
+    if addr.port() == 0 || ip.is_unspecified() || ip.is_multicast() || ip == std::net::Ipv4Addr::BROADCAST {
+        return Err(CasError::Invalid("Endpoint de shard exige IP unicast concreto e porta positiva".into()));
+    }
+    if ip == addr.ip() {
+        Ok(addr)
+    } else {
+        Ok(SocketAddr::new(ip, addr.port()))
+    }
+}
+
+fn routing_dns_name(name: &str) -> bool {
+    name.len() <= 253 && name.split('.').all(|label| !label.is_empty() && label.len() <= 63
+        && !label.starts_with('-') && !label.ends_with('-')
+        && label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'))
 }
 
 impl ServerConfig {
@@ -93,6 +360,8 @@ mod tests {
             max_connections: 250,
             buffer_pool_pages: 2048,
             page_size: 8192,
+            cluster: ClusterConfig::default(),
+            entra: None,
         };
 
         cfg.save(&path).unwrap();
@@ -103,6 +372,44 @@ mod tests {
         assert_eq!(loaded_or_def, cfg);
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn test_server_config_legacy_json_defaults_to_standalone() {
+        let expected = ServerConfig::default();
+        let mut json = serde_json::to_value(&expected).unwrap();
+        json.as_object_mut().unwrap().remove("cluster");
+        let loaded: ServerConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(loaded, expected);
+        assert_eq!(loaded.cluster.mode, ClusterMode::Standalone);
+        loaded.cluster.validate().unwrap();
+    }
+
+    #[test]
+    fn sharding_valida_grupos_sem_mudar_o_raft_legado() {
+        let mut cluster: ClusterConfig = serde_json::from_value(serde_json::json!({
+            "mode": "raft", "node_id": 1, "raft_listen": "127.0.0.1:17600",
+            "peers": [{"id": 1, "raft_addr": "127.0.0.1:17600", "tds_addr": "127.0.0.1:17601"}]
+        })).unwrap();
+        assert!(cluster.sharding.is_none());
+        cluster.validate().unwrap();
+
+        cluster.sharding = Some(ShardingConfig {
+            group_id: 1,
+            groups: vec![ShardGroup { group_id: 2, peers: vec![ClusterPeer {
+                id: 1, raft_addr: "127.0.0.1:17603".into(), tds_addr: "127.0.0.1:17604".into(),
+            }] }],
+            transport: None,
+        });
+        cluster.validate().unwrap();
+        let mut invalid = cluster.clone();
+        invalid.sharding.as_mut().unwrap().groups[0].group_id = 1;
+        assert!(invalid.validate().is_err());
+        let mut invalid = cluster.clone();
+        invalid.sharding.as_mut().unwrap().groups[0].peers[0].raft_addr = "[::ffff:127.0.0.1]:17602".into();
+        assert!(invalid.validate().is_err());
+        cluster.mode = ClusterMode::Standalone;
+        assert!(cluster.validate().is_err());
     }
 
     #[test]

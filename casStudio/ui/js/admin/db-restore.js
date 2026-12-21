@@ -1,4 +1,4 @@
-// Restaurar Banco de Dados. Área: ADMIN-DB.
+// Restaurar Banco de Dados. Dono: agente ADMIN-DB.
 import { studio } from '../studio.js';
 import { qs, qn } from '../sql.js';
 import { h, clear, showDialog, alertBox, confirmBox, checkbox, radio, select, simpleTable, listBox } from '../ui.js';

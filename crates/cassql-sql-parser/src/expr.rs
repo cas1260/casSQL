@@ -225,46 +225,9 @@ impl Parser {
         }
     }
 
+    /// Operandos de comparação: `& ^ |` estão no mesmo nível do `+` (ver `parse_additive`).
     pub(crate) fn parse_bitwise_or(&mut self) -> CasResult<Expr> {
-        let mut left = self.parse_bitwise_xor()?;
-        while matches!(self.peek(), Token::Pipe) {
-            self.advance();
-            let right = self.parse_bitwise_xor()?;
-            left = Expr::Binary {
-                left: Box::new(left),
-                op: BinOp::BitOr,
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
-    }
-
-    fn parse_bitwise_xor(&mut self) -> CasResult<Expr> {
-        let mut left = self.parse_bitwise_and()?;
-        while matches!(self.peek(), Token::Caret) {
-            self.advance();
-            let right = self.parse_bitwise_and()?;
-            left = Expr::Binary {
-                left: Box::new(left),
-                op: BinOp::BitXor,
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
-    }
-
-    fn parse_bitwise_and(&mut self) -> CasResult<Expr> {
-        let mut left = self.parse_additive()?;
-        while matches!(self.peek(), Token::Ampersand) {
-            self.advance();
-            let right = self.parse_additive()?;
-            left = Expr::Binary {
-                left: Box::new(left),
-                op: BinOp::BitAnd,
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
+        self.parse_additive()
     }
 
     fn parse_additive(&mut self) -> CasResult<Expr> {
@@ -274,6 +237,14 @@ impl Parser {
             let op = match self.peek() {
                 Token::Plus => BinOp::Add,
                 Token::Minus => BinOp::Sub,
+                // PAR: `||` (SQL Server 2025) tem a mesma precedência do `+`, avaliado da esquerda para a direita
+                Token::Concat => BinOp::Concat,
+                // `&`, `^` e `|` ficam no mesmo nível do `+` e do `||` (Learn: Operator precedence, nível 3; ScriptDOM TSql170.g
+                // `expressionBinaryPri2`); abaixo dele, `4 | 1 || '0'` virava `4 | (1 || '0')` = 14 (SQL Server: '50'), e uma
+                // cadeia de 60 mil `|` (laço sem teto) derrubava o servidor por estouro de pilha.
+                Token::Ampersand => BinOp::BitAnd,
+                Token::Caret => BinOp::BitXor,
+                Token::Pipe => BinOp::BitOr,
                 _ => break,
             };
             n += 1;
@@ -352,6 +323,9 @@ impl Parser {
 
     fn parse_postfix(&mut self) -> CasResult<Expr> {
         let mut expr = self.parse_primary()?;
+        // cada sufixo (COLLATE, AT TIME ZONE, método xml) aninha a árvore um nível: sem o teto, 60 mil `COLLATE` em cadeia
+        // montavam uma árvore de 60 mil níveis e a pilha do servidor estourava (o processo inteiro caía)
+        let mut n = 0usize;
         loop {
             if matches!(self.peek(), Token::Collate) {
                 self.advance();
@@ -385,6 +359,8 @@ impl Parser {
             } else {
                 break;
             }
+            n += 1;
+            self.chain_step(n)?;
         }
         Ok(expr)
     }
@@ -464,7 +440,7 @@ impl Parser {
         self.advance();
         self.advance();
         let seq = self.parse_object_name()?;
-        // NOTE: `OVER (ORDER BY ..)` é lido e descartado (a sequência é consumida na ordem de avaliação
+        // ponytail: `OVER (ORDER BY ..)` é lido e descartado (a sequência é consumida na ordem de avaliação
         // das linhas); implementar a ordenação quando o executor tiver função de janela com efeito colateral.
         if matches!(self.peek(), Token::Over) {
             self.advance();
@@ -720,7 +696,7 @@ impl Parser {
 
     /// PAR: argumentos de JSON_OBJECT(k:v, ...) / JSON_ARRAY(...) com `[NULL|ABSENT] ON NULL` final.
     /// Chaves e valores saem achatados `k1, v1, k2, v2`; `ABSENT ON NULL` vira um último literal de texto
-    /// (convenção do executor). NOTE: `NULL ON NULL` é o padrão do executor e é descartado.
+    /// (convenção do executor). ponytail: `NULL ON NULL` é o padrão do executor e é descartado.
     fn parse_json_ctor_args(&mut self, is_object: bool) -> CasResult<Vec<FunctionArg>> {
         let mut args = Vec::new();
         let is_on_null = |p: &Parser| {
@@ -878,6 +854,45 @@ impl Parser {
                         try_cast: up == "TRY_PARSE",
                     });
                 }
+                // PAR: SQL Server 2025 `JSON_OBJECTAGG(k : v [NULL|ABSENT ON NULL] [RETURNING JSON])` e
+                // `JSON_ARRAYAGG(v [ORDER BY ...] [NULL|ABSENT ON NULL] [RETURNING JSON])`. Args: `k, v` / `v`, mais o
+                // texto da cláusula de NULL quando escrita; o ORDER BY vai em `within_group`. RETURNING JSON é descartado.
+                "JSON_OBJECTAGG" | "JSON_ARRAYAGG" => {
+                    let mut args = vec![FunctionArg::Expr(self.parse_expr()?)];
+                    if up == "JSON_OBJECTAGG" {
+                        self.expect(&Token::Colon)?;
+                        args.push(FunctionArg::Expr(self.parse_expr()?));
+                    }
+                    let mut within_group = Vec::new();
+                    if up == "JSON_ARRAYAGG" && matches!(self.peek(), Token::Order) {
+                        self.advance();
+                        self.expect(&Token::By)?;
+                        within_group = self.parse_order_by_list()?;
+                    }
+                    let absent = matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("absent"));
+                    if (absent || matches!(self.peek(), Token::Null))
+                        && matches!(self.peek_at(1), Token::On)
+                        && matches!(self.peek_at(2), Token::Null)
+                    {
+                        self.advance();
+                        self.advance();
+                        self.advance();
+                        let clause = if absent { "ABSENT ON NULL" } else { "NULL ON NULL" };
+                        args.push(FunctionArg::Expr(Expr::Literal(Literal::String(clause.into()))));
+                    }
+                    if matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("returning")) {
+                        self.advance();
+                        self.expect(&Token::Json)?;
+                    }
+                    self.expect(&Token::RParen)?;
+                    return Ok(Expr::Function {
+                        name,
+                        distinct: false,
+                        args,
+                        over: None,
+                        within_group,
+                    });
+                }
                 "JSON_OBJECT" | "JSON_ARRAY" => {
                     let args = self.parse_json_ctor_args(up == "JSON_OBJECT")?;
                     self.expect(&Token::RParen)?;
@@ -948,6 +963,11 @@ impl Parser {
         } else {
             None
         };
+        // "Use of DISTINCT is not allowed with the OVER clause." (erro 10759; a sintaxe analítica do PRODUCT só aceita ALL):
+        // sem isto `PRODUCT(DISTINCT x) OVER ()` e `SUM(DISTINCT x) OVER ()` ignoravam o DISTINCT.
+        if distinct && over.is_some() {
+            return Err(cassql_core::CasError::Sql { number: 10759, message: "Use of DISTINCT is not allowed with the OVER clause.".into() });
+        }
 
         Ok(Expr::Function {
             name,

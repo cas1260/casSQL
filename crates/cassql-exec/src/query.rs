@@ -30,6 +30,9 @@ pub fn widen_inferred_type(ty: SqlType) -> SqlType {
         SqlType::NVarChar { max: Some(_) } => SqlType::NVarChar { max: Some(4000) },
         SqlType::VarChar { max: Some(_) } => SqlType::VarChar { max: Some(8000) },
         SqlType::VarBinary { max: Some(_) } => SqlType::VarBinary { max: Some(8000) },
+        // Decimal inferido de um valor traz a precisão mínima DAQUELE valor; o encoder TDS corta a magnitude no
+        // tamanho da precisão anunciada e corrompia linhas maiores. Anuncia 38 (como o binder em SUM/AVG/PRODUCT).
+        SqlType::Decimal { scale, .. } | SqlType::Numeric { scale, .. } => SqlType::Decimal { precision: 38, scale },
         other => other,
     }
 }
@@ -81,8 +84,174 @@ pub fn infer_column_type_from_rows(
                 SqlType::VarBinary { max: Some(limit) }
             }
         }
+        // precisão 38 (widen_inferred_type) e a MAIOR escala entre as linhas, limitada pelos dígitos inteiros: o encoder reescala
+        // as de escala menor. Sem nenhuma linha decimal o tipo veio do `fallback` (ex.: tipo declarado do OUTPUT) e fica como está.
+        SqlType::Decimal { scale, precision } => {
+            let dec = || {
+                rows.iter().filter_map(move |r| match r.get(col_idx) {
+                    Some(SqlValue::Decimal { value, scale }) => Some((*value, *scale)),
+                    _ => None,
+                })
+            };
+            // os inteiros das outras linhas também ocupam dígitos: `VALUES (0.1234...890), (12345678901)` anunciava (38,30) e o
+            // 12345678901 não cabia (o ODBC abortava a leitura e o `SELECT INTO` criava uma coluna que dava 8115; Neo r15)
+            let inteiros = || {
+                rows.iter().filter_map(move |r| match r.get(col_idx) {
+                    Some(v @ (SqlValue::I8(_) | SqlValue::I16(_) | SqlValue::I32(_) | SqlValue::I64(_))) => {
+                        v.to_i64().ok().map(|n| (i128::from(n), 0u8))
+                    }
+                    _ => None,
+                })
+            };
+            match dec().map(|(_, s)| s).max() {
+                Some(s) => SqlType::Decimal { precision: 38, scale: decimal_scale_that_fits(s.max(scale), 0, dec().chain(inteiros())) },
+                None => SqlType::Decimal { precision, scale },
+            }
+        }
         other => other,
     }
+}
+
+/// Escala de uma coluna `decimal(38, s)` que comporta os valores dados: a maior escala pedida, reduzida para os dígitos inteiros
+/// caberem nos 38 (`12345.6` com `0.1` em `decimal(38,38)` pediria escala 38 e não comportaria o `12345`; vira 33, como a
+/// regra de tipos do SQL Server). Sem a redução o encoder TDS cortava a magnitude e o `SELECT INTO` criava uma coluna que
+/// recusava os próprios dados (8115).
+/// Dígitos inteiros que o tipo exige quando se junta a um decimal (a regra de tipos do SQL Server: `int` = 10). `decimal(38, s)`
+/// e o que não é número contam 0: aí valem os dígitos dos valores. ponytail: `decimal(38,s)` declarado também conta só pelos
+/// valores; a escala pode sair maior que a do SQL Server, sempre comportando os dados.
+fn digitos_inteiros_do_tipo(t: &SqlType) -> u8 {
+    match t {
+        SqlType::Decimal { precision, scale } | SqlType::Numeric { precision, scale } if *precision < 38 => precision.saturating_sub(*scale),
+        SqlType::TinyInt => 3,
+        SqlType::SmallInt => 5,
+        SqlType::Int => 10,
+        SqlType::BigInt => 19,
+        SqlType::SmallMoney => 6,
+        SqlType::Money => 15,
+        _ => 0,
+    }
+}
+
+/// `declarados` = dígitos inteiros que os TIPOS já exigem (`int` = 10); os valores só completam o que o tipo não diz.
+fn decimal_scale_that_fits(scale: u8, declarados: u8, vals: impl Iterator<Item = (i128, u8)>) -> u8 {
+    let int_digits = vals
+        .map(|(v, s)| {
+            let inteiro = v.unsigned_abs() / 10u128.pow(u32::from(s.min(38)));
+            if inteiro == 0 { 0 } else { inteiro.ilog10() as u8 + 1 }
+        })
+        .fold(declarados, u8::max);
+    scale.min(38u8.saturating_sub(int_digits))
+}
+
+/// Coluna anunciada como inteiro cujas linhas trazem decimal, float ou inteiro mais largo (`ISNULL(SUM(d), 0)`: o 1º
+/// argumento tem tipo desconhecido e o `0` dava `int`; `VALUES (1), (2.5)`): o encoder TDS cortaria a fração ou os bytes
+/// altos. Devolve o tipo que comporta as linhas. `tipo_conta`: os dígitos inteiros do tipo `t` entram na conta da escala. Em
+/// `VALUES`, `t` é o tipo de uma linha e conta; no `ISNULL`, `t` é só o do 2º argumento, que é convertido ao tipo do 1º sem
+/// mudar a escala dele (`ISNULL(SUM(decimal(38,30)), 0)` é `decimal(38,30)`; contar o `int` do `0` arredondava para 28).
+fn promote_int_column(rows: &[Vec<SqlValue>], col_idx: usize, t: SqlType, tipo_conta: bool) -> SqlType {
+    let vals = || rows.iter().filter_map(move |r| r.get(col_idx));
+    if vals().any(|v| matches!(v, SqlValue::F64(_) | SqlValue::F32(_))) {
+        return SqlType::Float { n: 53 };
+    }
+    if let Some(s) = vals().filter_map(|v| if let SqlValue::Decimal { scale, .. } = v { Some(*scale) } else { None }).max() {
+        // a escala cede aos dígitos inteiros do tipo (`int` = 10) e dos valores: `VALUES (1), (1234...789.5), (0.123456789012)`
+        // anunciava `decimal(38,12)` com um valor de 29 dígitos inteiros (o cliente abortava a leitura; Neo r14)
+        let inteiros = vals().filter_map(|v| match v {
+            SqlValue::Decimal { value, scale } => Some((*value, *scale)),
+            SqlValue::I8(_) | SqlValue::I16(_) | SqlValue::I32(_) | SqlValue::I64(_) => v.to_i64().ok().map(|n| (i128::from(n), 0)),
+            _ => None,
+        });
+        let declarados = if tipo_conta { digitos_inteiros_do_tipo(&t) } else { 0 };
+        return SqlType::Decimal { precision: 38, scale: decimal_scale_that_fits(s, declarados, inteiros) };
+    }
+    let rank = |t: &SqlType| match t {
+        SqlType::TinyInt => 0,
+        SqlType::SmallInt => 1,
+        SqlType::BigInt => 3,
+        _ => 2,
+    };
+    let widest = vals()
+        .filter_map(|v| match v {
+            SqlValue::I8(_) => Some(SqlType::TinyInt),
+            SqlValue::I16(_) => Some(SqlType::SmallInt),
+            SqlValue::I32(_) => Some(SqlType::Int),
+            SqlValue::I64(_) => Some(SqlType::BigInt),
+            _ => None,
+        })
+        .max_by_key(rank);
+    match widest {
+        Some(w) if rank(&w) > rank(&t) => w,
+        _ => t,
+    }
+}
+
+/// `ISNULL(<1º argumento de tipo desconhecido>, y)` recebeu o tipo de `y` (`0`, `''`), mas o resultado tem o tipo do 1º
+/// argumento, que só as linhas revelam: texto vira nvarchar que comporta todas (antes o `0` impunha `int` e `'abc'` chegava
+/// como `0`; o `varchar(1)` de `''` fazia o ODBC falhar na leitura), data e guid ficam com o próprio tipo, número segue
+/// `promote_int_column`.
+fn promote_isnull_column(rows: &[Vec<SqlValue>], col_idx: usize, t: SqlType) -> SqlType {
+    let vals = || rows.iter().filter_map(move |r| r.get(col_idx));
+    if vals().any(|v| matches!(v, SqlValue::String(_))) {
+        let long = vals().any(|v| matches!(v, SqlValue::String(s) if s.encode_utf16().count() > 4000));
+        return SqlType::NVarChar { max: if long { None } else { Some(4000) } };
+    }
+    let temporal = vals().find(|v| {
+        matches!(v, SqlValue::Date(_) | SqlValue::Time(_) | SqlValue::DateTime(_) | SqlValue::DateTimeOffset(..) | SqlValue::Guid(_))
+    });
+    if let Some(v) = temporal {
+        return v.sql_type();
+    }
+    match t {
+        SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::BigInt => promote_int_column(rows, col_idx, t, false),
+        other => other,
+    }
+}
+
+/// Coluna calculada cujo tipo anunciado é numérico, de data/hora, `uniqueidentifier` ou `bit` e cujas linhas trazem texto
+/// (`CASE WHEN .. THEN 1 ELSE 'abc' END`, `ISNULL(n, 'abc')`, `ISNULL(data, '1900-01-01')`, `VALUES (1), ('abc')`): o SQL
+/// Server converte o texto ao tipo anunciado ou dá 245/241/8114/8169; o encoder TDS escrevia o valor padrão (`0`,
+/// `1970-01-01`, GUID zero, `False`) sem erro, e `SELECT INTO` gravava esse valor.
+fn coerce_text_in_numeric_column(rows: &mut [Vec<SqlValue>], col_idx: usize, ty: &SqlType) -> CasResult<()> {
+    let temporal = matches!(
+        ty,
+        SqlType::Date | SqlType::Time { .. } | SqlType::DateTime | SqlType::SmallDateTime | SqlType::DateTime2 { .. } | SqlType::DateTimeOffset { .. }
+    );
+    if !(temporal
+        || matches!(
+            ty,
+            SqlType::TinyInt
+                | SqlType::SmallInt
+                | SqlType::Int
+                | SqlType::BigInt
+                | SqlType::Decimal { .. }
+                | SqlType::Numeric { .. }
+                | SqlType::Float { .. }
+                | SqlType::Real
+                | SqlType::Money
+                | SqlType::SmallMoney
+                | SqlType::UniqueIdentifier
+                | SqlType::Bit
+        ))
+    {
+        return Ok(());
+    }
+    for row in rows.iter_mut() {
+        if let Some(v) = row.get_mut(col_idx) {
+            if let SqlValue::String(s) = v {
+                // `''` e só espaços viram o valor zero do tipo de data/hora (1900-01-01 / 00:00:00), como no SQL Server;
+                // em `uniqueidentifier` seguem dando 8169 e em numérico 245/8114 (money: 0.00, ver `convert.rs`).
+                let alvo = if temporal && s.trim().is_empty() { SqlValue::String("1900-01-01".into()) } else { v.clone() };
+                *v = cassql_types::cast(&alvo, ty)?;
+            } else if let (SqlValue::Decimal { scale: s, .. }, SqlType::Decimal { scale: ts, .. }) = (&*v, ty) {
+                // escala da coluna reduzida por `decimal_scale_that_fits`: o valor arredonda a ela (o encoder TDS cortaria).
+                // Só a escala muda (precisão 38): a precisão anunciada não é conferida aqui.
+                if s > ts {
+                    *v = cassql_types::cast(v, &SqlType::Decimal { precision: 38, scale: *ts })?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Internal relational table representation during query execution, carrying both
@@ -162,17 +331,21 @@ pub fn execute_query_top(
                 rows_affected: count,
             });
         }
-        if let Some(ref into_target) = sel.into {
-            let mut rs = execute_query_body(engine, session, query, &ctes, None)?;
-            if let Some(ref fc) = query.for_clause {
-                rs = apply_for_clause(rs, fc)?;
-            }
-            let count = materialize_select_into(engine, session, into_target, &rs)?;
-            return Ok(QueryExecOutcome::SelectInto {
-                rows_affected: count,
-                table: into_target.full_name(),
-            });
+    }
+
+    // `SELECT ... INTO t` e `SELECT ... INTO t FROM a UNION [ALL] SELECT ...`: o INTO fica no SELECT mais à esquerda e a tabela
+    // recebe o resultado da união inteira (antes, com a união, devolvia as linhas ao cliente e a tabela NÃO era criada, sem erro).
+    // A permissão (CREATE TABLE + ALTER no schema) é conferida em `sec::check_stmt` pelo MESMO `leftmost_select_into`.
+    if let Some(into_target) = leftmost_select_into(&query.body) {
+        let mut rs = execute_query_body(engine, session, query, &ctes, None)?;
+        if let Some(ref fc) = query.for_clause {
+            rs = apply_for_clause(rs, fc)?;
         }
+        let count = materialize_select_into(engine, session, into_target, &rs)?;
+        return Ok(QueryExecOutcome::SelectInto {
+            rows_affected: count,
+            table: into_target.full_name(),
+        });
     }
 
     let mut rs = execute_query_body(engine, session, query, &ctes, None)?;
@@ -180,6 +353,16 @@ pub fn execute_query_top(
         rs = apply_for_clause(rs, fc)?;
     }
     Ok(QueryExecOutcome::ResultSet(rs))
+}
+
+/// Alvo do `SELECT ... INTO` de uma união: o `INTO` fica no primeiro `SELECT` (mais à esquerda) da árvore de operações.
+/// Usado pela execução e pela checagem de permissão (`sec::check_stmt`): os dois têm de achar o mesmo alvo.
+pub(crate) fn leftmost_select_into(body: &SetExpr) -> Option<&ObjectName> {
+    match body {
+        SetExpr::SetOperation { left, .. } => leftmost_select_into(left),
+        SetExpr::Select(sel) => sel.into.as_ref(),
+        _ => None,
+    }
 }
 
 pub fn execute_query_with_outer(
@@ -235,7 +418,9 @@ fn eval_ctes(
     Ok(())
 }
 
-fn detect_recursive_cte(cte: &Cte) -> Option<(SetOperator, &SetExpr, &SetExpr)> {
+/// Usado também pela conferência de permissão (`sec::check_cte_body`): os dois têm de decidir igual o que é a âncora e o ramo
+/// recursivo de uma CTE.
+pub(crate) fn detect_recursive_cte(cte: &Cte) -> Option<(SetOperator, &SetExpr, &SetExpr)> {
     if let SetExpr::SetOperation { op, left, right } = &cte.query.body {
         if matches!(op, SetOperator::Union | SetOperator::UnionAll)
             && set_expr_references_table(right, &cte.name)
@@ -397,30 +582,255 @@ fn execute_query_body(
     )
 }
 
+/// Tamanho comum de duas colunas de texto ou de binário de uma união: o MAIOR dos dois (`varchar(10)` ∪ `varchar(50)` =
+/// `varchar(50)`; qualquer lado `max` dá `max`); o tipo é o de maior precedência (`nvarchar` vence `varchar`, `varchar` vence
+/// `char`). Antes a união ficava com o tipo do 1º ramo, e `SELECT INTO` criava a coluna pequena, com os valores do 2º ramo
+/// gravados maiores que ela.
+fn widen_set_text_type(a: &SqlType, b: &SqlType) -> Option<SqlType> {
+    use SqlType::{Binary, Char, NChar, NVarChar, VarBinary, VarChar};
+    let len = |t: &SqlType| match t {
+        Char { len } | NChar { len } | Binary { len } => Some(*len),
+        VarChar { max } | NVarChar { max } | VarBinary { max } => *max,
+        _ => None,
+    };
+    // um lado `max` (sem tamanho) torna o resultado `max`
+    let wide = match (len(a), len(b)) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        _ => None,
+    };
+    let n = matches!(a, NChar { .. } | NVarChar { .. }) || matches!(b, NChar { .. } | NVarChar { .. });
+    let var = matches!(a, VarChar { .. } | NVarChar { .. } | VarBinary { .. }) || matches!(b, VarChar { .. } | NVarChar { .. } | VarBinary { .. });
+    match (a, b) {
+        (Char { .. } | VarChar { .. } | NChar { .. } | NVarChar { .. }, Char { .. } | VarChar { .. } | NChar { .. } | NVarChar { .. }) => Some(match (n, var) {
+            // `nchar(n)`/`nvarchar(n)` vão até 4000 caracteres: `char(8000)` ∪ `nchar(1)` anunciava `nchar(8000)` (o encoder cortava
+            // em 4000 sem erro) e `char(5000)` ∪ `N'b'` criava `nvarchar(5000)` no `SELECT INTO`, tipos que não existem. Acima de
+            // 4000 o resultado é `nvarchar(max)`.
+            (true, _) if wide.is_some_and(|w| w > 4000) => NVarChar { max: None },
+            (true, true) => NVarChar { max: wide },
+            (true, false) => NChar { len: wide.unwrap_or(1) },
+            (false, true) => VarChar { max: wide },
+            (false, false) => Char { len: wide.unwrap_or(1) },
+        }),
+        (Binary { .. } | VarBinary { .. }, Binary { .. } | VarBinary { .. }) => Some(if var { VarBinary { max: wide } } else { Binary { len: wide.unwrap_or(1) } }),
+        _ => None,
+    }
+}
+
+/// `vector` com texto: o resultado é texto `(max)` (`varchar` para `char`/`varchar`, `nvarchar` para `nchar`/`nvarchar`).
+fn widen_vector_text_type(a: &SqlType, b: &SqlType) -> Option<SqlType> {
+    use SqlType::{Char, NChar, NVarChar, VarChar, Vector};
+    match (a, b) {
+        (Vector { .. }, t) | (t, Vector { .. }) => match t {
+            Char { .. } | VarChar { .. } => Some(VarChar { max: None }),
+            NChar { .. } | NVarChar { .. } => Some(NVarChar { max: None }),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Texto com binário: o binário (menor precedência) vira texto e o tamanho é o maior dos dois (`varchar(5)` ∪ `varbinary(4)` =
+/// `varchar(5)`; `char(3)` ∪ `binary(8)` = `varchar(8)`).
+fn widen_text_binary_type(a: &SqlType, b: &SqlType) -> Option<SqlType> {
+    use SqlType::{Binary, Char, NChar, NVarChar, VarBinary, VarChar};
+    let como_texto = |t: &SqlType| match t {
+        Binary { len } => Some(Char { len: *len }),
+        VarBinary { max } => Some(VarChar { max: *max }),
+        _ => None,
+    };
+    match (a, b) {
+        (Char { .. } | VarChar { .. } | NChar { .. } | NVarChar { .. }, Binary { .. } | VarBinary { .. }) => widen_set_text_type(a, &como_texto(b)?),
+        (Binary { .. } | VarBinary { .. }, Char { .. } | VarChar { .. } | NChar { .. } | NVarChar { .. }) => widen_set_text_type(&como_texto(a)?, b),
+        _ => None,
+    }
+}
+
+/// `char(n)`/`nchar(n)` e `binary(n)` têm tamanho fixo: o valor do ramo menor sai completado (`char(3)` `'ab '` numa união
+/// com `char(8)` vira `'ab      '`; `binary(2)` ganha zeros à direita), como no SQL Server.
+fn pad_set_values(rs: &mut ResultSet, col: usize, t: &SqlType) {
+    // sem tamanho fixo não há o que completar: sem esta saída cada nível da união varria de novo todas as linhas acumuladas
+    // (200 ramos `varchar`: 415 ms contra 290 da v0.1.1)
+    if !matches!(t, SqlType::Char { .. } | SqlType::NChar { .. } | SqlType::Binary { .. }) {
+        return;
+    }
+    for row in rs.rows.iter_mut() {
+        match (row.get_mut(col), t) {
+            (Some(SqlValue::String(s)), SqlType::Char { len } | SqlType::NChar { len }) => {
+                let n = s.chars().count();
+                if n < *len {
+                    s.push_str(&" ".repeat(*len - n));
+                }
+            }
+            (Some(SqlValue::Bytes(b)), SqlType::Binary { len }) if b.len() < *len => b.resize(*len, 0),
+            _ => {}
+        }
+    }
+}
+
+/// Colunas de um ramo de união que são o literal `NULL` SEM tipo (`SELECT NULL`, `SELECT NULL AS x`): o SQL Server não deixa
+/// esse `NULL` impor o tipo `int` ao outro ramo (`SELECT NULL UNION ALL SELECT 'texto'` devolve `texto`). Decide-se pelo AST,
+/// nunca pelos dados: `CAST(NULL AS t)`, coluna de tabela (mesmo vazia ou só com `NULL`), variável e subconsulta TÊM tipo
+/// e o mantêm.
+fn untyped_null_cols(body: &SetExpr, ncols: usize) -> Vec<bool> {
+    match body {
+        SetExpr::Select(sel) => {
+            // `*` expande para um número de colunas desconhecido aqui: só valem as posições ANTES do 1º item que não é expressão
+            let prefixo = sel.projection.iter().take_while(|p| matches!(p, SelectItem::Expr { .. })).count();
+            (0..ncols)
+                .map(|i| i < prefixo && matches!(sel.projection.get(i), Some(SelectItem::Expr { expr: Expr::Literal(Literal::Null), .. })))
+                .collect()
+        }
+        SetExpr::Query(q) => untyped_null_cols(&q.body, ncols),
+        SetExpr::SetOperation { left, right, .. } => {
+            let (a, b) = (untyped_null_cols(left, ncols), untyped_null_cols(right, ncols));
+            a.iter().zip(&b).map(|(x, y)| *x && *y).collect()
+        }
+        SetExpr::Values(rows) => (0..ncols)
+            .map(|i| !rows.is_empty() && rows.iter().all(|r| matches!(r.get(i), Some(Expr::Literal(Literal::Null)))))
+            .collect(),
+    }
+}
+
 /// Promotes both sides of a set operation to the higher-precedence type per column
-/// (`SELECT 1 UNION ALL SELECT 2.5` -> decimal). String vs string / variant / binary are left alone.
-fn unify_set_columns(l: &mut ResultSet, r: &mut ResultSet) -> CasResult<()> {
+/// (`SELECT 1 UNION ALL SELECT 2.5` -> decimal). Text and binary columns take the larger of the two sizes (e `char`/`binary`
+/// do ramo menor são completados); variant / xml are left alone. O tipo vem do TIPO declarado de cada ramo, não dos dados:
+/// ramo vazio ou só com `NULL` e tipado (`int`, `decimal(5,2)`, `date`...) converte os valores do outro ramo (ou dá
+/// 245/241/8114/8169) e dita a escala do decimal. `l_nulo`/`r_nulo` marcam o literal `NULL` sem tipo, que toma o tipo do outro.
+fn unify_set_columns(l: &mut ResultSet, r: &mut ResultSet, l_nulo: &[bool], r_nulo: &[bool]) -> CasResult<()> {
     use cassql_types::{cast, higher_precedence};
     let is_text = |t: &SqlType| matches!(t, SqlType::Char { .. } | SqlType::VarChar { .. } | SqlType::NChar { .. } | SqlType::NVarChar { .. });
     let is_opaque = |t: &SqlType| matches!(t, SqlType::SqlVariant | SqlType::Xml | SqlType::RowVersion | SqlType::Binary { .. } | SqlType::VarBinary { .. });
     for i in 0..l.columns.len() {
         let (lt, rt) = (l.columns[i].sql_type.clone(), r.columns[i].sql_type.clone());
-        if lt == rt || is_opaque(&lt) || is_opaque(&rt) || (is_text(&lt) && is_text(&rt)) {
+        // `NULL` literal sem tipo de um lado só: toma o tipo do outro ramo (os valores são todos NULL, nada a converter)
+        let (ln, rn) = (l_nulo.get(i).copied().unwrap_or(false), r_nulo.get(i).copied().unwrap_or(false));
+        if ln && !rn {
+            l.columns[i].sql_type = rt;
             continue;
         }
-        // an all-NULL / empty side carries only a placeholder type: nothing to promote
-        let has_val = |rs: &ResultSet| rs.rows.iter().any(|row| row.get(i).is_some_and(|v| !v.is_null()));
-        if !has_val(l) || !has_val(r) {
+        if rn && !ln {
+            r.columns[i].sql_type = lt;
+            continue;
+        }
+        // ramo SEM linhas e com o tipo-reserva `nvarchar(max)` (expressão calculada de tipo desconhecido: `0x01`,
+        // `HASHBYTES(...)`) não dita o tipo ao ramo binário: o binário mantém o seu (senão virava texto e os bytes saíam crus).
+        let eh_binario = |t: &SqlType| matches!(t, SqlType::Binary { .. } | SqlType::VarBinary { .. });
+        let reserva = |rs: &ResultSet, t: &SqlType| rs.rows.is_empty() && matches!(t, SqlType::NVarChar { max: None });
+        if reserva(l, &lt) && eh_binario(&rt) {
+            l.columns[i].sql_type = rt;
+            continue;
+        }
+        if reserva(r, &rt) && eh_binario(&lt) {
+            r.columns[i].sql_type = lt;
+            continue;
+        }
+        // `vector` com texto: o vetor vira texto `(max)`. O texto do vetor (`[1.0000000e+000,...]`) passa de qualquer tamanho do
+        // outro ramo, e o tipo do texto (`varchar(7)` de `'[4,5,6]'`) cortava o vetor em `[1.0000`.
+        if let Some(t) = widen_vector_text_type(&lt, &rt) {
+            for rs in [&mut *l, &mut *r] {
+                for row in rs.rows.iter_mut() {
+                    if let Some(v) = row.get_mut(i) {
+                        if !v.is_null() && !matches!(v, SqlValue::String(_)) {
+                            *v = cast(v, &t)?;
+                        }
+                    }
+                }
+            }
+            l.columns[i].sql_type = t.clone();
+            r.columns[i].sql_type = t;
+            continue;
+        }
+        // binário com texto: o binário (menor precedência) vira texto e o tamanho comum é o maior dos dois. Antes ficava o tipo do
+        // 1º ramo e o valor do outro ia sem converter (`binary(2)` com 3 bytes: o `sqlcmd` abortava a leitura).
+        if let Some(t) = widen_text_binary_type(&lt, &rt) {
+            for rs in [&mut *l, &mut *r] {
+                for row in rs.rows.iter_mut() {
+                    if let Some(v) = row.get_mut(i) {
+                        if matches!(v, SqlValue::Bytes(_)) {
+                            *v = cast(v, &t)?;
+                        }
+                    }
+                }
+                pad_set_values(rs, i, &t);
+            }
+            l.columns[i].sql_type = t.clone();
+            r.columns[i].sql_type = t;
+            continue;
+        }
+        // texto com texto e binário com binário: o tamanho comum é o maior dos dois ramos
+        if let Some(t) = widen_set_text_type(&lt, &rt) {
+            pad_set_values(l, i, &t);
+            pad_set_values(r, i, &t);
+            l.columns[i].sql_type = t.clone();
+            r.columns[i].sql_type = t;
+            continue;
+        }
+        // número, data e GUID têm precedência maior que `binary`: o binário converte ao tipo do outro ramo (`7 UNION ALL
+        // 0x0102` = 7 e 258; antes o binário era "opaco" e a coluna `int` recebia 0). `xml` não recebe esses tipos: o SQL
+        // Server dá o 257 (antes devolvia 0 e o `SELECT INTO` criava a tabela `int` com o texto xml, ilegível).
+        let escalar = |t: &SqlType| {
+            use SqlType::*;
+            matches!(
+                t,
+                Bit | TinyInt | SmallInt | Int | BigInt | Decimal { .. } | Numeric { .. } | Money | SmallMoney | Float { .. } | Real
+                    | Date | Time { .. } | DateTime | SmallDateTime | DateTime2 { .. } | DateTimeOffset { .. } | UniqueIdentifier
+            )
+        };
+        let binario = eh_binario;
+        let xml_com_escalar = (matches!(lt, SqlType::Xml) && escalar(&rt)) || (matches!(rt, SqlType::Xml) && escalar(&lt));
+        if xml_com_escalar {
+            let outro = if matches!(lt, SqlType::Xml) { &rt } else { &lt };
+            return Err(CasError::Sql {
+                number: 257,
+                message: format!(
+                    "Implicit conversion from data type {} to xml is not allowed. Use the CONVERT function to run this query.",
+                    sql_type_to_string(outro).split('(').next().unwrap_or("int")
+                ),
+            });
+        }
+        let bin_escalar = (binario(&lt) && escalar(&rt)) || (escalar(&lt) && binario(&rt));
+        if lt == rt || (!bin_escalar && (is_opaque(&lt) || is_opaque(&rt))) || (is_text(&lt) && is_text(&rt)) {
             continue;
         }
         let mut target = higher_precedence(&lt, &rt);
+        // `datetime2`/`time`/`datetimeoffset`: a escala é a MAIOR dos dois ramos. O tipo de maior precedência trazia a escala de um
+        // ramo só e a conversão cortava a fração de segundo do outro (`datetime2(3)` ∪ `datetime2(7)` saía `datetime2(3)`).
+        let escala_tempo = |t: &SqlType| match t {
+            SqlType::DateTime2 { scale } | SqlType::Time { scale } | SqlType::DateTimeOffset { scale } => Some(*scale),
+            // `datetime` tem escala implícita 3 (milissegundos): `datetime2(0)` ∪ `datetime` é `datetime2(3)` e o `.997` fica
+            SqlType::DateTime => Some(3),
+            _ => None,
+        };
+        if let Some(s) = escala_tempo(&lt).max(escala_tempo(&rt)) {
+            target = match target {
+                SqlType::DateTime2 { .. } => SqlType::DateTime2 { scale: s },
+                SqlType::Time { .. } => SqlType::Time { scale: s },
+                SqlType::DateTimeOffset { .. } => SqlType::DateTimeOffset { scale: s },
+                other => other,
+            };
+        }
         if matches!(target, SqlType::Decimal { .. } | SqlType::Numeric { .. }) {
-            let mut scale = 0u8;
+            // a escala é a maior entre os TIPOS dos dois ramos (um ramo vazio ou só NULL conta) e os valores
+            let escala = |t: &SqlType| match t {
+                SqlType::Decimal { scale, .. } | SqlType::Numeric { scale, .. } => *scale,
+                SqlType::Money | SqlType::SmallMoney => 4,
+                _ => 0,
+            };
+            let mut scale = escala(&lt).max(escala(&rt));
             for row in l.rows.iter().chain(r.rows.iter()) {
                 if let Some(SqlValue::Decimal { scale: s, .. }) = row.get(i) {
                     scale = scale.max(*s);
                 }
             }
+            // os dígitos inteiros limitam a escala (`12345.6` ∪ `decimal(38,38)` dava 8115): os do TIPO declarado, como a regra do
+            // SQL Server (`int` ∪ `decimal(38,38)` = `decimal(38,28)`), e os dos valores onde o tipo não diz (decimal calculado
+            // é anunciado com precisão 38)
+            let inteiros = l.rows.iter().chain(r.rows.iter()).filter_map(|row| match row.get(i) {
+                Some(SqlValue::Decimal { value, scale }) => Some((*value, *scale)),
+                Some(v @ (SqlValue::I8(_) | SqlValue::I16(_) | SqlValue::I32(_) | SqlValue::I64(_))) => v.to_i64().ok().map(|n| (i128::from(n), 0)),
+                _ => None,
+            });
+            let scale = decimal_scale_that_fits(scale, digitos_inteiros_do_tipo(&lt).max(digitos_inteiros_do_tipo(&rt)), inteiros);
             target = SqlType::Decimal { precision: 38, scale };
         }
         for rs in [&mut *l, &mut *r] {
@@ -486,9 +896,14 @@ fn execute_set_expr(
                 col_count = col_count.max(vals.len());
                 rows.push(vals);
             }
-            let columns = (0..col_count)
+            let columns: Vec<TypedColumn> = (0..col_count)
                 .map(|i| {
                     let sql_type = infer_column_type_from_rows(&rows, i, SqlType::SqlVariant);
+                    // `VALUES (1), (2.5)`: o tipo vem da 1ª linha (int) e o 2,5 chegava como 2.
+                    let sql_type = match sql_type {
+                        SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::BigInt => promote_int_column(&rows, i, sql_type, true),
+                        other => other,
+                    };
                     TypedColumn {
                         name: format!("column{}", i + 1),
                         sql_type,
@@ -496,6 +911,11 @@ fn execute_set_expr(
                     }
                 })
                 .collect();
+            // `VALUES (1), ('abc')`: o SQL Server converte o texto ao tipo numérico (maior precedência) ou dá 245;
+            // antes o encoder TDS escrevia `0` sem erro.
+            for (i, c) in columns.iter().enumerate() {
+                coerce_text_in_numeric_column(&mut rows, i, &c.sql_type)?;
+            }
             let rs = ResultSet { columns, rows };
             apply_order_and_offset(engine, session, rs, order_by, offset_fetch, ctes, outer_row)
         }
@@ -508,7 +928,8 @@ fn execute_set_expr(
                     message: "All queries combined using a UNION, INTERSECT or EXCEPT operator must have an equal number of expressions in their target lists.".into(),
                 });
             }
-            unify_set_columns(&mut lrs, &mut rrs)?;
+            let (l_nulo, r_nulo) = (untyped_null_cols(left, lrs.columns.len()), untyped_null_cols(right, rrs.columns.len()));
+            unify_set_columns(&mut lrs, &mut rrs, &l_nulo, &r_nulo)?;
             let collation = session.collation;
             let columns = lrs.columns;
             let rows = match op {
@@ -719,6 +1140,9 @@ fn try_index_seek_table(
     ctes: &CteMap,
     outer_row: Option<&RowContext<'_>>,
 ) -> CasResult<Option<RelTable>> {
+    if cassql_core::det::current().is_some() {
+        return Ok(None);
+    }
     let raw_name = name.name();
     if raw_name.starts_with('#')
         || raw_name.starts_with('@')
@@ -803,7 +1227,7 @@ fn try_index_seek_table(
             tid,
             LockResource::Table(tbl_meta.storage_key.clone()),
             LockMode::IntentShared,
-            5000,
+            cassql_core::det::lock_timeout_ms(5000),
         )?;
     }
 
@@ -1434,6 +1858,47 @@ fn eval_table_function(
         return Ok(rel);
     }
 
+    // C2: REGEXP_MATCHES / REGEXP_SPLIT_TO_TABLE (SQL Server 2025). Abaixo do nível 170 caem no 208 do fim.
+    if name.parts.len() == 1
+        && matches!(upper.as_str(), "REGEXP_MATCHES" | "REGEXP_SPLIT_TO_TABLE")
+        && engine.catalog.lock().unwrap().get_database(&session.current_db).is_none_or(|d| {
+            d.compatibility_level >= cassql_core::version::DEFAULT_COMPATIBILITY_LEVEL
+        })
+    {
+        let (rows, cols): (_, &[(&str, SqlType)]) = if upper == "REGEXP_MATCHES" {
+            (
+                cassql_funcs::regexp_matches(&eval_args, session.session_id)?,
+                &[
+                    ("match_id", SqlType::BigInt),
+                    ("start_position", SqlType::Int),
+                    ("end_position", SqlType::Int),
+                    ("match_value", SqlType::NVarChar { max: None }),
+                    ("substring_matches", SqlType::Json),
+                ],
+            )
+        } else {
+            (
+                cassql_funcs::regexp_split_to_table(&eval_args, session.session_id)?,
+                &[("value", SqlType::NVarChar { max: None }), ("ordinal", SqlType::BigInt)],
+            )
+        };
+        let mut rel = RelTable {
+            bindings: cols
+                .iter()
+                .map(|(n, _)| ColumnBinding { table_alias: Some(table_alias.clone()), column_name: (*n).into() })
+                .collect(),
+            typed_cols: cols
+                .iter()
+                .map(|(n, t)| TypedColumn { name: (*n).into(), sql_type: t.clone(), nullable: false })
+                .collect(),
+            rows,
+        };
+        if let Some(a) = alias {
+            rel.apply_alias(a);
+        }
+        return Ok(rel);
+    }
+
     if name.parts.len() == 1 && upper == "OPENJSON" {
         let Some(doc) = eval_args.first() else {
             return Err(CasError::Sql {
@@ -1679,6 +2144,21 @@ fn eval_named_table(
         if schema.eq_ignore_ascii_case("sys") {
             let db_ctx = name.database().unwrap_or(&session.current_db);
             if let Some(mut rs) = query_live_dmv_or_security_view(engine, session, db_ctx, raw_name) {
+                // sem VIEW SERVER STATE só a própria sessão (Learn, sys.dm_exec_sessions, Permissions)
+                if matches!(
+                    raw_name.to_ascii_lowercase().as_str(),
+                    "dm_exec_sessions" | "dm_exec_requests" | "dm_exec_connections" | "sysprocesses"
+                ) && !crate::sec::sees_all_sessions(engine, session)
+                {
+                    if let Some(i) = rs
+                        .columns
+                        .iter()
+                        .position(|c| c.name.eq_ignore_ascii_case("session_id") || c.name.eq_ignore_ascii_case("spid"))
+                    {
+                        let me = i64::from(session.session_id);
+                        rs.rows.retain(|r| r.get(i).and_then(|v| v.to_i64().ok()) == Some(me));
+                    }
+                }
                 cat_shift_datetimes_to_local(&mut rs.rows); // CAT
                 let mut rel = RelTable::from_result_set(rs, Some(default_alias));
                 if let Some(a) = alias {
@@ -1692,6 +2172,7 @@ fn eval_named_table(
             let db_ctx = name.database().unwrap_or(&session.current_db).to_string();
             let cat = engine.catalog.lock().unwrap();
             if let Some((cols, mut rows)) = query_system_view(&cat, &db_ctx, schema, raw_name) {
+                crate::sec::filter_metadata_rows(engine, session, &cat, &db_ctx, schema, &cols, &mut rows);
                 cat_shift_datetimes_to_local(&mut rows); // CAT
                 let typed_cols = cols
                     .iter()
@@ -1704,9 +2185,17 @@ fn eval_named_table(
                         } else if matches!(lc.as_str(), "label" | "label_id" | "information_type" | "information_type_id") {
                             // sys.sensitivity_classifications: ids textuais (sysname).
                             SqlType::NVarChar { max: Some(128) }
+                        } else if lc == "vector_dimensions" {
+                            // SQL Server 2025 (Learn: sys.columns): int, tinyint e nvarchar(10); sem nenhuma coluna `vector` no
+                            // banco as 3 são só NULL e saíam `nvarchar(max)`, `int` e `nvarchar(max)`.
+                            SqlType::Int
+                        } else if lc == "vector_base_type" {
+                            SqlType::TinyInt
+                        } else if lc == "vector_base_type_desc" {
+                            SqlType::NVarChar { max: Some(10) }
                         } else if lc.ends_with("_id")
                             || lc == "id"
-                            // NOTE: colunas numéricas de catálogo que o SMO converte em enum (int); views vazias não têm linha para inferir.
+                            // ponytail: colunas numéricas de catálogo que o SMO converte em enum (int); views vazias não têm linha para inferir.
                             || matches!(lc.as_str(), "rank" | "type" | "state" | "class" | "status" | "level" | "position" | "partition_number" | "procedure_number") // CAT2: numbered_procedures
                             || lc.ends_with("_type")
                             || lc.ends_with("_count")
@@ -1801,13 +2290,13 @@ fn eval_named_table(
         }
         CatalogSource::Table(meta) => {
             // Acquire IS lock if inside an explicit transaction
-            if let Some(tid) = session.current_txn {
+            if let Some(tid) = session.current_txn.filter(|_| cassql_core::det::current().is_none()) {
                 let lm = engine.txn.lock().unwrap().lock_manager().clone();
                 lm.acquire(
                     tid,
                     LockResource::Table(meta.storage_key.clone()),
                     LockMode::IntentShared,
-                    5000,
+                    cassql_core::det::lock_timeout_ms(5000),
                 )?;
             }
             // RT: leitura READ COMMITTED (esconde nao confirmado de outras transacoes).
@@ -1950,7 +2439,7 @@ fn build_rel_table_from_raw(
 /// CAT: o catálogo guarda datas em UTC, mas o SQL Server expõe create_date/login_time na hora local do servidor
 /// (a mesma de GETDATE()). Soma o deslocamento local a todo DateTime de uma view de sistema.
 fn cat_shift_datetimes_to_local(rows: &mut [Vec<SqlValue>]) {
-    let off_us = chrono::Local::now().offset().local_minus_utc() as i64 * cassql_types::datetime::TICKS_PER_SECOND;
+    let off_us = cassql_core::det::now_local().offset().local_minus_utc() as i64 * cassql_types::datetime::TICKS_PER_SECOND;
     if off_us == 0 {
         return;
     }
@@ -1982,11 +2471,11 @@ fn isolation_level_code(level: IsolationLevel) -> i16 {
     }
 }
 
-fn login_sid_bytes(login_name: &str) -> Vec<u8> {
+fn login_sid_bytes(engine: &Engine, login_name: &str) -> Vec<u8> {
     if login_name.eq_ignore_ascii_case("sa") {
         vec![0x01]
     } else {
-        login_name.as_bytes().to_vec()
+        engine.auth.sid_of_login(login_name).unwrap_or_else(|| login_name.as_bytes().to_vec())
     }
 }
 
@@ -2024,6 +2513,7 @@ fn query_live_dmv_or_security_view(
                     connect_time: Utc::now(),
                     num_reads: 0,
                     num_writes: 0,
+                    auth_scheme: session.auth_scheme.clone(),
                 });
                 conns.sort_by_key(|c| c.session_id);
             }
@@ -2064,7 +2554,7 @@ fn query_live_dmv_or_security_view(
                         SqlValue::I32(0x7400_0004),
                         SqlValue::I32(4),
                         SqlValue::String(if c.encrypt_option { "TRUE" } else { "FALSE" }.into()),
-                        SqlValue::String("SQL".into()),
+                        SqlValue::String(c.auth_scheme),
                         SqlValue::I16(0),
                         SqlValue::I32(c.num_reads.min(i32::MAX as u64) as i32),
                         SqlValue::I32(c.num_writes.min(i32::MAX as u64) as i32),
@@ -2157,7 +2647,7 @@ fn query_live_dmv_or_security_view(
                 .into_iter()
                 .map(|s| {
                     let is_cur = s.session_id == cur_spid;
-                    let sid = login_sid_bytes(&s.login_name);
+                    let sid = login_sid_bytes(engine, &s.login_name);
                     let db_id = resolve_db_id(engine, &s.database_name);
                     let iso = if is_cur {
                         isolation_level_code(session.isolation_level)
@@ -2246,7 +2736,7 @@ fn query_live_dmv_or_security_view(
                 TypedColumn { name: "row_count".into(), sql_type: SqlType::BigInt, nullable: false },
                 TypedColumn { name: "prev_error".into(), sql_type: SqlType::Int, nullable: false },
                 TypedColumn { name: "open_transaction_count".into(), sql_type: SqlType::Int, nullable: false },
-                // ADM: assistente de backup/restore consulta percent_complete (NOTE: sempre 0; sem progresso real no diag).
+                // ADM: assistente de backup/restore consulta percent_complete (ponytail: sempre 0; sem progresso real no diag).
                 TypedColumn { name: "percent_complete".into(), sql_type: SqlType::Real, nullable: false },
                 TypedColumn { name: "estimated_completion_time".into(), sql_type: SqlType::BigInt, nullable: false },
             ];
@@ -2355,7 +2845,7 @@ fn query_live_dmv_or_security_view(
                         SqlValue::String(l.mode.short_name().to_string()),
                         SqlValue::String(format!("{:?}", l.status).to_uppercase()),
                         SqlValue::I64(l.txn_id.0 as i64),
-                        // NOTE: sem db/entidade no snapshot; db = atual, entidade 0. spid via Engine.txn_spid (CAT2).
+                        // ponytail: sem db/entidade no snapshot; db = atual, entidade 0. spid via Engine.txn_spid (CAT2).
                         SqlValue::I32(spid_map.get(&l.txn_id.0).copied().unwrap_or(l.txn_id.0 as i32)),
                         SqlValue::I32(resolve_db_id(engine, &session.current_db) as i32),
                         SqlValue::I64(0),
@@ -2592,7 +3082,7 @@ fn query_live_dmv_or_security_view(
                 SqlValue::I32(1),
                 SqlValue::I64(8 * 1024 * 1024),
                 SqlValue::I64(16 * 1024 * 1024),
-                SqlValue::datetime_micros(chrono::Utc::now().timestamp_micros() - ms * 1000),
+                SqlValue::datetime_micros(cassql_core::det::now_utc().timestamp_micros() - ms * 1000),
                 SqlValue::I64(ms * 2_000_000),
                 SqlValue::I64(ms),
                 SqlValue::I32(1024 * 1024),
@@ -2706,6 +3196,7 @@ fn query_live_dmv_or_security_view(
                 .auth
                 .list_logins()
                 .into_iter()
+                .filter(|login| !login.entra_login)
                 .map(|l| {
                     let sid = if l.name.eq_ignore_ascii_case("sa") {
                         vec![0x01]
@@ -2894,7 +3385,7 @@ fn query_live_dmv_or_security_view(
                         SqlValue::I16(0),
                         SqlValue::I16(if is_cur { session.trancount as i16 } else { 0 }),
                         SqlValue::String(s.status),
-                        SqlValue::Bytes(login_sid_bytes(&s.login_name)),
+                        SqlValue::Bytes(login_sid_bytes(engine, &s.login_name)),
                         SqlValue::String(s.host_name),
                         SqlValue::String(s.program_name),
                         SqlValue::String(std::process::id().to_string()),
@@ -3038,6 +3529,22 @@ fn execute_select(
             ctes,
             outer_row,
         )?;
+        // `PRODUCT(money) OVER (..)` dentro de expressão também é `money` (8115 no estouro; R15-B)
+        for w in &window_exprs {
+            if let Expr::Function { name, over: Some(_), args, .. } = w {
+                let money = name.parts.len() == 1
+                    && name.name().eq_ignore_ascii_case("PRODUCT")
+                    && matches!(args.first(), Some(FunctionArg::Expr(a)) if matches!(infer_known_col_type(a, &stage_bindings, &stage_typed), Some(SqlType::Money | SqlType::SmallMoney)));
+                if money {
+                    let k = expr_key(w);
+                    for (_, ovr) in stage_rows.iter_mut() {
+                        if let Some(v) = ovr.get_mut(&k).filter(|v| !v.is_null()) {
+                            *v = cassql_types::cast(v, &SqlType::Money)?;
+                        }
+                    }
+                }
+            }
+        }
         // QRY: sem ORDER BY externo o SQL Server devolve as linhas na ordem da janela (particao, ordem).
         if order_by.is_empty() {
             let spec = window_exprs.iter().find_map(|w| match w {
@@ -3139,6 +3646,42 @@ fn execute_select(
         }
     }
 
+    // `ISNULL(x, y)` com `x` decimal/money/inteiro de tipo conhecido: o resultado é convertido ao tipo de `x` (ver abaixo).
+    // Só quando o tipo do projetado é o do próprio 1º argumento: o ramo "nvarchar(max) -> tipo do 2º" de catálogo fica fora.
+    let isnull_to: Vec<Option<SqlType>> = proj_specs
+        .iter()
+        .zip(&proj_types)
+        .map(|(s, t)| match (s, t) {
+            (ProjSpec::Expr(Expr::Function { name, over: None, args, .. }), Some(t))
+                if name.parts.len() == 1
+                    && name.name().eq_ignore_ascii_case("ISNULL")
+                    && matches!(
+                        t,
+                        SqlType::Decimal { .. }
+                            | SqlType::Numeric { .. }
+                            | SqlType::Money
+                            | SqlType::SmallMoney
+                            | SqlType::TinyInt
+                            | SqlType::SmallInt
+                            | SqlType::Int
+                            | SqlType::BigInt
+                    )
+                    && matches!(args.first(), Some(FunctionArg::Expr(a)) if infer_known_col_type(a, &stage_bindings, &stage_typed).as_ref() == Some(t)) =>
+            {
+                Some(t.clone())
+            }
+            // `PRODUCT(money)` é anunciado `money` (documentação), mas o produto sai em decimal: sem a conversão o encoder TDS
+            // dava a volta acima de 9,2e14 (`1e20` chegava como `200376420520689.6640`) e o `SELECT INTO` gravava a coluna `money`
+            // com um valor fora da faixa. Convertido, o estouro dá 8115, como no SQL Server.
+            (ProjSpec::Expr(Expr::Function { name, .. }), Some(t @ (SqlType::Money | SqlType::SmallMoney)))
+                if name.parts.len() == 1 && name.name().eq_ignore_ascii_case("PRODUCT") =>
+            {
+                Some(t.clone())
+            }
+            _ => None,
+        })
+        .collect();
+
     // Evaluate projection for every row, keeping base row + overrides for ORDER BY resolution
     struct ProjectedRow {
         projected: Vec<SqlValue>,
@@ -3159,6 +3702,23 @@ fn execute_select(
                 ProjSpec::DirectCol(idx) => row_vals.get(*idx).cloned().unwrap_or(SqlValue::Null),
                 ProjSpec::Expr(e) => {
                     let ev = eval_expr(engine, session, e, &rctx, ctes, Some(&overrides))?;
+                    // ISNULL converte o 2º argumento ao tipo do 1º, como o SQL Server: arredonda à escala e dá 8115 se
+                    // a parte inteira não couber (antes o encoder TDS cortava a magnitude e o valor chegava errado ao
+                    // cliente, ou era gravado errado por SELECT INTO).
+                    let ev = match (&isnull_to[spec_idx], &ev) {
+                        (
+                            Some(t),
+                            SqlValue::Decimal { .. }
+                            | SqlValue::I8(_)
+                            | SqlValue::I16(_)
+                            | SqlValue::I32(_)
+                            | SqlValue::I64(_)
+                            | SqlValue::F32(_)
+                            | SqlValue::F64(_)
+                            | SqlValue::String(_),
+                        ) => cassql_types::cast(&ev, t)?,
+                        _ => ev,
+                    };
                     // ISNULL(bit_col, 0) is typed bit: coerce the integer fallback so TDS rows match the column type.
                     match (&ev, proj_types.get(spec_idx)) {
                         (SqlValue::I32(n), Some(Some(SqlType::Bit))) => SqlValue::Bool(*n != 0),
@@ -3317,6 +3877,26 @@ fn execute_select(
             let sql_type = proj_types[i].clone().unwrap_or_else(|| {
                 infer_column_type_from_rows(&final_rows, i, SqlType::NVarChar { max: None })
             });
+            // `ISNULL(<tipo desconhecido>, 0)` recebeu o tipo do `0`; o do 1º argumento vale (17.75, não 17; 'abc', não 0).
+            let sql_type = match (&proj_specs[i], &sql_type) {
+                (
+                    ProjSpec::Expr(Expr::Function { name, over: None, args, .. }),
+                    SqlType::TinyInt
+                    | SqlType::SmallInt
+                    | SqlType::Int
+                    | SqlType::BigInt
+                    | SqlType::VarChar { .. }
+                    | SqlType::NVarChar { .. }
+                    | SqlType::Char { .. }
+                    | SqlType::NChar { .. },
+                ) if name.parts.len() == 1
+                    && name.name().eq_ignore_ascii_case("ISNULL")
+                    && matches!(args.first(), Some(FunctionArg::Expr(a)) if infer_known_col_type(a, &stage_bindings, &stage_typed).is_none()) =>
+                {
+                    promote_isnull_column(&final_rows, i, sql_type)
+                }
+                _ => sql_type,
+            };
             TypedColumn {
                 name,
                 sql_type,
@@ -3324,6 +3904,14 @@ fn execute_select(
             }
         })
         .collect();
+
+    // Coluna calculada de tipo numérico com texto em alguma linha (`CASE .. THEN 1 ELSE 'abc' END`, `ISNULL(n, 'abc')`,
+    // `COALESCE`, `IIF`): converte o texto ou dá 245/8114, como o SQL Server (antes o encoder TDS escrevia 0 sem erro).
+    for (i, c) in columns.iter().enumerate() {
+        if matches!(proj_specs.get(i), Some(ProjSpec::Expr(_))) {
+            coerce_text_in_numeric_column(&mut final_rows, i, &c.sql_type)?;
+        }
+    }
 
     Ok(ResultSet {
         columns,
@@ -3449,11 +4037,14 @@ fn is_aggregate_func_name(name: &str) -> bool {
             | "VAR"
             | "VARP"
             | "GROUPING"
+            | "PRODUCT"
+            | "JSON_OBJECTAGG"
+            | "JSON_ARRAYAGG"
     )
 }
 
 /// Returns the first column of `expr` that lives in the FROM scope but is neither inside an aggregate
-/// nor covered by a GROUP BY expression (error 8120). NOTE: subqueries and window functions are not
+/// nor covered by a GROUP BY expression (error 8120). ponytail: subqueries and window functions are not
 /// inspected; columns that are not in `bindings` (outer references) are ignored.
 fn ungrouped_column(expr: &Expr, group: &[&Expr], bindings: &[ColumnBinding]) -> Option<String> {
     let same_col = |g: &Expr, name: &str| match g {
@@ -3743,6 +4334,7 @@ fn exec_aggregation(
                 ctes,
                 outer_row,
             )?;
+            let v = product_as_money(ae, &base.bindings, &base.typed_cols, v)?;
             overrides.insert(expr_key(ae), v);
         }
         let sample_row = base
@@ -3832,6 +4424,7 @@ fn exec_aggregation(
                     ctes,
                     outer_row,
                 )?;
+                let v = product_as_money(ae, &base.bindings, &base.typed_cols, v)?;
                 overrides.insert(expr_key(ae), v);
             }
 
@@ -3895,7 +4488,7 @@ fn compute_aggregate_over_rows(
 
     // QRY: STRING_AGG(...) WITHIN GROUP (ORDER BY ...) ordena as linhas do grupo antes de concatenar.
     let sorted_rows: Vec<Vec<SqlValue>>;
-    let rows: &[Vec<SqlValue>] = if upper == "STRING_AGG" && !within_group.is_empty() {
+    let rows: &[Vec<SqlValue>] = if (upper == "STRING_AGG" || upper == "JSON_ARRAYAGG") && !within_group.is_empty() {
         let mut keyed: Vec<(Vec<SqlValue>, &Vec<SqlValue>)> = Vec::with_capacity(rows.len());
         for row in rows {
             let rctx = RowContext {
@@ -3969,6 +4562,90 @@ fn compute_aggregate_over_rows(
         return Ok(SqlValue::String(parts.join(&sep_str)));
     }
 
+    // SQL Server 2025: JSON_OBJECTAGG(k:v) / JSON_ARRAYAGG(v) reaproveitam JSON_OBJECT / JSON_ARRAY (mesma serialização).
+    // Args do parser: `k, v` / `v` + texto opcional da cláusula de NULL. Padrão: objeto NULL ON NULL, array ABSENT ON NULL.
+    // ponytail: grupo sem linhas devolve NULL (a documentação não define o caso).
+    if upper == "JSON_OBJECTAGG" || upper == "JSON_ARRAYAGG" {
+        let is_obj = upper == "JSON_OBJECTAGG";
+        let n_vals = if is_obj { 2 } else { 1 };
+        let exprs: Vec<&Expr> = args
+            .iter()
+            .filter_map(|a| if let FunctionArg::Expr(e) = a { Some(e) } else { None })
+            .collect();
+        let absent = match exprs.get(n_vals) {
+            Some(Expr::Literal(Literal::String(c))) => c.eq_ignore_ascii_case("ABSENT ON NULL"),
+            _ => !is_obj,
+        };
+        if rows.is_empty() {
+            return Ok(SqlValue::Null);
+        }
+        // O valor que vem de uma função que devolve JSON (`JSON_OBJECT`, `JSON_ARRAY`, `JSON_QUERY`, `JSON_MODIFY` ou um
+        // agregado JSON) entra como JSON, não como texto com aspas escapadas: `JSON_ARRAYAGG(JSON_OBJECT('n':x))` dava
+        // `["{\"n\":1}"]` onde o SQL Server dá `[{"n":1}]` (exemplo 5 da página do JSON_ARRAY).
+        let val_expr = exprs.get(n_vals - 1).copied();
+        let val_json = matches!(val_expr, Some(Expr::Function { name, .. }) if matches!(
+            name.name().to_ascii_uppercase().as_str(),
+            "JSON_OBJECT" | "JSON_ARRAY" | "JSON_QUERY" | "JSON_MODIFY" | "JSON_OBJECTAGG" | "JSON_ARRAYAGG"
+        )) || matches!(val_expr, Some(Expr::Cast { data_type, .. } | Expr::Convert { data_type, .. })
+            if crate::eval::cast_target_type(data_type) == SqlType::Json);
+        let mut chave: Option<String> = None;
+        let mut partes: Vec<String> = Vec::new();
+        // a serialização escalar não usa o contexto: um padrão só, criado uma vez (não o do banco, que clonava as tabelas)
+        let fctx = cassql_funcs::FuncContext::default();
+        for row in rows {
+            let rctx = RowContext {
+                columns: bindings.to_vec(),
+                values: row.clone(),
+                outer: outer_row,
+            };
+            let mut vals = Vec::with_capacity(n_vals);
+            for e in &exprs[..n_vals.min(exprs.len())] {
+                vals.push(eval_expr(engine, session, e, &rctx, ctes, None)?);
+            }
+            let v = vals.pop().unwrap_or(SqlValue::Null);
+            if is_obj {
+                let k = vals.pop().unwrap_or(SqlValue::Null);
+                // ponytail: a documentação não traz o texto do erro de chave NULL; segue o do JSON_OBJECT com o nome trocado.
+                if k.is_null() {
+                    return Err(CasError::Sql {
+                        number: 13611,
+                        message: "JSON_OBJECTAGG key cannot be NULL.".into(),
+                    });
+                }
+                chave = Some(serde_json::to_string(&k.to_string_repr()).map_err(|e| CasError::Invalid(e.to_string()))?);
+            }
+            if absent && v.is_null() {
+                continue;
+            }
+            let json = match &v {
+                // só valida e embute o texto original: reserializar pelo `serde_json` reordenava as chaves (Neo r14)
+                SqlValue::String(s) if val_json => match serde_json::from_str::<serde::de::IgnoredAny>(s) {
+                    Ok(_) => Ok(s.trim().to_string()),
+                    Err(_) => serde_json::to_string(s),
+                },
+                // decimal com todos os dígitos e a escala do tipo, como o `FOR JSON` do SQL Server (`100.00`, não `100`): pelo
+                // `JSON_ARRAY` passava por f64 (`1234567890123456.78` virava `...456.8`) (R15-B, NEO2B r16)
+                SqlValue::Decimal { value, scale } => Ok(cassql_types::format_decimal(*value, *scale)),
+                _ => {
+                    // mesma serialização escalar do JSON_ARRAY (números, bit, data como texto, NULL)
+                    let um = cassql_funcs::eval_function("JSON_ARRAY", std::slice::from_ref(&v), &fctx)?;
+                    let t = um.to_string_repr();
+                    Ok(t.get(1..t.len().saturating_sub(1)).unwrap_or("null").to_string())
+                }
+            }
+            .map_err(|e| CasError::Invalid(e.to_string()))?;
+            partes.push(match chave.take() {
+                Some(k) => format!("{k}:{json}"),
+                None => json,
+            });
+        }
+        return Ok(SqlValue::String(if is_obj {
+            format!("{{{}}}", partes.join(","))
+        } else {
+            format!("[{}]", partes.join(","))
+        }));
+    }
+
     // Collect non-null evaluated values for single-arg aggregates
     let arg_expr = match args.first() {
         Some(FunctionArg::Expr(e)) => e,
@@ -4002,9 +4679,14 @@ fn compute_aggregate_over_rows(
             if vals.is_empty() {
                 return Ok(SqlValue::Null);
             }
-            let mut acc = vals[0].clone();
+            // SUM de tinyint/smallint é int no SQL Server (`SUM(tinyint)` de 200 + 200 = 400, não 8115 de tinyint).
+            let widen = |v: &SqlValue| match v {
+                SqlValue::I8(_) | SqlValue::I16(_) => SqlValue::I32(v.to_i64().unwrap_or(0) as i32),
+                other => other.clone(),
+            };
+            let mut acc = widen(&vals[0]);
             for v in &vals[1..] {
-                acc = acc.add(v)?;
+                acc = acc.add(&widen(v))?;
             }
             Ok(acc)
         }
@@ -4032,10 +4714,19 @@ fn compute_aggregate_over_rows(
                     Ok(SqlValue::I32(avg as i32))
                 }
             } else if any_dec {
-                let mut acc = vals[0].to_decimal()?;
-                for v in &vals[1..] {
-                    acc = acc.checked_add(&v.to_decimal()?)?;
+                // Soma exata no maior escala. `checked_add` por linha cresce 1 dígito de precisão a cada soma e,
+                // ao passar de 38, corta a escala (2.28 virava 2.000000 a partir de ~40 linhas).
+                let ds = vals.iter().map(|v| v.to_decimal()).collect::<CasResult<Vec<_>>>()?;
+                let sum_scale = ds.iter().map(|d| d.scale).max().unwrap_or(0);
+                let mut sum: i128 = 0;
+                for d in &ds {
+                    sum = 10i128
+                        .checked_pow(u32::from(sum_scale - d.scale))
+                        .and_then(|f| d.value.checked_mul(f))
+                        .and_then(|x| sum.checked_add(x))
+                        .ok_or_else(|| cassql_types::overflow_error("numeric"))?;
                 }
+                let acc = cassql_types::SqlDecimal::from_value_scale(sum, sum_scale)?;
                 let denom = cassql_types::SqlDecimal::from_i64(vals.len() as i64);
                 // QRY: AVG(decimal) devolve escala max(escala dos valores, 6) (checked_div sai com ~22 casas).
                 let max_scale = vals
@@ -4085,6 +4776,7 @@ fn compute_aggregate_over_rows(
             }
             Ok(best.unwrap_or(SqlValue::Null))
         }
+        "PRODUCT" => product_of(&vals),
         "VAR" | "VARP" | "STDEV" | "STDEVP" => {
             let is_pop = upper.ends_with('P');
             let n = vals.len();
@@ -4104,6 +4796,76 @@ fn compute_aggregate_over_rows(
         }
         _ => Ok(SqlValue::Null),
     }
+}
+
+/// `PRODUCT(money)` é `money` também dentro de expressão (`PRODUCT(m) + 0`, `CAST(PRODUCT(m) AS ..)`): converte já no
+/// agregado, com 8115 no estouro (antes só a coluna projetada `PRODUCT(m)` era convertida e o resto via `decimal(38,6)`; R15-B).
+fn product_as_money(ae: &Expr, bindings: &[ColumnBinding], typed: &[TypedColumn], v: SqlValue) -> CasResult<SqlValue> {
+    match (ae, infer_known_col_type(ae, bindings, typed)) {
+        (Expr::Function { name, over: None, .. }, Some(t @ (SqlType::Money | SqlType::SmallMoney)))
+            if !v.is_null() && name.parts.len() == 1 && name.name().eq_ignore_ascii_case("PRODUCT") =>
+        {
+            cassql_types::cast(&v, &t)
+        }
+        _ => Ok(v),
+    }
+}
+
+/// SQL Server 2025 `PRODUCT` sobre valores não-NULL (vazio = NULL). Retorno pela tabela da documentação:
+/// tinyint/smallint/int = int, bigint = bigint, float/real = float, decimal = decimal(38,0) se escala 0, senão
+/// decimal(38,6), com o acumulador nessa escala a cada multiplicação (como o SQL Server: 1.1626*0.8056*1.2423 = 1.163527).
+/// Money chega como decimal de escala 4 (o valor não carrega o tipo) e o produto sai decimal(38,6); a projeção converte para
+/// `money` (o tipo anunciado), com 8115 no estouro (`isnull_to` em `execute_select`).
+fn product_of(vals: &[SqlValue]) -> CasResult<SqlValue> {
+    if vals.is_empty() {
+        return Ok(SqlValue::Null);
+    }
+    if let Some(bad) = vals.iter().find(|v| {
+        !matches!(
+            v,
+            SqlValue::I8(_) | SqlValue::I16(_) | SqlValue::I32(_) | SqlValue::I64(_)
+                | SqlValue::F32(_) | SqlValue::F64(_) | SqlValue::Decimal { .. }
+        )
+    }) {
+        return Err(CasError::Sql {
+            number: 8117,
+            message: format!(
+                "Operand data type {} is invalid for product operator.",
+                sql_type_to_string(&bad.sql_type()).split('(').next().unwrap_or_default()
+            ),
+        });
+    }
+    if vals.iter().any(|v| matches!(v, SqlValue::F32(_) | SqlValue::F64(_))) {
+        let mut acc = 1.0f64;
+        for v in vals {
+            acc *= v.to_f64()?;
+        }
+        if !acc.is_finite() {
+            return Err(cassql_types::overflow_error("float"));
+        }
+        return Ok(SqlValue::F64(acc));
+    }
+    if let Some(s) = vals.iter().filter_map(|v| if let SqlValue::Decimal { scale, .. } = v { Some(*scale) } else { None }).max() {
+        let target = if s == 0 { 0 } else { 6 };
+        let mut acc = cassql_types::SqlDecimal::from_i64(1);
+        for v in vals {
+            // precisão mínima nos dois lados: o checked_mul não corta escala antes do arredondamento para `target`
+            let a = cassql_types::SqlDecimal::from_value_scale(acc.value, acc.scale)?;
+            let d = v.to_decimal()?;
+            let b = cassql_types::SqlDecimal::from_value_scale(d.value, d.scale)?;
+            acc = a.checked_mul(&b)?.rescale(38, target)?;
+        }
+        return Ok(acc.to_sql_value());
+    }
+    let wide = vals.iter().any(|v| matches!(v, SqlValue::I64(_)));
+    let mut acc: i64 = 1;
+    for v in vals {
+        acc = acc
+            .checked_mul(v.to_i64()?)
+            .filter(|p| wide || i32::try_from(*p).is_ok())
+            .ok_or_else(|| cassql_types::overflow_error(if wide { "bigint" } else { "int" }))?;
+    }
+    Ok(if wide { SqlValue::I64(acc) } else { SqlValue::I32(acc as i32) })
 }
 
 // ============================================================================
@@ -4352,7 +5114,7 @@ fn eval_window_functions(
                         }
                     }
                     "FIRST_VALUE" | "LAST_VALUE" | "SUM" | "AVG" | "COUNT" | "COUNT_BIG"
-                    | "MIN" | "MAX" => {
+                    | "MIN" | "MAX" | "PRODUCT" => {
                         let (frame_start, frame_end) = compute_window_frame_bounds(
                             engine,
                             session,
@@ -4411,12 +5173,17 @@ fn eval_window_functions(
                                 }
                                 "SUM" => {
                                     let mut acc: Option<SqlValue> = None;
+                                    // SUM de tinyint/smallint é int no SQL Server.
+                                    let widen = |v: &SqlValue| match v {
+                                        SqlValue::I8(_) | SqlValue::I16(_) => SqlValue::I32(v.to_i64().unwrap_or(0) as i32),
+                                        other => other.clone(),
+                                    };
                                     if let Some(vs) = &arg0_vals {
                                         for v in &vs[frame_start..=slice_end] {
                                             if !v.is_null() {
                                                 acc = match acc {
-                                                    None => Some(v.clone()),
-                                                    Some(cur) => Some(cur.add(v)?),
+                                                    None => Some(widen(v)),
+                                                    Some(cur) => Some(cur.add(&widen(v))?),
                                                 };
                                             }
                                         }
@@ -4483,6 +5250,13 @@ fn eval_window_functions(
                                         }
                                     }
                                     best.unwrap_or(SqlValue::Null)
+                                }
+                                "PRODUCT" => {
+                                    let vs: Vec<SqlValue> = arg0_vals
+                                        .as_ref()
+                                        .map(|vs| vs[frame_start..=slice_end].iter().filter(|v| !v.is_null()).cloned().collect())
+                                        .unwrap_or_default();
+                                    product_of(&vs)?
                                 }
                                 _ => SqlValue::Null,
                             }
@@ -4675,6 +5449,7 @@ fn materialize_select_into(
             storage_key: key.clone(),
             created_at_ms: 0,
             modified_at_ms: 0,
+            partition_map: None,
         };
         let count = rs.rows.len();
         session.temp_tables.insert(key, (meta, rs.rows.clone()));
@@ -5002,8 +5777,11 @@ fn infer_known_col_type(
                 .and_then(|i| typed.get(i))
                 .map(|c| c.sql_type.clone())
         }
+        // CAST/CONVERT sem tamanho: char/varchar/nchar/nvarchar/binary/varbinary valem 30 (no DECLARE valem 1); o tipo
+        // anunciado com 1 fazia `CONVERT(varchar, data, 120)` chegar com 19 bytes numa coluna `varchar(1)`, e `SELECT INTO`
+        // criava a tabela com `varchar(1)`.
         Expr::Cast { data_type, .. }
-        | Expr::Convert { data_type, .. } => Some(crate::eval::data_type_to_sql_type(data_type)),
+        | Expr::Convert { data_type, .. } => Some(crate::eval::cast_target_type(data_type)),
         Expr::Literal(Literal::Int(v)) => {
             if *v >= i32::MIN as i64 && *v <= i32::MAX as i64 {
                 Some(SqlType::Int)
@@ -5011,7 +5789,7 @@ fn infer_known_col_type(
                 Some(SqlType::BigInt)
             }
         }
-        // NOTE: literais string = varchar / N'..' = nvarchar; NULL literal = int (como o SQL Server).
+        // ponytail: literais string = varchar / N'..' = nvarchar; NULL literal = int (como o SQL Server).
         Expr::Literal(Literal::String(s)) => Some(SqlType::VarChar {
             max: if s.len() <= 8000 { Some(s.chars().count().max(1)) } else { None },
         }),
@@ -5038,10 +5816,35 @@ fn infer_known_col_type(
                 )
             }
         }
+        // SQL Server 2025: PRODUCT (com ou sem OVER) tem o tipo da tabela da documentação, o mesmo do binder;
+        // sem isso a coluna era inferida da 1ª linha e um decimal maior era truncado no TDS.
+        Expr::Function { name, args, .. } if name.parts.len() == 1 && name.name().eq_ignore_ascii_case("PRODUCT") => {
+            let arg = match args.first() {
+                Some(FunctionArg::Expr(e)) => infer_known_col_type(e, bindings, typed)?,
+                _ => return None,
+            };
+            match arg {
+                SqlType::TinyInt | SqlType::SmallInt | SqlType::Int => Some(SqlType::Int),
+                SqlType::BigInt => Some(SqlType::BigInt),
+                SqlType::Decimal { scale, .. } | SqlType::Numeric { scale, .. } => {
+                    Some(SqlType::Decimal { precision: 38, scale: if scale == 0 { 0 } else { 6 } })
+                }
+                SqlType::Money | SqlType::SmallMoney => Some(SqlType::Money),
+                SqlType::Float { .. } | SqlType::Real => Some(SqlType::Float { n: 53 }),
+                _ => None,
+            }
+        }
+        // SQL Server 2025: JSON_OBJECTAGG / JSON_ARRAYAGG devolvem nvarchar(max) (RETURNING JSON: ver binder).
+        Expr::Function { name, .. }
+            if name.parts.len() == 1
+                && (name.name().eq_ignore_ascii_case("JSON_OBJECTAGG") || name.name().eq_ignore_ascii_case("JSON_ARRAYAGG")) =>
+        {
+            Some(SqlType::NVarChar { max: None })
+        }
         Expr::Function { name, over: None, args, .. } if name.parts.len() == 1 => {
             match name.name().to_ascii_uppercase().as_str() {
                 // ISNULL takes the type of its first argument (SMO reads `ISNULL(bit_col, 0)` as bit).
-                // NOTE: coluna de view de catálogo vazia chega como nvarchar(max) (tipo "desconhecido");
+                // ponytail: coluna de view de catálogo vazia chega como nvarchar(max) (tipo "desconhecido");
                 // ISNULL(col, 0) então assume o tipo do fallback, senão o SMO falha ao converter enum.
                 "ISNULL" => {
                     let tipo = |i: usize| match args.get(i) {
@@ -5071,6 +5874,42 @@ fn infer_known_col_type(
                 // QRY: tipos anunciados ao driver.
                 "SCOPE_IDENTITY" | "IDENT_CURRENT" => Some(SqlType::Numeric { precision: 38, scale: 0 }),
                 "DB_ID" | "SCHEMA_ID" => Some(SqlType::Int),
+                // SQL Server 2025
+                "EDIT_DISTANCE" | "EDIT_DISTANCE_SIMILARITY" | "JARO_WINKLER_SIMILARITY" => Some(SqlType::Int),
+                "JARO_WINKLER_DISTANCE" | "VECTOR_NORM" => Some(SqlType::Float { n: 53 }),
+                "UNISTR" => Some(SqlType::NVarChar { max: None }),
+                // (max) quando a entrada é varbinary(max)/varbinary(n > 6000) ou varchar(max), como na documentação.
+                f @ ("BASE64_ENCODE" | "BASE64_DECODE") => {
+                    let arg = match args.first() {
+                        Some(FunctionArg::Expr(Expr::Literal(Literal::Hex(b)))) => Some(SqlType::VarBinary { max: Some(b.len().max(1)) }),
+                        Some(FunctionArg::Expr(e)) => infer_known_col_type(e, bindings, typed),
+                        _ => None,
+                    };
+                    // só um tamanho CONHECIDO e pequeno dá 8000; tipo desconhecido (variável) ou `binary(n > 6000)` dá `max`, senão o
+                    // encoder cortava o valor em 8000 sem erro e o `SELECT INTO` criava a coluna menor que o dado
+                    let pequeno = match (f, &arg) {
+                        ("BASE64_ENCODE", Some(SqlType::VarBinary { max: Some(n) } | SqlType::Binary { len: n })) => *n <= 6000,
+                        ("BASE64_DECODE", Some(SqlType::VarChar { max: Some(_) } | SqlType::NVarChar { max: Some(_) } | SqlType::Char { .. } | SqlType::NChar { .. })) => true,
+                        _ => false,
+                    };
+                    let max = if pequeno { Some(8000) } else { None };
+                    Some(if f == "BASE64_ENCODE" { SqlType::VarChar { max } } else { SqlType::VarBinary { max } })
+                }
+                // só herda o tipo de um argumento `vector`: com texto (`'[3,4]'`) o resultado é `vector` e anunciar o tipo do
+                // texto quebrava a leitura do cliente e o `SELECT INTO` criava `varchar(10)` com 31 caracteres (R15-D2)
+                "VECTOR_NORMALIZE" => match args.first() {
+                    Some(FunctionArg::Expr(e)) => match infer_known_col_type(e, bindings, typed) {
+                        Some(t @ SqlType::Vector { .. }) => Some(t),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                "VECTORPROPERTY" => match args.get(1) {
+                    Some(FunctionArg::Expr(Expr::Literal(Literal::String(p) | Literal::NString(p)))) => {
+                        Some(if p.eq_ignore_ascii_case("Dimensions") { SqlType::Int } else { SqlType::NVarChar { max: Some(128) } })
+                    }
+                    _ => None,
+                },
                 "SERVERPROPERTY" | "DATABASEPROPERTYEX" | "SESSIONPROPERTY" | "CONNECTIONPROPERTY" => {
                     Some(SqlType::SqlVariant)
                 }

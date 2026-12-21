@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, bail, Context, Result};
 use cassql_auth::{AuthManager, PasswordPolicy};
 use cassql_platform::{
-    generate_systemd_unit, generate_windows_service_spec, launchd_install_helper, PlatformInfo,
+    generate_systemd_unit_in, generate_windows_service_spec, launchd_install_helper, PlatformInfo,
 };
 
 /// Sistema operacional alvo da instalação.
@@ -115,7 +115,13 @@ pub fn run(req: &InstallRequest) -> Result<InstallPlan> {
 
     let (service_name, install_commands, uninstall_commands) = match req.target {
         TargetOs::Linux => {
-            let spec = generate_systemd_unit(&req.binary, &req.data_dir, &req.log_dir, req.port);
+            let spec = generate_systemd_unit_in(
+                &req.binary,
+                &req.data_dir,
+                &req.log_dir,
+                req.port,
+                Some(&req.output_dir),
+            );
             if req.apply {
                 let dest = req.output_dir.join(&spec.service_name);
                 write_file(&dest, &spec.unit_content)?;
@@ -124,19 +130,32 @@ pub fn run(req: &InstallRequest) -> Result<InstallPlan> {
                 write_file(&env, &env_file_contents(req))?;
                 written_files.push(env);
             }
-            let mut cmds = vec![format!(
-                "sudo install -m 0600 \"{}\" /etc/cassql/cassql.env",
-                req.output_dir.join("cassql.env").display()
-            )];
-            cmds.extend(spec.install_commands.clone());
             notes.push(
                 "`cassql.env` contém a senha do `sa` e é instalado com permissão 0600.".to_string(),
             );
-            (spec.service_name, cmds, spec.uninstall_commands)
+            (
+                spec.service_name,
+                spec.install_commands,
+                spec.uninstall_commands,
+            )
         }
         TargetOs::Macos => {
+            let sudo = if req.system_wide { "sudo " } else { "" };
+            let mut cmds = Vec::new();
+            let binary = macos_service_binary(&req.binary, req.system_wide)?;
+            if binary != req.binary {
+                cmds.push(format!(
+                    "{sudo}mkdir -p {}",
+                    shell_path(binary.parent().unwrap())
+                ));
+                cmds.push(format!(
+                    "{sudo}install -m 0755 {} {}",
+                    shell_path(&req.binary),
+                    shell_path(&binary)
+                ));
+            }
             let plan = launchd_install_helper(
-                &req.binary,
+                &binary,
                 &req.data_dir,
                 &req.log_dir,
                 req.port,
@@ -147,13 +166,19 @@ pub fn run(req: &InstallRequest) -> Result<InstallPlan> {
                 plan.write_to(&dest)?;
                 written_files.push(dest);
             }
-            let mut cmds = vec![format!(
-                "{}cp \"{}\" \"{}\"",
-                if req.system_wide { "sudo " } else { "" },
-                req.output_dir.join("com.cassql.server.plist").display(),
-                plan.plist_path.display()
-            )];
-            cmds.extend(plan.install_commands.clone());
+            let source = req.output_dir.join("com.cassql.server.plist");
+            if source != plan.plist_path {
+                cmds.push(format!(
+                    "{sudo}mkdir -p {}",
+                    shell_path(plan.plist_path.parent().unwrap())
+                ));
+                cmds.push(format!(
+                    "{sudo}cp {} {}",
+                    shell_path(&source),
+                    shell_path(&plan.plist_path)
+                ));
+            }
+            cmds.extend(plan.install_commands);
             (plan.label, cmds, plan.uninstall_commands)
         }
         TargetOs::Windows => {
@@ -195,6 +220,29 @@ pub fn run(req: &InstallRequest) -> Result<InstallPlan> {
         sa_password_applied,
         notes,
     })
+}
+
+fn shell_path(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+}
+
+fn macos_service_binary(source: &Path, system_wide: bool) -> Result<PathBuf> {
+    if !source.starts_with("/Volumes")
+        && !source.ends_with("casSQL Setup.app/Contents/Resources/cassql")
+        && !source.starts_with("/tmp")
+        && !source.starts_with("/private/tmp")
+    {
+        return Ok(source.to_path_buf());
+    }
+    if system_wide {
+        return Ok(PathBuf::from("/Library/Application Support/casSQL/bin/cassql"));
+    }
+    let home = std::env::var_os("HOME").context("HOME ausente para o LaunchAgent")?;
+    let home = PathBuf::from(home);
+    if !home.is_absolute() {
+        bail!("HOME precisa ser absoluto para o LaunchAgent");
+    }
+    Ok(home.join("Library/Application Support/casSQL/bin/cassql"))
 }
 
 /// Torna binário e diretórios absolutos. Só o alvo nativo é resolvido contra o diretório atual;
@@ -363,6 +411,35 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn servico_linux_usa_diretorio_de_saida() {
+        let mut r = req(&std::env::current_dir().unwrap(), TargetOs::Linux);
+        r.apply = false;
+        r.output_dir = r.output_dir.join("casSQL Setup.app");
+        let cmds = run(&r).unwrap().install_commands.join("\n");
+        for file in ["cassql.service", "cassql.env"] {
+            assert!(cmds.contains(&shell_path(&r.output_dir.join(file))));
+        }
+        assert!(cmds.find("mkdir -p").unwrap() < cmds.find("install -m 0600").unwrap());
+        r.output_dir = PathBuf::from("/etc/cassql");
+        assert!(!run(&r).unwrap().install_commands.iter().any(|c| c.contains("install -m 0600")));
+    }
+
+    #[test]
+    fn servico_macos_instala_binario_antes_do_launchd() {
+        let mut r = req(Path::new("/Volumes"), TargetOs::Macos);
+        r.apply = false;
+        r.system_wide = true;
+        r.binary = PathBuf::from("/Volumes/casSQL Setup.app/Contents/Resources/cassql");
+        let binary = macos_service_binary(&r.binary, true).unwrap();
+        assert_eq!(binary, Path::new("/Library/Application Support/casSQL/bin/cassql"));
+        let cmds = run(&r).unwrap().install_commands.join("\n");
+        let copy = format!("sudo install -m 0755 {} {}", shell_path(&r.binary), shell_path(&binary));
+        assert!(cmds.find(&copy).unwrap() < cmds.find("launchctl bootstrap").unwrap());
+        let pkg = Path::new("/usr/local/bin/cassql");
+        assert_eq!(macos_service_binary(pkg, true).unwrap(), pkg);
     }
 
     #[test]

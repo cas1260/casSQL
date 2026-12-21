@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>casSQL</title>
+  <desc>Núcleo esférico com três órbitas elípticas e três pacotes TDS em ciano e dourado.</desc>
+  <defs>
+    <radialGradient id="background" cx="50%" cy="41%" r="72%">
+      <stop stop-color="#142D46"/>
+      <stop offset=".62" stop-color="#0A192D"/>
+      <stop offset="1" stop-color="#050D1C"/>
+    </radialGradient>
+    <radialGradient id="core" cx="36%" cy="30%" r="74%">
+      <stop stop-color="#97EDF0"/>
+      <stop offset=".32" stop-color="#43B6CD"/>
+      <stop offset=".66" stop-color="#186184"/>
+      <stop offset=".9" stop-color="#102F4B"/>
+      <stop offset="1" stop-color="#153C57"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="13%" y1="4%" x2="86%" y2="97%">
+      <stop stop-color="#CBF9FA"/>
+      <stop offset=".49" stop-color="#4BA4BE"/>
+      <stop offset=".8" stop-color="#184662"/>
+      <stop offset="1" stop-color="#54C2D3"/>
+    </linearGradient>
+    <linearGradient id="orbit-light" gradientUnits="userSpaceOnUse" x1="-272" y1="0" x2="272" y2="0">
+      <stop stop-color="#3985A0"/>
+      <stop offset=".46" stop-color="#A4F3F4"/>
+      <stop offset=".78" stop-color="#62D7E6"/>
+      <stop offset="1" stop-color="#3985A0"/>
+    </linearGradient>
+    <path id="orbit-back" d="M-272 0A272 93 0 0 1 272 0"/>
+    <path id="orbit-front" d="M-272 0A272 93 0 0 0 272 0"/>
+  </defs>
+  <rect width="1024" height="1024" fill="url(#background)"/>
+  <g transform="translate(512 416)">
+    <g fill="none" stroke="#3985A0" stroke-width="4.5" opacity=".62">
+      <use href="#orbit-back" transform="rotate(-32)"/>
+      <use href="#orbit-back" transform="rotate(90)"/>
+      <use href="#orbit-back" transform="rotate(212)"/>
+    </g>
+    <circle r="110" fill="url(#core)" stroke="url(#rim)" stroke-width="2.5"/>
+    <g fill="none" stroke="url(#orbit-light)" stroke-width="5.5" stroke-linecap="round">
+      <use href="#orbit-front" transform="rotate(-32)"/>
+      <use href="#orbit-front" transform="rotate(90)"/>
+      <use href="#orbit-front" transform="rotate(212)"/>
+    </g>
+    <g fill="#8FEAF1" stroke="#0C1C30" stroke-width="5">
+      <circle cx="188.95" cy="66.90" r="13" transform="rotate(90)"/>
+      <circle cx="252.19" cy="34.84" r="13" transform="rotate(212)"/>
+      <circle cx="208.36" cy="59.78" r="16" fill="#F6C974" transform="rotate(-32)"/>
+    </g>
+  </g>
+  <text x="512" y="834" text-anchor="middle" font-family="'Segoe UI Variable Display','Segoe UI',Inter,Arial,sans-serif" font-size="146" font-weight="700" letter-spacing="-4" fill="#EDF6FA">cas<tspan fill="#76DDE9">SQL</tspan></text>
+</svg>

@@ -151,9 +151,9 @@ fn walk<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
     }
 }
 
-const AGGS: [&str; 14] = [
+const AGGS: [&str; 17] = [
     "count", "count_big", "sum", "avg", "min", "max", "stdev", "stdevp", "var", "varp", "string_agg",
-    "checksum_agg", "grouping", "approx_count_distinct",
+    "checksum_agg", "grouping", "approx_count_distinct", "product", "json_objectagg", "json_arrayagg",
 ];
 
 fn is_agg_call(e: &Expr) -> bool {
@@ -274,6 +274,7 @@ fn op_str(op: BinOp) -> &'static str {
         BinOp::BitAnd => "&",
         BinOp::BitOr => "|",
         BinOp::BitXor => "^",
+        BinOp::Concat => "||",
     }
 }
 
@@ -728,8 +729,9 @@ fn xml_relop(n: &Node, out: &mut String) {
 }
 
 fn xml_doc(stmt: &str, stmt_id: usize, root: &Node) -> String {
-    let mut o = String::from(
-        "<?xml version=\"1.0\" encoding=\"utf-16\"?>\n<ShowPlanXML xmlns=\"http://schemas.microsoft.com/sqlserver/2004/07/showplan\" Version=\"1.5\" Build=\"16.0.1000.6\"><BatchSequence><Batch><Statements>",
+    let mut o = format!(
+        "<?xml version=\"1.0\" encoding=\"utf-16\"?>\n<ShowPlanXML xmlns=\"http://schemas.microsoft.com/sqlserver/2004/07/showplan\" Version=\"1.5\" Build=\"{}\"><BatchSequence><Batch><Statements>",
+        cassql_core::version::PRODUCT_VERSION
     );
     let rows = root.children.first().map(|c| c.est_rows).unwrap_or(root.est_rows);
     o.push_str(&format!(

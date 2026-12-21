@@ -1,7 +1,7 @@
 // PAR: testes de sintaxe (item 2/3/4/5 do pacote parser). Cada caso deve parsear sem erro.
 use crate::*;
 
-// NOTE: ERROR_LINE/LINE_BASE do lexer são estado global (o servidor formata o erro em outra thread);
+// ponytail: ERROR_LINE/LINE_BASE do lexer são estado global (o servidor formata o erro em outra thread);
 // todo teste que faz o parser falhar OU lê a linha precisa se serializar neste lock para não corromper os outros.
 static ERR_LINE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn lock_err_line() -> std::sync::MutexGuard<'static, ()> {

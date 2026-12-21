@@ -1,4 +1,4 @@
-/* Janela de consulta e grade de resultados. Área: QUERY. Só variáveis de tema. */
+/* Janela de consulta e grade de resultados. Dono: agente QUERY. Só variáveis de tema. */
 .qry-root { display: flex; flex-direction: column; height: 100%; min-height: 0; background: var(--bg); color: var(--fg); }
 .qry-split { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
 .qry-split > .split { flex: 1 1 auto; min-height: 0; }

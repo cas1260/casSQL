@@ -241,6 +241,10 @@ impl TxnManager {
     /// - When `nesting_level` reaches 0, finalizes the commit, marks versions committed, and releases all locks.
     /// - Fails with SQL Server error 3930 if the transaction is `XactState::Uncommittable`.
     pub fn commit(&self, id: TxnId) -> CasResult<()> {
+        self.commit_with(id, || Ok(()))
+    }
+
+    pub fn commit_with(&self, id: TxnId, persist: impl FnOnce() -> CasResult<()>) -> CasResult<()> {
         let finalized = {
             let mut g = self.txns.lock().unwrap();
             let t = g
@@ -257,6 +261,7 @@ impl TxnManager {
                 t.nesting_level -= 1;
                 false
             } else {
+                persist()?;
                 t.nesting_level = 0;
                 t.state = TxnState::Committed;
                 t.xact_state = XactState::CommittedOrNone;
@@ -1267,27 +1272,33 @@ mod tests {
     fn granular_lock_manager_parallel_independent_rows() {
         let lm = Arc::new(LockManager::new());
         let barrier = Arc::new(Barrier::new(8));
+        let holding = Arc::new(AtomicU64::new(0));
         let mut handles = Vec::new();
 
         for i in 0..8u16 {
             let lm = Arc::clone(&lm);
             let barrier = Arc::clone(&barrier);
+            let holding = Arc::clone(&holding);
             handles.push(thread::spawn(move || {
                 let txn = TxnId(i as u64 + 1);
                 let res = LockResource::Row("items".into(), 1, i);
                 barrier.wait();
                 lm.acquire(txn, res.clone(), LockMode::Exclusive, 1000).unwrap();
-                thread::sleep(Duration::from_millis(20));
+                // Independent rows: all 8 locks must be held at the same time.
+                // Proves concurrency without depending on runner speed.
+                holding.fetch_add(1, Ordering::SeqCst);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while holding.load(Ordering::SeqCst) < 8 {
+                    assert!(Instant::now() < deadline, "row locks were serialized");
+                    thread::sleep(Duration::from_millis(1));
+                }
                 lm.release_all(txn);
             }));
         }
 
-        let start = Instant::now();
         for h in handles {
             h.join().unwrap();
         }
-        // All 8 ran in parallel (20ms each), not serialized (160ms+).
-        assert!(start.elapsed() < Duration::from_millis(140));
         assert!(lm.active_locks().is_empty());
     }
 
@@ -1523,6 +1534,18 @@ mod tests {
     // =========================================================================
     // 3. Nested Transactions (@@TRANCOUNT), Savepoints, Undo Logs, XACT_ABORT
     // =========================================================================
+
+    #[test]
+    fn commit_falho_preserva_transacao() {
+        let mgr = TxnManager::new();
+        let id = mgr.begin();
+        mgr.begin_nested(id).unwrap();
+        mgr.commit_with(id, || unreachable!()).unwrap();
+        assert!(mgr.commit_with(id, || Err(CasError::Storage("fsync".into()))).is_err());
+        assert_eq!(mgr.state(id), Some(TxnState::Active));
+        assert_eq!(mgr.trancount(id), 1);
+        mgr.rollback(id).unwrap();
+    }
 
     #[test]
     fn nested_transactions_trancount_savepoint_partial_vs_full_rollback() {

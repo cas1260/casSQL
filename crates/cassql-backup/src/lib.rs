@@ -507,7 +507,22 @@ mod tests {
         assert_eq!(boot_page.verify_checksum(), Some(true));
         let parsed_boot = BootPageInfo::decode_from_page(&boot_page).unwrap();
         assert_eq!(parsed_boot, boot);
-        assert_eq!(parsed_boot.sql_server_version_name(), "SQL Server 2022+");
+        assert_eq!(parsed_boot.sql_server_version_name(), "SQL Server 2022");
+
+        // Boot page do SQL Server 2025 (dbi_version 998, compat 170) round-trip
+        let boot25 = BootPageInfo {
+            db_version: 998,
+            create_version: 998,
+            db_name: "AdventureWorks2025".to_string(),
+            compatibility_level: 170,
+            ..boot.clone()
+        };
+        let parsed25 = BootPageInfo::decode_from_page(&SqlPage::decode(&boot25.encode_to_page()).unwrap()).unwrap();
+        assert_eq!(parsed25, boot25);
+        assert_eq!(parsed25.sql_server_version_name(), "SQL Server 2025");
+        // 959..997 são builds de pré-lançamento do 2025 (o 2022 grava 957 e lê até 958) (R15-E)
+        assert_eq!(BootPageInfo { db_version: 997, ..boot.clone() }.sql_server_version_name(), "SQL Server 2025");
+        assert_eq!(BootPageInfo { db_version: 958, ..boot.clone() }.sql_server_version_name(), "SQL Server 2022");
 
         // 3. File Header Page (Page 0, type 15) round-trip
         let fh = FileHeaderInfo {
@@ -1009,6 +1024,8 @@ mod tests {
         assert_eq!(hdrs.len(), 1);
         assert_eq!(hdrs[0].database_name, "Northwind");
         assert_eq!(hdrs[0].compatibility_level, 160);
+        assert_eq!(hdrs[0].database_version, 957);
+        assert_eq!(hdrs[0].software_version_major, 16);
         assert_eq!(hdrs[0].source_format, BackupSourceFormat::MicrosoftSqlServerMtf);
 
         let files = restore_filelistonly(&bak_path, 1).unwrap();

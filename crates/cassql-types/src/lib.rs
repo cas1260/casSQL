@@ -87,7 +87,7 @@ mod f32_bits {
 }
 
 /// On-disk/wire-JSON shape of `SqlValue`: the current tags plus the legacy microsecond ones.
-/// NOTE: rows written before 0.2 are converted on read and never rewritten in bulk; add an
+/// ponytail: rows written before 0.2 are converted on read and never rewritten in bulk; add an
 /// offline rewrite only if the legacy tags ever need to be dropped.
 #[derive(Deserialize)]
 enum StoredValue {
@@ -187,7 +187,7 @@ impl SqlValue {
 
     pub fn to_i64(&self) -> CasResult<i64> {
         match self {
-            // NOTE: `I8` guarda o byte de um tinyint (0..=255); lido sempre como u8.
+            // ponytail: `I8` guarda o byte de um tinyint (0..=255); lido sempre como u8.
             SqlValue::I8(v) => Ok(*v as u8 as i64),
             SqlValue::I16(v) => Ok(*v as i64),
             SqlValue::I32(v) => Ok(*v as i64),
@@ -492,27 +492,31 @@ fn classify_numeric(v: &SqlValue) -> Option<NumKind> {
 const TICKS_1900_TO_1970: i64 = 25_567 * datetime::TICKS_PER_DAY;
 
 /// datetime +/- number of days, datetime - datetime (result is a datetime offset from 1900-01-01).
-/// NOTE: `SqlValue::DateTime` nao distingue datetime de datetime2; a aritmetica segue a regra do datetime.
+/// ponytail: `SqlValue::DateTime` nao distingue datetime de datetime2; a aritmetica segue a regra do datetime.
 fn datetime_arith(lhs: &SqlValue, rhs: &SqlValue, op: ArithOp) -> Option<CasResult<SqlValue>> {
     const DAY: f64 = datetime::TICKS_PER_DAY as f64;
-    match (lhs, rhs, op) {
+    let (base, days) = match (lhs, rhs, op) {
         (SqlValue::DateTime(a), SqlValue::DateTime(b), ArithOp::Sub) => {
-            // difference as an interval measured from the 1900-01-01 datetime origin
-            Some(Ok(SqlValue::DateTime(a - b - TICKS_1900_TO_1970)))
+            // Só a diferença ajustada à origem de 1900 precisa caber em i64.
+            let ticks = i128::from(*a) - i128::from(*b) - i128::from(TICKS_1900_TO_1970);
+            return Some(i64::try_from(ticks).map(SqlValue::DateTime).map_err(|_| overflow_error("datetime")));
         }
         (SqlValue::DateTime(a), n, ArithOp::Add | ArithOp::Sub)
             if classify_numeric(n).is_some() || matches!(n, SqlValue::String(_)) =>
         {
-            Some(n.to_f64().map(|d| {
-                let delta = (d * DAY).round() as i64;
-                SqlValue::DateTime(if matches!(op, ArithOp::Add) { a + delta } else { a - delta })
-            }))
+            (*a, n)
         }
-        (n, SqlValue::DateTime(b), ArithOp::Add) if classify_numeric(n).is_some() => {
-            Some(n.to_f64().map(|d| SqlValue::DateTime(b + (d * DAY).round() as i64)))
+        (n, SqlValue::DateTime(b), ArithOp::Add) if classify_numeric(n).is_some() => (*b, n),
+        _ => return None,
+    };
+    Some(days.to_f64().and_then(|days| {
+        let ticks = (days * DAY).round();
+        // i64::MAX arredonda para 2^63 em f64; o limite superior é exclusivo.
+        if !((i64::MIN as f64)..(i64::MAX as f64)).contains(&ticks) {
+            return Err(overflow_error("datetime"));
         }
-        _ => None,
-    }
+        apply_int_op(base, ticks as i64, op, "datetime").map(SqlValue::DateTime)
+    }))
 }
 
 fn numeric_binary_op(lhs: &SqlValue, rhs: &SqlValue, op: ArithOp) -> CasResult<SqlValue> {
@@ -566,7 +570,7 @@ fn numeric_binary_op(lhs: &SqlValue, rhs: &SqlValue, op: ArithOp) -> CasResult<S
             Ok(SqlValue::I64(res))
         }
         NumKind::Decimal => {
-            // NOTE: em divisao, inteiros entram com precisao minima (como literais do SQL Server:
+            // ponytail: em divisao, inteiros entram com precisao minima (como literais do SQL Server:
             // 7.0/2 = 3.500000); uma coluna int real teria precisao 10. Sem tipo estatico no valor.
             let narrow = |v: &SqlValue| -> CasResult<SqlDecimal> {
                 match v {
@@ -757,6 +761,50 @@ pub fn implicit_convert(v: &SqlValue, target: &SqlType) -> CasResult<SqlValue> {
 mod tests {
     use super::*;
     use chrono::NaiveDate;
+
+    #[test]
+    fn datetime_aritmetica_preserva_conversao_e_arredondamento() {
+        let day = datetime::TICKS_PER_DAY;
+        let base = SqlValue::DateTime(0);
+        let half_tick = SqlValue::F64(0.5 / day as f64);
+        assert_eq!(base.add(&half_tick).unwrap(), SqlValue::DateTime(1));
+        assert_eq!(base.sub(&half_tick).unwrap(), SqlValue::DateTime(-1));
+        assert_eq!(SqlValue::F64(-0.5 / day as f64).add(&base).unwrap(), SqlValue::DateTime(-1));
+        assert_eq!(base.add(&SqlValue::String("1.5".into())).unwrap(), SqlValue::DateTime(day + day / 2));
+        assert!(matches!(base.add(&SqlValue::String("inválido".into())), Err(CasError::Sql { number: 8114, .. })));
+
+        let min_days = SqlValue::F64(i64::MIN as f64 / day as f64);
+        assert_eq!(base.add(&min_days).unwrap(), SqlValue::DateTime(i64::MIN));
+        assert_eq!(SqlValue::DateTime(-1).sub(&min_days).unwrap(), SqlValue::DateTime(i64::MAX));
+        assert_eq!(
+            SqlValue::DateTime(i64::MAX).sub(&SqlValue::DateTime(-1)).unwrap(),
+            SqlValue::DateTime(i64::MAX - TICKS_1900_TO_1970 + 1),
+        );
+    }
+
+    #[test]
+    fn datetime_aritmetica_rejeita_overflow_e_valores_nao_finitos() {
+        let base = SqlValue::DateTime(0);
+        let min = SqlValue::DateTime(i64::MIN);
+        let max = SqlValue::DateTime(i64::MAX);
+        let one = SqlValue::I32(1);
+        let days_at_limit = i64::MAX as f64 / datetime::TICKS_PER_DAY as f64;
+        for result in [
+            max.add(&one),
+            one.add(&max),
+            min.sub(&one),
+            max.sub(&min),
+            min.sub(&base),
+            SqlValue::DateTime(-1).add(&SqlValue::F64(days_at_limit)),
+            base.sub(&SqlValue::F64(-2.0 * days_at_limit)),
+            base.add(&SqlValue::F64(f64::MAX)),
+            base.add(&SqlValue::F64(f64::NAN)),
+            SqlValue::F64(f64::INFINITY).add(&base),
+            base.sub(&SqlValue::F64(f64::NEG_INFINITY)),
+        ] {
+            assert!(matches!(result, Err(CasError::Sql { number: 8115, .. })), "{result:?}");
+        }
+    }
 
     #[test]
     fn test_decimal_formatting_bug_fixed() {

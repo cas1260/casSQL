@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>casSQL</title>
+  <desc>Hexágono de cobre com um cilindro vazado e três linhas de tabela sobre fundo azul-ardósia.</desc>
+  <defs>
+    <radialGradient id="slate" gradientUnits="userSpaceOnUse" cx="460" cy="350" r="790">
+      <stop stop-color="#394E61"/>
+      <stop offset=".58" stop-color="#293B4C"/>
+      <stop offset="1" stop-color="#1B2836"/>
+    </radialGradient>
+    <linearGradient id="bevel" gradientUnits="userSpaceOnUse" x1="350" y1="180" x2="674" y2="615">
+      <stop stop-color="#FFDCB8"/>
+      <stop offset=".4" stop-color="#DE9D75"/>
+      <stop offset=".76" stop-color="#9B573B"/>
+      <stop offset="1" stop-color="#783E2E"/>
+    </linearGradient>
+    <linearGradient id="copper" gradientUnits="userSpaceOnUse" x1="352" y1="193" x2="680" y2="607">
+      <stop stop-color="#F0BE96"/>
+      <stop offset=".43" stop-color="#D8956B"/>
+      <stop offset=".78" stop-color="#BE7752"/>
+      <stop offset="1" stop-color="#A95F42"/>
+    </linearGradient>
+    <linearGradient id="rows" gradientUnits="userSpaceOnUse" x1="450" y1="321" x2="574" y2="477">
+      <stop stop-color="#EDBB93"/>
+      <stop offset="1" stop-color="#D28D64"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" fill="url(#slate)"/>
+  <path fill="url(#bevel)" fill-rule="evenodd" d="
+    M493 163 Q512 152 531 163 L710 266.5 Q729 277.5 729 299.5
+    V504.5 Q729 526.5 710 537.5 L531 641 Q512 652 493 641
+    L314 537.5 Q295 526.5 295 504.5 V299.5 Q295 277.5 314 266.5 Z
+    M389 321 C389 298 444 279 512 279 S635 298 635 321
+    V483 C635 506 580 525 512 525 S389 506 389 483 Z"/>
+  <path fill="url(#copper)" fill-rule="evenodd" d="
+    M493 173.4 Q512 162.4 531 173.4 L701 271.7 Q720 282.7 720 304.7
+    V499.3 Q720 521.3 701 532.3 L531 630.6 Q512 641.6 493 630.6
+    L323 532.3 Q304 521.3 304 499.3 V304.7 Q304 282.7 323 271.7 Z
+    M389 321 C389 298 444 279 512 279 S635 298 635 321
+    V483 C635 506 580 525 512 525 S389 506 389 483 Z"/>
+  <path d="M389 321 C389 344 444 362 512 362 S635 344 635 321
+           M429 394h25 m28 0h113 M429 432h25 m28 0h113 M429 470h25 m28 0h113"
+        fill="none" stroke="url(#rows)" stroke-width="12" stroke-linecap="round"/>
+  <text x="512" y="828" text-anchor="middle" fill="#F4EFE9"
+        font-family="'Segoe UI Variable Display','Segoe UI',Inter,Arial,sans-serif"
+        font-size="168" font-weight="700" letter-spacing="-5">casSQL</text>
+</svg>

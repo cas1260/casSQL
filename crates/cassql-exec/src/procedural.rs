@@ -147,7 +147,10 @@ pub fn exec_single_statement(
         Statement::Continue => Ok(FlowControl::Continue),
         Statement::Return(expr_opt) => {
             let val = match expr_opt {
-                Some(e) => Some(eval_expr(engine, session, e, &empty_row, &empty_ctes, None)?),
+                Some(e) => {
+                    crate::sec::check_expr_subqueries(engine, session, e)?;
+                    Some(eval_expr(engine, session, e, &empty_row, &empty_ctes, None)?)
+                }
                 None => None,
             };
             if let Some(ref v) = val {
@@ -196,6 +199,7 @@ pub fn exec_single_statement(
                         };
                         let val = match default {
                             Some(e) => {
+                                crate::sec::check_expr_subqueries(engine, session, e)?;
                                 let raw =
                                     eval_expr(engine, session, e, &empty_row, &empty_ctes, None)?;
                                 if raw.is_null() {
@@ -217,6 +221,8 @@ pub fn exec_single_statement(
                         columns,
                         constraints,
                     } => {
+                        // DEFAULT, CHECK e coluna computada com função de usuário: EXECUTE de quem declara (NEO4A r18)
+                        crate::sec::check_table_def(engine, session, columns, constraints)?;
                         let meta =
                             crate::build_temp_table_meta(name, columns, constraints, "tempdb");
                         session
@@ -228,6 +234,7 @@ pub fn exec_single_statement(
             Ok(FlowControl::Normal)
         }
         Statement::SetVariable { name, op, value } => {
+            crate::sec::check_expr_subqueries(engine, session, value)?;
             let rhs = eval_expr(engine, session, value, &empty_row, &empty_ctes, None)?;
             let key = name.to_ascii_lowercase();
             let cur = session
@@ -248,6 +255,7 @@ pub fn exec_single_statement(
             then_branch,
             else_branch,
         } => {
+            crate::sec::check_expr_subqueries(engine, session, condition)?;
             let cond = eval_bool(engine, session, condition, &empty_row, &empty_ctes, None)?;
             if cond {
                 exec_single_statement(engine, session, then_branch, raw_sql, out)
@@ -258,6 +266,7 @@ pub fn exec_single_statement(
             }
         }
         Statement::While { condition, body } => {
+            crate::sec::check_expr_subqueries(engine, session, condition)?;
             let mut iters = 0usize;
             while eval_bool(engine, session, condition, &empty_row, &empty_ctes, None)? {
                 iters += 1;
@@ -325,6 +334,11 @@ pub fn exec_single_statement(
                         .into(),
                 });
             }
+            // THROW, RAISERROR, WAITFOR e KILL avaliam expressões fora de um SELECT: sem conferir, um usuário sem SELECT lia a
+            // tabela pela mensagem do erro (`THROW 50000, (SELECT TOP 1 seg FROM dbo.seg), 1`) (NEO2A r16)
+            for e in [error_number, message, state].into_iter().flatten() {
+                crate::sec::check_expr_subqueries(engine, session, e)?;
+            }
             let num = match error_number {
                 Some(e) => eval_expr(engine, session, e, &empty_row, &empty_ctes, None)?.to_i64()?
                     as i32,
@@ -363,6 +377,9 @@ pub fn exec_single_statement(
             args,
             ..
         } => {
+            for e in [message, severity, state].into_iter().chain(args) {
+                crate::sec::check_expr_subqueries(engine, session, e)?;
+            }
             let msg_val = eval_expr(engine, session, message, &empty_row, &empty_ctes, None)?;
             let mut raw_msg = msg_val.to_string_repr();
             let mut msg_no: i32 = 50000;
@@ -416,6 +433,7 @@ pub fn exec_single_statement(
             }
         }
         Statement::Print(expr) => {
+            crate::sec::check_expr_subqueries(engine, session, expr)?;
             let v = eval_expr(engine, session, expr, &empty_row, &empty_ctes, None)?;
             if !v.is_null() {
                 out.push_info(v.to_string_repr());
@@ -427,6 +445,11 @@ pub fn exec_single_statement(
             args,
             options,
         } => {
+            // os argumentos são avaliados fora de um SELECT: `DBCC CHECKIDENT((SELECT seg ..))` devolvia o valor na mensagem do erro
+            // 2501 (NEO3A r17)
+            for a in args {
+                crate::sec::check_expr_subqueries(engine, session, a)?;
+            }
             exec_dbcc(engine, session, command, args, options, out)?;
             Ok(FlowControl::Normal)
         }
@@ -435,21 +458,31 @@ pub fn exec_single_statement(
             Ok(FlowControl::Normal)
         }
         Statement::Reconfigure { with_override } => {
+            // mesmo caso do ALTER DATABASE: o 5812 de `sec.rs` nunca saía por este caminho
+            crate::sec::check_stmt(engine, session, stmt)?;
             engine.admin.lock().unwrap().reconfigure(*with_override)?;
             out.message = "Configuration option changed. Run the RECONFIGURE statement to install.".into();
             Ok(FlowControl::Normal)
         }
         Statement::Kill { spid } => {
+            // ALTER ANY CONNECTION (6102); antes qualquer login derrubava a sessão de outro, inclusive a do sa (NEO2A r16)
+            crate::sec::check_stmt(engine, session, stmt)?;
             let v = eval_expr(engine, session, spid, &empty_row, &empty_ctes, None)?;
             exec_kill(engine, session, v.to_i64()?, out)?;
             Ok(FlowControl::Normal)
         }
         Statement::WaitFor { kind, value } => {
+            crate::sec::check_expr_subqueries(engine, session, value)?;
             let v = eval_expr(engine, session, value, &empty_row, &empty_ctes, None)?;
             exec_waitfor(*kind, &v.to_string_repr(), session.session_id)?;
             Ok(FlowControl::Normal)
         }
         Statement::DeclareCursor { name, query, .. } => {
+            // "INTO aren't allowed within select_statement of a cursor declaration" (Learn: DECLARE CURSOR). Sem esta recusa o
+            // `OPEN` criava a tabela (e, com `INTO` numa união, sem conferir CREATE TABLE) e o cursor ficava vazio.
+            if crate::query::leftmost_select_into(&query.body).is_some() {
+                return Err(CasError::Sql { number: 156, message: "Incorrect syntax near the keyword 'INTO'.".into() });
+            }
             sweep_dead_cursors(engine);
             // CAT2: `SET @c = CURSOR FOR ...`: o cursor ganha nome interno único e a variável @c guarda esse nome
             // (assim OPEN/FETCH/CLOSE/DEALLOCATE @c e parâmetro CURSOR VARYING OUTPUT resolvem pela variável).
@@ -501,11 +534,16 @@ pub fn exec_single_statement(
             Ok(FlowControl::Normal)
         }
         Statement::AlterDatabase { name, action } => {
+            // o caminho procedural não passava por `check_stmt`: qualquer login alterava (e deixava OFFLINE) banco alheio,
+            // e o 5011 de `sec.rs` nunca saía (R15-C2)
+            crate::sec::check_stmt(engine, session, stmt)?;
+            cassql_core::det::ensure_writable()?;
             exec_alter_database_w3(engine, session, name, action, out)?;
             Ok(FlowControl::Normal)
         }
         Statement::DropDatabase { names, .. } => {
             for n in names {
+                wait_killed_sessions(engine, n);
                 if db_in_use_by_others(engine, session, n) {
                     return Err(CasError::Sql {
                         number: 3702,
@@ -555,7 +593,7 @@ pub fn exec_single_statement(
     }
 }
 
-// NOTE: cursores vivem num mapa global por (spid, nome) porque SessionState pertence a outro pacote;
+// ponytail: cursores vivem num mapa global por (spid, nome) porque SessionState pertence a outro pacote;
 // não são limpos quando a sessão TDS fecha (vazamento pequeno). Sempre materializados (STATIC) — sem KEYSET/DYNAMIC.
 struct CursorState {
     query: cassql_sql_parser::Query,
@@ -580,6 +618,11 @@ pub(crate) fn cursor_status(session_id: u16, name: &str) -> i32 {
             Some(_) => 1,
         },
     }
+}
+
+/// Fim da sessão: apaga todos os cursores dela (o spid pode ser entregue de novo a outra conexão).
+pub(crate) fn drop_session_cursors(spid: u16) {
+    cursors().lock().unwrap_or_else(|e| e.into_inner()).retain(|(sid, _), _| *sid != spid);
 }
 
 /// ADM: descarta cursores de sessões que já fecharam (só quando o registro de diagnóstico tem sessões).
@@ -639,6 +682,7 @@ fn exec_open_cursor(engine: &Engine, session: &mut SessionState, name: &str) -> 
         }
         c.query.clone()
     };
+    crate::sec::check_select_query(engine, session, &query)?;
     let rs = match crate::query::execute_query_top(engine, session, &query, &CteMap::new())? {
         crate::query::QueryExecOutcome::ResultSet(rs) => rs,
         _ => ResultSet::default(),
@@ -665,6 +709,8 @@ fn exec_fetch_cursor(
     let empty_ctes = CteMap::new();
     let arg = match direction {
         D::Absolute(e) | D::Relative(e) => {
+            // `FETCH ABSOLUTE (SELECT ..)` posicionava o cursor por um valor lido sem SELECT (NEO3A r17)
+            crate::sec::check_expr_subqueries(engine, session, e)?;
             Some(eval_expr(engine, session, e, &empty_row, &empty_ctes, None)?.to_i64()?)
         }
         _ => None,
@@ -710,10 +756,26 @@ fn exec_fetch_cursor(
     Ok(())
 }
 
+fn kill_database_sessions(engine: &Engine, session: &SessionState, db: &str) {
+    for other in engine.diag.list_sessions() {
+        if other.session_id != session.session_id as i32 && other.database_name.eq_ignore_ascii_case(db) {
+            engine.diag.kill_session(other.session_id);
+        }
+    }
+}
+
 fn db_in_use_by_others(engine: &Engine, session: &SessionState, db: &str) -> bool {
-    engine.diag.list_sessions().iter().any(|s| {
+    engine.diag.killed_in_database(db) || engine.diag.list_sessions().iter().any(|s| {
         s.session_id != session.session_id as i32 && s.database_name.eq_ignore_ascii_case(db)
     })
+}
+
+/// Após `ROLLBACK IMMEDIATE`, aguarda as conexões encerradas desfazerem as transações (limite de 5 s).
+fn wait_killed_sessions(engine: &Engine, db: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while engine.diag.killed_in_database(db) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 fn exec_alter_database_w3(
@@ -744,6 +806,37 @@ fn exec_alter_database_w3(
     let upper = action.to_ascii_uppercase();
     let toks: Vec<&str> = upper.split_whitespace().collect();
     let has = |w: &str| toks.contains(&w);
+    // `COMPATIBILITY_LEVEL [=] [+|-]n` é lido e validado (102 / 15048) ANTES de qualquer efeito: com `SET RECOVERY SIMPLE,
+    // COMPATIBILITY_LEVEL = 175` o erro chegava ao cliente depois do `RECOVERY` (ou do `OFFLINE`) já gravado.
+    let compat = match toks.iter().position(|t| *t == "COMPATIBILITY_LEVEL") {
+        Some(pos) => {
+            // O parser entrega os símbolos pelo nome do token (`Eq`, `Minus`, `Plus`); não-número => 102.
+            let mut rest = toks[pos + 1..].iter().copied().peekable();
+            rest.next_if_eq(&"EQ");
+            let neg = rest.next_if(|t| *t == "MINUS" || *t == "PLUS") == Some("MINUS");
+            let tok = rest.next().unwrap_or("");
+            let lvl = tok.parse::<i64>().map_err(|_| CasError::Sql {
+                number: 102,
+                // o texto chega com o nome do token (`EQ`, `LPAREN`); a mensagem cita o símbolo, como o SQL Server
+                message: format!(
+                    "Incorrect syntax near '{}'.",
+                    match tok {
+                        "" => "COMPATIBILITY_LEVEL",
+                        "EQ" => "=",
+                        "LPAREN" => "(",
+                        "RPAREN" => ")",
+                        "CONCAT" => "||",
+                        "CONCATEQ" => "||=",
+                        t => t,
+                    }
+                ),
+            })?;
+            let lvl = if neg { -lvl } else { lvl };
+            cassql_catalog::CatalogManager::validate_compatibility_level(lvl)?;
+            Some(lvl)
+        }
+        None => None,
+    };
     let mut access = engine.admin.lock().unwrap().db_access(&canon);
     let mut cat = engine.catalog.lock().unwrap();
 
@@ -810,15 +903,19 @@ fn exec_alter_database_w3(
     } else if has("ONLINE") {
         cat.alter_database_state(&canon, DatabaseState::Online)?;
     }
-    if let Some(pos) = toks.iter().position(|t| *t == "COMPATIBILITY_LEVEL") {
-        if let Some(lvl) = toks.iter().skip(pos + 1).find_map(|t| t.parse::<u8>().ok()) {
-            cat.alter_database_compatibility_level(&canon, lvl)?;
-        }
+    if let Some(lvl) = compat {
+        cat.alter_database_compatibility_level(&canon, lvl)?;
     }
     // ADM: persiste READ_ONLY / SINGLE_USER no catálogo (sobrevive a reinício; sys.databases lê de lá).
     cat.alter_database_access(&canon, access.read_only, &access.user_access)?;
     drop(cat);
     engine.admin.lock().unwrap().set_db_access(&canon, access);
+    // `WITH ROLLBACK IMMEDIATE` (usado por SMO KillDatabase): encerra as outras sessões do banco; cada conexão
+    // desfaz a própria transação ao fechar.
+    // ponytail: `ROLLBACK AFTER n` é tratado como imediato; esperar n segundos só se algum cliente depender disso.
+    if has("ROLLBACK") && (has("IMMEDIATE") || has("AFTER")) {
+        kill_database_sessions(engine, session, &canon);
+    }
     out.message = format!("Database '{}' altered.", canon);
     Ok(())
 }
@@ -836,9 +933,8 @@ fn exec_kill(engine: &Engine, session: &SessionState, spid: i64, out: &mut ExecR
             message: format!("Process ID {} is not a valid process ID. Choose a number between 1 and 32767.", spid),
         });
     }
-    // NOTE: remove a sessão do registro de diagnóstico (some de sp_who/sys.dm_exec_sessions);
-    // o socket TDS só fecha se cassql-net passar a consultar o registro (pendente W5).
-    engine.diag.unregister_session(spid as i32);
+    // A conexão dona é acordada, fecha o socket e desfaz a transação aberta.
+    engine.diag.kill_session(spid as i32);
     out.message = format!("Process {} killed.", spid);
     Ok(())
 }
@@ -861,7 +957,7 @@ fn exec_waitfor(kind: cassql_sql_parser::WaitForKind, text: &str, spid: u16) -> 
         cassql_sql_parser::WaitForKind::Delay => total,
         cassql_sql_parser::WaitForKind::Time => {
             use chrono::Timelike;
-            let now = chrono::Local::now().time();
+            let now = cassql_core::det::now_local().time();
             let cur = now.num_seconds_from_midnight() as f64;
             let mut d = total - cur;
             if d < 0.0 {
@@ -932,7 +1028,7 @@ fn exec_set_option(
                 }
             }
             other => {
-                // NOTE: ANSI_NULLS, QUOTED_IDENTIFIER, ARITHABORT etc. só são registrados (DBCC USEROPTIONS);
+                // ponytail: ANSI_NULLS, QUOTED_IDENTIFIER, ARITHABORT etc. só são registrados (DBCC USEROPTIONS);
                 // não mudam a semântica de execução. Guardado em session.variables (some ao sair de proc).
                 session
                     .variables
@@ -967,7 +1063,7 @@ fn exec_set_option(
         SetOption::Other { option, value } => {
             let key = option.to_ascii_lowercase();
             // RT: estado real da sessao (SET ROWCOUNT / LOCK_TIMEOUT / DATEFIRST / DATEFORMAT).
-            // A área TYP pode ler session.date_format ("mdy"/"dmy"/"ymd"/...) e session.date_first (1..7).
+            // O agente TYP pode ler session.date_format ("mdy"/"dmy"/"ymd"/...) e session.date_first (1..7).
             match key.as_str() {
                 "rowcount" => {
                     // RT2: SET ROWCOUNT @var
@@ -1138,7 +1234,7 @@ fn float_col(name: &str) -> TypedColumn {
 
 /// `DBCC CHECKPRIMARYFILE ('file.mdf', 0|2|3)`: what the SSMS "Attach Database" dialog (SMO
 /// `Server/PrimaryFile`) reads before issuing `CREATE DATABASE ... FOR ATTACH`.
-/// NOTE: option 1 (full file list with sizes) is not implemented; SMO does not use it.
+/// ponytail: option 1 (full file list with sizes) is not implemented; SMO does not use it.
 fn dbcc_checkprimaryfile(
     engine: &Engine,
     session: &mut SessionState,
@@ -1218,6 +1314,30 @@ fn exec_dbcc(
 ) -> CasResult<()> {
     let upper = command.trim().to_ascii_uppercase();
 
+    // Permissão dos DBCC (Learn, "Permissions" de cada comando). CHECKDB, CHECKTABLE, CHECKIDENT, SHRINK* e CHECKPRIMARYFILE
+    // conferem dentro do próprio braço. Antes TRACEON, OPENTRAN, FREEPROCCACHE, UPDATEUSAGE, SHOWCONTIG, DBREINDEX e outros rodavam
+    // para qualquer login (NEO4A r18). Só avalia os argumentos dos comandos que precisam deles.
+    let precisa_args = matches!(
+        upper.as_str(),
+        "INPUTBUFFER" | "UPDATEUSAGE" | "OPENTRAN" | "CHECKCONSTRAINTS" | "SHOWCONTIG" | "DBREINDEX" | "CLEANTABLE" | "INDEXDEFRAG"
+            | "SHOW_STATISTICS"
+    );
+    let (arg0, arg1) = if precisa_args {
+        (
+            match args.first() {
+                Some(a) => Some(dbcc_arg_str(engine, session, a)?),
+                None => None,
+            },
+            match args.get(1) {
+                Some(a) => Some(dbcc_arg_str(engine, session, a)?),
+                None => None,
+            },
+        )
+    } else {
+        (None, None)
+    };
+    crate::sec::check_dbcc_command(engine, session, &upper, arg0.as_deref(), arg1.as_deref())?;
+
     match upper.as_str() {
         "USEROPTIONS" => {
             let rows = user_options_rows(session)
@@ -1243,6 +1363,9 @@ fn exec_dbcc(
                     }
                 }
             }
+            // sysadmin ou db_owner (Learn, "Permissions" de cada comando); o CHECKTABLE do casSQL verifica o banco inteiro e devolve
+            // a contagem de linhas de todas as tabelas, então exige o banco e não só a tabela (NEO3A r17)
+            crate::sec::check_dbcc_db(engine, session, &upper, &target)?;
             let cat = engine.catalog.lock().unwrap();
             let admin = engine.admin.lock().unwrap();
             let report = admin.check_db_in(&cat, Some(&engine.data_dir), Some(&target))?;
@@ -1279,6 +1402,9 @@ fn exec_dbcc(
                     message: format!("'{}' does not contain an identity column.", tbl),
                 })?
             };
+            // dono do schema, sysadmin, db_owner ou db_ddladmin (Learn); `RESEED` por um login sem nada na tabela mudava a identidade
+            // (NEO3A r17)
+            crate::sec::check_dbcc_table(engine, session, "CHECKIDENT", &db, &schema, &tbl)?;
             let mode = match args.get(1) {
                 Some(a) => dbcc_arg_str(engine, session, a)?.to_ascii_uppercase(),
                 None => String::new(),
@@ -1289,6 +1415,7 @@ fn exec_dbcc(
                 "NULL".to_string()
             };
             if mode == "RESEED" && args.len() >= 3 {
+                cassql_core::det::ensure_writable()?;
                 let new_val = dbcc_arg_str(engine, session, &args[2])?
                     .trim()
                     .parse::<i64>()
@@ -1432,7 +1559,23 @@ fn exec_dbcc(
             Ok(())
         }
         "CHECKPRIMARYFILE" => dbcc_checkprimaryfile(engine, session, args, out),
-        "FREEPROCCACHE" | "DROPCLEANBUFFERS" | "SHRINKDATABASE" | "SHRINKFILE" => {
+        "SHRINKDATABASE" | "SHRINKFILE" => {
+            // sysadmin ou db_owner (Learn); `DBCC SHRINKDATABASE(banco)` confere o banco citado
+            let mut alvo = session.current_db.clone();
+            if upper == "SHRINKDATABASE" {
+                if let Some(a) = args.first() {
+                    let s = dbcc_arg_str(engine, session, a)?;
+                    if !s.trim().is_empty() && s.trim() != "0" {
+                        alvo = s.trim().to_string();
+                    }
+                }
+            }
+            crate::sec::check_dbcc_db(engine, session, &upper, &alvo)?;
+            out.message = format!("DBCC {} execution completed.", upper);
+            out.info_messages.push(out.message.clone());
+            Ok(())
+        }
+        "FREEPROCCACHE" | "DROPCLEANBUFFERS" => {
             out.message = format!("DBCC {} execution completed.", upper);
             out.info_messages.push(out.message.clone());
             Ok(())
@@ -1483,6 +1626,8 @@ fn exec_exec_stmt(
 
     match &exec_stmt.target {
         ExecTarget::DynamicSql(sql_expr) => {
+            // `EXEC ('..' + (SELECT ..))`: a subconsulta do texto era avaliada sem conferir SELECT (NEO3A r17)
+            crate::sec::check_expr_subqueries(engine, session, sql_expr)?;
             let sql_val = eval_expr(engine, session, sql_expr, &empty_row, &empty_ctes, None)?;
             if sql_val.is_null() {
                 return Ok(());
@@ -1504,6 +1649,8 @@ fn exec_exec_stmt(
             let mut output_var_targets: Vec<(usize, String)> = Vec::new();
 
             for (idx, arg) in exec_stmt.args.iter().enumerate() {
+                // `EXEC p (SELECT ..)`, `sp_executesql @p = (SELECT ..)` e `INSERT .. EXEC p (SELECT ..)` (NEO3A r17)
+                crate::sec::check_expr_subqueries(engine, session, &arg.value)?;
                 if arg.output {
                     if let Expr::Variable(ref var_name) = arg.value {
                         output_var_targets.push((idx, var_name.to_ascii_lowercase()));
@@ -1524,7 +1671,13 @@ fn exec_exec_stmt(
             let sub = execute_procedure_call(engine, session, &proc_name, &params)?;
 
             // RT: nome real do parametro na posicao `idx` (EXEC p 5, 6, @o OUTPUT com DEFAULT no meio).
-            let positional_names: Vec<String> = {
+            let positional_names: Vec<String> = if obj.name().starts_with('#') {
+                session
+                    .temp_procs
+                    .get(&obj.name().to_ascii_lowercase())
+                    .map(|p| p.params.iter().map(|x| x.name.to_ascii_lowercase()).collect())
+                    .unwrap_or_default()
+            } else {
                 let cat = engine.catalog.lock().unwrap();
                 let (db, schema, name) = resolve_object_with_synonym(&cat, &session.current_db, obj);
                 cat.get_procedure_in_db(&db, &schema, &name)
@@ -1643,11 +1796,15 @@ pub fn execute_procedure_call(
             return Ok(ExecResult::default());
         }
         "sp_addextendedproperty" | "sp_updateextendedproperty" | "sp_dropextendedproperty" => {
+            cassql_core::det::ensure_writable()?;
             return exec_cat_extended_property(engine, session, short_lower.as_str(), params) // CAT
         }
         // BAK: sp_addumpdevice / sp_dropdevice / sp_helpdevice / sp_delete_backuphistory / sp_delete_database_backuphistory
         "sp_addumpdevice" | "sp_dropdevice" | "sp_helpdevice" | "sp_delete_backuphistory"
         | "sp_delete_database_backuphistory" => {
+            if short_lower != "sp_helpdevice" {
+                cassql_core::det::ensure_writable()?;
+            }
             return crate::bak_exec_proc(engine, short_lower.as_str(), params)
         }
         "sp_executesql" => return exec_sp_executesql(engine, session, params),
@@ -1725,10 +1882,12 @@ pub fn execute_procedure_call(
         "sp_enumerrorlogs" => {
             return Ok(w3_result(
                 vec![int_col("Archive #"), varchar_col("Date", 24), int_col("Log File Size (Byte)")],
-                vec![vec![SqlValue::I32(0), SqlValue::String(chrono::Local::now().format("%m/%d/%Y %H:%M:%S").to_string()), SqlValue::I32(0)]],
+                vec![vec![SqlValue::I32(0), SqlValue::String(cassql_core::det::now_local().format("%m/%d/%Y %H:%M:%S").to_string()), SqlValue::I32(0)]],
             ))
         }
         "sp_readerrorlog" | "xp_readerrorlog" => {
+            // securityadmin, VIEW ANY ERROR LOG ou VIEW SERVER STATE (Learn, sp_readerrorlog, Permissions); antes qualquer login lia o log
+            crate::sec::check_read_error_log(engine, session)?;
             return Ok(w3_result(
                 vec![
                     TypedColumn { name: "LogDate".into(), sql_type: SqlType::DateTime, nullable: true },
@@ -1736,15 +1895,15 @@ pub fn execute_procedure_call(
                     varchar_col("Text", 4000),
                 ],
                 vec![vec![
-                    SqlValue::datetime_micros(chrono::Utc::now().timestamp_micros()),
+                    SqlValue::datetime_micros(cassql_core::det::now_utc().timestamp_micros()),
                     SqlValue::String("Server".into()),
                     SqlValue::String("casSQL is ready for client connections.".into()),
                 ]],
             ))
         }
-        // NOTE: mensagens do usuário não são guardadas (RAISERROR com msg_id ainda não consulta sys.messages).
+        // ponytail: mensagens do usuário não são guardadas (RAISERROR com msg_id ainda não consulta sys.messages).
         // RT2: mensagens de usuario (50001+) guardadas em memoria para RAISERROR(<numero>, ...).
-        // NOTE: nao persiste entre reinicios nem aparece em sys.messages; subir para o catalogo se precisar.
+        // ponytail: nao persiste entre reinicios nem aparece em sys.messages; subir para o catalogo se precisar.
         "sp_addmessage" | "sp_dropmessage" => {
             let num = find_param_by_name_or_pos(params, "@msgnum", 0).and_then(|v| v.to_i64().ok());
             if let Some(n) = num {
@@ -1800,7 +1959,7 @@ pub fn execute_procedure_call(
                 .filter(|c| std::path::Path::new(&format!("{}:\\", c)).exists())
                 .map(|c| c.to_string())
                 .collect();
-            // NOTE: espaço livre real exigiria API do SO; valor fixo.
+            // ponytail: espaço livre real exigiria API do SO; valor fixo.
             return Ok(if short_lower == "xp_fixeddrives" {
                 w3_result(
                     vec![TypedColumn { name: "drive".into(), sql_type: SqlType::Char { len: 1 }, nullable: false }, int_col("MB free")],
@@ -1832,7 +1991,10 @@ pub fn execute_procedure_call(
             res.return_status = Some(0);
             return Ok(res);
         }
-        "sp_rename" => return exec_sp_rename(engine, session, params),
+        "sp_rename" => {
+            cassql_core::det::ensure_writable()?;
+            return exec_sp_rename(engine, session, params);
+        }
         "sp_getapplock" => return exec_sp_getapplock(engine, session, params),
         "sp_releaseapplock" => return exec_sp_releaseapplock(engine, session, params),
         "sp_columns" | "sp_columns_100" => {
@@ -1893,7 +2055,7 @@ pub fn execute_procedure_call(
                     vec![
                         SqlValue::I32(2),
                         SqlValue::String("DBMS_VER".into()),
-                        SqlValue::String("casSQL 2022 (16.00.0100)".into()),
+                        SqlValue::String(format!("casSQL 2025 ({})", cassql_core::version::RESOURCE_VERSION)),
                     ],
                 ],
             };
@@ -1950,7 +2112,7 @@ pub fn execute_procedure_call(
             let mut res = ExecResult::default();
             let all_rows = vec![
                 vec![SqlValue::I32(1), SqlValue::String("ProductName".into()), SqlValue::Null, SqlValue::String("Microsoft SQL Server".into())],
-                vec![SqlValue::I32(2), SqlValue::String("ProductVersion".into()), SqlValue::I32(1048576), SqlValue::String("16.0.1000.6".into())],
+                vec![SqlValue::I32(2), SqlValue::String("ProductVersion".into()), SqlValue::I32(((cassql_core::version::PRODUCT_MAJOR as i32) << 16) | cassql_core::version::PRODUCT_MINOR as i32), SqlValue::String(cassql_core::version::PRODUCT_VERSION.into())],
                 vec![SqlValue::I32(3), SqlValue::String("Language".into()), SqlValue::I32(1033), SqlValue::String("English (United States)".into())],
                 vec![SqlValue::I32(4), SqlValue::String("Platform".into()), SqlValue::Null, SqlValue::String(format!("NT {}", std::env::consts::ARCH))],
                 vec![SqlValue::I32(15), SqlValue::String("WindowsVersion".into()), SqlValue::I32(17763), SqlValue::String("10.0 (17763)".into())],
@@ -1985,7 +2147,7 @@ pub fn execute_procedure_call(
                 columns: vec![
                     TypedColumn { name: "Character_Value".into(), sql_type: SqlType::NVarChar { max: Some(64) }, nullable: false },
                 ],
-                rows: vec![vec![SqlValue::String("16.0.1000.6".into())]],
+                rows: vec![vec![SqlValue::String(cassql_core::version::PRODUCT_VERSION.into())]],
             });
             res.return_status = Some(0);
             return Ok(res);
@@ -2031,7 +2193,10 @@ pub fn execute_procedure_call(
         resolve_object_with_synonym(&cat, &session.current_db, &obj)
     };
 
-    let proc_meta = {
+    // `#p` só existe na sessão que a criou
+    let proc_meta = if name.starts_with('#') {
+        session.temp_procs.get(&name.to_ascii_lowercase()).cloned()
+    } else {
         let cat = engine.catalog.lock().unwrap();
         cat.get_procedure_in_db(&db, &schema, &name).cloned()
     }
@@ -2045,7 +2210,7 @@ pub fn execute_procedure_call(
 }
 
 /// CAT2: decodes the TVP row blob produced by `cassql-tds` (`TVP_MAGIC`; cells as text) into typed rows.
-/// NOTE: cells that fail to convert to the table type column type become NULL.
+/// ponytail: cells that fail to convert to the table type column type become NULL.
 fn decode_tvp_blob(b: &[u8], cols: &[cassql_catalog::ColumnMeta]) -> Vec<Vec<SqlValue>> {
     let magic = b"\x01CASTVP\x01";
     let mut rows = Vec::new();
@@ -2253,7 +2418,15 @@ fn exec_user_procedure(
 
     let mut out = ExecResult::default();
     let set_scope = session.set_scope_save(); // RT2
+    // procedure temporária (`#p`) vive no tempdb e não encadeia propriedade com as tabelas do banco: o corpo roda com a permissão de
+    // quem chama, como no SQL Server. A permanente encadeia, mesmo chamada de dentro de `#p` ou de SQL dinâmico. Sem isto, um login
+    // com EXECUTE no schema criava `#p` e lia tabela sem SELECT (NEO3A r17)
+    let temp_proc = proc_meta.name.starts_with('#');
+    let prev_chain = (temp_proc || engine.auth.is_dynamic(session.session_id)).then(|| engine.auth.set_dynamic(session.session_id, temp_proc));
     let exec_res = exec_statements(engine, session, &body_stmts, Some(&proc_meta.body_sql), &mut out);
+    if let Some(p) = prev_chain {
+        engine.auth.set_dynamic(session.session_id, p);
+    }
     session.set_scope_end(engine, set_scope, exec_res.is_err()); // RT2
 
     if exec_res.is_err() && session.err_proc.is_none() {
@@ -2314,7 +2487,7 @@ fn exec_user_procedure(
 
 /// Variaveis guardam so o valor. Para `json`/`vector` o tipo declarado fica ao lado, na chave `type:@nome` do
 /// mesmo mapa (assim acompanha as trocas de escopo), porque o valor nao o revela (texto ou NULL).
-/// NOTE: so json/vector; registrar os demais quando `SELECT @var` precisar do tipo declarado exato.
+/// ponytail: so json/vector; registrar os demais quando `SELECT @var` precisar do tipo declarado exato.
 pub(crate) fn note_var_type(vars: &mut HashMap<String, SqlValue>, name: &str, ty: &SqlType) {
     let key = format!("type:{}", name.to_ascii_lowercase());
     if matches!(ty, SqlType::Json | SqlType::Vector { .. }) {
@@ -2383,6 +2556,227 @@ fn parse_param_decl_list(decl: &str) -> Vec<(String, SqlType, bool)> {
         out.push((name, ty, is_output));
     }
     out
+}
+
+pub type ScalarRpcArg = (String, SqlType, SqlValue);
+
+fn invalid_scalar_rpc() -> CasError {
+    CasError::Sql { number: 40510, message: "Parâmetros escalares de entrada inválidos para sp_executesql no modo Raft.".into() }
+}
+
+fn scalar_rpc_type(text: &str) -> Option<SqlType> {
+    let (name, size) = match text.split_once('(') {
+        Some((name, size)) => (name.trim_end(), Some(size.strip_suffix(')')?.trim())),
+        None => (text, None),
+    };
+    let name = name.to_ascii_lowercase();
+    Some(match (name.as_str(), size) {
+        ("bit", None) => SqlType::Bit,
+        ("tinyint", None) => SqlType::TinyInt,
+        ("smallint", None) => SqlType::SmallInt,
+        ("int" | "integer", None) => SqlType::Int,
+        ("bigint", None) => SqlType::BigInt,
+        ("uniqueidentifier", None) => SqlType::UniqueIdentifier,
+        ("real", None) => SqlType::Real,
+        ("float", None | Some("53")) => SqlType::Float { n: 53 },
+        ("varchar" | "nvarchar", Some(size)) => {
+            let unicode = name == "nvarchar";
+            let max = if size.eq_ignore_ascii_case("max") { None } else {
+                Some(size.parse::<usize>().ok().filter(|n| (1..=if unicode { 4000 } else { 8000 }).contains(n))?)
+            };
+            if unicode { SqlType::NVarChar { max } } else { SqlType::VarChar { max } }
+        }
+        ("decimal" | "numeric" | "dec", size) => {
+            let size = size.unwrap_or("18");
+            let (p, s) = size.split_once(',').unwrap_or((size, "0"));
+            let precision = p.trim().parse().ok().filter(|p| (1..=38).contains(p))?;
+            let scale = s.trim().parse().ok().filter(|s| *s <= precision)?;
+            if name == "numeric" { SqlType::Numeric { precision, scale } } else { SqlType::Decimal { precision, scale } }
+        }
+        ("datetime2" | "datetimeoffset", size) => {
+            let scale = size.unwrap_or("7").parse().ok().filter(|s| *s <= 7)?;
+            if name == "datetime2" { SqlType::DateTime2 { scale } } else { SqlType::DateTimeOffset { scale } }
+        }
+        _ => return None,
+    })
+}
+
+fn scalar_rpc_value(declared: &SqlType, wire: &SqlType, value: &SqlValue) -> bool {
+    use SqlType as T;
+    use SqlValue as V;
+    const DAY: i64 = cassql_types::datetime::TICKS_PER_DAY;
+    const MIN: i64 = -719_162 * DAY;
+    const END: i64 = (3_652_058 - 719_162 + 1) * DAY;
+    let string_fits = |max: Option<usize>, len| max.is_none_or(|max| len <= max);
+    let valid_ticks = |ticks, scale: u8| (MIN..END).contains(&ticks) && ticks % 10_i64.pow(u32::from(7 - scale)) == 0;
+    match (declared, wire, value) {
+        (T::VarChar { max: a }, T::VarChar { max: b }, V::String(value)) => {
+            let len = value.chars().count();
+            string_fits(*a, len) && string_fits(*b, len)
+        }
+        (T::NVarChar { max: a }, T::NVarChar { max: b }, V::String(value)) => {
+            let len = value.encode_utf16().count();
+            string_fits(*a, len) && string_fits(*b, len)
+        }
+        (T::VarChar { .. }, T::VarChar { .. }, V::Null) | (T::NVarChar { .. }, T::NVarChar { .. }, V::Null) => true,
+        (T::Decimal { precision: a, scale: s } | T::Numeric { precision: a, scale: s },
+         T::Decimal { precision: b, scale: t } | T::Numeric { precision: b, scale: t }, value) if s == t => {
+            match value {
+                V::Null => true,
+                V::Decimal { value, scale } if scale == s => {
+                    cassql_types::decimal::pow10_u128((*a).min(*b)).is_some_and(|limit| value.unsigned_abs() < limit)
+                }
+                _ => false,
+            }
+        }
+        (a, b, _) if a != b => false,
+        (T::Bit | T::TinyInt | T::SmallInt | T::Int | T::BigInt | T::UniqueIdentifier | T::Real
+            | T::Float { n: 53 } | T::DateTime2 { .. } | T::DateTimeOffset { .. }, _, V::Null) => true,
+        (T::Bit, _, V::Bool(_)) | (T::TinyInt, _, V::I8(_)) | (T::SmallInt, _, V::I16(_))
+        | (T::Int, _, V::I32(_)) | (T::BigInt, _, V::I64(_)) | (T::UniqueIdentifier, _, V::Guid(_)) => true,
+        (T::DateTime2 { scale }, _, V::DateTime(ticks)) => valid_ticks(*ticks, *scale),
+        (T::DateTimeOffset { scale }, _, V::DateTimeOffset(utc, offset)) => {
+            valid_ticks(*utc, *scale) && offset.unsigned_abs() <= 14 * 3600 && offset % 60 == 0
+                && (MIN..END).contains(&(*utc + i64::from(*offset) * cassql_types::datetime::TICKS_PER_SECOND))
+        }
+        (T::Real, _, V::F32(value)) => value.is_finite(),
+        (T::Float { n: 53 }, _, V::F64(value)) => value.is_finite(),
+        _ => false,
+    }
+}
+
+/// Analisa as declarações do RPC Raft sem vincular valores.
+pub fn scalar_rpc_declarations(declarations: &str) -> CasResult<Vec<(String, SqlType)>> {
+    let declarations = declarations.trim();
+    if declarations.is_empty() {
+        return Ok(Vec::new());
+    }
+    if declarations.ends_with(',') {
+        return Err(invalid_scalar_rpc());
+    }
+    // Vírgulas dentro de DECIMAL/NUMERIC fazem parte da declaração do tipo.
+    let mut depth = 0;
+    let parts = declarations.split(|ch| match ch {
+        '(' => { depth += 1; false }
+        ')' => { depth -= 1; false }
+        ',' => depth == 0,
+        _ => false,
+    });
+    let mut decls = Vec::new();
+    let mut names = std::collections::HashSet::new();
+    for part in parts {
+        let (name, ty) = part.trim().split_once(char::is_whitespace).ok_or_else(invalid_scalar_rpc)?;
+        let ident = name.strip_prefix('@').ok_or_else(invalid_scalar_rpc)?;
+        if !ident.starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '_')
+            || !ident.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            || name.len() >= 128
+        {
+            return Err(invalid_scalar_rpc());
+        }
+        let name = name.to_ascii_lowercase();
+        let ty = scalar_rpc_type(ty.trim()).ok_or_else(invalid_scalar_rpc)?;
+        if !names.insert(name.clone()) {
+            return Err(invalid_scalar_rpc());
+        }
+        decls.push((name, ty));
+    }
+    Ok(decls)
+}
+
+/// Vinculação estrita de entradas escalares; não altera a semântica do RPC standalone.
+pub fn bind_scalar_rpc(decls: &[(String, SqlType)], args: &[ScalarRpcArg], session: &mut SessionState) -> CasResult<()> {
+    if args.len() != decls.len() {
+        return Err(invalid_scalar_rpc());
+    }
+    let names: HashMap<_, _> = decls.iter().enumerate().map(|(index, (name, _))| (name.as_str(), index)).collect();
+    let mut bound = vec![false; decls.len()];
+    let mut named = false;
+    let mut variables = HashMap::new();
+    for (position, (name, wire, value)) in args.iter().enumerate() {
+        let index = if name.is_empty() && !named {
+            position
+        } else {
+            named = true;
+            *names.get(name.to_ascii_lowercase().as_str()).ok_or_else(invalid_scalar_rpc)?
+        };
+        let (name, ty) = &decls[index];
+        if bound[index] || !scalar_rpc_value(ty, wire, value) {
+            return Err(invalid_scalar_rpc());
+        }
+        bound[index] = true;
+        variables.insert(name.clone(), value.clone());
+        variables.insert(format!("type:{name}"), SqlValue::String(crate::eval::sql_type_to_string(ty)));
+    }
+    session.variables.extend(variables);
+    Ok(())
+}
+
+/// Executa a instrução já validada, sem registrar SQL ou valores em diagnósticos.
+pub fn execute_scalar_rpc(engine: &Engine, session: &mut SessionState, stmt: &Statement) -> CasResult<ExecResult> {
+    cassql_types::datetime::set_session_dateformat(&session.date_format);
+    let mut result = ExecResult::default();
+    exec_statements(engine, session, std::slice::from_ref(stmt), None, &mut result)?;
+    engine.wal.lock().unwrap().ensure_ready()?;
+    Ok(result)
+}
+
+/// Restringe DML Raft a tabelas base, sem lógica implícita fora do subconjunto.
+pub fn validate_raft_dml(engine: &Engine, stmt: &Statement) -> CasResult<()> {
+    let target = match stmt {
+        Statement::Insert { table, .. } => table,
+        Statement::Update { target, .. } | Statement::Delete { target, .. } => target,
+        _ => return Ok(()),
+    };
+    let cat = engine.catalog.lock().unwrap();
+    let name = target.name();
+    let Some(meta) = cat.get_table_in_db("master", "dbo", name) else {
+        return Err(CasError::Sql { number: 208, message: "Tabela base não encontrada no catálogo Raft.".into() });
+    };
+    let type_allowed = |column: &cassql_catalog::ColumnMeta| matches!(parse_sql_type_str(&column.type_name),
+        SqlType::Int | SqlType::BigInt | SqlType::Bit | SqlType::UniqueIdentifier
+            | SqlType::DateTime | SqlType::DateTime2 { .. } | SqlType::DateTimeOffset { .. });
+    if meta.columns.iter().any(|column| !type_allowed(column) || column.is_identity || column.computed_expr.is_some())
+        || meta.constraints.iter().any(|constraint| match &constraint.kind {
+            ConstraintKind::Default { .. } => false,
+            ConstraintKind::PrimaryKey { columns, .. } => meta.partition_map.as_ref().is_none_or(|map| {
+                !matches!(columns.as_slice(), [key] if key.eq_ignore_ascii_case(&map.key_column))
+            }),
+            _ => true,
+        })
+        || !cat.list_triggers_for_table("master", "dbo", name).is_empty()
+        || cat.list_tables_in_db("master", None).iter().any(|table| table.constraints.iter().any(|constraint| {
+            matches!(&constraint.kind, ConstraintKind::ForeignKey { ref_table, ref_schema, .. }
+                if ref_schema.eq_ignore_ascii_case("dbo") && ref_table.eq_ignore_ascii_case(name))
+        }))
+    {
+        return Err(CasError::Sql { number: 40510, message: "Tabela fora do subconjunto DML Raft.".into() });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn rpc_raft_rejeita_vinculacao_invalida() {
+    let a = ("@a".into(), SqlType::Int, SqlValue::I32(1));
+    let b = ("@b".into(), SqlType::Int, SqlValue::Null);
+    let bind = |decl, args: &[ScalarRpcArg]| {
+        let decls = scalar_rpc_declarations(decl)?;
+        bind_scalar_rpc(&decls, args, &mut SessionState::default())
+    };
+    let rejects = |decl, args: &[ScalarRpcArg]| {
+        assert!(matches!(bind(decl, args), Err(CasError::Sql { number: 40510, .. })));
+    };
+    rejects("@a int, @b int", std::slice::from_ref(&a));
+    rejects("@a int", &[a.clone(), b.clone()]);
+    rejects("@a int, @b int", &[a.clone(), a.clone()]);
+    rejects("@a int, @A int", &[a.clone(), b.clone()]);
+    rejects("@a int, @c int", &[a.clone(), b]);
+    rejects("@a int OUTPUT", std::slice::from_ref(&a));
+    rejects("@a dbo.t READONLY", std::slice::from_ref(&a));
+    rejects("@@SPID int", std::slice::from_ref(&a));
+    rejects("@a bigint", std::slice::from_ref(&a));
+    rejects("@a float", &[("@a".into(), SqlType::Float { n: 53 }, SqlValue::F64(f64::NAN))]);
+    assert!(bind("@a int", &[a]).is_ok());
 }
 
 fn exec_sp_executesql(
@@ -2780,11 +3174,12 @@ fn exec_sp_helpdb(
             SqlValue::I16(d.database_id as i16),
             SqlValue::String(created),
             SqlValue::String(format!(
-                "Status={}, Updateability={}, UserAccess={}, Recovery={}, Version=957, Collation={}, SQLSortOrder=0, IsAutoShrink=0",
+                "Status={}, Updateability={}, UserAccess={}, Recovery={}, Version={}, Collation={}, SQLSortOrder=0, IsAutoShrink=0",
                 d.state.desc(),
                 if acc.read_only || d.is_read_only { "READ_ONLY" } else { "READ_WRITE" },
                 acc.user_access,
                 d.recovery_model.desc(),
+                cassql_core::version::DATABASE_INTERNAL_VERSION,
                 acc.collation.clone().unwrap_or_else(|| d.collation_name.clone()),
             )),
             SqlValue::I16(d.compatibility_level as i16),
@@ -2885,6 +3280,12 @@ fn exec_sp_helptext(
                     .map(|t| t.definition_sql.clone())
             })
     };
+    if def_opt.is_some() && !crate::sec::metadata_visible(engine, session, &db, &schema, &name) {
+        return Err(CasError::Sql {
+            number: 15009,
+            message: format!("The object '{}' does not exist in database '{}' or is invalid for this operation.", raw, db),
+        });
+    }
     let admin_tbl = match def_opt {
         Some(text) => format_helptext(&text),
         None => {
@@ -3121,7 +3522,7 @@ fn exec_sp_table_privileges(
         if !matches_sql_pattern(&t.name, pat.as_deref()) || !matches_sql_pattern(&t.schema, owner.as_deref()) {
             continue;
         }
-        // NOTE: reporta só o dono (dbo); GRANTs explícitos não são consultados.
+        // ponytail: reporta só o dono (dbo); GRANTs explícitos não são consultados.
         for p in ["DELETE", "INSERT", "REFERENCES", "SELECT", "UPDATE"] {
             rows.push(vec![
                 SqlValue::String(session.current_db.clone()),
@@ -3175,7 +3576,10 @@ fn exec_sp_databases(engine: &Engine) -> CasResult<ExecResult> {
 }
 
 fn exec_sp_who(engine: &Engine, session: &SessionState, who2: bool) -> CasResult<ExecResult> {
-    let sessions = engine.diag.list_sessions();
+    let mut sessions = engine.diag.list_sessions();
+    if !crate::sec::sees_all_sessions(engine, session) {
+        sessions.retain(|s| s.session_id as u16 == session.session_id);
+    }
     let nv = |n: &str, m: u32| TypedColumn {
         name: n.into(),
         sql_type: SqlType::NVarChar { max: Some(m as _) },
@@ -3535,7 +3939,7 @@ fn exec_sp_getapplock(
         .unwrap_or(TxnId(0x8000_0000_0000_0000 | (session.session_id as u64)));
     let lm = engine.txn.lock().unwrap().lock_manager().clone();
     lm.register_txn(owner, 0);
-    let rc = match lm.acquire(owner, LockResource::AppLock(resource), mode, timeout_ms) {
+    let rc = match lm.acquire(owner, LockResource::AppLock(resource), mode, cassql_core::det::lock_timeout_ms(timeout_ms)) {
         Ok(_) => 0,
         Err(_) => -1,
     };
@@ -3591,6 +3995,9 @@ fn exec_cat_extended_property(
         l("level2type", 5),
         l("level2name", 6),
     );
+    // db_owner e db_ddladmin em qualquer objeto; os demais, só em objeto com ALTER ou CONTROL (Learn, Permissions). Antes qualquer
+    // login gravava propriedade em qualquer objeto (NEO4A r18)
+    crate::sec::check_extended_property(engine, session, (t0.as_deref(), n0.as_deref()), (t1.as_deref(), n1.as_deref()))?;
     let mut cat = engine.catalog.lock().unwrap();
     let (class, major_id, minor_id) = cat.resolve_extended_property_target(
         &session.current_db,
@@ -3721,13 +4128,23 @@ pub fn exec_table_udf(
     let result = match udf.kind {
         FunctionKind::InlineTable => {
             // Expect `RETURN (SELECT ...)` or `SELECT ...`
-            match body_stmts.into_iter().next() {
+            let mut stmts = body_stmts.into_iter();
+            match stmts.next() {
                 Some(Statement::Return(Some(Expr::Subquery(q)))) => {
                     crate::query::execute_query_with_outer(engine, session, &q, &CteMap::new(), None)
                 }
                 Some(Statement::Query(q)) => {
                     crate::query::execute_query_with_outer(engine, session, &q, &CteMap::new(), None)
                 }
+                // `RETURN SELECT ...` / `RETURN WITH ... SELECT ...` sem parênteses (sintaxe oficial `RETURN [ ( ] select_stmt
+                // [ ) ]`): o texto do corpo é reanalisado aqui como lote genérico, onde `RETURN` sem valor e o SELECT
+                // seguinte são duas instruções (essa regra vale em procedure e trigger e não pode mudar no parser).
+                Some(Statement::Return(None)) => match stmts.next() {
+                    Some(Statement::Query(q)) => {
+                        crate::query::execute_query_with_outer(engine, session, &q, &CteMap::new(), None)
+                    }
+                    _ => Ok(ResultSet::default()),
+                },
                 _ => Ok(ResultSet::default()),
             }
         }
@@ -4682,6 +5099,75 @@ fn exec_sp_datatype_info(params: &[(Option<String>, SqlValue, bool)]) -> CasResu
 }
 
 // AGT: SQL Server Agent glue (logic and persistence live in cassql-agent).
+pub fn raft_agent_call(stmt: &Statement) -> Option<(String, Vec<cassql_agent::Param>)> {
+    use cassql_sql_parser::Literal;
+    let Statement::Exec(ExecStmt { target: ExecTarget::Procedure(target), args, return_var: None }) = stmt else { return None; };
+    let [db, schema, proc] = target.parts.as_slice() else { return None; };
+    if !db.eq_ignore_ascii_case("msdb") || !schema.eq_ignore_ascii_case("dbo") { return None; }
+    let proc = proc.to_ascii_lowercase();
+    let job: &[&str] = &["job_name", "job_id"];
+    let schedule: &[&str] = &["schedule_id", "schedule_name"];
+    let freq: &[&str] = &["freq_type", "freq_interval", "freq_subday_type", "freq_subday_interval", "freq_recurrence_factor",
+        "active_start_date", "active_end_date", "active_start_time", "active_end_time"];
+    let (selectors, options, frequency): (&[&str], &[&str], &[&str]) = match proc.as_str() {
+        "sp_add_job" => (&[], &["job_name", "enabled", "description"], &[]),
+        "sp_update_job" => (job, &["new_name", "enabled", "description"], &[]),
+        "sp_add_jobstep" | "sp_update_jobstep" => (job,
+            &["step_id", "step_name", "new_name", "command", "subsystem", "database_name", "on_success_action", "on_fail_action"], &[]),
+        "sp_add_schedule" => (&[], &["schedule_name", "enabled"], freq),
+        "sp_update_schedule" => (schedule, &["new_name", "enabled"], freq),
+        "sp_add_jobschedule" => (job, &["name", "enabled"], freq),
+        "sp_attach_schedule" => (job, schedule, &[]),
+        "sp_start_job" | "sp_help_jobhistory" => (job, &[], &[]),
+        _ => return None,
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut params = Vec::with_capacity(args.len());
+    for arg in args {
+        let key = arg.name.as_deref()?.strip_prefix('@')?.to_ascii_lowercase();
+        if arg.output || !seen.insert(key.clone())
+            || !(selectors.contains(&key.as_str()) || options.contains(&key.as_str()) || frequency.contains(&key.as_str()))
+        { return None; }
+        let Expr::Literal(value) = &arg.value else { return None; };
+        match (key.as_str(), value) {
+            ("command", Literal::String(text) | Literal::NString(text)) if !text.trim().is_empty() => {},
+            ("subsystem", Literal::String(text) | Literal::NString(text)) if text.eq_ignore_ascii_case("TSQL") => {},
+            ("database_name", Literal::String(text) | Literal::NString(text)) if text.eq_ignore_ascii_case("master") => {},
+            ("job_id", Literal::String(text) | Literal::NString(text)) if uuid::Uuid::parse_str(text).is_ok() => {},
+            ("job_name" | "step_name" | "new_name" | "schedule_name" | "name", Literal::String(text) | Literal::NString(text))
+                if !text.trim().is_empty() && text.len() <= 128 => {},
+            ("description", Literal::String(text) | Literal::NString(text)) if text.len() <= 1024 => {},
+            ("enabled", Literal::Int(0 | 1)) | ("on_success_action", Literal::Int(1 | 3)) | ("on_fail_action", Literal::Int(2)) => {},
+            ("step_id" | "schedule_id", Literal::Int(value)) if *value > 0 && i32::try_from(*value).is_ok() => {},
+            (key, Literal::Int(value)) if frequency.contains(&key) && (0..=i64::from(i32::MAX)).contains(value) => {},
+            _ => return None,
+        }
+        params.push((Some(key), value.to_sql_value(), false));
+    }
+    let job_selected = seen.contains("job_id") ^ seen.contains("job_name");
+    let schedule_selected = seen.contains("schedule_id") ^ seen.contains("schedule_name");
+    let valid = match proc.as_str() {
+        "sp_add_job" => seen.contains("job_name"),
+        "sp_add_jobstep" => job_selected && seen.contains("step_name") && seen.contains("command") && !seen.contains("new_name"),
+        "sp_update_jobstep" => job_selected && (seen.contains("step_id") || seen.contains("step_name")),
+        "sp_add_schedule" => seen.contains("schedule_name"),
+        "sp_update_schedule" => schedule_selected,
+        "sp_add_jobschedule" => job_selected && seen.contains("name"),
+        "sp_attach_schedule" => job_selected && schedule_selected,
+        "sp_help_jobhistory" => params.is_empty() || job_selected,
+        _ => job_selected,
+    };
+    valid.then_some((proc, params))
+}
+
+pub fn raft_agent_result(out: cassql_agent::ProcOut) -> ExecResult {
+    let mut result = ExecResult::default();
+    for table in out.tables { result.push_result_set(agt_table_to_result_set(table)); }
+    result.info_messages = out.messages;
+    result.return_status = Some(out.status);
+    result
+}
+
 fn agt_exec_proc(
     engine: &Engine,
     session: &SessionState,
@@ -4717,7 +5203,7 @@ pub fn agt_table_to_result_set(t: cassql_agent::AgentTable) -> ResultSet {
 }
 
 /// Runs a job now (sp_start_job). The agent lock is NOT held while steps execute.
-/// NOTE: synchronous (SQL Server starts it asynchronously); a long step blocks the caller.
+/// ponytail: synchronous (SQL Server starts it asynchronously); a long step blocks the caller.
 fn agt_run_job(engine: &Engine, job_id: uuid::Uuid, login: &str) -> CasResult<()> {
     let job = {
         let a = engine.agent.lock().map_err(|_| CasError::Storage("agent lock poisoned".into()))?;

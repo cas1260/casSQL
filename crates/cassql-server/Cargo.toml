@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 cassql-core = { path = "../cassql-core" }
+cassql-cluster = { path = "../cassql-cluster" }
 cassql-types = { path = "../cassql-types" }
 cassql-storage = { path = "../cassql-storage" }
 cassql-wal = { path = "../cassql-wal" }

@@ -1,7 +1,7 @@
 use cassql_core::{CasError, CasResult};
 use cassql_types::{SqlType, SqlValue};
 use std::collections::HashMap;
-use uuid::Uuid;
+use cassql_core::det;
 
 use crate::{expect_args, expect_args_range, FuncContext};
 
@@ -100,7 +100,7 @@ pub fn eval_system_func(
 }
 
 /// Bytes of a value as SQL Server would hash/compress them: binary as is, text as cp1252 when every
-/// char fits, else UTF-16LE. NOTE: o valor nao carrega varchar vs nvarchar; N'..' literal e tratado em exec.
+/// char fits, else UTF-16LE. ponytail: o valor nao carrega varchar vs nvarchar; N'..' literal e tratado em exec.
 pub(crate) fn value_bytes(v: &SqlValue) -> Vec<u8> {
     match v {
         SqlValue::Bytes(b) => b.clone(),
@@ -142,7 +142,6 @@ fn fn_varbintohexsubstring(args: &[SqlValue]) -> CasResult<SqlValue> {
 }
 
 fn fn_crypt_gen_random(args: &[SqlValue]) -> CasResult<SqlValue> {
-    use rand::RngCore;
     expect_args_range("CRYPT_GEN_RANDOM", args, 1, 2)?;
     if args[0].is_null() {
         return Ok(SqlValue::Null);
@@ -152,7 +151,7 @@ fn fn_crypt_gen_random(args: &[SqlValue]) -> CasResult<SqlValue> {
         return Err(CasError::Sql { number: 8115, message: "Arithmetic overflow error converting expression to data type int.".into() });
     }
     let mut buf = vec![0u8; n as usize];
-    rand::thread_rng().fill_bytes(&mut buf);
+    det::fill_bytes(&mut buf);
     Ok(SqlValue::Bytes(buf))
 }
 
@@ -190,8 +189,8 @@ fn fn_version(args: &[SqlValue], ctx: &FuncContext) -> CasResult<SqlValue> {
 
 fn fn_microsoftversion(args: &[SqlValue]) -> CasResult<SqlValue> {
     expect_args("@@MICROSOFTVERSION", args, 0)?;
-    // SQL Server 16.0.1000 packed version: (16 << 24) | (0 << 16) | 1000 = 0x100003E8 (268436456)
-    Ok(SqlValue::I32((16 << 24) | 1000))
+    // SQL Server 17.0.1000: (17 << 24) | (0 << 16) | 1000 = 0x110003E8 (285213672)
+    Ok(SqlValue::I32(cassql_core::version::MICROSOFT_VERSION))
 }
 
 fn fn_const_i32(name: &str, args: &[SqlValue], v: i32) -> CasResult<SqlValue> {
@@ -387,17 +386,17 @@ fn fn_serverproperty(args: &[SqlValue], ctx: &FuncContext) -> CasResult<SqlValue
         "servername" => SqlValue::String(ctx.server_name.clone()),
         "machinename" | "computernamephysicalnetbios" => SqlValue::String(ctx.host_name.clone()),
         "instancename" => SqlValue::Null,
-        "productversion" => SqlValue::String("16.0.1000.6".to_string()),
-        "productmajorversion" => SqlValue::String("16".to_string()),
-        "productminorversion" => SqlValue::String("0".to_string()),
-        "productbuild" => SqlValue::String("1000".to_string()),
+        "productversion" => SqlValue::String(cassql_core::version::PRODUCT_VERSION.to_string()),
+        "productmajorversion" => SqlValue::String(cassql_core::version::PRODUCT_MAJOR.to_string()),
+        "productminorversion" => SqlValue::String(cassql_core::version::PRODUCT_MINOR.to_string()),
+        "productbuild" => SqlValue::String(cassql_core::version::PRODUCT_BUILD.to_string()),
         "productbuildtype" | "productupdatelevel" | "productupdatereference" => SqlValue::Null,
         "productlevel" => SqlValue::String("RTM".to_string()),
-        "resourceversion" => SqlValue::String("16.00.1000".to_string()),
+        "resourceversion" => SqlValue::String(cassql_core::version::RESOURCE_VERSION.to_string()),
         "resourcelastupdatedatetime" => SqlValue::datetime_micros(1_665_187_200_000_000),
         "pathseparator" => SqlValue::String("/".to_string()),
         "hadrmanagerstatus" => SqlValue::I32(0),
-        "edition" => SqlValue::String("Developer Edition (64-bit)".to_string()),
+        "edition" => SqlValue::String(cassql_core::version::EDITION.to_string()),
         "editionid" => SqlValue::I64(-2117995310),
         "engineedition" => SqlValue::I32(3),
         "collation" => SqlValue::String(ctx.collation.name().to_string()),
@@ -410,6 +409,8 @@ fn fn_serverproperty(args: &[SqlValue], ctx: &FuncContext) -> CasResult<SqlValue
         "sqlsortordername" => SqlValue::String("nocase_iso".to_string()),
         "buildclrversion" => SqlValue::String("v4.0.30319".to_string()),
         "isintegratedsecurityonly"
+        // SQL Server 2025 (Learn: SERVERPROPERTY): 0 = autenticação SQL ligada; antes devolvia NULL (R15-E)
+        | "isexternalauthenticationonly"
         | "isfulltextinstalled"
         | "isclustered"
         | "ishadrenabled"
@@ -546,7 +547,7 @@ fn fn_databasepropertyex(args: &[SqlValue], ctx: &FuncContext) -> CasResult<SqlV
         "useraccess" => SqlValue::String("MULTI_USER".to_string()),
         "isautoclose" | "isautoshrink" => SqlValue::I32(0),
         "isansinullsenabled" | "isquotedidentifiersenabled" => SqlValue::I32(1),
-        "version" => SqlValue::I32(957),
+        "version" => SqlValue::I32(cassql_core::version::DATABASE_INTERNAL_VERSION as i32),
         _ => SqlValue::Null,
     };
     Ok(val)
@@ -554,7 +555,7 @@ fn fn_databasepropertyex(args: &[SqlValue], ctx: &FuncContext) -> CasResult<SqlV
 
 fn fn_newid(args: &[SqlValue]) -> CasResult<SqlValue> {
     expect_args("NEWID", args, 0)?;
-    Ok(SqlValue::Guid(*Uuid::new_v4().as_bytes()))
+    Ok(SqlValue::Guid(*det::uuid_v4().as_bytes()))
 }
 
 fn md5_digest(data: &[u8]) -> Vec<u8> {
@@ -636,7 +637,7 @@ fn sha1_digest(data: &[u8]) -> Vec<u8> {
 }
 
 /// `HASHBYTES('MD5'|'SHA1'|'SHA2_256'|'SHA2_512', input)`.
-/// NOTE: MD5/SHA1 implementados aqui (nao ha crate no workspace); SHA2 via crate `sha2`.
+/// ponytail: MD5/SHA1 implementados aqui (nao ha crate no workspace); SHA2 via crate `sha2`.
 fn fn_hashbytes(args: &[SqlValue]) -> CasResult<SqlValue> {
     use sha2::{Digest, Sha256, Sha512};
     expect_args("HASHBYTES", args, 2)?;
@@ -661,7 +662,7 @@ fn fn_hashbytes(args: &[SqlValue]) -> CasResult<SqlValue> {
 }
 
 /// `SQL_VARIANT_PROPERTY(expr, 'BaseType'|'Precision'|'Scale'|'MaxLength'|'TotalBytes'|'Collation')`.
-/// NOTE: derivado do valor em tempo de execucao (o valor nao guarda o tipo declarado).
+/// ponytail: derivado do valor em tempo de execucao (o valor nao guarda o tipo declarado).
 fn fn_sql_variant_property(args: &[SqlValue]) -> CasResult<SqlValue> {
     expect_args("SQL_VARIANT_PROPERTY", args, 2)?;
     if args[0].is_null() || args[1].is_null() {
@@ -709,15 +710,20 @@ fn fn_session_context(args: &[SqlValue]) -> CasResult<SqlValue> {
 }
 
 /// `NEWSEQUENTIALID()`: GUID cuja parte alta cresce a cada chamada (big-endian, ordem canonica).
-/// NOTE: sequencial dentro do processo (contador atomico semeado pelo relogio), nao entre reinicios do SO.
+/// ponytail: sequencial dentro do processo (contador atomico semeado pelo relogio), nao entre reinicios do SO.
 fn fn_newsequentialid(args: &[SqlValue]) -> CasResult<SqlValue> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
     expect_args("NEWSEQUENTIALID", args, 0)?;
-    let now = std::time::SystemTime::now()
+    let now = std::time::SystemTime::from(det::now_utc())
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
+    if let Some(position) = det::sequence_position() {
+        let mut guid = *det::uuid_v4().as_bytes();
+        guid[..8].copy_from_slice(&now.saturating_add(position).to_be_bytes());
+        return Ok(SqlValue::Guid(guid));
+    }
     let mut cur = SEQ.load(Ordering::Relaxed);
     let next = loop {
         let n = now.max(cur + 1);
@@ -726,7 +732,7 @@ fn fn_newsequentialid(args: &[SqlValue]) -> CasResult<SqlValue> {
             Err(c) => cur = c,
         }
     };
-    let mut g = *Uuid::new_v4().as_bytes();
+    let mut g = *det::uuid_v4().as_bytes();
     g[..8].copy_from_slice(&next.to_be_bytes());
     Ok(SqlValue::Guid(g))
 }
@@ -739,14 +745,14 @@ fn fn_databaseproperty(args: &[SqlValue]) -> CasResult<SqlValue> {
     let prop = args[1].to_string_repr().trim().to_ascii_lowercase();
     let v = match prop.as_str() {
         "isansinulls" | "isquotedidentifiersenabled" | "isautocreatesstatistics" | "isautoupdatestatistics" => 1,
-        "version" => 957,
+        "version" => cassql_core::version::DATABASE_INTERNAL_VERSION as i32,
         _ => 0,
     };
     Ok(SqlValue::I32(v))
 }
 
 /// Valores gravados por `sp_fulltext_service @action, @value` (chave = acao sem '_', minuscula).
-/// NOTE: so em memoria (perde-se ao reiniciar); persistir quando houver indice full-text de verdade.
+/// ponytail: so em memoria (perde-se ao reiniciar); persistir quando houver indice full-text de verdade.
 pub fn fulltext_service_options() -> &'static std::sync::Mutex<HashMap<String, i32>> {
     static M: std::sync::OnceLock<std::sync::Mutex<HashMap<String, i32>>> = std::sync::OnceLock::new();
     M.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
@@ -870,6 +876,8 @@ fn fn_type_name(args: &[SqlValue]) -> CasResult<SqlValue> {
         return Ok(SqlValue::Null);
     }
     let name = match args[0].to_i64().unwrap_or(0) {
+        34 => Some("image"),
+        35 => Some("text"),
         36 => Some("uniqueidentifier"),
         40 => Some("date"),
         41 => Some("time"),
@@ -896,6 +904,11 @@ fn fn_type_name(args: &[SqlValue]) -> CasResult<SqlValue> {
         231 => Some("nvarchar"),
         239 => Some("nchar"),
         241 => Some("xml"),
+        98 => Some("sql_variant"),
+        99 => Some("ntext"),
+        244 => Some("json"),
+        255 => Some("vector"),
+        256 => Some("sysname"),
         _ => None,
     };
     Ok(name.map(|s| SqlValue::String(s.into())).unwrap_or(SqlValue::Null))
@@ -907,6 +920,8 @@ fn fn_type_id(args: &[SqlValue]) -> CasResult<SqlValue> {
         return Ok(SqlValue::Null);
     }
     let id = match args[0].to_string_repr().trim().to_ascii_lowercase().as_str() {
+        "image" => Some(34),
+        "text" => Some(35),
         "uniqueidentifier" => Some(36),
         "date" => Some(40),
         "time" => Some(41),
@@ -930,9 +945,14 @@ fn fn_type_id(args: &[SqlValue]) -> CasResult<SqlValue> {
         "binary" => Some(173),
         "char" => Some(175),
         "timestamp" | "rowversion" => Some(189),
-        "nvarchar" | "sysname" => Some(231),
+        "nvarchar" => Some(231),
         "nchar" => Some(239),
         "xml" => Some(241),
+        "sql_variant" => Some(98),
+        "ntext" => Some(99),
+        "json" => Some(244),
+        "vector" => Some(255),
+        "sysname" => Some(256),
         _ => None,
     };
     Ok(id.map(SqlValue::I32).unwrap_or(SqlValue::Null))

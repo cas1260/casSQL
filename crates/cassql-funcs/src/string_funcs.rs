@@ -286,7 +286,7 @@ fn fn_datalength(args: &[SqlValue]) -> CasResult<SqlValue> {
                 _ => 17,
             }
         }
-        // NOTE: sem tipo no valor; assume varchar (1 byte por caractere cp1252, 2 se fora do cp1252).
+        // ponytail: sem tipo no valor; assume varchar (1 byte por caractere cp1252, 2 se fora do cp1252).
         // DATALENGTH(N'abc') exato e tratado no avaliador quando o argumento e literal N'..'.
         SqlValue::String(s) => s
             .chars()
@@ -335,36 +335,26 @@ fn fn_right(args: &[SqlValue]) -> CasResult<SqlValue> {
 /// Maximum output bytes allowed for REPLICATE / SPACE to prevent OOM DoS (16 MiB).
 pub const MAX_REPEAT_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 
-/// SQL Server 1-based `SUBSTRING(expr, start, length)`.
+/// SQL Server 1-based `SUBSTRING(expr, start [, length])`; sem `length` (SQL Server 2025) vai até o fim.
 fn fn_substring(args: &[SqlValue]) -> CasResult<SqlValue> {
-    expect_args("SUBSTRING", args, 3)?;
-    if args[0].is_null() || args[1].is_null() || args[2].is_null() {
+    expect_args_range("SUBSTRING", args, 2, 3)?;
+    if args.iter().any(|a| a.is_null()) {
         return Ok(SqlValue::Null);
     }
     let start = args[1].to_i64()?;
-    let length = args[2].to_i64()?;
-    if length < 0 {
+    let length = args.get(2).map(|l| l.to_i64()).transpose()?;
+    if length.is_some_and(|l| l < 0) {
         return Err(CasError::Sql {
             number: 537,
             message: "Invalid length parameter passed to the SUBSTRING function.".to_string(),
         });
     }
 
-    // SQL Server behavior for start <= 0: shifts start to 1 and reduces length by (1 - start)
-    let (eff_start0, eff_len): (usize, usize) = if start <= 0 {
-        let offset = 1_i64.saturating_sub(start);
-        let reduced = length.saturating_sub(offset);
-        if reduced <= 0 {
-            (0, 0)
-        } else {
-            (0, usize::try_from(reduced).unwrap_or(usize::MAX))
-        }
-    } else {
-        (
-            usize::try_from(start - 1).unwrap_or(usize::MAX),
-            usize::try_from(length).unwrap_or(usize::MAX),
-        )
-    };
+    // Janela 1-based [start, start + length) recortada a partir de 1; sem length vai até o fim. i128 não satura.
+    let first = start.max(1);
+    let end = length.map_or(i128::MAX, |l| start as i128 + l as i128);
+    let eff_start0 = usize::try_from(first - 1).unwrap_or(usize::MAX);
+    let eff_len = usize::try_from((end - first as i128).max(0)).unwrap_or(usize::MAX);
 
     match &args[0] {
         SqlValue::Bytes(b) => {

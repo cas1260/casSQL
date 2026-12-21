@@ -29,12 +29,14 @@ pub(crate) fn exec_attach(
     rebuild_log: bool,
     out: &mut ExecResult,
 ) -> CasResult<()> {
-    // NOTE: the `.ldf` is never read; the engine always builds a fresh log (implicit rebuild).
+    // ponytail: the `.ldf` is never read; the engine always builds a fresh log (implicit rebuild).
     let _ = rebuild_log;
 
+    // FILESTREAM and memory-optimized containers are folders: their data is not imported.
+    let containers: Vec<&String> = files.iter().filter(|f| Path::new(f.as_str()).is_dir()).collect();
     let data_files: Vec<String> = files
         .iter()
-        .filter(|f| !f.to_ascii_lowercase().ends_with(".ldf"))
+        .filter(|f| !f.to_ascii_lowercase().ends_with(".ldf") && !Path::new(f.as_str()).is_dir())
         .cloned()
         .collect();
     let Some(primary) = data_files.first() else {
@@ -66,13 +68,15 @@ pub(crate) fn exec_attach(
     );
     let summary = import_new_database(engine, session, &mut reader, name)?;
     out.rows_affected = summary.rows as usize;
+    let skipped: String = containers.iter().map(|c| format!(" Folder '{c}' (FILESTREAM or memory-optimized data) was not imported.")).collect();
     // sent as an informational message: what was not imported must reach the person attaching
     out.push_info(format!(
-        "Database '{}' attached: {} table(s), {} row(s) imported.{}",
+        "Database '{}' attached: {} table(s), {} row(s) imported.{}{}",
         name,
         summary.tables,
         summary.rows,
-        summary.details()
+        summary.details(),
+        skipped
     ));
     Ok(())
 }
@@ -96,6 +100,13 @@ pub(crate) fn exec_restore_ms(
         ));
     }
     let name = opts.target_db_name.clone().unwrap_or_else(|| set.db_name.clone());
+    // MOVE only relocates files, which the import does not keep; an unknown logical name is still an error.
+    if let Some((logical, _)) = opts.file_moves.iter().find(|(l, _)| !set.files.iter().any(|f| f.logical_name.eq_ignore_ascii_case(l))) {
+        return Err(sql_err(
+            3234,
+            format!("Logical file '{logical}' is not part of database '{name}'. Use RESTORE FILELISTONLY to list the logical file names."),
+        ));
+    }
     let existing = engine.catalog.lock().unwrap().get_database(&name).cloned();
     if let Some(db) = &existing {
         if db.is_system {
@@ -120,7 +131,7 @@ pub(crate) fn exec_restore_ms(
     // An existing database is replaced only after the new one is complete: a restore that fails
     // half way must not destroy it. The unique name keeps the storage keys of the two apart.
     let work = match &existing {
-        Some(_) => format!("{}_restore_{}", name, uuid::Uuid::new_v4().simple()),
+        Some(_) => format!("{}_restore_{}", name, cassql_core::det::uuid_v4().simple()),
         None => name.clone(),
     };
     let summary = import_new_database(engine, session, &mut reader, &work)?;
@@ -148,7 +159,7 @@ pub(crate) fn exec_restore_ms(
         &engine.data_dir,
         cassql_backup::history::RestoreRecord {
             restore_history_id: 0,
-            restore_date: chrono::Utc::now().to_rfc3339(),
+            restore_date: cassql_core::det::now_utc().to_rfc3339(),
             destination_database_name: name.clone(),
             user_name: session.login_name.clone(),
             backup_set_uuid: set.guid.clone(),
@@ -164,14 +175,22 @@ pub(crate) fn exec_restore_ms(
     } else {
         ""
     };
+    // ponytail: memory-optimized tables live in the container, not in data pages, and no sample
+    // table could be made (LocalDB has no In-Memory OLTP compiler); read the container to import them.
+    let mem_note = if set.files.iter().any(|f| f.file_type == cassql_backup::msbak::FILE_MEMORY_OPTIMIZED) {
+        " The backup has a memory-optimized filegroup: memory-optimized tables are not imported."
+    } else {
+        ""
+    };
     out.push_info(format!(
-        "RESTORE DATABASE successfully processed database '{}' from a Microsoft SQL Server backup ('{}', FILE = {}): {} table(s), {} row(s).{}{}",
+        "RESTORE DATABASE successfully processed database '{}' from a Microsoft SQL Server backup ('{}', FILE = {}): {} table(s), {} row(s).{}{}{}",
         name,
         set.db_name,
         file_number.max(1),
         summary.tables,
         summary.rows,
         fuzzy_note,
+        mem_note,
         summary.details()
     ));
     Ok(())

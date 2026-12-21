@@ -1,5 +1,5 @@
 // Componentes de UI compartilhados dos diálogos de banco de dados: grade editável, diálogo com páginas,
-// assistente (wizard), barra de progresso e execução longa. Área: ADMIN-DB.
+// assistente (wizard), barra de progresso e execução longa. Dono: agente ADMIN-DB.
 import { api } from '../api.js';
 import { SqlError } from '../sql.js';
 import { h, clear, showDialog, errText } from '../ui.js';

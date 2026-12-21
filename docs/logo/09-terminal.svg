@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>casSQL</title>
+  <desc>Prompt de terminal verde-menta dentro de um cilindro de banco de dados, sobre fundo carvão.</desc>
+  <defs>
+    <radialGradient id="charcoal" cx="50%" cy="36%" r="72%">
+      <stop stop-color="#21302E"/>
+      <stop offset="1" stop-color="#101417"/>
+    </radialGradient>
+    <linearGradient id="lid" x2="0" y2="1">
+      <stop stop-color="#34594D"/>
+      <stop offset="1" stop-color="#244138"/>
+    </linearGradient>
+    <linearGradient id="shell" x2="0" y2="1">
+      <stop stop-color="#213A33"/>
+      <stop offset="1" stop-color="#152523"/>
+    </linearGradient>
+    <linearGradient id="rim" gradientUnits="userSpaceOnUse" x1="0" y1="156" x2="0" y2="572">
+      <stop stop-color="#A2F8CF"/>
+      <stop offset=".42" stop-color="#79DDB2"/>
+      <stop offset="1" stop-color="#58AE91"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" fill="url(#charcoal)"/>
+  <g stroke="url(#rim)" stroke-width="18" stroke-linejoin="round">
+    <ellipse cx="512" cy="228" rx="236" ry="72" fill="url(#lid)"/>
+    <path d="M276 228C276 267.76 381.66 300 512 300S748 267.76 748 228V500C748 539.76 642.34 572 512 572S276 539.76 276 500Z" fill="url(#shell)"/>
+  </g>
+  <path d="M421 355L479 409L421 463M520 463H603" fill="none" stroke="#B1FFDB" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="512" y="815" text-anchor="middle" font-family="'Segoe UI Variable Display','Segoe UI',Inter,Arial,sans-serif" font-size="182" font-weight="750" letter-spacing="-4" fill="#E7F6EF">casSQL</text>
+</svg>

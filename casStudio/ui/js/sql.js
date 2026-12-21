@@ -1,4 +1,4 @@
-// Utilitários T-SQL compartilhados (citação, tipos, erros). Área: Pesquisador de Objetos (aditivo).
+// Utilitários T-SQL compartilhados (citação, tipos, erros). Dono: agente do Pesquisador de Objetos (aditivo).
 
 /** [nome] com ] escapado. */
 export const qn = (s) => '[' + String(s).replace(/]/g, ']]') + ']';
@@ -47,7 +47,7 @@ export function formatSqlMessage(m) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Acréscimos da área SCRIPTING (puros, sem DOM): tokenizador, tipos e utilitários de scripts.
+// Acréscimos do agente SCRIPTING (puros, sem DOM): tokenizador, tipos e utilitários de scripts.
 // ---------------------------------------------------------------------------------------------
 
 /** Tokeniza T-SQL o bastante para achar palavras fora de comentários/literais.

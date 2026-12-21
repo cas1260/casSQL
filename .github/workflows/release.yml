@@ -40,10 +40,11 @@ jobs:
       - name: Checkout do código-fonte
         uses: actions/checkout@v4
 
-      - name: Instalar toolchain Rust estável e target
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
+      - name: Instalar toolchain Rust fixada e target
+        shell: bash
+        run: |
+          rustup toolchain install
+          rustup target add ${{ matrix.target }}
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
@@ -133,8 +134,9 @@ jobs:
       - name: Checkout do código-fonte
         uses: actions/checkout@v4
 
-      - name: Instalar toolchain Rust estável
-        uses: dtolnay/rust-toolchain@stable
+      - name: Instalar toolchain Rust fixada
+        shell: bash
+        run: rustup toolchain install
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
@@ -251,9 +253,11 @@ jobs:
             release-assets/*.sha256
             release-assets/SHA256SUMS.txt
           )
-          # Release criada à mão antes (notas próprias): só anexa os arquivos.
-          if gh release view "${TAG}" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" "${ASSETS[@]}" -R "${GITHUB_REPOSITORY}" --clobber
+          # Release criada à mão antes, com pacotes já validados: não substitui nada.
+          # Lista completa (publicadas e rascunhos); qualquer falha da API interrompe por set -e.
+          TAGS="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq '.[].tag_name')"
+          if grep -Fxq -- "${TAG}" <<< "${TAGS}"; then
+            echo "Release ${TAG} já existe; arquivos preservados."
             exit 0
           fi
           gh release create "${TAG}" \

@@ -4,16 +4,13 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine as _;
-use cassql_core::{CasError, CasResult};
+use cassql_core::{CasError, CasResult, det};
 use pbkdf2::pbkdf2_hmac;
-use rand::rngs::OsRng;
-use rand::RngCore;
 use rustls::pki_types::{
     CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
 };
@@ -52,10 +49,7 @@ fn zeroize_bytes(buf: &mut [u8]) {
 }
 
 fn unix_now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    det::now_utc().timestamp().max(0) as u64
 }
 
 fn to_hex_lower(bytes: &[u8]) -> String {
@@ -90,11 +84,12 @@ fn derive_cert_backup_key(cert_key_material: &[u8], salt: &[u8]) -> [u8; AES_KEY
 }
 
 fn atomic_write_secret_file(path: &Path, data: &[u8]) -> CasResult<()> {
+    det::ensure_writable()?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let mut rnd = [0u8; 8];
-    OsRng.fill_bytes(&mut rnd);
+    det::fill_bytes(&mut rnd);
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -171,7 +166,7 @@ impl Aes256GcmCipher {
     /// Generate a fresh random 256-bit key using OS CSPRNG.
     pub fn generate() -> Self {
         let mut key = [0u8; AES_KEY_LEN];
-        OsRng.fill_bytes(&mut key);
+        det::fill_bytes(&mut key);
         Self { key }
     }
 
@@ -179,7 +174,8 @@ impl Aes256GcmCipher {
     /// Returns `nonce (12 bytes) || ciphertext || tag (16 bytes)`.
     pub fn encrypt(&self, plaintext: &[u8], aad: Option<&[u8]>) -> CasResult<Vec<u8>> {
         let mut nonce_bytes = [0u8; NONCE_LEN];
-        OsRng.fill_bytes(&mut nonce_bytes);
+        // ponytail: contador avança a cada nonce; a semente muda por lote.
+        det::fill_bytes(&mut nonce_bytes);
 
         let cipher = Aes256Gcm::new_from_slice(&self.key)
             .map_err(|_| CasError::Invalid("invalid AES-256 key length".to_string()))?;
@@ -380,16 +376,16 @@ impl KeyHierarchy {
             SecretKeyBytes(arr)
         } else {
             let mut smk_bytes = [0u8; AES_KEY_LEN];
-            OsRng.fill_bytes(&mut smk_bytes);
+            det::fill_bytes(&mut smk_bytes);
 
             let mut salt = [0u8; KDF_SALT_LEN];
-            OsRng.fill_bytes(&mut salt);
+            det::fill_bytes(&mut salt);
 
             let (passphrase_protected, iterations, mut wrapping_key) = match smk_passphrase {
                 Some(pass) => (true, KDF_ITERATIONS, derive_pbkdf2_key(pass, &salt, KDF_ITERATIONS)),
                 None => {
                     let mut kek = [0u8; AES_KEY_LEN];
-                    OsRng.fill_bytes(&mut kek);
+                    det::fill_bytes(&mut kek);
                     atomic_write_secret_file(&kek_path, &kek)?;
                     (false, 0, kek)
                 }
@@ -476,10 +472,10 @@ impl KeyHierarchy {
         }
 
         let mut dmk_bytes = [0u8; AES_KEY_LEN];
-        OsRng.fill_bytes(&mut dmk_bytes);
+        det::fill_bytes(&mut dmk_bytes);
 
         let mut salt = [0u8; KDF_SALT_LEN];
-        OsRng.fill_bytes(&mut salt);
+        det::fill_bytes(&mut salt);
 
         let aad = format!("casSQL-DMK-v1:{}", db_key);
         let mut pw_key = derive_pbkdf2_key(password, &salt, KDF_ITERATIONS);
@@ -728,7 +724,7 @@ impl KeyHierarchy {
         let dmk_cipher = Aes256GcmCipher::new(dmk_bytes);
 
         let mut raw_sym = [0u8; AES_KEY_LEN];
-        OsRng.fill_bytes(&mut raw_sym);
+        det::fill_bytes(&mut raw_sym);
         let aad = format!("casSQL-SYM-v1:{}:{}", db_key, sym_key_id);
         let enc_sym = dmk_cipher.encrypt(&raw_sym, Some(aad.as_bytes()))?;
         zeroize_bytes(&mut raw_sym);
@@ -864,7 +860,7 @@ impl KeyHierarchy {
         let enc_priv = wrapping_cipher.encrypt(private_key_der, Some(aad.as_bytes()))?;
 
         let mut serial = [0u8; 16];
-        OsRng.fill_bytes(&mut serial);
+        det::fill_bytes(&mut serial);
         let thumbprint = Sha256::digest(public_cert_der);
         let now = unix_now_secs();
         let metadata = CertificateMetadata {
@@ -1071,7 +1067,7 @@ impl BackupCrypto {
             ));
         }
         let mut salt = [0u8; KDF_SALT_LEN];
-        OsRng.fill_bytes(&mut salt);
+        det::fill_bytes(&mut salt);
 
         let header = build_backup_header(BACKUP_MODE_PASSPHRASE, KDF_ITERATIONS, &salt);
         let mut key = derive_pbkdf2_key(passphrase, &salt, KDF_ITERATIONS);
@@ -1103,7 +1099,7 @@ impl BackupCrypto {
     /// Encrypt backup payload bytes using a 256-bit key directly.
     pub fn encrypt_with_key(plaintext: &[u8], key: &[u8; AES_KEY_LEN]) -> CasResult<Vec<u8>> {
         let mut salt = [0u8; KDF_SALT_LEN];
-        OsRng.fill_bytes(&mut salt);
+        det::fill_bytes(&mut salt);
 
         let header = build_backup_header(BACKUP_MODE_RAW_KEY, 0, &salt);
         let cipher = Aes256GcmCipher::new(*key);
@@ -1138,7 +1134,7 @@ impl BackupCrypto {
             ));
         }
         let mut salt = [0u8; KDF_SALT_LEN];
-        OsRng.fill_bytes(&mut salt);
+        det::fill_bytes(&mut salt);
 
         let header = build_backup_header(BACKUP_MODE_CERT_KEY, 0, &salt);
         let mut key = derive_cert_backup_key(cert_key_material, &salt);
@@ -1463,6 +1459,7 @@ impl TlsConfigBuilder {
 
 #[cfg(test)]
 mod tests {
+    use rand::{RngCore, rngs::OsRng};
     use super::*;
 
     fn temp_dir(label: &str) -> PathBuf {

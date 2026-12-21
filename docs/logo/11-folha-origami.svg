@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>casSQL</title>
+  <desc>Cilindro de banco de dados em papel dobrado, com facetas em areia, laranja e terracota.</desc>
+  <rect width="1024" height="1024" fill="#F9F0E4"/>
+  <g transform="translate(0 18)">
+    <path fill="#873B2B" d="M292 264H732V519L702 565 624 599 512 611 400 599 322 565 292 519Z"/>
+    <path fill="#CA6D42" d="M292 264 322 310V565L292 519Z"/>
+    <path fill="#E9975E" d="M322 310 400 344V599L322 565Z"/>
+    <path fill="#D97947" d="M400 344 512 356V611L400 599Z"/>
+    <path fill="#B95838" d="M512 356 624 344V599L512 611Z"/>
+    <path fill="#A74830" d="M624 344 702 310V565L624 599Z"/>
+    <path fill="#F5B27B" d="M322 486 400 520V599Z"/>
+    <path fill="#662C23" opacity=".46" d="M292 344 322 390 400 424 512 436 624 424 702 390 732 344V356L702 402 624 436 512 448 400 436 322 402 292 356Z M292 428 322 474 400 508 512 520 624 508 702 474 732 428V440L702 486 624 520 512 532 400 520 322 486 292 440Z"/>
+    <path fill="#F0B376" d="M292 264 322 218 400 184 512 172 624 184 702 218 732 264 702 310 624 344 512 356 400 344 322 310Z"/>
+    <path fill="#F8D7AA" d="M292 264 322 218 400 184 512 172 624 184 461 246Z"/>
+    <path fill="#EDAA6B" d="M461 246 624 184 702 218 732 264 566 271Z"/>
+    <path fill="#DE8951" d="M566 271 732 264 702 310 624 344Z"/>
+    <path fill="#F8CC93" d="M400 344 566 271 624 344 512 356Z"/>
+  </g>
+  <text x="512" y="815" fill="#392720" text-anchor="middle" font-family="'Segoe UI Variable Display','Segoe UI',Inter,Arial,sans-serif" font-size="156" font-weight="750" letter-spacing="-4">casSQL</text>
+</svg>

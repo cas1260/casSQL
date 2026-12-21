@@ -137,7 +137,7 @@ function pageSecurity(st, g) {
     c.append(
       groupBox('Autenticação do servidor', radio('adm-auth', 'Modo de autenticação do Windows', win, { disabled: true }),
         radio('adm-auth', 'Modo de autenticação do SQL Server e do Windows', !win, { disabled: true }),
-        note('O casSQL usa autenticação do SQL Server (logons e senhas do próprio servidor): este modo não pode ser alterado.')),
+        note('A propriedade informa o modo de autenticação do servidor. O casSQL em Windows também aceita logons Windows cadastrados por SID quando há TLS.')),
       groupBox('Auditoria de logon', ...AUDIT_LEVELS.map(([v, t]) => radio('adm-audit', t, lvl === v, { disabled: true })),
         note(lvl == null ? 'O casSQL não informa o nível de auditoria de logon.' : 'O casSQL não grava auditoria de logon (somente leitura): a alteração exigiria o registro do Windows.', 'warn')),
       groupBox('Conformidade de servidor opcional', ...hideNull([boolField(st, 'c2 audit mode', 'Habilitar auditoria C2'),

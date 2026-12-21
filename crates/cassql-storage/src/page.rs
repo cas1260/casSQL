@@ -11,6 +11,7 @@ pub const PAGE_FLAG_LOB: u16 = 1;
 
 pub const SLOT_FLAG_DELETED: u16 = 1;
 pub const SLOT_FLAG_LOB_PTR: u16 = 2;
+const SLOT_FLAG_DELETE_RESERVED: u16 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct RowId {
@@ -38,6 +39,10 @@ impl Slot {
 
     pub const fn is_lob(&self) -> bool {
         self.flags & SLOT_FLAG_LOB_PTR != 0
+    }
+
+    fn is_delete_reserved(&self) -> bool {
+        self.flags & SLOT_FLAG_DELETE_RESERVED != 0
     }
 }
 
@@ -225,7 +230,7 @@ impl Page {
         let slot_val = Slot {
             offset: new_free as u16,
             len: rec.len() as u16,
-            flags: flags & !SLOT_FLAG_DELETED,
+            flags: flags & !(SLOT_FLAG_DELETED | SLOT_FLAG_DELETE_RESERVED),
         };
         if !self.write_slot(slot_idx as u16, slot_val) {
             return None;
@@ -245,6 +250,26 @@ impl Page {
         if s.is_deleted() {
             return None;
         }
+        self.read_slot_payload(s)
+    }
+
+    pub(crate) fn read_reserved_delete(&self, slot: u16) -> Option<(Vec<u8>, u16)> {
+        let s = self.read_slot(slot)?;
+        if !s.is_deleted() || !s.is_delete_reserved() {
+            return None;
+        }
+        self.read_slot_payload(s)
+    }
+
+    fn read_retained_record(&self, slot: u16) -> Option<(Vec<u8>, u16)> {
+        let s = self.read_slot(slot)?;
+        if s.is_deleted() && !s.is_delete_reserved() {
+            return None;
+        }
+        self.read_slot_payload(s)
+    }
+
+    fn read_slot_payload(&self, s: Slot) -> Option<(Vec<u8>, u16)> {
         let off = s.offset as usize;
         let len = s.len as usize;
         if off < PAGE_HEADER_SIZE {
@@ -279,7 +304,7 @@ impl Page {
         }
         let old_off = s.offset as usize;
         let old_len = s.len as usize;
-        let clean_flags = flags & !SLOT_FLAG_DELETED;
+        let clean_flags = flags & !(SLOT_FLAG_DELETED | SLOT_FLAG_DELETE_RESERVED);
 
         // Fast path: fits in-place
         if new_data.len() <= old_len
@@ -328,7 +353,7 @@ impl Page {
             if i == slot {
                 continue;
             }
-            if let Some((rec, f)) = self.read_record_with_flags(i) {
+            if let Some((rec, f)) = self.read_retained_record(i) {
                 total_needed = total_needed.saturating_add(rec.len());
                 live.push((i, rec, f));
             }
@@ -361,7 +386,7 @@ impl Page {
                 Slot {
                     offset: cursor as u16,
                     len: rec.len() as u16,
-                    flags: f & !SLOT_FLAG_DELETED,
+                    flags: f,
                 },
             );
         }
@@ -390,7 +415,7 @@ impl Page {
         }
         let mut live: Vec<(u16, Vec<u8>, u16)> = Vec::new();
         for i in 0..self.header.num_slots {
-            if let Some((rec, flags)) = self.read_record_with_flags(i) {
+            if let Some((rec, flags)) = self.read_retained_record(i) {
                 live.push((i, rec, flags));
             }
         }
@@ -417,7 +442,7 @@ impl Page {
                 Slot {
                     offset: cursor as u16,
                     len: rec.len() as u16,
-                    flags: flags & !SLOT_FLAG_DELETED,
+                    flags,
                 },
             );
         }
@@ -430,18 +455,47 @@ impl Page {
     }
 
     pub fn delete_record(&mut self, slot: u16) -> bool {
+        self.mark_deleted(slot, 0)
+    }
+
+    pub(crate) fn reserve_delete(&mut self, slot: u16) -> bool {
+        self.mark_deleted(slot, SLOT_FLAG_DELETE_RESERVED)
+    }
+
+    fn mark_deleted(&mut self, slot: u16, flags: u16) -> bool {
         let Some(mut s) = self.read_slot(slot) else {
             return false;
         };
         if s.is_deleted() {
             return false;
         }
-        s.flags |= SLOT_FLAG_DELETED;
+        s.flags |= SLOT_FLAG_DELETED | flags;
         if !self.write_slot(slot, s) {
             return false;
         }
         self.update_header();
         true
+    }
+
+    pub(crate) fn finish_reserved_delete(&mut self, slot: u16, restore: bool) -> bool {
+        let Some(mut s) = self.read_slot(slot) else { return false; };
+        if !s.is_deleted() || !s.is_delete_reserved() {
+            return false;
+        }
+        if restore {
+            s.flags &= !(SLOT_FLAG_DELETED | SLOT_FLAG_DELETE_RESERVED);
+        } else {
+            s = Slot { offset: 0, len: 0, flags: SLOT_FLAG_DELETED };
+        }
+        if !self.write_slot(slot, s) {
+            return false;
+        }
+        self.update_header();
+        true
+    }
+
+    pub(crate) fn has_delete_reservations(&self) -> bool {
+        (0..self.header.num_slots).any(|slot| self.read_slot(slot).is_some_and(|s| s.is_delete_reserved()))
     }
 
     pub fn iter_records(&self) -> Vec<Vec<u8>> {
@@ -493,7 +547,7 @@ impl Page {
             let Some(s) = self.read_slot(i) else {
                 return Err(format!("slot {} out of bounds", i));
             };
-            if s.is_deleted() {
+            if s.is_deleted() && !s.is_delete_reserved() {
                 continue;
             }
             let off = s.offset as usize;

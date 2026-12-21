@@ -1,6 +1,9 @@
 pub mod date_funcs;
 pub mod json_xml_funcs;
 pub mod math_funcs;
+pub mod regex;
+pub mod regexp_funcs;
+pub mod sql2025_funcs;
 pub mod string_funcs;
 pub mod system_funcs;
 
@@ -10,6 +13,7 @@ use std::collections::HashMap;
 
 pub use json_xml_funcs::{openjson, xml_exist, xml_is_well_formed, xml_value, OpenJsonRow};
 pub use string_funcs::string_split;
+pub use regexp_funcs::{regexp_matches, regexp_split_to_table};
 
 /// Execution context supplied to built-in SQL Server functions.
 #[derive(Debug, Clone)]
@@ -35,6 +39,8 @@ pub struct FuncContext {
     pub date_format: String,
     /// Pasta de dados real do servidor (SERVERPROPERTY('InstanceDefaultDataPath'/'LogPath'/'BackupPath')).
     pub data_dir: String,
+    /// Nível de compatibilidade do banco corrente (`sys.databases.compatibility_level`); `REGEXP_LIKE` exige 170.
+    pub compat_level: u8,
 }
 
 impl Default for FuncContext {
@@ -53,12 +59,13 @@ impl Default for FuncContext {
             host_name: "localhost".to_string(),
             app_name: "casSQL".to_string(),
             server_name: "CASSQL".to_string(),
-            version: concat!("Microsoft SQL Server 2022 (RTM) - 16.0.1000.6 (X64) \n\tcasSQL compatible engine (", env!("CARGO_PKG_VERSION"), ")").to_string(),
+            version: cassql_core::version::banner(env!("CARGO_PKG_VERSION")),
             collation: Collation::default(),
             ident_current: HashMap::new(),
             date_first: 7,
             date_format: String::new(),
             data_dir: "./casdata".to_string(),
+            compat_level: cassql_core::version::DEFAULT_COMPATIBILITY_LEVEL,
         }
     }
 }
@@ -76,6 +83,12 @@ pub fn eval_function(name: &str, args: &[SqlValue], ctx: &FuncContext) -> CasRes
         return res;
     }
     if let Some(res) = json_xml_funcs::eval_json_xml_func(&upper, args, ctx) {
+        return res;
+    }
+    if let Some(res) = regexp_funcs::eval_regexp_func(&upper, args, ctx) {
+        return res;
+    }
+    if let Some(res) = sql2025_funcs::eval_sql2025_func(&upper, args, ctx) {
         return res;
     }
     if let Some(res) = system_funcs::eval_system_func(&upper, args, ctx) {
@@ -696,7 +709,8 @@ mod tests {
         assert!(eval_function("@@VERSION", &[], &c)
             .unwrap()
             .to_string_repr()
-            .starts_with("Microsoft SQL Server 2022"));
+            .starts_with("Microsoft SQL Server 2025 (RTM) - 17.0.1000.7"));
+        assert_eq!(eval_function("@@MICROSOFTVERSION", &[], &c).unwrap(), SqlValue::I32(285_213_672));
         assert_eq!(eval_function("HOST_NAME", &[], &c).unwrap(), SqlValue::String("localhost".into()));
         assert_eq!(eval_function("APP_NAME", &[], &c).unwrap(), SqlValue::String("casSQL".into()));
         assert_eq!(eval_function("SUSER_SNAME", &[], &c).unwrap(), SqlValue::String("sa".into()));

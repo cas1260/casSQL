@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>casSQL</title>
+  <defs>
+    <g id="q" fill="currentColor">
+      <path fill-rule="evenodd" d="M69-2C110-2 138 29 138 72S110 146 69 146 0 115 0 72 28-2 69-2ZM69 23C43 23 27 42 27 72S43 121 69 121 111 102 111 72 95 23 69 23Z"/>
+      <path d="m82 88 44 44v19h-8l-50-50Z"/>
+    </g>
+  </defs>
+  <rect width="1024" height="1024" fill="#F7F1E6"/>
+  <g transform="translate(132 448) scale(.86)">
+    <rect width="144" height="144" rx="28" fill="#211E1C"/>
+    <g transform="translate(29 31) scale(.55)">
+      <use href="#q" color="#F7F1E6"/>
+      <rect x="124" y="132" width="39" height="19" fill="#B54C2D"/>
+    </g>
+    <g transform="translate(180)" fill="#211E1C" color="#211E1C">
+      <path d="M53 39C70 39 82 45 92 56L77 72C71 66 64 62 54 62 37 62 26 74 26 92S37 123 54 123C64 123 72 119 78 112L93 128C82 140 69 146 53 146 22 146 0 124 0 92S22 39 53 39Z"/>
+      <path transform="translate(103)" fill-rule="evenodd" d="M47 39C76 39 93 54 93 80V144H69V132C62 141 51 146 37 146 15 146 0 133 0 113 0 92 16 80 42 80H68V77C68 66 60 60 46 60 34 60 22 64 13 70L4 51C16 43 31 39 47 39ZM44 98C31 98 24 103 24 112S31 126 42 126C57 126 68 117 68 105V98Z"/>
+      <path transform="translate(208)" d="M44 39C60 39 74 44 84 53L72 70C64 64 54 60 44 60 34 60 28 64 28 70 28 76 34 79 49 82 73 87 86 96 86 114 86 134 70 146 44 146 26 146 10 140 0 129L13 112C21 120 33 125 45 125 55 125 62 121 62 115 62 109 56 106 41 103 17 98 4 89 4 71 4 52 20 39 44 39Z"/>
+      <path transform="translate(307)" d="M57-2C77-2 95 4 108 17L93 36C83 27 70 22 57 22 42 22 33 28 33 38 33 48 43 53 64 59 94 67 112 78 112 102 112 130 90 146 58 146 34 146 14 138 0 123L16 104C28 116 43 122 59 122 75 122 85 115 85 104 85 94 75 89 55 83 25 75 6 65 6 40 6 14 27-2 57-2Z"/>
+      <g transform="translate(433)">
+        <use href="#q"/>
+        <rect x="124" y="132" width="39" height="19" fill="#B54C2D">
+          <animate attributeName="opacity" calcMode="discrete" values="1;0;1;1" keyTimes="0;0.68;0.9;1" dur="1.4s" repeatCount="3"/>
+        </rect>
+      </g>
+      <path d="M610 0h27v119h66v25h-93Z"/>
+    </g>
+  </g>
+</svg>

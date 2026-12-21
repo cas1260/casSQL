@@ -1,4 +1,4 @@
-// Modelos T-SQL do Navegador de Modelos (área: PLAN). Parâmetros no formato SSMS: <nome, tipo, valor_padrão>.
+// Modelos T-SQL do Navegador de Modelos (dono: agente PLAN). Parâmetros no formato SSMS: <nome, tipo, valor_padrão>.
 // Cada modelo: {id, category, name, text, note?}. `note` = aviso exibido quando o casSQL não executa o modelo.
 const T = String.raw;
 const H = (d = 'Descrição') => T`-- =============================================
