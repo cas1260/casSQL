@@ -75,6 +75,8 @@ pub enum UndoEntry {
         schema: String,
         table: String,
     },
+    /// Armazenamento (`table` = storage key) que o ALTER TABLE trocou por `schema`, também storage key: fica até o COMMIT, e
+    /// desfazer não o toca.
     DropTable {
         schema: String,
         table: String,
@@ -86,6 +88,8 @@ pub enum UndoEntry {
         snaps: Vec<Vec<u8>>,
         rows: DdlUndoTableRows,
     },
+    /// Permissões de um objeto ou schema antes da mudança, no formato do cassql-auth.
+    Permissions(String),
 }
 
 /// Represents an individual transaction managed by `TxnManager`.
@@ -384,6 +388,7 @@ impl TxnManager {
                 }
                 UndoEntry::CreateTable { .. }
                 | UndoEntry::DropTable { .. }
+                | UndoEntry::Permissions(_)
                 | UndoEntry::Ddl { .. } => {}
             }
         }
@@ -408,6 +413,17 @@ impl TxnManager {
                 _ => {}
             }
         }
+    }
+
+    /// Armazenamentos que o COMMIT de `id` deve apagar.
+    pub fn dropped_storage(&self, id: TxnId) -> Vec<String> {
+        let g = self.txns.lock().unwrap();
+        g.get(&id).into_iter().flat_map(|t| &t.undo_log)
+            .filter_map(|e| match e {
+                UndoEntry::DropTable { table, .. } => Some(table.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     /// W4: posição atual do undo log (marca de início de um statement).
@@ -455,6 +471,15 @@ impl TxnManager {
             }
         }
         out
+    }
+
+    /// Outra transação ativa mudou linhas de `table`, ou fez o ALTER TABLE que as regravou ali?
+    pub fn others_changed(&self, except: Option<TxnId>, table: &str) -> bool {
+        self.txns.lock().unwrap().values().filter(|t| t.state == TxnState::Active && Some(t.id) != except).flat_map(|t| &t.undo_log).any(|e| match e {
+            UndoEntry::Insert { table: key, .. } | UndoEntry::Update { table: key, .. } | UndoEntry::Delete { table: key, .. }
+                | UndoEntry::DropTable { schema: key, .. } => key == table,
+            _ => false,
+        })
     }
 
     /// Appends an `UndoEntry` to an active transaction and increments its deadlock-victim log work counter.
@@ -962,7 +987,7 @@ impl Default for TxnManager {
     }
 }
 
-fn uncommittable_txn_error() -> CasError {
+pub fn uncommittable_txn_error() -> CasError {
     CasError::Sql {
         number: 3930,
         message: "The current transaction cannot be committed and cannot support operations that write to the log file. Roll back the transaction.".into(),

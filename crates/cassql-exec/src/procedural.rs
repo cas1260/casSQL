@@ -15,11 +15,36 @@ use cassql_core::{CasError, CasResult, IsolationLevel, TxnId};
 use cassql_sql_parser::{
     parse_sql, DeclareItem, ExecStmt, ExecTarget, Expr, IsolationLevelAst, SetOption, Statement,
 };
-use cassql_txn::{LockMode, LockResource, UndoEntry};
+use cassql_txn::{LockMode, LockResource};
 use cassql_types::{implicit_convert, Collation, SqlType, SqlValue};
 use std::collections::HashMap;
 
-const MAX_WHILE_ITERATIONS: usize = 100_000;
+/// Resultados, contagens e mensagens que um lote pode acumular: ficam na memória até ele acabar. Conta itens, e não bytes.
+const MAX_BATCH_RESULTS: usize = if cfg!(test) { 2_000 } else { 5_000_000 };
+
+/// Soma ao lote o que `out` ganhou desde `start`, o par (itens em `out`, itens do lote). O que uma chamada já contou não entra de novo.
+fn count_results(session: &mut SessionState, out: &ExecResult, start: (usize, usize)) {
+    session.results = session.results.max(start.1 + held(out).saturating_sub(start.0));
+}
+
+fn held(out: &ExecResult) -> usize {
+    out.events.len().max(out.info_messages.len())
+}
+
+/// A cada volta de um laço. Quem não acumulou nada desde `start` segue: o CATCH do 701 pode ter laço.
+fn check_results(session: &mut SessionState, start: (usize, usize)) -> CasResult<()> {
+    if session.results <= MAX_BATCH_RESULTS || session.results == start.1 {
+        return Ok(());
+    }
+    // Como o THROW: encerra o lote, menos dentro de TRY.
+    session.batch_abort = true;
+    Err(CasError::Sql {
+        number: 701,
+        message: format!("The batch produced more than {MAX_BATCH_RESULTS} results and messages, which stay in memory until it ends. \
+            Use SET NOCOUNT ON, remove PRINT or SELECT from the loop, or split the batch."),
+    })
+}
+
 const MAX_PROC_DEPTH: usize = 32;
 
 /// Control-flow signal returned by procedural statement execution.
@@ -73,12 +98,17 @@ pub fn exec_statements(
     }
 
     let mut pc = 0usize;
-    let mut jumps = 0usize;
+    let start = (held(out), session.results);
     while pc < stmts.len() {
         let stmt = &stmts[pc];
         let flow = match exec_single_statement(engine, session, stmt, raw_sql, out) {
             Ok(f) => f,
             Err(e) => {
+                // O 2801 é interno: o comando que não pôde recomeçar devolve 1222, com a mensagem de que a tabela mudou.
+                let e = match e {
+                    CasError::Sql { number: crate::STALE_TABLE, message } => CasError::Sql { number: 1222, message },
+                    e => e,
+                };
                 // RT: erro de statement nao aborta o lote (regras do SQL Server); o restante roda.
                 crate::absorb_partial(session, out);
                 // Contrato: erro na ULTIMA instrucao do bloco propaga como Err (API antiga de Engine::execute para
@@ -92,26 +122,24 @@ pub fn exec_statements(
                             | Statement::Merge { .. }
                     );
                     crate::record_stmt_error(session, out, &e, dml);
+                    count_results(session, out, start);
                     pc += 1;
                     continue;
                 }
                 return Err(e);
             }
         };
+        count_results(session, out, start);
         match flow {
             FlowControl::Normal => pc += 1,
             FlowControl::Break | FlowControl::Continue | FlowControl::Return(_) => {
                 return Ok(flow);
             }
             FlowControl::Goto(target) => {
-                jumps += 1;
-                if jumps > MAX_WHILE_ITERATIONS {
-                    return Err(CasError::Sql {
-                        number: 50000,
-                        message: "Maximum GOTO jump limit exceeded.".into(),
-                    });
-                }
                 if let Some(&target_pc) = labels.get(&target.to_ascii_lowercase()) {
+                    if target_pc < pc {
+                        check_results(session, start)?;
+                    }
                     pc = target_pc + 1;
                 } else {
                     return Ok(FlowControl::Goto(target));
@@ -129,9 +157,12 @@ pub fn exec_single_statement(
     raw_sql: Option<&str>,
     out: &mut ExecResult,
 ) -> CasResult<FlowControl> {
+    crate::ensure_not_killed(engine, session)?;
+    session.effects += 1;
     let empty_row = RowContext::empty();
     let empty_ctes = CteMap::new();
 
+    crate::ensure_not_canceled(session)?;
     match stmt {
         Statement::Label(l) => {
             // RT: marcador de linha emitido por `parse_batches_lined`/`parse_sql_lined`.
@@ -267,17 +298,12 @@ pub fn exec_single_statement(
         }
         Statement::While { condition, body } => {
             crate::sec::check_expr_subqueries(engine, session, condition)?;
-            let mut iters = 0usize;
+            let start = (held(out), session.results);
             while eval_bool(engine, session, condition, &empty_row, &empty_ctes, None)? {
-                iters += 1;
-                if iters > MAX_WHILE_ITERATIONS {
-                    return Err(CasError::Sql {
-                        number: 50000,
-                        message: "WHILE loop exceeded maximum iteration guard.".into(),
-                    });
-                }
-                match exec_single_statement(engine, session, body, raw_sql, out)? {
-                    FlowControl::Normal | FlowControl::Continue => continue,
+                let flow = exec_single_statement(engine, session, body, raw_sql, out)?;
+                count_results(session, out, start);
+                match flow {
+                    FlowControl::Normal | FlowControl::Continue => check_results(session, start)?,
                     FlowControl::Break => break,
                     other @ (FlowControl::Return(_) | FlowControl::Goto(_)) => return Ok(other),
                 }
@@ -293,6 +319,8 @@ pub fn exec_single_statement(
             session.try_depth -= 1;
             match res {
                 Ok(flow) => Ok(flow),
+                // Cancelamento do cliente: o CATCH não roda.
+                Err(err @ CasError::Sql { number: 3617, .. }) => Err(err),
                 Err(err) => {
                     crate::absorb_partial(session, out);
                     let ee = crate::exec_error_from(session, &err);
@@ -474,7 +502,7 @@ pub fn exec_single_statement(
         Statement::WaitFor { kind, value } => {
             crate::sec::check_expr_subqueries(engine, session, value)?;
             let v = eval_expr(engine, session, value, &empty_row, &empty_ctes, None)?;
-            exec_waitfor(*kind, &v.to_string_repr(), session.session_id)?;
+            exec_waitfor(engine, session, *kind, &v.to_string_repr())?;
             Ok(FlowControl::Normal)
         }
         Statement::DeclareCursor { name, query, .. } => {
@@ -563,26 +591,6 @@ pub fn exec_single_statement(
                 message: format!(
                     "Exclusive access could not be obtained because the database '{}' is in use.",
                     n
-                ),
-            })
-        }
-        Statement::Insert { .. }
-        | Statement::Update { .. }
-        | Statement::Delete { .. }
-        | Statement::Merge { .. }
-        | Statement::TruncateTable { .. }
-        | Statement::CreateTable { .. }
-        | Statement::AlterTable { .. }
-        | Statement::DropTable { .. }
-        | Statement::CreateIndex { .. }
-        | Statement::DropIndex { .. }
-            if engine.admin.lock().unwrap().is_db_read_only(&session.current_db) =>
-        {
-            Err(CasError::Sql {
-                number: 3906,
-                message: format!(
-                    "Failed to update database \"{}\" because the database is read-only.",
-                    session.current_db
                 ),
             })
         }
@@ -756,9 +764,12 @@ fn exec_fetch_cursor(
     Ok(())
 }
 
+/// Sessão interna do motor: não tem conexão que possa encerrá-la.
+const INTERNAL_SPID: i32 = 51;
+
 fn kill_database_sessions(engine: &Engine, session: &SessionState, db: &str) {
     for other in engine.diag.list_sessions() {
-        if other.session_id != session.session_id as i32 && other.database_name.eq_ignore_ascii_case(db) {
+        if ![session.session_id as i32, INTERNAL_SPID].contains(&other.session_id) && other.database_name.eq_ignore_ascii_case(db) {
             engine.diag.kill_session(other.session_id);
         }
     }
@@ -770,9 +781,10 @@ fn db_in_use_by_others(engine: &Engine, session: &SessionState, db: &str) -> boo
     })
 }
 
-/// Após `ROLLBACK IMMEDIATE`, aguarda as conexões encerradas desfazerem as transações (limite de 5 s).
+/// Após `ROLLBACK IMMEDIATE`, aguarda as conexões encerradas desfazerem as transações. O encerramento interrompe a espera por
+/// trava; o limite cobre o que o lote ainda faz até notá-lo, mais o rollback dele.
 fn wait_killed_sessions(engine: &Engine, db: &str) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     while engine.diag.killed_in_database(db) && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
@@ -797,15 +809,30 @@ fn exec_alter_database_w3(
             name
         ),
     })?;
-    // SEC: TDE basico — `SET ENCRYPTION ON|OFF` so registra o estado (visivel em sys.databases / dm_database_encryption_keys)
+    // SEC: o motor ainda não cifra páginas; aceitar `ON` faria o usuário acreditar que os dados estão protegidos.
+    // `OFF` continua aceito e limpa a marca gravada por versões anteriores.
     if let Some(on) = crate::sec::tde_action(action) {
-        engine.auth.set_database_encryption(&canon, on)?;
+        if on {
+            return Err(CasError::Sql {
+                number: 33106,
+                message: "Cannot change database encryption state because no database encryption key is set. \
+                          casSQL does not support transparent data encryption (TDE) in this version; no data was encrypted.".into(),
+            });
+        }
+        engine.auth.set_database_encryption(&canon, false)?;
         out.message = format!("Database '{}' altered.", canon);
         return Ok(());
     }
     let upper = action.to_ascii_uppercase();
     let toks: Vec<&str> = upper.split_whitespace().collect();
     let has = |w: &str| toks.contains(&w);
+    // SEC: nada seria gravado, e o acesso entre bancos segue as regras de quando os dois estão desligados.
+    if let Some(p) = toks.windows(2).find(|p| toks[0] == "SET" && matches!(p[0], "TRUSTWORTHY" | "DB_CHAINING") && p[1] == "ON") {
+        return Err(CasError::Sql {
+            number: 5058,
+            message: format!("Option '{}' cannot be set in database '{}'. casSQL does not support {} ON in this version; the option is still OFF.", p[0], canon, p[0]),
+        });
+    }
     // `COMPATIBILITY_LEVEL [=] [+|-]n` é lido e validado (102 / 15048) ANTES de qualquer efeito: com `SET RECOVERY SIMPLE,
     // COMPATIBILITY_LEVEL = 175` o erro chegava ao cliente depois do `RECOVERY` (ou do `OFFLINE`) já gravado.
     let compat = match toks.iter().position(|t| *t == "COMPATIBILITY_LEVEL") {
@@ -837,8 +864,9 @@ fn exec_alter_database_w3(
         }
         None => None,
     };
-    let mut access = engine.admin.lock().unwrap().db_access(&canon);
+    // O estado é lido e gravado com o catálogo preso: um DROP no meio deixaria a sobra para o próximo banco com o nome.
     let mut cat = engine.catalog.lock().unwrap();
+    let mut access = engine.admin.lock().unwrap().db_access(&canon);
 
     if toks.first() == Some(&"MODIFY") && toks.get(1) == Some(&"NAME") {
         // ADM: o parser entrega "MODIFY NAME Eq novo"; o nome novo é o último token.
@@ -851,9 +879,25 @@ fn exec_alter_database_w3(
         if new_name.eq_ignore_ascii_case(&canon) {
             return Ok(());
         }
-        cat.rename_database(&canon, &new_name)?;
-        drop(cat);
+        if crate::has_open_ddl(engine, &canon) {
+            return Err(CasError::Sql { number: 5030, message: "The database could not be exclusively locked to perform the operation.".into() });
+        }
+        crate::sec::check_new_name(engine, &cat, &new_name)?;
+        let created = cat.rename_database(&canon, &new_name)?.created_at_ms;
+        // Sem isto o banco perderia os usuários, e um banco novo com o nome antigo os herdaria.
+        let moved = engine.auth.rename_database_security(&canon, &new_name, created).and_then(|security| {
+            crate::sec::move_database_keys(engine, Some(&canon), &new_name, security).inspect_err(|_| {
+                if security == cassql_auth::SecurityRename::Moved {
+                    let _ = engine.auth.rename_database_security(&new_name, &canon, created);
+                }
+            })
+        });
+        if let Err(error) = moved {
+            cat.rename_database(&new_name, &canon)?;
+            return Err(error);
+        }
         engine.admin.lock().unwrap().rename_db_access(&canon, &new_name);
+        drop(cat);
         if session.current_db.eq_ignore_ascii_case(&canon) {
             session.current_db = new_name.clone();
             out.db_changed_to = Some(new_name.clone());
@@ -908,8 +952,8 @@ fn exec_alter_database_w3(
     }
     // ADM: persiste READ_ONLY / SINGLE_USER no catálogo (sobrevive a reinício; sys.databases lê de lá).
     cat.alter_database_access(&canon, access.read_only, &access.user_access)?;
-    drop(cat);
     engine.admin.lock().unwrap().set_db_access(&canon, access);
+    drop(cat);
     // `WITH ROLLBACK IMMEDIATE` (usado por SMO KillDatabase): encerra as outras sessões do banco; cada conexão
     // desfaz a própria transação ao fechar.
     // ponytail: `ROLLBACK AFTER n` é tratado como imediato; esperar n segundos só se algum cliente depender disso.
@@ -927,6 +971,9 @@ fn exec_kill(engine: &Engine, session: &SessionState, spid: i64, out: &mut ExecR
             message: "Cannot use KILL to kill your own process.".to_string(),
         });
     }
+    if spid == INTERNAL_SPID as i64 {
+        return Err(CasError::Sql { number: 6107, message: "Only user processes can be killed.".into() });
+    }
     if !engine.diag.list_sessions().iter().any(|s| s.session_id as i64 == spid) {
         return Err(CasError::Sql {
             number: 6106,
@@ -939,7 +986,7 @@ fn exec_kill(engine: &Engine, session: &SessionState, spid: i64, out: &mut ExecR
     Ok(())
 }
 
-fn exec_waitfor(kind: cassql_sql_parser::WaitForKind, text: &str, spid: u16) -> CasResult<()> {
+fn exec_waitfor(engine: &Engine, session: &SessionState, kind: cassql_sql_parser::WaitForKind, text: &str) -> CasResult<()> {
     let bad = || CasError::Sql {
         number: 9815,
         message: "Incorrect time syntax in time string used with WAITFOR.".into(),
@@ -969,7 +1016,8 @@ fn exec_waitfor(kind: cassql_sql_parser::WaitForKind, text: &str, spid: u16) -> 
     // TYP: dorme em fatias de 50 ms; ATTENTION (cassql_types::cancel) interrompe como o Cancelar do SSMS.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64(secs.max(0.0));
     while std::time::Instant::now() < deadline {
-        if cassql_types::cancel::requested(spid) {
+        crate::ensure_not_killed(engine, session)?;
+        if cassql_types::cancel::requested(session.session_id) {
             return Err(CasError::Sql {
                 number: 3617,
                 message: "The batch was canceled by the client.".into(),
@@ -1036,6 +1084,7 @@ fn exec_set_option(
             }
         },
         SetOption::IdentityInsert { table, on } => {
+            crate::sec::check_alter_table(engine, session, table)?;
             if *on {
                 let target = format!(
                     "{}.{}",
@@ -1414,6 +1463,7 @@ fn exec_dbcc(
             } else {
                 "NULL".to_string()
             };
+            if mode == "RESEED" { crate::check_writable(engine, session, &db)?; }
             if mode == "RESEED" && args.len() >= 3 {
                 cassql_core::det::ensure_writable()?;
                 let new_val = dbcc_arg_str(engine, session, &args[2])?
@@ -1634,12 +1684,12 @@ fn exec_exec_stmt(
             }
             let dyn_sql = sql_val.to_string_repr();
             // SEC: SQL dinamico dentro de procedure quebra a cadeia de propriedade
-            let prev_dyn = if session.proc_depth > 0 { Some(engine.auth.set_dynamic(session.session_id, true)) } else { None };
+            let db = session.current_db.clone();
             let set_scope = session.set_scope_save(); // RT2
-            let sub = engine.execute_in_session(session, &dyn_sql);
+            let sub = crate::sec::in_dynamic(engine, session, true, |s| engine.execute_in_session(s, &dyn_sql));
             session.set_scope_end(engine, set_scope, sub.is_err()); // RT2
-            if let Some(p) = prev_dyn { engine.auth.set_dynamic(session.session_id, p); }
-            let sub = sub?;
+            let mut sub = sub?;
+            sub.db_changed_to = db_left(session, &db);
             merge_exec_result(out, sub);
             Ok(())
         }
@@ -1755,6 +1805,11 @@ pub(crate) fn merge_exec_result(dst: &mut ExecResult, src: ExecResult) {
     }
 }
 
+/// Banco a avisar ao cliente na saída de um módulo: o `USE` de dentro acaba com ele, e só a troca do nome do banco fica.
+fn db_left(session: &SessionState, before: &str) -> Option<String> {
+    (session.current_db != before).then(|| session.current_db.clone())
+}
+
 /// Core stored procedure / RPC dispatcher used by BOTH `EXEC` statements and `Engine::execute_rpc`.
 pub fn execute_procedure_call(
     engine: &Engine,
@@ -1762,7 +1817,26 @@ pub fn execute_procedure_call(
     proc_name: &str,
     params: &[(Option<String>, SqlValue, bool)],
 ) -> CasResult<ExecResult> {
+    let db = session.current_db.clone();
+    let mut result = call_procedure(engine, session, proc_name, params);
+    if let Ok(out) = &mut result {
+        out.db_changed_to = db_left(session, &db);
+    }
+    result
+}
+
+fn call_procedure(
+    engine: &Engine,
+    session: &mut SessionState,
+    proc_name: &str,
+    params: &[(Option<String>, SqlValue, bool)],
+) -> CasResult<ExecResult> {
     let cleaned = proc_name.trim().replace(['[', ']'], "");
+    if let Some((db, rest)) = cleaned.split_once('.').filter(|(db, rest)| {
+        rest.contains('.') && !db.eq_ignore_ascii_case(&session.current_db) && engine.catalog.lock().unwrap().database_exists(db)
+    }) {
+        return crate::sec::in_database(engine, session, db, |s| call_procedure(engine, s, rest, params));
+    }
     let short_lower = cleaned
         .rsplit('.')
         .next()
@@ -1778,6 +1852,19 @@ pub fn execute_procedure_call(
     if cassql_agent::AgentManager::handles_proc(&short_lower) {
         return agt_exec_proc(engine, session, &short_lower, params);
     }
+
+    // Objeto ou catálogo de outro banco, citado no argumento.
+    let named: &[Option<String>] = match short_lower.as_str() {
+        "sp_help" | "sp_helptext" | "sp_helpindex" | "sp_helpconstraint" | "sp_spaceused" | "sp_special_columns" | "sp_table_privileges" => {
+            &[params.first().map(|(_, v, _)| crate::eval::resolve_three_part_str(&session.current_db, &v.to_string_repr()).0)]
+        }
+        "sp_columns" | "sp_columns_100" | "sp_pkeys" | "sp_fkeys" | "sp_statistics" | "sp_statistics_100" | "sp_stored_procedures" => &[
+            sproc_opt_str(params, &["@table_qualifier", "@sp_qualifier", "@pktable_qualifier"], 2),
+            sproc_opt_str(params, &["@fktable_qualifier"], 5),
+        ],
+        _ => &[],
+    };
+    named.iter().flatten().try_for_each(|db| crate::sec::check_foreign_db(engine, session, db))?;
 
     // 1. Built-in SQL Server system stored procedures & TDS RPC procedures
     match short_lower.as_str() {
@@ -1804,6 +1891,11 @@ pub fn execute_procedure_call(
         | "sp_delete_database_backuphistory" => {
             if short_lower != "sp_helpdevice" {
                 cassql_core::det::ensure_writable()?;
+            }
+            match short_lower.as_str() {
+                "sp_helpdevice" => {}
+                "sp_addumpdevice" | "sp_dropdevice" => crate::sec::require_server_role(engine, session, "diskadmin")?,
+                _ => crate::sec::require_server_role(engine, session, "sysadmin")?,
             }
             return crate::bak_exec_proc(engine, short_lower.as_str(), params)
         }
@@ -1905,6 +1997,7 @@ pub fn execute_procedure_call(
         // RT2: mensagens de usuario (50001+) guardadas em memoria para RAISERROR(<numero>, ...).
         // ponytail: nao persiste entre reinicios nem aparece em sys.messages; subir para o catalogo se precisar.
         "sp_addmessage" | "sp_dropmessage" => {
+            crate::sec::require_server_role(engine, session, "serveradmin")?;
             let num = find_param_by_name_or_pos(params, "@msgnum", 0).and_then(|v| v.to_i64().ok());
             if let Some(n) = num {
                 let mut m = user_messages().lock().unwrap();
@@ -1986,6 +2079,7 @@ pub fn execute_procedure_call(
                     .unwrap_or_default()
             };
             let (old, new) = (p(0, "dbname"), p(1, "newname"));
+            crate::sec::check_renamedb(engine, session, &old)?;
             let mut res = ExecResult::default();
             exec_alter_database_w3(engine, session, &old, &format!("MODIFY NAME = {}", new), &mut res)?;
             res.return_status = Some(0);
@@ -2206,7 +2300,13 @@ pub fn execute_procedure_call(
     })?;
 
     crate::sec::check_exec_proc(engine, session, &proc_meta)?; // SEC: permissao EXECUTE
-    exec_user_procedure(engine, session, &proc_meta, params)
+    // procedure temporária (`#p`) vive no tempdb e não encadeia propriedade com as tabelas do banco: o corpo roda com a permissão de
+    // quem chama, como no SQL Server. A permanente encadeia, mesmo chamada de dentro de `#p` ou de SQL dinâmico. Sem isto, um login
+    // com EXECUTE no schema criava `#p` e lia tabela sem SELECT (NEO3A r17)
+    if proc_meta.name.starts_with('#') {
+        return crate::sec::in_dynamic(engine, session, true, |s| exec_user_procedure(engine, s, &proc_meta, params));
+    }
+    crate::sec::in_module(engine, session, &proc_meta.database, &proc_meta.definition_sql, |s| exec_user_procedure(engine, s, &proc_meta, params))
 }
 
 /// CAT2: decodes the TVP row blob produced by `cassql-tds` (`TVP_MAGIC`; cells as text) into typed rows.
@@ -2418,15 +2518,7 @@ fn exec_user_procedure(
 
     let mut out = ExecResult::default();
     let set_scope = session.set_scope_save(); // RT2
-    // procedure temporária (`#p`) vive no tempdb e não encadeia propriedade com as tabelas do banco: o corpo roda com a permissão de
-    // quem chama, como no SQL Server. A permanente encadeia, mesmo chamada de dentro de `#p` ou de SQL dinâmico. Sem isto, um login
-    // com EXECUTE no schema criava `#p` e lia tabela sem SELECT (NEO3A r17)
-    let temp_proc = proc_meta.name.starts_with('#');
-    let prev_chain = (temp_proc || engine.auth.is_dynamic(session.session_id)).then(|| engine.auth.set_dynamic(session.session_id, temp_proc));
     let exec_res = exec_statements(engine, session, &body_stmts, Some(&proc_meta.body_sql), &mut out);
-    if let Some(p) = prev_chain {
-        engine.auth.set_dynamic(session.session_id, p);
-    }
     session.set_scope_end(engine, set_scope, exec_res.is_err()); // RT2
 
     if exec_res.is_err() && session.err_proc.is_none() {
@@ -2880,7 +2972,7 @@ fn exec_sp_executesql(
     }
 
     let set_scope = session.set_scope_save(); // RT2
-    let exec_res = engine.execute_in_session(session, &stmt_sql);
+    let exec_res = crate::sec::in_dynamic(engine, session, false, |s| engine.execute_in_session(s, &stmt_sql));
     session.set_scope_end(engine, set_scope, exec_res.is_err()); // RT2
     for (k, prev) in tvp_restore {
         match prev {
@@ -3170,7 +3262,7 @@ fn exec_sp_helpdb(
         rows.push(vec![
             SqlValue::String(d.name.clone()),
             SqlValue::String("8.00 MB".into()),
-            SqlValue::String("sa".into()),
+            SqlValue::String(engine.auth.database_owner(&d.name)),
             SqlValue::I16(d.database_id as i16),
             SqlValue::String(created),
             SqlValue::String(format!(
@@ -3663,6 +3755,53 @@ fn rename_in_definition(def: &str, old: &str, new: &str) -> String {
     }
 }
 
+/// Antes de mudar qualquer coisa, inclusive as permissões. `names`: a tabela da coluna ou do índice, ou o objeto e o nome novo dele.
+fn check_new_name(cat: &cassql_catalog::CatalogManager, names: &[(String, String, String)], kind: &str, (old, new): (&str, &str)) -> CasResult<()> {
+    if new.is_empty() || names.get(1).is_some_and(|(_, _, name)| name.is_empty()) {
+        return Err(CasError::Sql { number: 15004, message: "Name cannot be NULL.".into() });
+    }
+    let (db, schema, name) = &names[0];
+    let table = cat.get_table_in_db(db, schema, name);
+    let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+    // Sem isto, a limpeza depois do erro tiraria as permissões de quem já tem o nome novo.
+    let found = match kind {
+        "COLUMN" => table.is_some_and(|t| t.columns.iter().any(|c| same(&c.name, old))),
+        "INDEX" => table.is_some_and(|t| t.indexes.iter().any(|i| same(&i.name, old))),
+        _ => names.len() == 1 || cat.object_name_taken(db, schema, name),
+    };
+    if !found {
+        let (number, message) = if names.len() == 1 {
+            (15248, format!("Either the parameter @objname is ambiguous or the claimed @objtype ({kind}) is wrong."))
+        } else {
+            (15225, format!("No item by the name of '{name}' could be found in the current database '{db}', given that @itemtype was input as '(null)'."))
+        };
+        return Err(CasError::Sql { number, message });
+    }
+    let used = match (kind, table) {
+        ("COLUMN", Some(t)) => !same(old, new) && t.columns.iter().any(|c| same(&c.name, new)),
+        // O índice de uma restrição tem o nome dela, que é o de um objeto do schema.
+        ("INDEX", Some(t)) => !same(old, new) && (t.indexes.iter().any(|i| same(&i.name, new))
+            || (t.indexes.iter().any(|i| same(&i.name, old) && (i.is_primary_key || i.is_unique_constraint)) && cat.object_name_taken(db, schema, new))),
+        _ => names.get(1).is_some_and(|(_, s, n)| !(same(s, schema) && same(n, name)) && (cat.object_name_taken(db, s, n)
+            // PRIMARY KEY e UNIQUE levam o nome do índice delas, que não se repete na tabela.
+            || cat.constraint_table(db, schema, name).is_some_and(|t| t.indexes.iter().any(|i| same(&i.name, n))
+                && t.indexes.iter().any(|i| same(&i.name, name) && (i.is_primary_key || i.is_unique_constraint))))),
+    };
+    if used {
+        let what = if matches!(kind, "COLUMN" | "INDEX") { kind } else { "object" };
+        return Err(CasError::Sql {
+            number: 15335,
+            message: format!("Error: The new name '{new}' is already in use as a {what} name and would cause a duplicate that is not permitted."),
+        });
+    }
+    Ok(())
+}
+
+/// O índice tem o nome também no armazenamento.
+fn sync_renamed(cat: &mut cassql_catalog::CatalogManager, db: &str, schema: &str, table: &str) -> CasResult<()> {
+    cat.get_table_in_db(db, schema, table).cloned().map_or(Ok(()), |t| crate::sync_indexes(cat, &t))
+}
+
 fn sp_rename_other(
     cat: &mut cassql_catalog::CatalogManager,
     cur_db: &str,
@@ -3702,12 +3841,14 @@ fn sp_rename_other(
                 cat.drop_constraint_in_db(cur_db, schema, table, idx)?;
                 c.name = new_name.clone();
                 cat.add_constraint_in_db(cur_db, schema, table, c)?;
+                sync_renamed(cat, cur_db, schema, table)?;
                 return Ok(Some(caution));
             }
         }
         cat.drop_index_in_db(cur_db, schema, table, idx)?;
         meta.name = new_name;
         cat.create_index_in_db(cur_db, meta)?;
+        sync_renamed(cat, cur_db, schema, table)?;
         return Ok(Some(caution));
     }
     if kind != "OBJECT" {
@@ -3760,9 +3901,32 @@ fn sp_rename_other(
         cat.drop_constraint_in_db(&db, &schema, &table, &name)?;
         c.name = new_name;
         cat.add_constraint_in_db(&db, &schema, &table, c)?;
+        sync_renamed(cat, &db, &schema, &table)?;
         return Ok(Some(caution));
     }
     Ok(None)
+}
+
+/// Nome atual, nome novo e tipo de `sp_rename`, por nome ou posição.
+pub(crate) fn rename_args(params: &[(Option<String>, SqlValue, bool)]) -> CasResult<(String, String, Option<String>)> {
+    if params.len() > 3 {
+        return Err(CasError::Sql { number: 8144, message: "Procedure or function sp_rename has too many arguments specified.".into() });
+    }
+    let find = |name: &str, pos: usize| params.iter()
+        .find(|(n, _, _)| n.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name)))
+        .or_else(|| params.get(pos).filter(|(n, _, _)| n.is_none()))
+        .map(|(_, v, _)| v.clone());
+    // CAT: o SMO envia '[dbo].[pai]' (Table.Rename); tira os colchetes antes de resolver.
+    let need = |name: &str, pos: usize| {
+        find(name, pos).map(|v| v.to_string_repr().replace(['[', ']'], "")).ok_or_else(|| CasError::Sql {
+            number: 201, message: format!("Procedure or function 'sp_rename' expects parameter '{name}', which was not supplied."),
+        })
+    };
+    let kind = find("@objtype", 2).filter(|v| !v.is_null()).map(|v| v.to_string_repr());
+    if find("@newname", 1).is_some_and(|v| v.is_null()) {
+        return Err(CasError::Sql { number: 15223, message: "Error: The input parameter 'NewName' is not allowed to be null.".into() });
+    }
+    Ok((need("@objname", 0)?, need("@newname", 1)?, kind))
 }
 
 fn exec_sp_rename(
@@ -3770,66 +3934,108 @@ fn exec_sp_rename(
     session: &SessionState,
     params: &[(Option<String>, SqlValue, bool)],
 ) -> CasResult<ExecResult> {
-    if params.len() < 2 {
-        return Err(CasError::Invalid(
-            "sp_rename requires @objname and @newname".into(),
-        ));
+    let (old_name, new_name, obj_type) = rename_args(params)?;
+
+    let kind = obj_type.as_deref().unwrap_or("OBJECT").trim().to_ascii_uppercase();
+    let whole = kind == "OBJECT" || kind == "TABLE";
+    // COLUMN e INDEX: a tabela é o que vem antes do último ponto. Partes vazias saem, como em `rename_object`.
+    let target = if whole {
+        old_name.clone()
+    } else {
+        let parts: Vec<&str> = old_name.split('.').map(str::trim).filter(|s| !s.is_empty()).collect();
+        parts[..parts.len().saturating_sub(1)].join(".")
+    };
+    let (db, schema, name) = crate::eval::resolve_three_part_str(&session.current_db, &target);
+    let mut names = vec![(db.clone(), schema.clone(), name.clone())];
+    let mut moved_to = None;
+    if whole {
+        let new = new_name.trim();
+        // Só na tabela o ponto separa o schema novo; nos demais objetos faz parte do nome.
+        let is_table = kind == "TABLE" || engine.catalog.lock().unwrap().table_exists_in_db(&db, &schema, &name);
+        let (new_schema, new) = new.rsplit_once('.').filter(|(s, _)| is_table && !s.trim().is_empty()).unwrap_or((&schema, new));
+        moved_to = Some(new_schema.trim()).filter(|s| !s.eq_ignore_ascii_case(&schema));
+        names.push((db.clone(), new_schema.trim().to_string(), new.trim().to_string()));
     }
-    // CAT: o SMO envia '[dbo].[pai]' (Table.Rename); tira os colchetes antes de resolver.
-    let old_name = params[0].1.to_string_repr().replace(['[', ']'], "");
-    let new_name = params[1].1.to_string_repr().replace(['[', ']'], "");
-    let obj_type = params
-        .get(2)
-        .filter(|(_, v, _)| !v.is_null())
-        .map(|(_, v, _)| v.to_string_repr());
-
-    // Acquire catalog lock ONCE for pre-capture + atomic catalog/storage rename (no drop-and-reacquire race).
-    let mut cat = engine.catalog.lock().unwrap();
-    let ddl_pre = session.current_txn.map(|tid| {
-        let pre = crate::ddl_pre_capture_rename_locked(
-            &cat,
-            &session.current_db,
-            &old_name,
-            &new_name,
-            obj_type.as_deref(),
-        );
-        (tid, pre)
-    });
-
-    // ADM: INDEX / view / procedure / function / trigger / constraint
-    if let Some(msg) = sp_rename_other(
-        &mut cat,
-        &session.current_db,
-        &old_name,
-        &new_name,
-        obj_type.as_deref(),
-    )? {
-        if let Some((tid, (snaps, rows))) = ddl_pre {
-            let _ = engine
-                .txn
-                .lock()
-                .unwrap()
-                .record_undo(tid, UndoEntry::Ddl { snaps, rows });
+    crate::sec::check_rename(engine, session, (&db, &schema, &name), moved_to)?;
+    crate::check_writable(engine, session, &db)?;
+    // A restrição faz parte da imagem da tabela dela.
+    let _locks = crate::lock_objects(engine, session, &names, |cat| {
+        cat.storage_key_for(&db, &schema, &name).or_else(|| cat.constraint_table(&db, &schema, &name).map(|t| t.storage_key)).into_iter().collect()
+    })?;
+    check_new_name(&engine.catalog.lock().unwrap(), &names, &kind, (old_name.rsplit('.').next().unwrap_or_default().trim(), new_name.trim()))?;
+    let capture = |cat: &cassql_catalog::CatalogManager| {
+        if whole {
+            let mut snaps = crate::rename_capture(cat, &db, &schema, &name, &schema, new_name.trim());
+            if !cat.table_exists_in_db(&db, &schema, &name) {
+                snaps.extend(cat.constraint_table(&db, &schema, &name).map(|t| cat.ddl_capture(&db, &t.schema, &t.name)));
+            }
+            return snaps;
         }
-        let mut out = ExecResult {
-            message: msg.clone(),
-            return_status: Some(0),
-            ..Default::default()
-        };
+        vec![cat.ddl_capture(&db, &schema, &name)]
+    };
+    let column = (kind == "COLUMN").then(|| (old_name.rsplit('.').next().unwrap_or_default().trim(), new_name.trim()));
+    crate::carry_permissions(engine, session.current_txn, &names, column)?;
+    // Acquire catalog lock ONCE for pre-capture + atomic catalog rename (no drop-and-reacquire race).
+    let mut cat = engine.catalog.lock().unwrap();
+    let renamed = crate::with_catalog_undo(engine, session.current_txn, &mut cat, capture, |cat| {
+        rename_object(cat, session, &old_name, &new_name, obj_type.as_deref())
+    });
+    let (msg, is_table) = match renamed {
+        Ok(done) => done,
+        Err(error) => {
+            // O nome novo não fica com as permissões levadas antes.
+            drop(cat);
+            let cleaned = match column.filter(|(old, new)| !old.eq_ignore_ascii_case(new)) {
+                Some((_, new)) => engine.auth.change_column_permissions(&db, &format!("{schema}.{name}"), new, None),
+                None => crate::forget_permissions(engine, session.current_txn, &names[1..]),
+            };
+            if let Err(error) = cleaned {
+                tracing::error!(%error, "O sp_rename falhou, e o nome novo pode ter ficado com uma cópia das permissões do antigo");
+            }
+            return Err(error);
+        }
+    };
+    if let Some((old, _)) = column.filter(|(old, new)| !old.eq_ignore_ascii_case(new)) {
+        engine.auth.change_column_permissions(&db, &format!("{schema}.{name}"), old, None)?;
+    }
+    let mut out = ExecResult {
+        return_status: Some(0),
+        ..Default::default()
+    };
+    if is_table {
+        out.push_result_set(string_table_to_result_set(
+            vec!["Message".into()],
+            vec![vec![msg]],
+        ));
+    } else {
+        out.message = msg.clone();
         out.info_messages.push(msg);
-        return Ok(out);
+    }
+    Ok(out)
+}
+
+/// Troca o nome e devolve a mensagem, e se o objeto é tabela ou coluna.
+fn rename_object(
+    cat: &mut cassql_catalog::CatalogManager,
+    session: &SessionState,
+    old_name: &str,
+    new_name: &str,
+    obj_type: Option<&str>,
+) -> CasResult<(String, bool)> {
+    // ADM: INDEX / view / procedure / function / trigger / constraint
+    if let Some(msg) = sp_rename_other(cat, &session.current_db, old_name, new_name, obj_type)? {
+        return Ok((msg, false));
     }
 
     // Atomic TABLE / OBJECT / COLUMN rename in session.current_db under the same catalog lock
     let kind = obj_type
-        .as_deref()
         .unwrap_or("OBJECT")
         .trim()
         .to_ascii_uppercase();
     let msg = match kind.as_str() {
         "OBJECT" | "TABLE" => {
             let (db, old_sch, old_tbl) =
-                crate::eval::resolve_three_part_str(&session.current_db, &old_name);
+                crate::eval::resolve_three_part_str(&session.current_db, old_name);
             let new_trimmed = new_name.trim();
             let (target_sch, target_tbl) = match new_trimmed.rsplit_once('.') {
                 Some((s, t)) if !s.trim().is_empty() => (s.trim().to_string(), t.trim().to_string()),
@@ -3875,7 +4081,7 @@ fn exec_sp_rename(
                 }
             };
             let (sch, tn, oc, nc) =
-                cat.rename_column_in_db(&db, &schema, &tbl, &old_col, &new_name)?;
+                cat.rename_column_in_db(&db, &schema, &tbl, &old_col, new_name)?;
             format!(
                 "Caution: Changing any part of an object name could break scripts and stored procedures. Renamed column '{}.{}.{}' to '{}'.",
                 sch, tn, oc, nc
@@ -3889,24 +4095,7 @@ fn exec_sp_rename(
         }
     };
 
-    // Record DDL undo entry only after the rename succeeded
-    if let Some((tid, (snaps, rows))) = ddl_pre {
-        let _ = engine
-            .txn
-            .lock()
-            .unwrap()
-            .record_undo(tid, UndoEntry::Ddl { snaps, rows });
-    }
-
-    let mut out = ExecResult {
-        return_status: Some(0),
-        ..Default::default()
-    };
-    out.push_result_set(string_table_to_result_set(
-        vec!["Message".into()],
-        vec![vec![msg]],
-    ));
-    Ok(out)
+    Ok((msg, true))
 }
 
 fn exec_sp_getapplock(
@@ -3922,7 +4111,7 @@ fn exec_sp_getapplock(
         .unwrap_or_else(|| "Exclusive".into());
     let timeout_ms = find_param_by_name_or_pos(params, "@locktimeout", 3)
         .and_then(|v| v.to_i64().ok())
-        .map(|t| if t < 0 { 5000u64 } else { t as u64 })
+        .map(|t| if t < 0 { 5000u64 } else { t.min(i64::from(i32::MAX)) as u64 })
         .unwrap_or(1000u64);
 
     let mode = match mode_str.to_ascii_lowercase().as_str() {
@@ -3939,9 +4128,13 @@ fn exec_sp_getapplock(
         .unwrap_or(TxnId(0x8000_0000_0000_0000 | (session.session_id as u64)));
     let lm = engine.txn.lock().unwrap().lock_manager().clone();
     lm.register_txn(owner, 0);
-    let rc = match lm.acquire(owner, LockResource::AppLock(resource), mode, cassql_core::det::lock_timeout_ms(timeout_ms)) {
+    // Uma espera só: quem sai da fila e volta perde a vez e forma ciclo falso com quem estava atrás.
+    let wait = cassql_core::det::lock_timeout_ms(timeout_ms);
+    let rc = match lm.acquire_checked(owner, LockResource::AppLock(resource), mode, wait, &|| crate::ensure_not_interrupted(engine, session)) {
         Ok(_) => 0,
-        Err(_) => -1,
+        Err(CasError::Sql { number: 1222, .. }) => -1,
+        Err(CasError::Sql { number: 1205, .. }) => -3,
+        Err(e) => return Err(e),
     };
     Ok(ExecResult {
         return_status: Some(rc),
@@ -3998,6 +4191,7 @@ fn exec_cat_extended_property(
     // db_owner e db_ddladmin em qualquer objeto; os demais, só em objeto com ALTER ou CONTROL (Learn, Permissions). Antes qualquer
     // login gravava propriedade em qualquer objeto (NEO4A r18)
     crate::sec::check_extended_property(engine, session, (t0.as_deref(), n0.as_deref()), (t1.as_deref(), n1.as_deref()))?;
+    crate::check_writable(engine, session, &session.current_db)?;
     let mut cat = engine.catalog.lock().unwrap();
     let (class, major_id, minor_id) = cat.resolve_extended_property_target(
         &session.current_db,
@@ -4078,7 +4272,9 @@ pub fn exec_scalar_udf(
     session.strict_depth += 1;
     let mut out = ExecResult::default();
     let set_scope = session.set_scope_save(); // RT2
+    let results = session.results;
     let flow_res = exec_statements(engine, session, &body_stmts, Some(&udf.body_sql), &mut out);
+    session.results = results; // a saída da função é descartada
     session.set_scope_end(engine, set_scope, flow_res.is_err()); // RT2
     session.strict_depth -= 1;
     session.proc_depth -= 1;
@@ -4129,23 +4325,21 @@ pub fn exec_table_udf(
         FunctionKind::InlineTable => {
             // Expect `RETURN (SELECT ...)` or `SELECT ...`
             let mut stmts = body_stmts.into_iter();
-            match stmts.next() {
-                Some(Statement::Return(Some(Expr::Subquery(q)))) => {
-                    crate::query::execute_query_with_outer(engine, session, &q, &CteMap::new(), None)
-                }
-                Some(Statement::Query(q)) => {
-                    crate::query::execute_query_with_outer(engine, session, &q, &CteMap::new(), None)
-                }
+            let query = match stmts.next() {
+                Some(Statement::Return(Some(Expr::Subquery(q)))) | Some(Statement::Query(q)) => Some(q),
                 // `RETURN SELECT ...` / `RETURN WITH ... SELECT ...` sem parênteses (sintaxe oficial `RETURN [ ( ] select_stmt
                 // [ ) ]`): o texto do corpo é reanalisado aqui como lote genérico, onde `RETURN` sem valor e o SELECT
                 // seguinte são duas instruções (essa regra vale em procedure e trigger e não pode mudar no parser).
                 Some(Statement::Return(None)) => match stmts.next() {
-                    Some(Statement::Query(q)) => {
-                        crate::query::execute_query_with_outer(engine, session, &q, &CteMap::new(), None)
-                    }
-                    _ => Ok(ResultSet::default()),
+                    Some(Statement::Query(q)) => Some(q),
+                    _ => None,
                 },
-                _ => Ok(ResultSet::default()),
+                _ => None,
+            };
+            match query {
+                Some(q) => crate::sec::check_select_query(engine, session, &q)
+                    .and_then(|()| crate::query::execute_query_with_outer(engine, session, &q, &CteMap::new(), None)),
+                None => Ok(ResultSet::default()),
             }
         }
         FunctionKind::MultiStatementTable => {
@@ -4170,7 +4364,9 @@ pub fn exec_table_udf(
             }
             let mut out = ExecResult::default();
             let set_scope = session.set_scope_save(); // RT2
+            let results = session.results;
             let exec_r = exec_statements(engine, session, &body_stmts, Some(&udf.body_sql), &mut out);
+            session.results = results; // idem
             session.set_scope_end(engine, set_scope, exec_r.is_err()); // RT2
             let rs = if let Some(ref k) = tbl_var_key {
                 if let Some((meta, rows)) = session.temp_tables.remove(k) {
@@ -4913,6 +5109,102 @@ mod w3_tests {
         e.execute("INSERT INTO dbo.t VALUES (1)").unwrap();
     }
 
+    /// Vale o banco gravado, e não o atual: nome de três partes, sinônimo, view, alias, OUTPUT INTO, gatilho e procedures de sistema.
+    #[test]
+    fn gravacao_em_outro_banco_respeita_read_only_e_offline() {
+        let number = |r: cassql_core::CasResult<crate::ExecResult>| match r {
+            Err(error) => crate::classify_error(&error).0,
+            Ok(out) => out.events.iter().find_map(|event| match event { crate::ExecEvent::Error(error) => Some(error.number), _ => None }).unwrap_or(0),
+        };
+        let mut e = eng("ro3");
+        for sql in ["CREATE DATABASE fixo", "USE fixo", "CREATE TABLE dbo.t(id INT PRIMARY KEY)", "INSERT dbo.t VALUES (1)", "CREATE TABLE dbo.n(id INT IDENTITY, v INT)",
+            "INSERT dbo.n(v) VALUES (1)", "CREATE SEQUENCE dbo.sq START WITH 1", "CREATE SCHEMA s2", "CREATE TRIGGER dbo.tt ON dbo.t AFTER UPDATE AS SELECT 1", "CREATE USER u0 WITHOUT LOGIN",
+            "CREATE ROLE r0", "EXEC sp_addextendedproperty 'p', 'v', 'SCHEMA', 'dbo', 'TABLE', 't'", "CREATE SYNONYM dbo.fora FOR master.dbo.livre", "USE master", "CREATE TABLE dbo.livre(id INT)", "CREATE TABLE dbo.t(id INT)", "CREATE SYNONYM dbo.sin FOR fixo.dbo.t",
+            "CREATE TABLE dbo.defs(id INT DEFAULT (NEXT VALUE FOR fixo.dbo.sq), v INT)", "CREATE VIEW dbo.vis AS SELECT id FROM fixo.dbo.t", "CREATE TABLE dbo.gat(id INT)", "CREATE TRIGGER dbo.tg ON dbo.gat AFTER INSERT AS INSERT fixo.dbo.t VALUES (7)",
+            "USE fixo", "CREATE VIEW dbo.vfora AS SELECT id FROM master.dbo.livre", "CREATE VIEW dbo.vdentro AS SELECT id FROM dbo.t", "CREATE VIEW dbo.vgat AS SELECT id FROM dbo.t",
+            "CREATE TRIGGER dbo.tv ON dbo.vgat INSTEAD OF INSERT AS INSERT master.dbo.livre VALUES (77)",
+            "CREATE VIEW dbo.vdois AS SELECT id FROM master.dbo.livre", "CREATE TRIGGER dbo.td ON dbo.vdois INSTEAD OF INSERT AS BEGIN INSERT master.dbo.livre VALUES (66); INSERT dbo.t VALUES (66) END", "USE master"] {
+            assert_eq!(number(e.execute(sql)), 0, "{sql}");
+        }
+        for (option, expected) in [("READ_ONLY", 3906), ("OFFLINE", 942)] {
+            e.execute(&format!("ALTER DATABASE fixo SET {option}")).unwrap();
+            for sql in ["INSERT fixo.dbo.t VALUES (2)", "UPDATE fixo.dbo.t SET id = 3", "UPDATE x SET id = 3 FROM fixo.dbo.t x", "UPDATE t SET id = 3 FROM fixo.dbo.t t", "DELETE t FROM fixo.dbo.t", "DELETE fixo.dbo.t", "TRUNCATE TABLE fixo.dbo.t",
+                "MERGE fixo.dbo.t AS d USING (VALUES (1)) o(id) ON d.id = o.id WHEN MATCHED THEN DELETE;", "INSERT dbo.sin VALUES (2)", "INSERT dbo.livre OUTPUT inserted.id INTO fixo.dbo.t VALUES (2)",
+                "SELECT 1 AS id INTO fixo.dbo.nova", "CREATE TABLE fixo.dbo.nova(id INT)", "DROP TABLE fixo.dbo.t", "INSERT dbo.vis VALUES (2)", "DISABLE TRIGGER tt ON fixo.dbo.t",
+                "EXEC sp_rename 'fixo.dbo.t', 't2'", "EXEC sp_rename 'fixo.dbo.t.id', 'id2', 'COLUMN'", "DBCC CHECKIDENT('fixo.dbo.n', RESEED, 50)", "SELECT NEXT VALUE FOR fixo.dbo.sq",
+                "INSERT dbo.gat VALUES (1)", "TRUNCATE TABLE dbo.sin", "DROP SYNONYM fixo.dbo.fora", "CREATE SYNONYM fixo.dbo.outro FOR master.dbo.livre", "DROP TABLE fixo.dbo.fora",
+                "CREATE TRIGGER fixo.dbo.tx ON dbo.gat AFTER INSERT AS SELECT 1"] { assert_eq!(number(e.execute(sql)), expected, "{option}: {sql}"); }
+            // DEFAULT com sequência do outro banco: recusado quando usa a sequência, e só então.
+            for sql in ["INSERT dbo.defs(v) VALUES (1)", "INSERT dbo.defs(id, v) VALUES (DEFAULT, 1)", "INSERT dbo.defs DEFAULT VALUES"] { assert_eq!(number(e.execute(sql)), expected, "{option}: {sql}"); }
+            assert_eq!(number(e.execute("INSERT dbo.defs(id, v) VALUES (50, 5)")), 0, "{option}");
+            assert_eq!(e.execute("SELECT id, v FROM dbo.defs").unwrap().rows, [["50", "5"]], "{option}");
+            e.execute("DELETE dbo.defs").unwrap();
+            // Pela view, vale o banco da tabela dela; o da view só precisa estar aberto. Medido no SQL Server 2025.
+            assert_eq!(number(e.execute("INSERT fixo.dbo.vdentro VALUES (2)")), expected, "{option}");
+            // O gatilho grava primeiro no banco livre: a recusa seguinte desfaz também essa linha.
+            assert_eq!(number(e.execute("INSERT fixo.dbo.vdois VALUES (1)")), expected, "{option}");
+            assert_eq!(e.execute("SELECT COUNT(*) FROM dbo.livre").unwrap().rows, [["0"]], "{option}");
+            assert_eq!(e.execute("SELECT @@TRANCOUNT").unwrap().rows, [["0"]], "{option}");
+            let through = if option == "READ_ONLY" { 0 } else { expected };
+            for sql in ["INSERT fixo.dbo.vfora VALUES (8)", "UPDATE fixo.dbo.vfora SET id = 9 WHERE id = 8", "UPDATE z SET id = 8 FROM fixo.dbo.vfora z WHERE z.id = 9", "INSERT fixo.dbo.vgat VALUES (5)"] {
+                assert_eq!(number(e.execute(sql)), through, "{option}: {sql}");
+            }
+            let written = e.execute("SELECT id FROM dbo.livre ORDER BY id").unwrap().rows;
+            if through == 0 { assert_eq!(written, [["8"], ["77"]]) } else { assert!(written.is_empty(), "{written:?}") }
+            assert_eq!(number(e.execute("DELETE fixo.dbo.vfora")), through, "{option}");
+            assert_eq!(e.execute("SELECT COUNT(*) FROM dbo.livre").unwrap().rows, [["0"]], "{option}");
+            // O sinônimo fica no banco onde foi criado, seja qual for o destino dele.
+            for sql in ["CREATE SYNONYM dbo.sin2 FOR fixo.dbo.t", "DROP SYNONYM dbo.sin2"] { assert_eq!(number(e.execute(sql)), 0, "{option}: {sql}"); }
+            for sql in ["CREATE SYNONYM dbo.sin FOR fixo.dbo.t", "DROP TABLE dbo.sin", "DROP VIEW dbo.sin"] {
+                let found = number(e.execute(sql));
+                assert!(found != 0 && found != expected, "{option}: {sql}: {found}");
+            }
+            // O gatilho que grava no outro banco derruba também o comando que o disparou.
+            assert_eq!(e.execute("SELECT COUNT(*) FROM dbo.gat").unwrap().rows, [["0"]], "{option}");
+        }
+        e.execute("ALTER DATABASE fixo SET ONLINE").unwrap();
+        e.execute("USE fixo").unwrap();
+        for sql in ["CREATE USER u1 WITHOUT LOGIN", "DROP USER u0", "CREATE ROLE r1", "ALTER ROLE r0 ADD MEMBER u0", "GRANT SELECT ON dbo.t TO u0", "ALTER SCHEMA s2 TRANSFER dbo.t", "CREATE SCHEMA s3",
+            "DISABLE TRIGGER tt ON dbo.t", "CREATE VIEW dbo.v AS SELECT 1 AS a", "CREATE MASTER KEY ENCRYPTION BY PASSWORD = 'Chave-de-teste-1'", "EXEC sp_rename 'dbo.t', 't2'", "SELECT NEXT VALUE FOR dbo.sq",
+            "DBCC CHECKIDENT('dbo.n', RESEED)", "DBCC CHECKIDENT('dbo.n', RESEED, 50)", "EXEC sp_addextendedproperty 'q', 'v', 'SCHEMA', 'dbo', 'TABLE', 't'",
+            "EXEC sp_updateextendedproperty 'p', 'w', 'SCHEMA', 'dbo', 'TABLE', 't'", "EXEC sp_dropextendedproperty 'p', 'SCHEMA', 'dbo', 'TABLE', 't'", "EXEC sp_addrole 'r1'", "EXEC sp_droprole 'r0'",
+            "EXEC sp_addrolemember 'r0', 'u0'", "EXEC sp_droprolemember 'r0', 'u0'", "EXEC sp_adduser 'sa', 'u1'", "EXEC sp_grantdbaccess 'sa', 'u1'", "EXEC sp_revokedbaccess 'u0'", "EXEC sp_dropuser 'u0'",
+            "EXEC sp_change_users_login 'Update_One', 'u0', 'sa'"] { assert_eq!(number(e.execute(sql)), 3906, "{sql}"); }
+        // O sinônimo é deste banco, mas as linhas são do outro. O alias vem antes da tabela daqui que tem o mesmo nome.
+        for sql in ["DROP SYNONYM dbo.fora", "UPDATE t SET id = 5 FROM master.dbo.t x"] { assert_eq!(number(e.execute(sql)), 3906, "{sql}"); }
+        for sql in ["INSERT master.dbo.t VALUES (4)", "UPDATE t SET id = 5 FROM master.dbo.t t"] { assert_eq!(number(e.execute(sql)), 0, "{sql}"); }
+        assert_eq!(e.execute("SELECT id FROM master.dbo.t").unwrap().rows, [["5"]]);
+        for sql in ["INSERT dbo.fora VALUES (8)", "DELETE dbo.fora WHERE id = 8", "INSERT dbo.vfora VALUES (8)", "DELETE dbo.vfora WHERE id = 8"] { assert_eq!(number(e.execute(sql)), 0, "{sql}"); }
+        // A recusa não abre a transação implícita.
+        e.execute("SET IMPLICIT_TRANSACTIONS ON").unwrap();
+        for sql in ["INSERT dbo.t VALUES (9)", "INSERT dbo.vdentro VALUES (9)", "CREATE TABLE dbo.t9(id INT)", "DROP SYNONYM dbo.fora"] {
+            assert_eq!(number(e.execute(sql)), 3906, "{sql}");
+            assert_eq!(e.execute("SELECT @@TRANCOUNT").unwrap().rows, [["0"]], "{sql}");
+        }
+        e.execute("SET IMPLICIT_TRANSACTIONS OFF").unwrap();
+        // Continuam livres: leitura, tabela temporária, outro banco, o que é do servidor e o próprio ALTER DATABASE.
+        for sql in ["CREATE TABLE #t(id INT); INSERT #t SELECT id FROM dbo.t; DROP TABLE #t", "DECLARE @t TABLE(id INT); INSERT @t VALUES (1)", "INSERT master.dbo.livre SELECT id FROM dbo.t",
+            "CREATE TABLE tempdb.dbo.solta(id INT); INSERT tempdb.dbo.solta VALUES (1); DROP TABLE tempdb.dbo.solta", "DBCC CHECKIDENT('dbo.n')", "DBCC CHECKIDENT('dbo.n', NORESEED)", "EXEC sp_helpuser",
+            "EXEC sp_change_users_login 'Report'", "CREATE LOGIN lg WITH PASSWORD = 'Senha-de-teste-1', CHECK_POLICY = OFF", "GRANT VIEW SERVER STATE TO lg", "EXEC sp_defaultdb 'lg', 'master'", "DROP LOGIN lg",
+            "ALTER DATABASE fixo SET RECOVERY SIMPLE"] { assert_eq!(number(e.execute(sql)), 0, "{sql}"); }
+        assert_eq!(e.execute("SELECT id FROM dbo.t").unwrap().rows, [["1"]]);
+        assert_eq!(e.execute("SELECT id FROM master.dbo.livre").unwrap().rows, [["1"]]);
+
+        // Depois de reabrir, vale já na primeira chamada, mesmo por RPC e sem nenhum lote antes.
+        let dir = e.data_dir.clone();
+        drop(e);
+        let mut e = Engine::open(dir).unwrap();
+        let mut s = crate::SessionState { current_db: "fixo".into(), ..e.new_session() };
+        let text = |v: &str| (None, cassql_types::SqlValue::String(v.into()), false);
+        assert_eq!(number(e.execute_rpc(&mut s, "sp_rename", &[text("dbo.t"), text("t2")])), 3906);
+        e.close_session(&mut s);
+        for sql in ["ALTER DATABASE fixo SET READ_WRITE", "EXEC sp_rename 'fixo.dbo.t', 't2'", "INSERT fixo.dbo.t2 VALUES (2)"] { assert_eq!(number(e.execute(sql)), 0, "{sql}"); }
+        // Nenhuma das recusas, em READ_ONLY ou OFFLINE, avançou a sequência.
+        assert_eq!(e.execute("SELECT NEXT VALUE FOR fixo.dbo.sq").unwrap().rows, [["1"]]);
+        assert_eq!(number(e.execute("INSERT dbo.defs(v) VALUES (9)")), 0);
+        assert_eq!(e.execute("SELECT id, v FROM dbo.defs").unwrap().rows, [["2", "9"]]);
+    }
+
     #[test]
     fn sp_databases_and_spaceused_and_configure() {
         let mut e = eng("sp");
@@ -5174,9 +5466,12 @@ fn agt_exec_proc(
     name: &str,
     params: &[(Option<String>, SqlValue, bool)],
 ) -> CasResult<ExecResult> {
+    crate::sec::check_agent(engine, session, "EXECUTE", name)?;
+    // Sem autenticação o nome do login é o que o cliente mandar, e o dono do trabalho precisa ser sysadmin.
+    let login = if session.auth_disabled { "sa" } else { &session.login_name };
     let out = {
         let mut a = engine.agent.lock().map_err(|_| CasError::Storage("agent lock poisoned".into()))?;
-        a.call_proc(name, params, &session.login_name)?
+        a.call_proc(name, params, login)?
     };
     let mut res = ExecResult::default();
     for t in out.tables {
@@ -5185,7 +5480,7 @@ fn agt_exec_proc(
     res.output_params = out.outputs;
     res.info_messages = out.messages;
     if let Some(id) = out.start_job {
-        agt_run_job(engine, id, &session.login_name)?;
+        agt_run_job(engine, id, session)?;
     }
     res.return_status = Some(out.status);
     Ok(res)
@@ -5204,12 +5499,13 @@ pub fn agt_table_to_result_set(t: cassql_agent::AgentTable) -> ResultSet {
 
 /// Runs a job now (sp_start_job). The agent lock is NOT held while steps execute.
 /// ponytail: synchronous (SQL Server starts it asynchronously); a long step blocks the caller.
-fn agt_run_job(engine: &Engine, job_id: uuid::Uuid, login: &str) -> CasResult<()> {
+fn agt_run_job(engine: &Engine, job_id: uuid::Uuid, caller: &SessionState) -> CasResult<()> {
     let job = {
         let a = engine.agent.lock().map_err(|_| CasError::Storage("agent lock poisoned".into()))?;
         a.get_job(job_id).cloned().ok_or_else(|| CasError::NotFound(format!("job {}", job_id)))?
     };
-    let entries = cassql_agent::execute_job(&job, &format!("User {}", login), |db, cmd| {
+    let entries = cassql_agent::execute_job(&job, &format!("User {}", caller.login_name), |db, cmd| {
+        crate::sec::check_agent_owner(engine, &job.owner)?;
         let mut sess = engine.new_session();
         sess.login_name = "sa".to_string();
         sess.app_name = "SQLAgent - TSQL JobStep".to_string();
@@ -5239,7 +5535,7 @@ fn agt_run_job(engine: &Engine, job_id: uuid::Uuid, login: &str) -> CasResult<()
             });
         engine.close_session(&mut sess);
         res
-    });
+    }, || crate::ensure_not_killed(engine, caller).is_err());
     let mut a = engine.agent.lock().map_err(|_| CasError::Storage("agent lock poisoned".into()))?;
     a.record_run(job_id, entries)
 }

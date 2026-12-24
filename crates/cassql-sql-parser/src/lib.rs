@@ -585,14 +585,15 @@ impl Parser {
     }
 
     fn parse_one_inner(&mut self) -> CasResult<Statement> {
-        // PAR: `UPDATE STATISTICS t [ix] [WITH ...]`: sem estatísticas no motor; aceito e ignorado
+        // PAR: `UPDATE STATISTICS t [ix] [WITH ...]`: sem estatísticas no motor; só a permissão é conferida
         if matches!(self.peek(), Token::Update)
             && matches!(self.peek_at(1), Token::Ident(s) if s.eq_ignore_ascii_case("statistics"))
         {
             self.advance();
             self.advance();
+            let table = self.parse_object_name()?;
             self.skip_to_statement_end();
-            return Ok(Statement::Block(Vec::new()));
+            return Ok(Self::statistics(table));
         }
         // Check for `label:`
         if matches!(self.peek(), Token::Ident(_) | Token::QuotedIdent(_))
@@ -2572,11 +2573,14 @@ impl Parser {
             Token::Ident(s) if s.eq_ignore_ascii_case("type") => self.parse_create_type(),
             // PAR: CREATE [NONCLUSTERED|CLUSTERED] COLUMNSTORE INDEX é lido como índice comum (ver parse_create_index)
             Token::Ident(s) if s.eq_ignore_ascii_case("columnstore") => self.parse_create_index(),
-            // PAR: CREATE STATISTICS st ON t (cols) [WITH ...]: sem estatísticas no motor; aceito e ignorado
+            // PAR: CREATE STATISTICS st ON t (cols) [WITH ...]: como o UPDATE STATISTICS
             Token::Ident(s) if s.eq_ignore_ascii_case("statistics") => {
                 self.advance();
+                self.expect_ident()?;
+                self.expect(&Token::On)?;
+                let table = self.parse_object_name()?;
                 self.skip_to_statement_end();
-                Ok(Statement::Block(Vec::new()))
+                Ok(Self::statistics(table))
             }
             other => Err(self.error(format!(
                 "unsupported CREATE target: {:?}",
@@ -3708,11 +3712,24 @@ impl Parser {
             // SEC: ALTER MASTER KEY / CERTIFICATE / SYMMETRIC KEY
             Token::Ident(s) if Self::is_crypto_kind_word(s) => self.parse_crypto_ddl("ALTER"),
             Token::Sequence => self.parse_alter_sequence(),
-            // PAR: ALTER AUTHORIZATION ON ... TO x: aceito e ignorado (sem donos de objeto)
+            // Só o banco tem dono: nas outras classes o comando é aceito, e quem executa avisa que não teve efeito.
             Token::Authorization => {
                 self.advance();
-                self.skip_to_statement_end();
-                Ok(Statement::Block(Vec::new()))
+                if !matches!((self.peek(), self.peek_at(1), self.peek_at(2)), (Token::On, Token::Database, Token::ColonColon)) {
+                    self.skip_to_statement_end();
+                    return Ok(Statement::AlterAuthorization { database: None, owner: String::new() });
+                }
+                self.advance();
+                self.advance();
+                self.advance();
+                let database = self.expect_ident_any()?;
+                self.expect(&Token::To)?;
+                let mut owner = self.expect_ident_any()?;
+                if owner.eq_ignore_ascii_case("schema") && matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("owner")) {
+                    self.advance();
+                    owner.push_str(" OWNER");
+                }
+                Ok(Statement::AlterAuthorization { database: Some(database), owner })
             }
             other => Err(self.error(format!("unsupported ALTER target: {:?}", other))),
         }
@@ -3894,6 +3911,12 @@ impl Parser {
                 self.expect(&Token::Column)?;
                 let col_name = self.expect_ident()?;
                 let data_type = self.parse_data_type()?;
+                let collation = if matches!(self.peek(), Token::Collate) {
+                    self.advance();
+                    Some(self.expect_ident()?)
+                } else {
+                    None
+                };
                 let nullable = if matches!(self.peek(), Token::Not)
                     && matches!(self.peek_at(1), Token::Null)
                 {
@@ -3909,6 +3932,7 @@ impl Parser {
                 actions.push(AlterTableAction::AlterColumn {
                     name: col_name,
                     data_type,
+                    collation,
                     nullable,
                 });
             }
@@ -4120,8 +4144,15 @@ impl Parser {
                 let names = self.parse_object_name_list()?;
                 Ok(Statement::DropType { if_exists, names })
             }
-            // PAR: DROP STATISTICS / DEFAULT / RULE: sem estatísticas/defaults/rules no motor; aceitos e ignorados
-            Token::Ident(s) if s.eq_ignore_ascii_case("statistics") || s.eq_ignore_ascii_case("rule") => {
+            // PAR: DROP STATISTICS t.st [, ...]: como o UPDATE STATISTICS
+            Token::Ident(s) if s.eq_ignore_ascii_case("statistics") => {
+                self.advance();
+                let mut names = self.parse_object_name_list()?;
+                names.iter_mut().for_each(|n| n.parts.truncate(n.parts.len().saturating_sub(1).max(1)));
+                Ok(Statement::Block(names.into_iter().map(Self::statistics).collect()))
+            }
+            // PAR: DROP DEFAULT / RULE: sem defaults/rules no motor; aceitos e ignorados
+            Token::Ident(s) if s.eq_ignore_ascii_case("rule") => {
                 self.advance();
                 self.skip_to_statement_end();
                 Ok(Statement::Block(Vec::new()))
@@ -4294,6 +4325,14 @@ impl Parser {
                     .map(|option| Statement::SetOption(SetOption::OnOff { option, on }))
                     .collect(),
             ));
+        }
+
+        // Só número inteiro, como no SQL Server: variável, nome ou ON dá erro, e não um prazo ignorado.
+        if option.eq_ignore_ascii_case("lock_timeout") {
+            let at = usize::from(matches!(self.peek(), Token::Minus));
+            if !matches!(self.peek_at(at), Token::Number(n) if n.parse::<i32>().is_ok()) {
+                return Err(self.error("expected integer after LOCK_TIMEOUT"));
+            }
         }
 
         if matches!(self.peek(), Token::On | Token::Off) {
@@ -5745,6 +5784,12 @@ impl Parser {
             Some(self.parse_object_name()?)
         };
         Ok(Statement::EnableDisableTrigger { enable, names, on })
+    }
+
+    /// ponytail: o comando de estatística vira um ALTER INDEX sem efeito, que pede a mesma permissão (ALTER na tabela); precisa de
+    /// comando próprio quando houver estatísticas.
+    fn statistics(table: ObjectName) -> Statement {
+        Statement::AlterIndex { name: None, table, action: "STATISTICS".into() }
     }
 
     fn parse_alter_index(&mut self) -> CasResult<Statement> {

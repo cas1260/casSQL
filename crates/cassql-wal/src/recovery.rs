@@ -10,6 +10,8 @@ pub struct RecoveryPlan {
     pub uncommitted_txns: Vec<u64>,
     pub redo_records: Vec<WalRecord>,
     pub undo_records: Vec<WalRecord>,
+    /// Transações com ROLLBACK parcial de versão anterior, que não registrava para onde as linhas voltaram.
+    pub unlogged_rollbacks: HashSet<u64>,
     pub corrupted_tail_count: usize,
 }
 
@@ -47,6 +49,7 @@ impl RecoveryEngine {
         let mut last_checkpoint_lsn: Option<u64> = None;
         let mut txns: HashMap<u64, TxnState> = HashMap::new();
         let mut clr_undone_lsns: HashSet<u64> = HashSet::new();
+        let mut unlogged_rollbacks: HashSet<u64> = HashSet::new();
 
         for rec in records {
             match &rec.rtype {
@@ -56,8 +59,8 @@ impl RecoveryEngine {
                     );
                 }
                 WalRecordType::Begin => {
-                    let st = txns.entry(rec.txn_id).or_default();
-                    st.outcome = Some(TxnOutcome::Active);
+                    // O número da transação recomeça quando o motor abre sem descartar o WAL (checkpoint Raft).
+                    txns.insert(rec.txn_id, TxnState { outcome: Some(TxnOutcome::Active), ..Default::default() });
                 }
                 WalRecordType::Insert { .. }
                 | WalRecordType::Update { .. }
@@ -79,14 +82,34 @@ impl RecoveryEngine {
                     let pos = st.ops.len();
                     st.savepoints.push((name.clone(), pos));
                 }
-                WalRecordType::RollbackTo { name } => {
+                WalRecordType::RollbackTo { name, since } => {
                     let st = txns.entry(rec.txn_id).or_default();
-                    if let Some(sp_idx) = st.savepoints.iter().rposition(|(n, _)| n == name) {
-                        let target_len = st.savepoints[sp_idx].1;
-                        st.ops.truncate(target_len);
-                        st.savepoints.truncate(sp_idx + 1);
+                    let target_len = match since {
+                        Some(lsn) if *lsn > 0 => {
+                            let target = st.ops.partition_point(|r| r.lsn < *lsn);
+                            st.savepoints.retain(|(_, pos)| *pos <= target);
+                            Some(target)
+                        }
+                        _ => st.savepoints.iter().rposition(|(n, _)| n == name).map(|i| {
+                            st.savepoints.truncate(i + 1);
+                            st.savepoints[i].1
+                        }),
+                    };
+                    if let Some(target_len) = target_len {
+                        let undone = st.ops.split_off(target_len);
+                        if since.is_some() {
+                            // O que desfez as linhas também está no WAL, depois delas; do DDL, só o resultado, já no disco.
+                            st.ops.extend(undone.into_iter()
+                                .filter(|r| !matches!(r.rtype, WalRecordType::CreateTable { .. } | WalRecordType::DropTable { .. })));
+                        } else {
+                            // Os avisos de linhas movidas continuam valendo para o que veio antes do savepoint.
+                            st.ops.extend(undone.into_iter().filter(|r| matches!(r.rtype, WalRecordType::Clr { .. })));
+                            unlogged_rollbacks.insert(rec.txn_id);
+                        }
                     }
                 }
+                // Aviso de linhas que mudaram de lugar: vale para os registros anteriores da transação (nenhum LSN é 0).
+                WalRecordType::Clr { undo_lsn: 0, .. } => txns.entry(rec.txn_id).or_default().ops.push(rec.clone()),
                 WalRecordType::Clr { undo_lsn, .. } => {
                     clr_undone_lsns.insert(*undo_lsn);
                     if let Some(st) = txns.get_mut(&rec.txn_id) {
@@ -153,6 +176,7 @@ impl RecoveryEngine {
             uncommitted_txns,
             redo_records,
             undo_records,
+            unlogged_rollbacks,
             corrupted_tail_count: 0,
         }
     }
@@ -217,6 +241,25 @@ mod tests {
         ))
     }
 
+    /// O desfazer registrado linha a linha fica no plano; o DDL desfeito sai, até o savepoint certo entre os de mesmo nome.
+    #[test]
+    fn rollback_parcial_registrado_entra_no_undo() {
+        let insert = |n: u8| WalRecordType::Insert { table: "t".into(), data: vec![n], rid: Some((0, n as u16)) };
+        let delete = |n: u8| WalRecordType::Delete { table: "t".into(), page_id: 0, slot_id: n as u16, before: vec![n] };
+        let save = |name: &str| WalRecordType::Savepoint { name: name.into() };
+        let back = |name: &str, since| WalRecordType::RollbackTo { name: name.into(), since: Some(since) };
+        let types = [
+            WalRecordType::Begin, insert(1), save("s"), WalRecordType::DropTable { table: "a".into() }, save("x"), insert(2), save("s"),
+            delete(2), back("x", 0), back("s", 0),
+            // Comando com erro: sem savepoint, só o LSN do início dele.
+            insert(3), delete(3), back("comando", 11),
+        ];
+        let records: Vec<_> = types.into_iter().zip(1..).map(|(rtype, lsn)| WalRecord { lsn, txn_id: 1, rtype }).collect();
+        let plan = RecoveryEngine::analyze_and_plan(&records);
+        assert_eq!(plan.undo_records.iter().map(|r| r.lsn).collect::<Vec<_>>(), [12, 11, 8, 6, 2]);
+        assert!(plan.unlogged_rollbacks.is_empty());
+    }
+
     #[test]
     fn test_aries_simulated_crash_redo_undo_savepoint_clr_and_corrupt_tail() {
         let path = temp_wal("crash");
@@ -231,6 +274,7 @@ mod tests {
                 WalRecordType::Insert {
                     table: "acct".into(),
                     data: b"t1_pre_ckpt".to_vec(),
+                    rid: None,
                 },
             )
             .unwrap();
@@ -244,6 +288,7 @@ mod tests {
                     WalRecordType::Insert {
                         table: "acct".into(),
                         data: b"t4_a".to_vec(),
+                        rid: None,
                     },
                 )
                 .unwrap();
@@ -259,6 +304,7 @@ mod tests {
                     WalRecordType::Insert {
                         table: "acct".into(),
                         data: b"t2_row".to_vec(),
+                        rid: None,
                     },
                 )
                 .unwrap();
@@ -275,7 +321,7 @@ mod tests {
                 },
             )
             .unwrap();
-            wal.append(2, WalRecordType::RollbackTo { name: "sp1".into() })
+            wal.append(2, WalRecordType::RollbackTo { name: "sp1".into(), since: None })
                 .unwrap();
             let lsn_t2_upd_good = wal
                 .append(
@@ -298,6 +344,7 @@ mod tests {
                 WalRecordType::Insert {
                     table: "acct".into(),
                     data: b"t3_aborted".to_vec(),
+                    rid: None,
                 },
             )
             .unwrap();
@@ -311,10 +358,11 @@ mod tests {
                 WalRecordType::Insert {
                     table: "acct".into(),
                     data: b"t4_b_rolled_back".to_vec(),
+                    rid: None,
                 },
             )
             .unwrap();
-            wal.append(4, WalRecordType::RollbackTo { name: "s4".into() })
+            wal.append(4, WalRecordType::RollbackTo { name: "s4".into(), since: None })
                 .unwrap();
             let lsn_t4_del_c = wal
                 .append(
@@ -336,6 +384,7 @@ mod tests {
                     WalRecordType::Insert {
                         table: "acct".into(),
                         data: b"t5_a".to_vec(),
+                        rid: None,
                     },
                 )
                 .unwrap();
@@ -345,6 +394,7 @@ mod tests {
                     WalRecordType::Insert {
                         table: "acct".into(),
                         data: b"t5_b_already_undone".to_vec(),
+                        rid: None,
                     },
                 )
                 .unwrap();

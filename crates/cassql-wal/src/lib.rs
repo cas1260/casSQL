@@ -16,6 +16,9 @@ pub enum WalRecordType {
     Insert {
         table: String,
         data: Vec<u8>,
+        /// Página e slot. Ausente até a 0.2.0, que ignora o campo ao ler.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rid: Option<(u64, u16)>,
     },
     Checkpoint,
     Update {
@@ -51,6 +54,9 @@ pub enum WalRecordType {
     },
     RollbackTo {
         name: String,
+        /// Primeiro LSN desfeito (0: o do savepoint `name`). Presente quando o próprio desfazer foi registrado, linha a linha.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<u64>,
     },
     Clr {
         undo_lsn: u64,
@@ -92,7 +98,7 @@ pub struct WalManager {
 
 impl WalManager {
     pub fn open(path: PathBuf) -> CasResult<Self> {
-        if !path.exists() {
+        if !path.try_exists()? {
             if let Some(parent) = path.parent() {
                 if !parent.as_os_str().is_empty() {
                     std::fs::create_dir_all(parent)?;
@@ -127,10 +133,10 @@ impl WalManager {
         let mut r = BufReader::new(f);
         let mut buf = Vec::new();
         r.read_to_end(&mut buf)?;
-        Ok(Self::parse_frames(&buf))
+        Self::parse_frames(&buf)
     }
 
-    fn parse_frames(buf: &[u8]) -> WalReadResult {
+    fn parse_frames(buf: &[u8]) -> CasResult<WalReadResult> {
         let mut records = Vec::new();
         let mut corrupted_tail_count = 0usize;
         let mut pos = 0usize;
@@ -156,11 +162,12 @@ impl WalManager {
                         if end <= buf.len() {
                             let payload = &buf[pos + 8..end];
                             if crc32fast::hash(payload) == stored_crc {
-                                if let Ok(rec) = serde_json::from_slice::<WalRecord>(payload) {
-                                    records.push(rec);
-                                    pos = end;
-                                    continue;
-                                }
+                                // Registro inteiro que não se entende não é cauda danificada: cortá-lo perderia os seguintes.
+                                records.push(serde_json::from_slice::<WalRecord>(payload).map_err(|e| CasError::Storage(format!(
+                                    "O caswal.log tem um registro íntegro em formato desconhecido na posição {pos}: {e}. Nada foi alterado."
+                                )))?);
+                                pos = end;
+                                continue;
                             }
                         }
                     }
@@ -188,11 +195,11 @@ impl WalManager {
             break;
         }
 
-        WalReadResult {
+        Ok(WalReadResult {
             records,
             corrupted_tail_count,
             valid_bytes_len: pos as u64,
-        }
+        })
     }
 
     pub fn ensure_ready(&self) -> CasResult<()> {
@@ -206,16 +213,29 @@ impl WalManager {
         self.recovery_required.get_or_insert(message);
     }
 
+    /// O chamador já gravou no disco tudo o que a transação mudou. O Checkpoint vai antes do Commit, no mesmo fsync: a queda
+    /// entre os dois desfaz a transação, e a queda depois do Commit não refaz o que já está nas páginas (o redo de INSERT
+    /// procura a linha pelo conteúdo e duplicaria a que foi alterada depois).
     pub fn commit(&mut self, txn_id: u64) -> CasResult<()> {
         self.flush()?;
         // A partir do envio do marcador, o disco pode contê-lo mesmo se o SO retornar erro.
-        if let Err(err) = self.append(txn_id, WalRecordType::Commit).and_then(|_| self.flush()) {
+        if let Err(err) = self.append(0, WalRecordType::Checkpoint)
+            .and_then(|_| self.append(txn_id, WalRecordType::Commit))
+            .and_then(|_| self.flush())
+        {
             self.require_recovery(format!(
                 "COMMIT da transação {txn_id} com resultado indeterminado: {err}. Reinicie o motor para recuperar o WAL."
             ));
             return self.ensure_ready();
         }
         Ok(())
+    }
+
+    /// Como no `commit`, o desfazer inteiro já está no disco: nada anterior ao Checkpoint precisa ser refeito.
+    pub fn abort(&mut self, txn_id: u64) -> CasResult<()> {
+        self.append(0, WalRecordType::Checkpoint)?;
+        self.append(txn_id, WalRecordType::Abort)?;
+        self.flush()
     }
 
     pub fn append(&mut self, txn_id: u64, rtype: WalRecordType) -> CasResult<u64> {
@@ -386,6 +406,7 @@ mod tests {
                     WalRecordType::Insert {
                         table: "t".into(),
                         data: b"abc".to_vec(),
+                        rid: None,
                     },
                 )
                 .unwrap(),
@@ -416,7 +437,7 @@ mod tests {
             assert_eq!(
                 wal.append(
                     1,
-                    WalRecordType::RollbackTo { name: "sp1".into() },
+                    WalRecordType::RollbackTo { name: "sp1".into(), since: Some(0) },
                 )
                 .unwrap(),
                 6
@@ -475,6 +496,7 @@ mod tests {
             WalRecordType::Insert {
                 table: "orders".into(),
                 data: b"order1".to_vec(),
+                rid: Some((0, 1)),
             },
         )
         .unwrap();
@@ -517,7 +539,7 @@ mod tests {
 
     fn commit_txn(wal: &mut WalManager, txn: u64) {
         wal.append(txn, WalRecordType::Begin).unwrap();
-        wal.append(txn, WalRecordType::Insert { table: "t".into(), data: vec![txn as u8] }).unwrap();
+        wal.append(txn, WalRecordType::Insert { table: "t".into(), data: vec![txn as u8], rid: None }).unwrap();
         wal.append(txn, WalRecordType::Commit).unwrap();
         wal.flush().unwrap();
     }
@@ -564,6 +586,21 @@ mod tests {
 
     // Regressao: WAL que comeca com lixo. A recuperacao descarta o lixo (nada valido antes dele) e os commits
     // gravados depois NAO podem ficar atras do lixo (o prototipo anexava ao fim e perdia tudo depois).
+    #[test]
+    fn registro_integro_desconhecido_nao_e_cortado() {
+        let path = temp_wal("desconhecido");
+        commit_txn(&mut WalManager::open(path.clone()).unwrap(), 1);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let payload = br#"{"lsn":9,"txn_id":1,"rtype":"Futuro"}"#;
+        bytes.extend((payload.len() as u32).to_le_bytes());
+        bytes.extend(crc32fast::hash(payload).to_le_bytes());
+        bytes.extend(payload);
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(matches!(WalManager::open(path.clone()), Err(CasError::Storage(_))));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let _ = std::fs::remove_file(path);
+    }
+
     #[test]
     fn test_wal_garbage_head_then_new_commits_survive() {
         let path = temp_wal("garbage_head");

@@ -559,6 +559,11 @@ fn par_error_format_and_line() {
     let (n, _, l) = err_of("SELECT 1\nGO\n\n\nSELECT FROM");
     assert_eq!(n, 156);
     assert_eq!(l, Some(3));
+    // SET LOCK_TIMEOUT só aceita número inteiro
+    for sql in ["DECLARE @p int = 1; SET LOCK_TIMEOUT @p", "SET LOCK_TIMEOUT abc", "SET LOCK_TIMEOUT 3000000000", "SET LOCK_TIMEOUT 1.5"] {
+        assert_eq!(err_of(sql).0, 102, "{sql}");
+    }
+    assert!(parse_batches("SET LOCK_TIMEOUT 0; SET LOCK_TIMEOUT -1; SET LOCK_TIMEOUT 2147483647").is_ok());
     // fim de lote
     let (n, m, _) = err_of("SELECT (1 + 2");
     assert_eq!(n, 102);

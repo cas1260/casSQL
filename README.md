@@ -6,19 +6,21 @@
 
 **Banco de dados relacional escrito em Rust que fala o protocolo e a linguagem do Microsoft SQL Server.** SSMS, DBeaver, `sqlcmd` e os drivers ODBC, JDBC e .NET conectam nele sem driver próprio: o casSQL implementa o **MS-TDS 7.4 / 8.0**, o **T-SQL**, armazenamento próprio com **WAL** e **MVCC**, backup em **`.bak`**, **RBAC** e **SQL Agent**. Acompanha o **cas Management Studio** (`casstudio`), ferramenta gráfica no estilo do SSMS, e instaladores para Windows, macOS e Linux.
 
-> **Alpha / Beta.** Serve hoje para desenvolvimento, homologação, automação e cargas leves. **Não use como único lugar de dados que você não pode perder:** há um defeito conhecido de perda de linhas após queda do processo. Leia as [Limitações conhecidas](#limitações-conhecidas) antes de decidir.
+> **Alpha / Beta.** Serve hoje para desenvolvimento, homologação, automação e cargas leves. **Não use como único lugar de dados que você não pode perder:** a recuperação foi testada com quedas do processo, mas não com corte físico de energia, e ainda há limites conhecidos. Leia as [Limitações conhecidas](#limitações-conhecidas) antes de decidir.
 
 ---
 
 ## Sumário
 
 - [Situação atual](#situação-atual)
+- [O que mudou da 0.2.0 para a 0.2.1](#o-que-mudou-da-020-para-a-021)
 - [O que mudou da 0.1.1 para a 0.2.0](#o-que-mudou-da-011-para-a-020)
 - [Correções da auditoria](#correções-da-auditoria)
 - [Início rápido](#início-rápido)
 - [O que vem no projeto](#o-que-vem-no-projeto)
 - [Downloads](#downloads)
 - [Instalação](#instalação)
+  - [Docker](#docker)
 - [Como usar](#como-usar)
 - [Trazer um banco do SQL Server](#trazer-um-banco-do-sql-server)
 - [Principais recursos](#principais-recursos)
@@ -38,7 +40,10 @@
 
 | | |
 | :--- | :--- |
-| **Versão publicada** | [`v0.2.0`](https://github.com/cas1260/casSQL/releases/tag/v0.2.0), de 2026-12-21. Anterior: [`v0.1.1`](https://github.com/cas1260/casSQL/releases/tag/v0.1.1), de 2026-12-04 |
+| **Versão publicada** | [`v0.2.1`](https://github.com/cas1260/casSQL/releases/tag/v0.2.1), de 2026-12-24. Anterior: [`v0.2.0`](https://github.com/cas1260/casSQL/releases/tag/v0.2.0), de 2026-12-21 |
+| **Novo na `0.2.1`** | Versão de correções: gravações simultâneas, deadlock, cancelamento, recuperação após queda, `RESTORE`, busca por texto com índice, `JOIN` entre tipos diferentes e permissões. Traz a imagem [Docker](#docker) `webfinan/cassql`. Veja [o que mudou](#o-que-mudou-da-020-para-a-021). |
+| **Testes da `0.2.1`** | 931 testes Rust aprovados, 0 falhas e 13 ignorados; os três de cluster (sharding, reposição de nó e mTLS) rodaram à parte e passaram. Os 13 arquivos de teste da interface passaram. Clippy sem erros no Windows e no Linux. Com os executáveis do pacote Windows: SqlClient, ODBC 17 e 18, JDBC e bibliotecas SMO; 8 sessões gravando a mesma linha sem perder alteração; 12 cenários de queda do processo sem perder linha confirmada. Medido em 2026-12-24. |
+| **Não testado na `0.2.1`** | Corte físico de energia, interface gráfica do SSMS e imagem Docker em servidor Linux real ou acessada de outro computador. |
 | **Novo na `v0.1.1`** | Serviço nativo do Windows · `datetime2(7)` com precisão de 100 ns · `json` e `vector` binários no TDS · `RESTORE` de `.bak` do Microsoft SQL Server (parcial) · `FOR ATTACH` corrigido. Detalhes no [`CHANGELOG.md`](CHANGELOG.md). |
 | **Testes da `v0.1.1`** | 466 passando, 0 falhas, 4 ignorados (dependem de arquivos reais do SQL Server). Clippy com `--all-targets -D warnings` sem avisos. Medido em 2026-12-04, no Windows x64. |
 | **Novo na `0.2.0`** | Servidor anunciado como SQL Server 2025 RTM (`17.0.1000.7`, nível 170): `REGEXP_*`, funções fuzzy, `BASE64_*`, `UNISTR`, `\|\|`, `PRODUCT`, `JSON_*AGG`, conferência de permissões no caminho procedural e [autenticação do Windows](#autenticação-do-windows) (SSPI sobre TLS, logins `FROM WINDOWS`). Veja as [correções da auditoria](#correções-da-auditoria) e o [`CHANGELOG.md`](CHANGELOG.md). |
@@ -47,6 +52,62 @@
 | **Auditoria T-SQL** | 462 comandos: 247 `PASS`, 76 `PARTIAL`, 0 `FAIL`, 131 `UNSUPPORTED`, 8 `DEPRECATED`. Feita em 2026-11-30, na `v0.1.0`, e **não repetida** na `v0.1.1` nem na `0.2.0`. Placar completo na [Matriz de Compatibilidade](docs/MATRIZ_COMPATIBILIDADE.md). |
 
 > **Não volte da `v0.1.1` para a `v0.1.0` com os mesmos dados.** O formato em disco de datas e de `vector` mudou, e a `v0.1.0` não recusa o formato novo: ela abre a pasta de dados sem erro e devolve `NULL` no lugar das linhas, e restaura um `.bak` novo sem avisar. No sentido contrário funciona: a `v0.1.1` lê pastas de dados e `.bak` da `v0.1.0` (os valores que ela gravou continuam com 6 casas decimais). Faça backup antes de atualizar.
+
+---
+
+## O que mudou da 0.2.0 para a 0.2.1
+
+Versão de correções, sem grandes recursos novos. O detalhe de cada item, os avisos e os limites estão no [`CHANGELOG.md`](CHANGELOG.md).
+
+> **Antes de atualizar:** faça uma cópia da pasta de dados com o servidor parado. A atualização não conserta valores que a `0.2.0` já gravou errado: confira saldos, estoques e contadores que várias sessões alteram ao mesmo tempo. A primeira abertura refaz os índices e pode demorar mais.
+
+### Dados e transações
+
+- **Gravações simultâneas:** duas sessões na mesma linha não apagam mais a alteração uma da outra, e valor desfeito não volta para a tabela.
+- **Leitura:** consultas não mostram mais dado ainda não confirmado por outra transação.
+- **Chaves e FK:** transações simultâneas não geram mais chave duplicada nem linha filha sem pai, e a exclusão em cascata alcança todos os níveis.
+- **Deadlock (1205):** encerra a transação da vítima, como no SQL Server.
+- **`XACT_ABORT ON`:** vale também em procedure chamada pelo programa.
+- **Cancelar a consulta:** para o lote inteiro e desfaz o comando em curso.
+- **`SET LOCK_TIMEOUT` e `sp_getapplock`:** respeitam o prazo pedido.
+- **`KILL`:** interrompe o comando em execução.
+- **`OUTPUT ... INTO`:** respeita a transação e as restrições da tabela de destino.
+
+### Consultas
+
+- **Busca em texto com índice:** acha também as linhas que só diferem em maiúsculas.
+- **`JOIN` entre tipos diferentes:** acha os pares; número com texto que não converte passa a dar erro 245.
+- **`UPDATE`, `DELETE` e `MERGE`:** alvo ambíguo é recusado.
+- **`WHILE` e `GOTO`:** não param mais em 100.000 voltas.
+
+### Estrutura do banco
+
+- **`ALTER TABLE`:** regrava as linhas existentes, sem valor na coluna errada.
+- **`sp_rename`:** não apaga mais o objeto que já tinha o nome novo.
+- **`ROLLBACK` de `CREATE`, `DROP` e índices:** não desfaz o que outra sessão confirmou.
+- **Renomear banco:** usuários, permissões e chaves acompanham.
+- **Dono do banco:** `ALTER AUTHORIZATION ON DATABASE` e `sp_changedbowner` funcionam.
+- **`READ_ONLY` e `OFFLINE`:** recusam também a gravação vinda de outro banco.
+
+### Backup, queda e parada
+
+- **Recuperação depois de uma queda:** corrigidos casos de linhas perdidas, duplicadas ou ilegíveis e de servidor que não abria.
+- **`RESTORE`:** refaz os índices, inclusive os únicos.
+- **Backup:** leva só dados confirmados; o cifrado pode ser restaurado, e o incompleto é recusado.
+- **Parada do servidor:** termina mesmo com um comando demorado em curso.
+
+### Segurança
+
+- **Permissões:** seguem o objeto, e não o nome. Coluna negada, view, papel e usuário passam a ser conferidos em mais comandos.
+- **SQL Agent:** criar e executar trabalhos exige `sysadmin`.
+- **Senhas:** não aparecem mais no log de depuração.
+- **Arquivos secretos no Windows:** acesso restrito a SYSTEM, Administradores e ao dono.
+- **TDE:** é recusado, em vez de aceito sem cifrar nada.
+
+### Instalação
+
+- **Docker:** imagem pronta [`webfinan/cassql`](https://hub.docker.com/r/webfinan/cassql), só com o motor e a linha de comando. Veja [como executar](#docker).
+- **casStudio:** acompanha a versão, sem mudança visível.
 
 ---
 
@@ -182,11 +243,17 @@ Mudanças de 13/12/2026 no código da `0.2.0`, mais as de autenticação e login
 
 ## Início rápido
 
-**1. Suba o servidor** com o [pacote portável](#downloads):
+**1. Suba o servidor** com o Docker:
+
+```bash
+docker run -d --name cassql --restart unless-stopped -p 127.0.0.1:1433:1433 -e CASSQL_SA_PASSWORD='MinhaSenhaForte!2026' -v cassql_data:/var/lib/cassql webfinan/cassql:0.2.1
+```
+
+Ou com o [pacote portável](#downloads):
 
 ```bash
 # Linux
-tar -xzf cassql-0.2.0-amd64-linux.tar.gz && cd cassql-0.2.0-amd64
+tar -xzf cassql-0.2.1-amd64-linux.tar.gz && cd cassql-0.2.1-amd64
 export CASSQL_SA_PASSWORD='MinhaSenhaForte!2026'
 ./cassql --data-dir ./data --log-dir ./logs
 ```
@@ -249,34 +316,35 @@ Os outros 21 crates em `crates/` são as bibliotecas do motor. Veja a [Estrutura
 
 ## Downloads
 
-Pacotes da **`0.2.0`** (página do release: [`v0.2.0`](https://github.com/cas1260/casSQL/releases/tag/v0.2.0)):
+Pacotes da **`0.2.1`** (página do release: [`v0.2.1`](https://github.com/cas1260/casSQL/releases/tag/v0.2.1)):
 
 | Sistema | Arquivo | Conteúdo |
 | :--- | :--- | :--- |
-| Windows x64 | [`casSQL-0.2.0-x86_64-setup.exe`](https://github.com/cas1260/casSQL/releases/download/v0.2.0/casSQL-0.2.0-x86_64-setup.exe) | Instalador gráfico (servidor, serviço, casStudio e ferramentas) |
-| Windows x64 | [`casSQL-0.2.0-x86_64.zip`](https://github.com/cas1260/casSQL/releases/download/v0.2.0/casSQL-0.2.0-x86_64.zip) | Pacote portátil, sem instalação (executáveis em `bin\`) |
-| macOS (Intel + Apple Silicon) | [`casSQL-0.2.0-universal.dmg`](https://github.com/cas1260/casSQL/releases/download/v0.2.0/casSQL-0.2.0-universal.dmg) | `casSQL Setup.app`, `cas Management Studio.app` e os binários |
-| macOS (Intel + Apple Silicon) | [`casSQL-0.2.0-universal.pkg`](https://github.com/cas1260/casSQL/releases/download/v0.2.0/casSQL-0.2.0-universal.pkg) | Instalador nativo da Apple (instala em `/usr/local/bin`) |
-| Debian / Ubuntu | [`cassql_0.2.0_amd64.deb`](https://github.com/cas1260/casSQL/releases/download/v0.2.0/cassql_0.2.0_amd64.deb) | Pacote `.deb` com unit systemd e usuário `cassql` |
-| Linux x86-64 (glibc 2.39 ou mais nova) | [`cassql-0.2.0-amd64-linux.tar.gz`](https://github.com/cas1260/casSQL/releases/download/v0.2.0/cassql-0.2.0-amd64-linux.tar.gz) | Pacote portátil (pasta `cassql-0.2.0-amd64`) |
+| Windows x64 | [`casSQL-0.2.1-x86_64-setup.exe`](https://github.com/cas1260/casSQL/releases/download/v0.2.1/casSQL-0.2.1-x86_64-setup.exe) | Instalador gráfico (servidor, serviço, casStudio e ferramentas) |
+| Windows x64 | [`casSQL-0.2.1-x86_64.zip`](https://github.com/cas1260/casSQL/releases/download/v0.2.1/casSQL-0.2.1-x86_64.zip) | Pacote portátil, sem instalação (executáveis em `bin\`) |
+| macOS (Intel + Apple Silicon) | [`casSQL-0.2.1-universal.dmg`](https://github.com/cas1260/casSQL/releases/download/v0.2.1/casSQL-0.2.1-universal.dmg) | `casSQL Setup.app`, `cas Management Studio.app` e os binários |
+| macOS (Intel + Apple Silicon) | [`casSQL-0.2.1-universal.pkg`](https://github.com/cas1260/casSQL/releases/download/v0.2.1/casSQL-0.2.1-universal.pkg) | Instalador nativo da Apple (instala em `/usr/local/bin`) |
+| Debian / Ubuntu | [`cassql_0.2.1_amd64.deb`](https://github.com/cas1260/casSQL/releases/download/v0.2.1/cassql_0.2.1_amd64.deb) | Pacote `.deb` com unit systemd e usuário `cassql` |
+| Fedora / RHEL / openSUSE | [`cassql-0.2.1-1.x86_64.rpm`](https://github.com/cas1260/casSQL/releases/download/v0.2.1/cassql-0.2.1-1.x86_64.rpm) | Pacote `.rpm` com unit systemd e usuário `cassql` |
+| Linux x86-64 (glibc 2.39 ou mais nova) | [`cassql-0.2.1-amd64-linux.tar.gz`](https://github.com/cas1260/casSQL/releases/download/v0.2.1/cassql-0.2.1-amd64-linux.tar.gz) | Pacote portátil (pasta `cassql-0.2.1-amd64`) |
 
-Os binários Linux da `0.2.0` (`.deb` e `.tar.gz`) exigem glibc 2.39 ou mais nova, como no Ubuntu 24.04. O release `v0.2.0` não traz `.rpm` nem binários puros por alvo. Os pacotes macOS não são assinados nem notarizados (veja [macOS](#macos)). O auxiliar do Microsoft Entra não vem nos pacotes (veja [Microsoft Entra (experimental)](#microsoft-entra-experimental)).
+Os binários Linux da `0.2.1` (`.deb`, `.rpm` e `.tar.gz`) exigem glibc 2.39 ou mais nova, como no Ubuntu 24.04. Os pacotes macOS não são assinados nem notarizados (veja [macOS](#macos)). O auxiliar do Microsoft Entra não vem nos pacotes (veja [Microsoft Entra (experimental)](#microsoft-entra-experimental)).
 
-Pacotes da **`v0.1.1`**: [Releases](https://github.com/cas1260/casSQL/releases/tag/v0.1.1).
+Pacotes das versões anteriores: [Releases](https://github.com/cas1260/casSQL/releases).
 
 Os pacotes portáveis trazem `cassql`, `cassql-cli`, `cassql-installer`, `casstudio`, `LICENSE`, `config.example.json` e este README (como `README-casSQL.md`).
 
-**Verificar a integridade.** Toda release traz um `.sha256` por arquivo e o consolidado [`SHA256SUMS.txt`](https://github.com/cas1260/casSQL/releases/download/v0.2.0/SHA256SUMS.txt):
+**Verificar a integridade.** Toda release traz um `.sha256` por arquivo e o consolidado [`SHA256SUMS.txt`](https://github.com/cas1260/casSQL/releases/download/v0.2.1/SHA256SUMS.txt):
 
 ```bash
 sha256sum -c SHA256SUMS.txt --ignore-missing                # Linux
-shasum -a 256 -c casSQL-0.2.0-universal.dmg.sha256          # macOS
+shasum -a 256 -c casSQL-0.2.1-universal.dmg.sha256          # macOS
 ```
 
 ```powershell
 # Windows: compare com o conteúdo do .sha256
-(Get-FileHash .\casSQL-0.2.0-x86_64-setup.exe -Algorithm SHA256).Hash
-Get-Content .\casSQL-0.2.0-x86_64-setup.exe.sha256
+(Get-FileHash .\casSQL-0.2.1-x86_64-setup.exe -Algorithm SHA256).Hash
+Get-Content .\casSQL-0.2.1-x86_64-setup.exe.sha256
 ```
 
 ---
@@ -300,13 +368,13 @@ Pasta padrão: `C:\Program Files\casSQL`. A desinstalação para e remove o serv
 Instalação silenciosa:
 
 ```bat
-casSQL-0.2.0-x86_64-setup.exe /VERYSILENT /SAPASSWORD="SuaSenhaForte!2026"
-casSQL-0.2.0-x86_64-setup.exe /VERYSILENT /GENERATEPASSWORD
-casSQL-0.2.0-x86_64-setup.exe /VERYSILENT /SAPASSWORD="..." /PORT=1433 /LISTEN=127.0.0.1 ^
-    /DATADIR="D:\casSQL\data" /LOGDIR="D:\casSQL\logs" /DIR="C:\casSQL"
+casSQL-0.2.1-x86_64-setup.exe /VERYSILENT /SAPASSWORD="SuaSenhaForte!2026"
+casSQL-0.2.1-x86_64-setup.exe /VERYSILENT /GENERATEPASSWORD
+casSQL-0.2.1-x86_64-setup.exe /VERYSILENT /SAPASSWORD="..." /PORT=1433 /LISTEN=127.0.0.1 ^
+    /DATADIR="D:\casSQL\data" /LOGDIR="D:\casSQL\logs"
 
 rem Somente casStudio e ferramentas, sem serviço:
-casSQL-0.2.0-x86_64-setup.exe /VERYSILENT /TYPE=tools
+casSQL-0.2.1-x86_64-setup.exe /VERYSILENT /TYPE=tools
 ```
 
 Com `/GENERATEPASSWORD` em modo silencioso, a senha gerada fica em `<destino>\sa-password.txt`. **Guarde-a e apague o arquivo.**
@@ -320,7 +388,7 @@ Com `/GENERATEPASSWORD` em modo silencioso, a senha gerada fica em `<destino>\sa
 **Opção B, `.pkg`:**
 
 ```bash
-sudo installer -pkg casSQL-0.2.0-universal.pkg -target /
+sudo installer -pkg casSQL-0.2.1-universal.pkg -target /
 sudo cassql-installer install --generate-password --system-wide
 ```
 
@@ -332,9 +400,9 @@ O instalador grava o `plist` do launchd e imprime os comandos `launchctl` para v
 
 ```bash
 # Debian / Ubuntu
-sudo apt install ./cassql_0.2.0_amd64.deb
-# Fedora / RHEL / openSUSE (.rpm só na v0.1.1; o release v0.2.0 não traz .rpm)
-sudo dnf install ./cassql-0.1.1-1.x86_64.rpm
+sudo apt install ./cassql_0.2.1_amd64.deb
+# Fedora / RHEL / openSUSE
+sudo dnf install ./cassql-0.2.1-1.x86_64.rpm
 
 sudo cassql-installer install --generate-password   # ou --sa-password '<senha>'
 sudo systemctl enable --now cassql.service
@@ -350,17 +418,58 @@ Sem instalação e sem serviço: descompacte e rode, como no [Início rápido](#
 
 ### Docker
 
-A imagem é construída a partir do código-fonte:
+Imagem pronta para Intel/AMD de 64 bits: [`webfinan/cassql`](https://hub.docker.com/r/webfinan/cassql). Contém só o motor (`cassql`) e a linha de comando (`cassql-cli`); o casStudio é instalado à parte.
+
+**Com Docker Compose:** baixe o [`docker-compose.yml`](docker-compose.yml), crie ao lado dele um arquivo `.env` com a senha do `sa` entre aspas simples e suba:
 
 ```bash
-git clone https://github.com/cas1260/casSQL.git && cd casSQL
-cp .env.example .env
-# Edite .env e defina uma senha forte em CASSQL_SA_PASSWORD
-docker compose up -d --build
+# .env
+CASSQL_SA_PASSWORD='UmaSenhaForteSua'
+```
+
+```bash
+docker compose up -d
 docker compose logs -f cassql
 ```
 
-O `docker-compose.yml` publica a porta apenas em `127.0.0.1:1433`, usa os volumes `cassql_data` e `cassql_logs` e roda o processo com o usuário sem privilégios `cassql`. A imagem contém só `cassql` e `cassql-cli`.
+**Só com a linha de comando:**
+
+```bash
+docker run -d --name cassql --restart unless-stopped \
+  -p 127.0.0.1:1433:1433 -e CASSQL_SA_PASSWORD='UmaSenhaForteSua' \
+  -v cassql_data:/var/lib/cassql webfinan/cassql:0.2.1
+```
+
+Conecte em `127.0.0.1,1433` com o login `sa`. Sem a senha, o contêiner recusa iniciar. A variável só vale na primeira vez; depois, troque com `ALTER LOGIN sa WITH PASSWORD = '...'`.
+
+**Comandos do dia a dia:**
+
+| Para | Comando |
+| :--- | :--- |
+| Baixar a imagem | `docker pull webfinan/cassql:0.2.1` |
+| Ver se está no ar e saudável | `docker ps --filter name=cassql` |
+| Ver o log | `docker logs --tail 50 cassql` |
+| Parar | `docker stop cassql` |
+| Iniciar de novo | `docker start cassql` |
+| Remover o contêiner (os dados ficam no volume) | `docker rm -f cassql` |
+
+- **Porta ocupada:** ponha `CASSQL_PORT=14330` no `.env` e conecte em `127.0.0.1,14330`.
+- **Atualizar:** faça um backup, troque a versão no `docker-compose.yml` e rode `docker compose up -d`. Os dados ficam no volume `cassql_data`. **`docker compose down -v` apaga os dados.**
+- **Backup para fora do contêiner:** `BACKUP DATABASE loja TO DISK = '/var/lib/cassql/loja.bak'` e depois `docker cp cassql:/var/lib/cassql/loja.bak .`
+
+**Abrir para a rede ou para a internet.** Ligue o TLS antes, senão a senha e os dados passam sem cifra. Ponha o certificado e a chave em `certs/`, legíveis pelo usuário do contêiner (no Linux, `sudo chown -R 999:999 certs`), e crie um `docker-compose.override.yml`:
+
+```yaml
+services:
+  cassql:
+    command: ["--data-dir", "/var/lib/cassql", "--log-dir", "/var/log/cassql", "--listen", "0.0.0.0", "--port", "1433", "--tls-cert", "/tls/server.crt.pem", "--tls-key", "/tls/server.key.pem"]
+    volumes:
+      - ./certs:/tls:ro
+```
+
+Depois ponha `CASSQL_BIND=0.0.0.0` no `.env` e rode `docker compose up -d`. Libere a porta no firewall só para os endereços que precisam dela: o Docker publica portas sem passar pelas regras do `ufw`.
+
+**Gerar a imagem a partir do código:** `docker build -t webfinan/cassql:0.2.1 .`
 
 Detalhes do instalador: [`install/README.md`](install/README.md). Operação completa: [`docs/OPERACAO_E_RESTORE.md`](docs/OPERACAO_E_RESTORE.md).
 
@@ -477,7 +586,14 @@ Nos demais nós, ajuste `node_id`, `raft_listen` e a porta TDS local. Mantenha a
 - **Agent Raft:** use `EXEC msdb.dbo.sp_*` com argumentos nomeados para criar/alterar jobs, passos e agendas UTC, disparar e consultar histórico. Exige `sysadmin`; cada passo revalida o proprietário pelo nome e ID de principal. `sp_start_job` confirma o registro do disparo; consulte `sp_help_jobhistory` para saber se terminou. Passos são apenas `SELECT`, `INSERT`, `UPDATE` e `DELETE` autocommit do subconjunto em `master`, sem retry ou outros subsistemas. Use `@on_success_action = 3` para seguir ao próximo passo. Só o líder agenda; o progresso confirmado fica em `msdb_agent.json`, de modo que o novo líder não repete um passo confirmado.
 - **Snapshots e compactação:** o Raft captura uma fronteira aplicada sem transações abertas, incluindo dados, catálogos, segurança e progresso do Agent. Um seguidor atrasado pode instalar a imagem verificada e aplicar o log restante. O prefixo só é purgado depois de publicar um snapshot íntegro. A política tenta capturar após 1.024 entradas desde o último snapshot e reage à pressão em bytes. No limite de 4 GiB de log não compactado, novos lotes avulsos podem ser recusados; isso não é uma cota física do diretório.
   - **Instalação no seguidor:** a transferência autenticada aceita imagens de até 1 GiB, em blocos de 256 KiB, com uma recepção por nó. Uma transferência interrompida começa do zero. O nó encerra as sessões da geração antiga e aceita novas conexões no mesmo listener após instalar o motor. Sessões, transações e comandos preparados precisam ser estabelecidos novamente pelo cliente.
-  - **Retenção e auditoria:** cada nó admite até três diretórios `engine-<uuid>`, incluindo a geração ativa e sobras de tentativas. A raiz legada e a imagem em recepção não entram nessa contagem. Ao atingir o limite, o nó pode receber a imagem, mas recusa instalá-la antes de pausar o TDS e preserva o motor atual. Não há remoção automática de gerações publicadas. Um seguidor saturado que ficou atrás do prefixo compactado precisa de espaço para instalar outro snapshot. Qualquer arquivamento de geração inativa deve ser feito offline a partir de um encerramento limpo, preservando os arquivos e a auditoria; não mova a geração indicada por `engine-current.raft`. A auditoria original está em `<data_dir>/security_audit.log`; as seguintes, em `<data_dir>/engine-<uuid>/security_audit.log`.
+  - **Retenção e auditoria:** cada nó admite até três diretórios `engine-<uuid>`, incluindo a geração ativa e sobras de tentativas. A raiz legada e a imagem em recepção não entram nessa contagem. Instalar um snapshot gasta uma geração, e voltar de uma queda com gravação nova também. Não há remoção automática. Com três, o nó em execução recusa instalar outro snapshot e preserva o motor atual; se cair depois de novas gravações, não abre e informa `Limite de gerações SQL Raft atingido`. A auditoria original está em `<data_dir>/security_audit.log`; as seguintes, em `<data_dir>/engine-<uuid>/security_audit.log`.
+  - **Liberar gerações:** com o nó parado, inclusive depois de uma queda.
+    1. Pare o nó e confirme que o processo terminou.
+    2. Copie a pasta de dados inteira para outro lugar.
+    3. Abra `engine-current.raft`, que é um texto JSON. O campo `generation` dá o nome da geração ativa: `engine-<generation>`. Se o arquivo não existir ou não indicar uma pasta existente, não mova nada.
+    4. Mova para fora da pasta de dados somente as outras pastas `engine-<uuid>`. Não mexa na ativa, em `engine-current.raft`, em `cluster-v1` nem na pasta `raft`.
+    5. Inicie o nó e espere que ele alcance o grupo.
+    6. Guarde as pastas movidas: cada uma tem a sua auditoria.
 - **Persistência e reabertura:** o log Raft é cifrado. Após encerramento limpo, o mesmo membro pode reabrir seu diretório com a mesma identidade, endereços iniciais e segredo Raft. A senha persistida é preservada; `CASSQL_SA_PASSWORD` só é necessária no bootstrap. O selo de encerramento exige leitura integral dos arquivos do motor e do Raft no desligamento e na reabertura. A abertura invalida o selo antes de iniciar. Após queda com disco preservado, a recuperação exige snapshot local publicado e log confirmado íntegro; o nó recompõe o estado numa geração separada e só libera TDS após a barreira de quórum. Marcador inválido, lacuna no sufixo ou falta de snapshot impedem esse caminho. Versões sem suporte a snapshots não reabrem um nó que já publicou um. Não remova o marcador `cluster-v1` nem abra a pasta do cluster em modo standalone.
   - **Perda de disco:** a reposição opcional exige identidade nova, TLS mútuo por nó e autorização do quórum. O candidato inicia com `replacement_learner: true`, sem `--bootstrap-raft`. Só atende TDS depois de aplicar a promoção e confirmar quórum. Em caso de resposta pendente, repetir o mesmo pedido.
   - **Parada planejada:** o nó aguarda até 10 segundos pela drenagem das transações mantendo a replicação ativa. Se um pedido recusável expirar, o nó continua atendendo. No serviço nativo do Windows, o SCM já aceitou o `STOP`; se a drenagem não for confirmada, o serviço encerra com erro e sem selo. Antes de parar um seguidor por esse meio, interrompa novos `BEGIN` no líder e conclua as transações abertas.
@@ -558,7 +674,7 @@ Guia completo: [`docs/OPERACAO_E_RESTORE.md`](docs/OPERACAO_E_RESTORE.md), seç�
   - Mais de 170 views de sistema consultáveis (`sys.*` e `INFORMATION_SCHEMA.*`) e DMVs como `sys.dm_exec_sessions`, `sys.dm_exec_requests` e `sys.dm_tran_locks`.
 - **Armazenamento, WAL e transações:**
   - Páginas de **8 KB** com **CRC32**, Buffer Pool **LRU** configurável, overflow **LOB** e índices B-Tree.
-  - **WAL** com CRC32, reparo de cauda, `CHECKPOINT` e recuperação **ARIES** (Redo/Undo). A recuperação tem um defeito conhecido: veja [Problemas conhecidos](#problemas-conhecidos).
+  - **WAL** com CRC32, reparo de cauda, `CHECKPOINT` e recuperação **ARIES** (Redo/Undo). Alcance dos testes de recuperação: veja [Problemas conhecidos](#problemas-conhecidos).
   - Os níveis de isolamento do SQL Server, incluindo `SNAPSHOT` e `READ_COMMITTED_SNAPSHOT`, 12 modos de lock, detector de deadlocks (erro `1205`) e **MVCC** (erro `3960`).
 - **Backup e restore em `.bak` (MTF 1.0):**
   - `BACKUP DATABASE`/`LOG` (`FULL`, `DIFFERENTIAL`, `COPY_ONLY`, `COMPRESSION`, `CHECKSUM`, `INIT`/`NOINIT`) e `RESTORE DATABASE`/`LOG`/`HEADERONLY`/`FILELISTONLY`/`LABELONLY`/`VERIFYONLY` (`FILE`, `MOVE`, `REPLACE`, `RECOVERY`/`NORECOVERY`).
@@ -658,15 +774,16 @@ Antes de cadastrar o primeiro login Windows, preserve uma cópia da pasta de dad
 
 ### Problemas conhecidos
 
-Os dois primeiros problemas foram reproduzidos na `v0.1.0` e na `v0.1.1`. Na `0.2.0`, a recuperação de linhas realocadas passou por 16 reaberturas com gravações parciais, com e sem confirmação. Esses testes não substituem a repetição do cenário de 12 MB abaixo nem um teste de corte físico de energia.
+Os limites da `0.2.1` estão no [`CHANGELOG.md`](CHANGELOG.md), em "Limites conhecidos".
 
-- **Perda de linhas confirmadas após queda do processo.** Reproduz quando o processo morre com uma transação aberta que fez `UPDATE` aumentando o tamanho das linhas, e o volume alterado por ela passa do buffer pool. Com a configuração padrão (1024 páginas, 8 MB), uma transação aberta de 12 MB bastou: depois da recuperação faltavam até 46 das 200 linhas, já confirmadas, que o `UPDATE` tinha tocado. Com `buffer_pool_pages: 16`, uma transação pequena já causa a perda. A `v0.1.1` é um pouco mais sensível que a `v0.1.0`: num dos testes em que a `v0.1.0` não perdeu nada, a `v0.1.1` perdeu 6 linhas. Não houve perda com transação aberta pequena no pool padrão, nem com `ROLLBACK` normal. Até a correção: mantenha as transações de escrita pequenas, não reduza o buffer pool e não trate a recuperação automática como sua única proteção.
+Os dois itens de `SET NOCOUNT` e metadados foram reproduzidos na `v0.1.0` e na `v0.1.1`.
+
+- **Perda de linhas confirmadas após queda do processo, com transação aberta (`v0.1.0` e `v0.1.1`).** Não se repetiu na `0.2.0` nem na `0.2.1`. Medido em 2026-12-24 com 12 cenários de `UPDATE` aumentando as linhas, com até 12 MB alterados, 1024 e 16 páginas de buffer pool, e o processo morto com a transação aberta ou no meio do comando: a `v0.1.1` perdeu linhas em 4; a `0.2.0` e a `0.2.1`, em nenhum. O corte físico de energia não foi testado. Atualize e mantenha backups fora do casSQL.
 - **`SET NOCOUNT ON` não suprime a contagem de um `SELECT`.** O `sqlcmd` continua mostrando `(n rows affected)`, o que o SQL Server não faz.
 - **Metadados:** `sp_describe_first_result_set` não existe (erro 2812) e `DATALENGTH` devolve `bigint` onde o SQL Server devolve `int`.
 
 Encontrados nos testes da `0.2.0` e ainda sem correção; quase todos anteriores a ela (os que não são dizem isso no próprio item). "Reproduz igual na `v0.1.1`" foi conferido contra a release `v0.1.1` (commit `7c2c42e`):
 
-- **Banco recriado com o nome de um banco excluído em `SINGLE_USER`** passa a aceitar uma só sessão (erro 924). Reproduz igual na `v0.1.1`.
 - **`CREATE DATABASE` ignora o nível de compatibilidade do `model`:** o banco novo nasce com 170 mesmo que o `model` esteja em nível menor (o SQL Server usa o menor dos dois). Contorno: `ALTER DATABASE ... SET COMPATIBILITY_LEVEL = n` logo depois do `CREATE DATABASE` (o `CREATE DATABASE` não tem a opção `COMPATIBILITY_LEVEL`; o casSQL dá o erro 102). Reproduz igual na `v0.1.1` (que usava 160).
 - **`RESTORE FILELISTONLY` de `.bak` gravado antes do commit `28816a7`** mostra `FileGroupId` 0 no arquivo `PRIMARY`.
 - **`CHECKSUM(*)` colide** para linhas diferentes, e `CHECKSUM_AGG` dá erro 195.
@@ -682,7 +799,7 @@ Encontrados nos testes da `0.2.0` e ainda sem correção; quase todos anteriores
 - **Outras divergências de tipo, de catálogo e de sintaxe:** as colunas de uma `VIEW` não aparecem em `sys.columns`; `SELECT 1 UNION SELECT 2 INTO t` (o `INTO` fora do 1º `SELECT`) e `INSERT ... SELECT ... INTO` são aceitos e o `INTO` é ignorado (o SQL Server dá erro de sintaxe); `SELECT ... INTO ... FOR JSON` cria a tabela com uma coluna JSON (o SQL Server recusa); `CREATE FUNCTION f() RETURNS TABLE AS RETURN` sem consulta é aceita e devolve vazio; uma função escalar com `RETURN SELECT @x` é aceita e devolve `NULL` (o SQL Server rejeita no `CREATE`); `ALTER TABLE ... ADD col ... DEFAULT ... WITH VALUES` dá o erro 156; `OUTPUT inserted.a` de coluna `varchar(30)` sai `nvarchar(4000)`; `OBJECT_DEFINITION` de uma default constraint é `NULL`; um literal binário (`0x010203`) numa união com `binary(n)` ou `varbinary(n)` anuncia `varbinary(8000)` (o SQL Server anuncia o tamanho do literal, `varbinary(3)`), e o `SELECT INTO` cria a coluna `varbinary(8000)`; o `sqlcmd` mostra uma coluna `varbinary(max)` como `0x0` (a largura do cabeçalho; o `SqlClient` lê os bytes inteiros, e a `v0.1.1` faz igual); numa `UNION` uma coluna ou expressão `nvarchar(max)` (`CONCAT`, `CAST(... AS NVARCHAR(MAX))`) SEM linhas, unida a `binary`/`varbinary`, anuncia o tipo binário (o SQL Server anuncia `nvarchar(max)`; o valor chega íntegro), porque uma expressão calculada sem linhas e de tipo desconhecido também é anunciada `nvarchar(max)` e as duas não se distinguem; `CAST(0x01 AS BIT)`, `CAST(0x0102 AS DECIMAL)`, `FLOAT`, `DATE` e `DATETIME` de um binário dão erro 245 ou 8114 (o SQL Server converte); `WHERE 0x0102 = 258` dá o erro 206 com texto interno do casSQL; `sys.columns.scale` é anunciado `smallint` (o SQL Server usa `tinyint`; o valor está certo). Reproduz igual na `v0.1.1`.
 - **Coluna computada (`AS (expressão)`) não tem metadado no catálogo, e o script que o SSMS gera a perde:** o valor é calculado e gravado certo (`SELECT *` devolve `1|2|1|3|1.5`), mas `sys.columns` mostra o tipo `sql_variant` (`system_type_id` 98) com `max_length 0` (só `is_computed = 1` está certo; a `v0.1.1` mostrava o nome do tipo como `NULL`, porque `TYPE_NAME(98)` não existia), `INFORMATION_SCHEMA.COLUMNS` mostra `sql_variant` e `sys.computed_columns` está sempre vazia. Por isso "Script Table as > CREATE" do SSMS 21/22 (SMO 181) escreve `[x] [sql_variant] NULL` no lugar de `[x] AS (...)`: rodar o script recria a tabela com uma coluna comum e a computada some. Vale para qualquer computada (também `PERSISTED`). Os `DEFAULT` saem certos no script. Reproduz igual na `v0.1.1`. Até a correção, guarde a definição da computada fora do script gerado.
 - **Texto com ponto decimal ou notação científica vira inteiro truncado, sem erro:** `CAST('3.5' AS INT)` devolve `3`, `CAST('1e3' AS INT)` devolve `1000`, `TRY_CAST('3.5' AS INT)` devolve `3`, `INSERT` de `'3.9'` em coluna `INT` grava `3` e `SELECT 1 UNION ALL SELECT '3.5'` devolve `1` e `3`. O SQL Server dá o erro 245 (e `TRY_CAST` devolve `NULL`). Texto sem fração (`'7'`) converte certo. Reproduz igual na `v0.1.1`.
-- **`COLLATE` na definição da coluna é ignorado:** em `cs VARCHAR(5) COLLATE Latin1_General_CS_AS` a comparação segue a collation do servidor (sem diferenciar maiúsculas): `WHERE cs = 'A'` devolve `a` e `A`, um `DELETE ... WHERE cs = 'A'` apaga as duas linhas e `sys.columns.collation_name` mostra a collation do servidor. `COLLATE` dentro da expressão (`WHERE cs COLLATE Latin1_General_CS_AS = 'A'`) funciona, e é o contorno (com ele o `DELETE` apaga só `A`). O mesmo vale para `UNIQUE`, `PRIMARY KEY` e índice na coluna: inserir `'A'` depois de `'a'` dá o erro 2627 (duplicata), onde o SQL Server aceita as duas. A coluna é aceita e a collation é ignorada em silêncio, sem aviso no `CREATE TABLE`. Reproduz igual na `v0.1.1`.
+- **`COLLATE` na definição da coluna:** desde a `0.2.1` a collation é guardada e aparece em `sys.columns`, mas as comparações ainda ignoram maiúsculas em colunas `_CS_AS` e binárias, e `UNIQUE` e `PRIMARY KEY` recusam `'A'` quando já existe `'a'`. `COLLATE` dentro da expressão (`WHERE cs COLLATE Latin1_General_CS_AS = 'A'`) funciona, e é o contorno.
 - **Coluna `SYSNAME` em `CREATE TABLE` fica catalogada como `varchar` com `max_length` 0:** o valor é gravado e lido certo, mas `sys.columns` mostra `varchar` (167) no lugar de `nvarchar(128)` com `user_type_id` 256, e "Script Table as > CREATE" do SSMS (SMO 181) escreve `[s] [varchar] NULL`, que num SQL Server real cria `varchar(1)`. `Table.Create` do SMO com `DataType.SysName` dá o mesmo resultado. Contorno: declare `NVARCHAR(128) NOT NULL`. Reproduz igual na `v0.1.1`.
 - **`ROWVERSION` (`timestamp`) nunca é preenchida:** depois de um `INSERT` sem a coluna, `SELECT rv` devolve `NULL` (no SQL Server nunca é `NULL`), e numa `UNION` com número o inteiro vira os bytes do texto (`rv UNION ALL SELECT 5` dá `0x35`). Não use `ROWVERSION` para controle de concorrência. Reproduz igual na `v0.1.1`.
 - **`UNION` com `json` e número é aceita** (`js UNION ALL SELECT 5` devolve `nvarchar` com o `5`; o SQL Server recusa). Um `NULL` literal DEPOIS de um `*` na mesma lista do `SELECT` (`SELECT *, NULL ...`) não é reconhecido como sem tipo e impõe `int` ao outro ramo (antes do `*` funciona). `binary`/`varbinary` numa `UNION` com número, `bit` ou GUID dá erro onde o SQL Server converte (`int` com `varbinary(5)` dá 8115 e o SQL Server pega os 4 bytes da direita; `tinyint` com `0x0102` dá 8115 e o SQL Server dá 2; `bit` com `0x00` dá 245; `decimal`, `money` e GUID com binário dão 8114 ou 245); o erro substitui o `0` que a versão anterior devolvia.
@@ -691,9 +808,8 @@ Encontrados nos testes da `0.2.0` e ainda sem correção; quase todos anteriores
 - **`CONVERT(varchar, ..., 121 | 126 | 127)` de `datetime2(7)` e `datetimeoffset(7)` corta a fração em milissegundos:** `.1234567` sai `.123` (`CONVERT(VARCHAR(40), d7, 121)`, `CONVERT(VARCHAR(40), o7, 127)`); `CAST(d7 AS VARCHAR(40))` e o estilo 0 saem com as 7 casas certas. O valor não guarda a escala do tipo, então o formato com estilo usa 3 casas. Reproduz igual na `v0.1.1`.
 - **`time` ou `datetime2` unido a `datetime` mantém a fração completa onde o SQL Server arredonda para 1/300 s** (`time(7)` `10:11:12.3456789` com `datetime` dá `.3456789`; o SQL Server dá `.347`; reproduz igual na `v0.1.1`). **`vector` unido a número dá o erro 529** (`sql_variant` para `int`) onde o SQL Server dá 206 (a `v0.1.0` dava 245; a `v0.1.1` já dava 529), e **`vector` unido a `vector` é anunciado `nvarchar(max)`** (o SQL Server anuncia `vector(n)`); os valores chegam certos.
 - **`binário + binário` soma os bytes como número em vez de concatenar, e o valor errado é gravado:** `DECLARE @a varbinary(5) = 0xFF, @b varbinary(5) = 0xA5; SELECT @a + @b` devolve `420` (o SQL Server devolve `0xFFA5`), e `INSERT tb VALUES (0x01 + 0x02)` grava `0x00000003`. Contorno: use `||` (`@a || @b` dá `0xFFA5`) ou `CONCAT`. Reproduz igual na `v0.1.1`.
-- **Cancelar um `UPDATE` fora de transação não o desfaz:** o cliente recebe o cancelamento e a alteração fica gravada (o SQL Server desfaz a instrução cancelada fora de transação); um cliente que repete o comando depois do `CommandTimeout` aplica a alteração duas vezes. Uma consulta comum também só para quando termina; o cancelamento é atendido em `WAITFOR`, `REGEXP_*` e `EDIT_DISTANCE*`. Dentro de `BEGIN TRAN`, o `ROLLBACK` desfaz. Reproduz igual na `v0.1.1`.
 - **Cursor `LOCAL` e variável de cursor não são desalocados no fim do lote** (nem depois de erro ou cancelamento, nem no `sp_reset_connection` do pool): o cursor continua visível no lote seguinte (`DECLARE` do mesmo nome dá 16915) e a memória cresce com cursores abertos sem `DEALLOCATE` (3000 lotes de `SET @c = CURSOR FOR SELECT TOP 1000 ...; OPEN @c` levaram o processo de 70 MB a 4 GB). O fim da conexão libera. Use `DEALLOCATE`. Reproduz igual na `v0.1.1`.
-- **O `sp_reset_connection` do pool não desfaz as opções `SET` da sessão anterior:** depois de `SET DATEFORMAT dmy` numa conexão do pool, a próxima conexão que pega a mesma sessão lê `'01/02/2026'` como 1º de fevereiro, sem erro (numa conexão nova é 2 de janeiro). Pelo código, o mesmo vale para `DATEFIRST`, `LOCK_TIMEOUT`, `XACT_ABORT`, `NOCOUNT`, `TEXTSIZE` e o nível de isolamento. Contorno: definir as opções no início de cada uso da conexão, ou desligar o pool (`Pooling=false`). Reproduz igual na `v0.1.1`.
+- **O `sp_reset_connection` do pool não desfaz as opções `SET` da sessão anterior:** depois de `SET DATEFORMAT dmy` numa conexão do pool, a próxima conexão que pega a mesma sessão lê `'01/02/2026'` como 1º de fevereiro, sem erro (numa conexão nova é 2 de janeiro). Pelo código, o mesmo vale para `DATEFIRST`, `XACT_ABORT`, `NOCOUNT`, `TEXTSIZE` e o nível de isolamento. Contorno: definir as opções no início de cada uso da conexão, ou desligar o pool (`Pooling=false`). Reproduz igual na `v0.1.1`.
 - **`DECLARE @v tipo = <expressão que dá erro>` não declara a variável:** a instrução seguinte que usa `@v` dá 137 (o SQL Server declara `@v` com `NULL` e a seguinte segue). No SMO, ler `Server.Information.Properties` ou `Server.Properties` inteiro dá 2812, porque `xp_getnetname` não existe (`Server.NetName` sozinho funciona). Reproduzem igual na `v0.1.1`.
 - **Busca por chave com variável ou parâmetro não usa o índice:** `WHERE id = @id`, `sp_executesql` e `id = 54321 + 0` varrem a tabela (2,3 s, 1,3 s e 1 s em 100 mil linhas, contra 39 ms do literal); é o padrão dos ORMs. **Logins simultâneos atrasam as funções por linha de todas as sessões**, porque a verificação da senha segura um lock que elas também consultam (uma consulta com `UPPER` em 300 linhas foi de 73 para 376 ms com 68 logins/s). Reproduzem igual na `v0.1.1`.
 - **Sintaxe aceita onde o SQL Server recusa:** `VECTOR` sem dimensão em `CREATE TABLE` (a coluna vira `varbinary`); `CREATE`/`ALTER FUNCTION` e `PROCEDURE` depois de outra instrução no mesmo lote (o SQL Server dá 111; aqui a definição gravada inclui a instrução anterior); atribuição a variável não declarada (`SET @nd = 1`, `SELECT @nd = 1`; o SQL Server dá 137). Uma expressão com mais de cerca de 256 operandos encadeados (`'a' + 'a' + ...`) dá 8631 na execução, embora o parser aceite até 2000. Reproduzem igual na `v0.1.1`.
@@ -724,7 +840,6 @@ Encontrados nos testes da `0.2.0` e ainda sem correção; quase todos anteriores
 - **`IDENT_CURRENT` devolve o valor para quem não tem permissão na tabela** (a documentação diz que, sem permissão, pode vir `NULL`). Reproduz igual na `v0.1.1`.
 - **Banco gravado pela `v0.1.1` com nível de compatibilidade fora de 100 a 170** (ela aceitava 90 e 180) mantém esse nível ao abrir e no `RESTORE`; o SQL Server leva o nível abaixo do mínimo para 100. Corrija com `ALTER DATABASE ... SET COMPATIBILITY_LEVEL`.
 - **Propriedades e procedimentos de sistema:** no Windows `SERVERPROPERTY('PathSeparator')` devolve `/` (o SQL Server devolve `\`); `LicenseType` devolve `NULL` (o SQL Server devolve `DISABLED`); `IsExternalGovernanceEnabled`, `IsServerSuspendedForSnapshotBackup` e `SuspendedDatabaseCount` devolvem `NULL` em vez de 0; `sp_server_info` devolve só `DBMS_NAME` e `DBMS_VER`, com texto do casSQL, e ignora `@attribute_id`. `PRINT` de `nvarchar` acima de 4000 caracteres e `RAISERROR` com severidade até 10 não são cortados como no SQL Server. Reproduzem igual na `v0.1.1`.
-- **Cancelar um lote (ATTENTION: `SqlCommand.Cancel()`, `CommandTimeout`) interrompe só a instrução que estiver em `WAITFOR` ou numa função `REGEXP_*`; as instruções seguintes do lote ainda rodam e são gravadas, inclusive `COMMIT`.** `WAITFOR DELAY '00:00:05'; INSERT t VALUES (1)` cancelado grava a linha; `BEGIN TRAN; INSERT ...; WAITFOR ...; INSERT ...; COMMIT` cancelado grava as duas linhas e fecha a transação. O SQL Server encerra o lote inteiro e deixa a transação aberta. O cliente recebe o cancelamento e não sabe que o resto rodou. Reproduz igual na `v0.1.1`.
 - **`CASE`, `COALESCE` e `IIF` com tipos diferentes entre os ramos anunciam o tipo de um ramo e não convertem os valores dos outros:** o cliente lê um valor errado e o `SELECT INTO` grava o valor bruto, de modo que a leitura e a tabela divergem (`CASE .. THEN CAST(255 AS TINYINT) ELSE CAST(123.45 AS DECIMAL(5,2)) * 1000 END` cria `tinyint` com `123450.00`; `int` 2147483647 com `smallmoney` é lido `-1.0000`; `bit` com `decimal` é lido `0` e gravado `1`; `datetime` com `datetimeoffset` perde o fuso na leitura). A `UNION` não tem o defeito (o tipo vem dos tipos declarados dos ramos). `decimal(38,38)` com `bit` num desses ramos também quebra a leitura. Use `CAST` explícito em todos os ramos. Reproduz igual na `v0.1.1`.
 - **`JSON_ARRAY` e `FOR JSON` de `decimal` passam por `float`:** `JSON_ARRAY(CAST(1234567890123456.78 AS DECIMAL(18,2)))` dá `[1234567890123456.8]` e `FOR JSON PATH` faz igual; os agregados `JSON_ARRAYAGG`/`JSON_OBJECTAGG` mantêm todos os dígitos. Reproduz igual na `v0.1.1`.
 - **`CASE`/`COALESCE`/`IIF` de `varchar(8000)` com `nvarchar` cria pelo `SELECT INTO` uma coluna `nvarchar` com `max_length` 16000**, tamanho que não existe (a `UNION` já cria `nvarchar(max)`), e `SELECT c INTO t FROM (VALUES (NULL), (NULL)) v(c)` cria a coluna `sql_variant`. Reproduzem igual na `v0.1.1`.
@@ -734,6 +849,22 @@ Encontrados nos testes da `0.2.0` e ainda sem correção; quase todos anteriores
 - **`ERROR_MESSAGE()` não corta a mensagem:** um 245 que cita um texto de 40 mil caracteres dá `LEN(ERROR_MESSAGE())` = 40072 (o SQL Server devolve `nvarchar(4000)`), e `RAISERROR` acima de 2047 caracteres chega inteiro ao `CATCH`. Reproduz igual na `v0.1.1`.
 
 O que está `PARTIAL` ou `UNSUPPORTED` comando a comando fica na [Matriz de Compatibilidade](docs/MATRIZ_COMPATIBILIDADE.md).
+
+### `RESTORE` recusado por página danificada
+
+Vale para a `0.2.1`; na `0.2.0` estes passos não funcionam. Uma página danificada de linha grande (mais de 7.000 bytes) impede o `RESTORE` de qualquer banco com "Páginas inválidas no staging do RESTORE" (erro 824), mesmo depois de apagar a tabela. Para liberar:
+
+1. Copie a pasta de dados, com o servidor parado.
+2. Inicie o servidor e apague com `DROP TABLE`, fora de transação, a tabela ilegível. O erro do `RESTORE` não diz qual é: o nome está no `cassql.log` ("Página ilegível depois da queda") e no erro 824 de quem a consulta. As linhas dela só voltam de um backup.
+3. Desconecte os programas e grave uma linha em qualquer outra tabela.
+4. Encerre à força o `cassql.exe`, pelo PID. As transações abertas nesse momento são desfeitas. A parada normal não serve: só a abertura depois de uma queda limpa essas páginas. No serviço instalado, num PowerShell de administrador:
+   ```powershell
+   $servico = (Get-CimInstance Win32_Service -Filter "Name='casSQL'").ProcessId
+   Get-CimInstance Win32_Process -Filter "Name='cassql.exe' AND ParentProcessId=$servico" | Select-Object ProcessId, CommandLine
+   taskkill /F /PID <ProcessId mostrado acima>
+   ```
+   Não use o PID que o `services.msc` ou o `sc queryex` mostram: é o do `cassql-service.exe` (WinSW), e não o do banco.
+5. O serviço instalado volta sozinho em cerca de 5 s (10 s e 30 s, se já caiu antes no mesmo dia). Fora do serviço, inicie o servidor. Confira com `DBCC CHECKDB` e repita o `RESTORE`.
 
 ---
 
@@ -758,9 +889,9 @@ Cada script compila os quatro binários, monta a árvore de instalação e grava
 
 | Sistema | Comando | Requisitos | Saída |
 | :--- | :--- | :--- | :--- |
-| Windows | `.\install\packaging\build-windows.ps1 -Version 0.2.0` | [Inno Setup 6](https://jrsoftware.org/isdl.php) (`winget install -e JRSoftware.InnoSetup`). Sem ele, gera um self-extractor simples. | `.exe`, `.zip` |
-| Linux | `install/packaging/build-linux.sh --version 0.2.0 --arch amd64` | `dpkg-deb`; `rpmbuild` opcional | `.deb`, `.rpm`, `.tar.gz` |
-| macOS | `install/packaging/build-macos.sh --version 0.2.0 --arch universal` | Xcode Command Line Tools (`hdiutil`, `pkgbuild`, `lipo`) | `.dmg`, `.pkg` |
+| Windows | `.\install\packaging\build-windows.ps1 -Version 0.2.1` | [Inno Setup 6](https://jrsoftware.org/isdl.php) (`winget install -e JRSoftware.InnoSetup`). Sem ele, gera um self-extractor simples. | `.exe`, `.zip` |
+| Linux | `install/packaging/build-linux.sh --version 0.2.1 --arch amd64` | `dpkg-deb`; `rpmbuild` opcional | `.deb`, `.rpm`, `.tar.gz` |
+| macOS | `install/packaging/build-macos.sh --version 0.2.1 --arch universal` | Xcode Command Line Tools (`hdiutil`, `pkgbuild`, `lipo`) | `.dmg`, `.pkg` |
 | `.dmg` fora do macOS | `install/packaging/build-dmg.sh --payload <pasta-com-binários-darwin>` | `xorriso` | `.dmg` (sem assinatura) |
 
 Detalhes, assinatura e notarização no macOS: [`install/packaging/README.md`](install/packaging/README.md).

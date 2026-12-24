@@ -764,9 +764,13 @@ async fn handle_tcp_connection(
                 let wrapper = TdsPreloginTlsStream::new(stream);
                 let mut tls_stream = tokio::select! {
                     _ = wait_for_shutdown_watch(&mut shutdown_rx) => return Ok(()),
-                    res = tokio::time::timeout_at(deadline, acceptor.accept(wrapper)) => match res {
+                    res = tokio::time::timeout_at(deadline, acceptor.accept(wrapper).into_fallible()) => match res {
                         Ok(Ok(s)) => s,
-                        Ok(Err(e)) => return Err(CasError::Protocol(format!("TDS 7.4 PreLogin TLS handshake failed: {}", e))),
+                        Ok(Err((e, mut wrapper))) => {
+                            // O alerta que explica a recusa ao cliente é escrito sem `flush`.
+                            let _ = tokio::time::timeout_at(deadline, tokio::io::AsyncWriteExt::flush(&mut wrapper)).await;
+                            return Err(CasError::Protocol(format!("TDS 7.4 PreLogin TLS handshake failed: {}", e)));
+                        }
                         Err(_) => return Err(handshake_timeout_err(&ctx.peer_addr, "TDS 7.4 PreLogin TLS accept")),
                     },
                 };
@@ -969,6 +973,10 @@ async fn wait_for_kill(engine: &Engine, state: &ConnState, kills: &mut watch::Re
     let Some(sid) = state.session.as_ref().map(|session| session.session_id as i32) else {
         return std::future::pending().await;
     };
+    session_killed(engine, sid, kills).await
+}
+
+async fn session_killed(engine: &Engine, sid: i32, kills: &mut watch::Receiver<u64>) {
     loop {
         if !engine.diag.has_session(sid) { return; }
         if kills.changed().await.is_err() { return std::future::pending().await; }
@@ -1013,6 +1021,7 @@ where
                 }
             } else if let Some(idle) = ctx.idle_timeout {
                 tokio::select! {
+                    biased; // Depois do aviso de parada, um lote que já chegou não começa.
                     _ = wait_for_shutdown_watch(shutdown_rx) => {
                         debug!(peer = %ctx.peer_addr, "Closing idle TDS connection due to server shutdown");
                         return Ok(());
@@ -1032,6 +1041,7 @@ where
                 }
             } else {
                 tokio::select! {
+                    biased;
                     _ = wait_for_shutdown_watch(shutdown_rx) => {
                         debug!(peer = %ctx.peer_addr, "Closing idle TDS connection due to server shutdown");
                         return Ok(());
@@ -1219,14 +1229,21 @@ where
         response = [state.reset_tokens.as_slice(), tokens].concat();
         &response
     };
-    write_packet_with_options_async(
-        stream,
-        PacketType::TabularResult as u8,
-        tokens,
-        state.spid(),
-        state.packet_size,
-    )
-    .await?;
+    let mut kills = engine.diag.subscribe_kills();
+    tokio::select! {
+        written = write_packet_with_options_async(
+            stream,
+            PacketType::TabularResult as u8,
+            tokens,
+            state.spid(),
+            state.packet_size,
+        ) => written?,
+        // Cliente que não lê a resposta não pode segurar a sessão encerrada (nem o rollback dela).
+        _ = async {
+            wait_for_kill(engine, state, &mut kills).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        } => return Err(CasError::Io(io::ErrorKind::ConnectionAborted.into())),
+    }
     if let Some(sess) = &state.session {
         engine
             .diag
@@ -1797,10 +1814,16 @@ where
         let r = job(&eng, &mut sess);
         (sess, r)
     });
-    let mut attn = false;
+    let (mut attn, mut killed) = (false, false);
+    let mut kills = engine.diag.subscribe_kills();
     let joined = loop {
         tokio::select! {
             r = &mut handle => break r,
+            // KILL: o motor confere a sessão entre instruções e linhas; o cancelamento alcança REGEXP_* e EDIT_DISTANCE.
+            _ = session_killed(engine, spid as i32, &mut kills), if !killed => {
+                killed = true;
+                cassql_types::cancel::request(spid);
+            }
             p = read_packet_async(stream), if !attn => {
                 match p {
                     Ok(pk) if pk.ptype != PacketType::Attention as u8 => {}
@@ -1813,8 +1836,33 @@ where
         }
     };
     cassql_types::cancel::clear(spid);
-    let (sess, res) = joined.map_err(|e| CasError::Invalid(format!("execution task failed: {}", e)))?;
+    let (sess, mut res) = joined.map_err(|e| CasError::Invalid(format!("execution task failed: {}", e)))?;
+    if killed && res.is_err() {
+        res = Err(CasError::Sql {
+            number: 596, message: "Cannot continue the execution because the session is in the kill state.".into(),
+        });
+    }
     Ok((sess, res, attn))
+}
+
+/// Lote ou RPC cancelado pelo cliente: sem resultado nem erro, como o SQL Server. Só o aviso da transação que começou ou acabou e o
+/// DONE com ATTN. O `@@ERROR` do comando seguinte é 0.
+async fn write_attention_ack<S>(
+    stream: &mut S,
+    engine: &Arc<Engine>,
+    state: &mut ConnState,
+    prev_txn: Option<cassql_core::TxnId>,
+) -> CasResult<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let session = state.session.as_mut().expect("session checked");
+    session.last_error = 0;
+    let cur_txn = session.current_txn;
+    let mut tokens = Vec::new();
+    emit_txn_envchange_if_changed(state, prev_txn, cur_txn, "rollback", &mut tokens);
+    tokens.extend(encode_attention_ack());
+    write_tabular_response(stream, engine, state, &tokens).await
 }
 
 async fn handle_sql_batch_packet<S>(
@@ -1840,7 +1888,7 @@ where
         Err(_) => parse_sql_batch(&pkt.data),
     };
     if state.cluster.is_none() {
-        debug!(spid = state.spid(), sql = %sql, "Executing TDS SQL batch");
+        debug!(spid = state.spid(), chars = sql.len(), "Executing TDS SQL batch"); // sem o texto: pode ter senha
     }
 
     let (prev_db, prev_txn, exec_res, attn) = if let Some(cluster) = &state.cluster {
@@ -1863,9 +1911,7 @@ where
     };
 
     if attn {
-        // TYP: lote cancelado pelo cliente: so o DONE com ATTN (sem resultado nem erro), como o SQL Server.
-        let tokens = encode_attention_ack();
-        return write_tabular_response(stream, engine, state, &tokens).await;
+        return write_attention_ack(stream, engine, state, prev_txn).await;
     }
 
     let mut tokens = Vec::new();
@@ -1875,7 +1921,7 @@ where
         }
         Err(err) => {
             if state.cluster.is_none() {
-                debug!(spid = state.spid(), error = %err, "TDS SQL batch failed");
+                debug!(spid = state.spid(), number = cassql_exec::classify_error(&err).0, "TDS SQL batch failed"); // idem: o erro cita o lote
             }
             // Emit BeginTran (e.g. implicit txn) or RollbackTran (e.g. XACT_ABORT) if txn state changed.
             let cur_txn = state.session.as_ref().and_then(|s| s.current_txn);
@@ -1993,7 +2039,7 @@ fn encode_exec_events(
     };
 
     // Mensagens que so existem em info_messages (nao passaram por push_info) saem antes dos eventos.
-    let mut covered: Vec<&String> = events
+    let mut covered: std::collections::VecDeque<&String> = events
         .iter()
         .filter_map(|e| if let ExecEvent::Info(m) = e { Some(m) } else { None })
         .collect();
@@ -2466,7 +2512,6 @@ where
     debug!(
         spid = state.spid(),
         proc = %proc_name,
-        sql = %exec_params.first().map(|p| p.1.to_string_repr()).unwrap_or_default(),
         "Executing TDS RPC"
     );
 
@@ -2485,9 +2530,7 @@ where
     };
 
     if attn {
-        // TYP: RPC cancelado pelo cliente (SqlCommand.Cancel / botao Cancelar).
-        let tokens = encode_attention_ack();
-        return write_tabular_response(stream, engine, state, &tokens).await;
+        return write_attention_ack(stream, engine, state, prev_txn).await;
     }
 
     let (in_txn, nocount, cur_txn) = state
@@ -2541,7 +2584,7 @@ where
             ));
         }
         Err(err) => {
-            debug!(spid = state.spid(), proc = %proc_name, error = %err, "TDS RPC failed");
+            debug!(spid = state.spid(), proc = %proc_name, number = cassql_exec::classify_error(&err).0, "TDS RPC failed");
             emit_txn_envchange_if_changed(state, prev_txn, cur_txn, "rollback", &mut tokens);
             let partial = {
                 let sess = state.session.as_mut().expect("session checked");
@@ -2830,6 +2873,7 @@ fn reset_session_for_pool(engine: &Engine, sess: &mut SessionState, skip_tran: b
     sess.variables.clear();
     sess.temp_tables.clear();
     sess.identity_insert_table = None;
+    sess.lock_timeout = -1;
     sess.last_rowcount = 0;
     sess.last_error = 0;
     sess.catch_error = None;
@@ -2898,6 +2942,8 @@ struct TdsPreloginTlsStream {
     hdr_buf: [u8; PACKET_HEADER_SIZE],
     hdr_pos: usize,
     pkt_remaining: usize,
+    /// Voo do handshake ainda sem envelope: só o `flush` diz que ele terminou.
+    flight: Vec<u8>,
     write_buf: Vec<u8>,
     write_pos: usize,
 }
@@ -2910,12 +2956,15 @@ impl TdsPreloginTlsStream {
             hdr_buf: [0u8; PACKET_HEADER_SIZE],
             hdr_pos: 0,
             pkt_remaining: 0,
+            flight: Vec::new(),
             write_buf: Vec::new(),
             write_pos: 0,
         }
     }
 
     fn enable_passthrough(&mut self) {
+        // O `accept` só termina depois do último `flush`: um resto aqui nunca chegaria ao cliente.
+        debug_assert!(self.flight.is_empty() && self.write_buf.is_empty(), "voo do handshake TLS sem envio");
         self.passthrough = true;
     }
 
@@ -2938,6 +2987,21 @@ impl TdsPreloginTlsStream {
         self.write_buf.clear();
         self.write_pos = 0;
         Poll::Ready(Ok(()))
+    }
+
+    /// Envia o voo inteiro como uma mensagem TDS. Um registro TLS por mensagem faz o SqlClient recusar o handshake quando duas
+    /// chegam juntas, o que é comum atrás do gateway: ele lê só a primeira.
+    fn poll_send_flight(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        std::task::ready!(self.poll_drain_write_buf(cx))?;
+        let flight = std::mem::take(&mut self.flight);
+        let mut chunks = flight.chunks(DEFAULT_PACKET_SIZE - PACKET_HEADER_SIZE).peekable();
+        while let Some(chunk) = chunks.next() {
+            let status = if chunks.peek().is_none() { STATUS_EOM } else { 0 };
+            let len = ((chunk.len() + PACKET_HEADER_SIZE) as u16).to_be_bytes();
+            self.write_buf.extend_from_slice(&[PacketType::PreLogin as u8, status, len[0], len[1], 0, 0, 1, 0]);
+            self.write_buf.extend_from_slice(chunk);
+        }
+        self.poll_drain_write_buf(cx)
     }
 }
 
@@ -3007,56 +3071,20 @@ impl AsyncWrite for TdsPreloginTlsStream {
             return Pin::new(&mut self.inner).poll_write(cx, buf);
         }
 
-        match self.poll_drain_write_buf(cx) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-            Poll::Ready(Ok(())) => {}
-        }
-
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-
-        let chunk_len = buf.len().min(DEFAULT_PACKET_SIZE - PACKET_HEADER_SIZE);
-        let pkt_len = (chunk_len + PACKET_HEADER_SIZE) as u16;
-        let len_bytes = pkt_len.to_be_bytes();
-        self.write_buf.clear();
-        self.write_buf.reserve(pkt_len as usize);
-        self.write_buf.extend_from_slice(&[
-            PacketType::PreLogin as u8,
-            STATUS_EOM,
-            len_bytes[0],
-            len_bytes[1],
-            0,
-            0,
-            1,
-            0,
-        ]);
-        self.write_buf.extend_from_slice(&buf[..chunk_len]);
-        self.write_pos = 0;
-
-        let _ = self.poll_drain_write_buf(cx)?;
-        Poll::Ready(Ok(chunk_len))
+        self.flight.extend_from_slice(buf);
+        Poll::Ready(Ok(buf.len()))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if !self.passthrough {
-            match self.poll_drain_write_buf(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(())) => {}
-            }
+            std::task::ready!(self.poll_send_flight(cx))?;
         }
         Pin::new(&mut self.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if !self.passthrough {
-            match self.poll_drain_write_buf(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(())) => {}
-            }
+            std::task::ready!(self.poll_send_flight(cx))?;
         }
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
@@ -3064,6 +3092,84 @@ impl AsyncWrite for TdsPreloginTlsStream {
 
 #[cfg(test)]
 mod tests {
+    /// ChangeCipherSpec e Finished são duas escritas do mesmo voo. Em dois pacotes TDS que chegam juntos, como atrás do gateway,
+    /// o SqlClient lê só o primeiro e recusa o handshake.
+    #[tokio::test]
+    async fn voo_do_handshake_tls_segue_em_uma_so_mensagem_tds() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let mut server = TdsPreloginTlsStream::new(listener.accept().await.unwrap().0);
+        server.write_all(&[1; 6]).await.unwrap();
+        server.write_all(&[2; 45]).await.unwrap();
+        server.flush().await.unwrap();
+        // Um voo maior que um pacote continua sendo uma mensagem: só o último traz o fim dela.
+        server.write_all(&vec![3; 5000]).await.unwrap();
+        server.flush().await.unwrap();
+        drop(server);
+        let mut bytes = Vec::new();
+        client.read_to_end(&mut bytes).await.unwrap();
+        let (mut rest, mut packets) = (bytes.as_slice(), Vec::new());
+        while !rest.is_empty() {
+            let size = usize::from(u16::from_be_bytes([rest[2], rest[3]]));
+            packets.push((rest[0], rest[1], size - PACKET_HEADER_SIZE));
+            rest = &rest[size..];
+        }
+        let prelogin = PacketType::PreLogin as u8;
+        let full = DEFAULT_PACKET_SIZE - PACKET_HEADER_SIZE;
+        assert_eq!(packets, [(prelogin, STATUS_EOM, 51), (prelogin, 0, full), (prelogin, STATUS_EOM, 5000 - full)]);
+    }
+
+    /// Handshake recusado pelo servidor: o alerta chega numa mensagem TDS, a conexão fecha e a vaga volta.
+    #[tokio::test]
+    async fn recusa_do_handshake_tls_envia_o_alerta_e_libera_a_vaga() {
+        use tokio::io::AsyncReadExt;
+        #[derive(Debug)]
+        struct NoCertificate;
+        impl rustls::server::ResolvesServerCert for NoCertificate {
+            fn resolve(&self, _: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> { None }
+        }
+        let password = cassql_auth::AuthManager::generate_random_sa_password();
+        let dir = TempDataDir::new("recusa-tls");
+        let engine = Arc::new(Engine::open(dir.0.clone()).unwrap());
+        engine.auth.alter_login_password("sa", &password).unwrap();
+        let config = TdsServerConfig { port: 0, max_connections: 1, ..Default::default() };
+        let (mut server, address) = TdsServer::bind(engine, config).await.unwrap();
+        // A versão é recusada antes de o certificado ser pedido.
+        let tls = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS12]).unwrap().with_no_client_auth().with_cert_resolver(Arc::new(NoCertificate));
+        let acceptor = TlsAcceptor::from(Arc::new(tls));
+        server.tls_acceptor = Some(TlsAcceptors { strict: acceptor.clone(), prelogin: acceptor, #[cfg(windows)] leaf: Arc::from([0u8].as_slice()) });
+        let (shutdown, rx) = watch::channel(false);
+        let handle = tokio::spawn(server.run_until_shutdown(rx));
+
+        // Com uma só vaga, a volta seguinte só entra se a anterior a devolveu.
+        let connect = || async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let mut client = TcpStream::connect(address).await.unwrap();
+                    let pre = encode_prelogin_response_full(PreLoginVersion::SQL_SERVER_2025, EncryptionMode::On, "", 0, false);
+                    if write_packet_async(&mut client, PacketType::PreLogin as u8, &pre).await.is_ok() && read_packet_async(&mut client).await.is_ok() { return client; }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.expect("vaga devolvida")
+        };
+        // ClientHello de TLS 1.1; a única extensão é signature_algorithms, que o rustls confere antes da versão.
+        let mut hello = vec![0x16, 3, 1, 0, 55, 1, 0, 0, 51, 3, 2];
+        hello.extend_from_slice(&[7; 32]);
+        hello.extend_from_slice(&[0, 0, 2, 0xC0, 0x13, 1, 0, 0, 8, 0, 13, 0, 4, 0, 2, 4, 3]);
+        for _ in 0..3 {
+            let mut client = connect().await;
+            write_packet_async(&mut client, PacketType::PreLogin as u8, &hello).await.unwrap();
+            let reply = tokio::time::timeout(Duration::from_secs(5), read_packet_async(&mut client)).await.expect("alerta no prazo").unwrap();
+            assert_eq!((reply.ptype, reply.data[0], &reply.data[3..]), (PacketType::PreLogin as u8, 0x15, [0, 2, 2, 70].as_slice()), "alerta protocol_version");
+            assert_eq!(tokio::time::timeout(Duration::from_secs(5), client.read(&mut [0; 8])).await.expect("conexão fechada").unwrap(), 0);
+        }
+        drop(connect().await);
+        shutdown.send(true).unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
     #[tokio::test]
     async fn pausa_tds_expirada_reabre_admissao_sem_reutilizar_sinal_antigo() {
         let connections = ClusterConnections::new();
@@ -3277,6 +3383,20 @@ mod tests {
     impl Drop for TempDataDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// O próximo dono da conexão do pool não herda o SET LOCK_TIMEOUT do anterior.
+    #[test]
+    fn reset_do_pool_limpa_o_lock_timeout() {
+        let dir = TempDataDir::new("reset-lock-timeout");
+        let engine = Engine::open(dir.0.clone()).unwrap();
+        for skip_tran in [false, true] {
+            let mut session = engine.new_session();
+            let mut shown = |sql: &str| engine.execute_in_session_strict(&mut session, sql).unwrap().rows;
+            assert_eq!(shown("SET LOCK_TIMEOUT 0; SELECT @@LOCK_TIMEOUT"), [["0"]]);
+            reset_session_for_pool(&engine, &mut session, skip_tran);
+            assert_eq!(session.lock_timeout, -1, "skip_tran {skip_tran}");
         }
     }
 
@@ -4236,6 +4356,48 @@ mod tests {
         handle.await.unwrap().unwrap();
     }
 
+    /// A vítima de deadlock recebe o aviso de fim da transação junto com o erro: 1205 fora de TRY, 3998 quando o CATCH não a desfaz.
+    #[tokio::test]
+    async fn vitima_de_deadlock_recebe_o_fim_da_transacao() {
+        let (_dir, engine, addr, shutdown_tx, handle) = spawn_test_server("deadlock", "DeadPass!123").await;
+        let mut streams = Vec::new();
+        for _ in 0..2 {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            let _ = do_prelogin(&mut stream).await;
+            let _ = do_login7(&mut stream, "sa", "DeadPass!123", "master").await;
+            streams.push(stream);
+        }
+        let (mut victim, mut other) = (streams.pop().unwrap(), streams.pop().unwrap());
+        let _ = send_sql_batch(&mut victim, "CREATE TABLE p(id int NOT NULL PRIMARY KEY)").await;
+        for (sql, number) in [("INSERT p VALUES (1)", 1205), ("BEGIN TRY INSERT p VALUES (1) END TRY BEGIN CATCH SELECT XACT_STATE() END CATCH", 3998)] {
+            let _ = send_sql_batch(&mut victim, "DELETE p; BEGIN TRANSACTION; INSERT p VALUES (2)").await;
+            // Mudou mais linhas: a vítima é sempre a outra conexão.
+            let _ = send_sql_batch(&mut other, "BEGIN TRANSACTION; INSERT p VALUES (1), (10), (11)").await;
+            let waiting = tokio::spawn(async move {
+                let reply = send_sql_batch(&mut other, "INSERT p VALUES (2)").await;
+                (other, reply)
+            });
+            tokio::time::timeout(Duration::from_secs(60), async {
+                loop {
+                    let locks = engine.txn.lock().unwrap().lock_manager().clone();
+                    if locks.active_locks().iter().any(|lock| format!("{:?}", lock.status) != "Grant") { break; }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await.expect("a outra conexão na fila");
+            let tokens = scan_tokens(&send_sql_batch(&mut victim, sql).await.data);
+            assert!(tokens.iter().any(|t| matches!(t, DecodedToken::EnvChange { env_type, .. } if *env_type == ENVCHANGE_ROLLBACK_TRAN)), "{sql}: {tokens:?}");
+            assert!(tokens.iter().any(|t| matches!(t, DecodedToken::Error { number: n, .. } if *n == number)), "{sql}: {tokens:?}");
+            // A outra anda com a conexão da vítima ainda aberta.
+            let (stream, reply) = tokio::time::timeout(Duration::from_secs(2), waiting).await.expect("a outra conexão anda").unwrap();
+            other = stream;
+            assert!(!scan_tokens(&reply.data).iter().any(|t| matches!(t, DecodedToken::Error { .. })), "{sql}");
+            let _ = send_sql_batch(&mut other, "COMMIT").await;
+        }
+        drop((victim, other));
+        let _ = shutdown_tx.send(true);
+        handle.await.unwrap().unwrap();
+    }
+
     #[tokio::test]
     async fn test_use_database_print_and_savepoint_tm() {
         let (_dir, _engine, addr, shutdown_tx, handle) =
@@ -4361,6 +4523,88 @@ mod tests {
             1
         );
 
+        let _ = shutdown_tx.send(true);
+        handle.await.unwrap().unwrap();
+    }
+
+    /// Cancelar do cliente: ele recebe a transação que o lote abriu ou que o cancelamento desfez, e a conexão segue sem erro pendente.
+    #[tokio::test]
+    async fn cancelamento_avisa_a_mudanca_de_transacao() {
+        let (_dir, engine, addr, shutdown_tx, handle) = spawn_test_server("cancelar", "CancelPass!123").await;
+        // O cancelamento é por spid no processo inteiro: longe dos spids que os testes em paralelo usam.
+        for _ in 0..1000 { engine.close_session(&mut engine.new_session()); }
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let _ = do_prelogin(&mut stream).await;
+        let _ = do_login7(&mut stream, "sa", "CancelPass!123", "master").await;
+        const W: &str = "WAITFOR DELAY '00:00:20'";
+        for (before, sql, rpc, env, commit_ok) in [
+            ("SET XACT_ABORT ON; BEGIN TRANSACTION", W.to_string(), false, ENVCHANGE_ROLLBACK_TRAN, false),
+            ("SET XACT_ABORT ON; BEGIN TRANSACTION", W.to_string(), true, ENVCHANGE_ROLLBACK_TRAN, false),
+            ("SET XACT_ABORT OFF", format!("BEGIN TRANSACTION; {W}"), false, ENVCHANGE_BEGIN_TRAN, true),
+        ] {
+            let case = format!("{before} | {sql} | rpc {rpc}");
+            let _ = send_sql_batch(&mut stream, before).await;
+            let (ptype, payload) = if rpc {
+                (PacketType::Rpc, encode_rpc_request(&RpcRequest {
+                    headers: AllHeaders { transaction_descriptor: [0u8; 8], outstanding_request_count: 1, total_length: 22 },
+                    proc: RpcProc::Special(SpecialProcId::SpExecuteSql),
+                    option_flags: 0,
+                    params: vec![RpcParam {
+                        name: String::new(),
+                        status_flags: 0,
+                        sql_type: SqlType::NVarChar { max: Some(4000) },
+                        value: SqlValue::String(sql.as_str().into()),
+                    }],
+                }))
+            } else {
+                let mut payload = encode_all_headers([0u8; 8], 1);
+                payload.extend(sql.encode_utf16().flat_map(u16::to_le_bytes));
+                (PacketType::SqlBatch, payload)
+            };
+            write_packet_async(&mut stream, ptype as u8, &payload).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            write_packet_async(&mut stream, PacketType::Attention as u8, &[]).await.unwrap();
+            let reply = tokio::time::timeout(Duration::from_secs(10), read_packet_async(&mut stream)).await.expect("cancelado").unwrap();
+            let tokens = scan_tokens(&reply.data);
+            assert!(matches!(tokens.last(), Some(DecodedToken::Done { status, .. }) if status & cassql_tds::DONE_ATTN != 0), "{case}: {tokens:?}");
+            assert!(tokens.iter().any(|t| matches!(t, DecodedToken::EnvChange { env_type, .. } if *env_type == env)), "{case}: {tokens:?}");
+            let tokens = scan_tokens(&send_sql_batch(&mut stream, "IF @@ERROR <> 0 RAISERROR('erro pendente', 16, 1)").await.data);
+            assert!(!tokens.iter().any(|t| matches!(t, DecodedToken::Error { .. })), "{case}: {tokens:?}");
+            let tokens = scan_tokens(&send_sql_batch(&mut stream, "COMMIT").await.data);
+            assert_eq!(!tokens.iter().any(|t| matches!(t, DecodedToken::Error { .. })), commit_ok, "{case}: {tokens:?}");
+        }
+        drop(stream);
+        let _ = shutdown_tx.send(true);
+        handle.await.unwrap().unwrap();
+    }
+
+    /// Erro numa procedure por RPC com XACT_ABORT ON: o aviso de que a transação acabou vai junto, e a conexão segue.
+    #[tokio::test]
+    async fn erro_por_rpc_com_xact_abort_avisa_o_fim_da_transacao() {
+        let (_dir, _engine, addr, shutdown_tx, handle) = spawn_test_server("xactrpc", "XactPass!123").await;
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let _ = do_prelogin(&mut stream).await;
+        let _ = do_login7(&mut stream, "sa", "XactPass!123", "master").await;
+        for sql in ["CREATE TABLE u(id int NOT NULL PRIMARY KEY)", "INSERT u VALUES (1)", "CREATE PROCEDURE p AS INSERT u VALUES (2); INSERT u VALUES (1)"] {
+            let _ = send_sql_batch(&mut stream, sql).await;
+        }
+        for (xact_abort, ended) in [("ON", true), ("OFF", false)] {
+            let _ = send_sql_batch(&mut stream, &format!("SET XACT_ABORT {xact_abort}; BEGIN TRANSACTION")).await;
+            let rpc = encode_rpc_request(&RpcRequest {
+                headers: AllHeaders { transaction_descriptor: [0u8; 8], outstanding_request_count: 1, total_length: 22 },
+                proc: RpcProc::Named("p".into()),
+                option_flags: 0,
+                params: Vec::new(),
+            });
+            write_packet_async(&mut stream, PacketType::Rpc as u8, &rpc).await.unwrap();
+            let tokens = scan_tokens(&read_packet_async(&mut stream).await.unwrap().data);
+            assert!(tokens.iter().any(|t| matches!(t, DecodedToken::Error { number: 2627, .. })), "{xact_abort}: {tokens:?}");
+            let notices = tokens.iter().filter(|t| matches!(t, DecodedToken::EnvChange { env_type, .. } if *env_type == ENVCHANGE_ROLLBACK_TRAN)).count();
+            assert_eq!(notices, usize::from(ended), "{xact_abort}: {tokens:?}");
+            let tokens = scan_tokens(&send_sql_batch(&mut stream, "ROLLBACK").await.data);
+            assert_eq!(tokens.iter().any(|t| matches!(t, DecodedToken::Error { number: 3903, .. })), ended, "{xact_abort}: {tokens:?}");
+        }
+        drop(stream);
         let _ = shutdown_tx.send(true);
         handle.await.unwrap().unwrap();
     }

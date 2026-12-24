@@ -1,5 +1,9 @@
 //! Identidade de versão anunciada aos clientes: SQL Server 2025 RTM (17.0.1000.7). Único ponto de edição.
 
+use std::io::Read;
+
+use crate::{CasError, CasResult};
+
 pub const PRODUCT_MAJOR: u8 = 17;
 pub const PRODUCT_MINOR: u8 = 0;
 pub const PRODUCT_BUILD: u16 = 1000;
@@ -26,6 +30,25 @@ pub const EDITION: &str = "Enterprise Developer Edition (64-bit)";
 pub const DEFAULT_COMPATIBILITY_LEVEL: u8 = 170;
 /// Nível assumido para um banco gravado sem o campo (catálogos anteriores à versão 2025).
 pub const LEGACY_COMPATIBILITY_LEVEL: u8 = 160;
+
+/// Versão mais nova que muda o formato marca `catalog.json` com 0xFF, que não inicia nenhum texto UTF-8, no primeiro byte.
+/// Conferido antes de qualquer gravação na pasta: restaurar uma cópia do arquivo perderia a lista de páginas.
+pub fn refuse_newer_format(data_dir: &std::path::Path) -> CasResult<()> {
+    let mut first = [0];
+    match std::fs::File::open(data_dir.join("catalog.json")) {
+        Ok(mut file) => {
+            let _ = file.read(&mut first)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    if first[0] == 0xFF {
+        return Err(CasError::Storage(
+            "A pasta de dados foi gravada por uma versão mais nova do casSQL: abra-a com essa versão. Nada foi alterado; não restaure nem apague arquivos.".into(),
+        ));
+    }
+    Ok(())
+}
 
 /// Texto de `@@VERSION`.
 pub fn banner(engine_version: &str) -> String {

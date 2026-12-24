@@ -1,5 +1,6 @@
 use cassql_catalog::{CatalogManager, TableMeta};
 use cassql_core::{CasError, CasResult};
+use cassql_storage::{ColumnDef, RowId, StorageManager};
 use cassql_storage::page::{read_page, PAGE_HEADER_SIZE, PAGE_SIZE, SLOT_SIZE};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -62,9 +63,11 @@ pub struct CheckDbReport {
 }
 
 impl CheckDbReport {
+    /// Contagem de erros e, em seguida, uma linha por aviso.
     pub fn summary(&self) -> String {
+        let warnings: String = self.issues.iter().filter(|i| i.severity == "WARNING").map(|i| format!("\nAviso: {}", i.message)).collect();
         format!(
-            "CHECKDB found {} allocation errors and {} consistency errors in database '{}'. ({} tables, {} pages, {} rows checked)",
+            "CHECKDB found {} allocation errors and {} consistency errors in database '{}'. ({} tables, {} pages, {} rows checked){warnings}",
             self.allocation_errors,
             self.consistency_errors,
             self.database,
@@ -203,7 +206,7 @@ impl AdminManager {
         std::fs::create_dir_all(&data_dir)?;
         let path = data_dir.join(CONFIG_FILE_NAME);
         let mut options = default_config_options();
-        if path.exists() {
+        if path.try_exists()? {
             let raw = std::fs::read_to_string(&path)?;
             let persisted: Vec<ConfigOption> = serde_json::from_str(&raw)?;
             for saved in persisted {
@@ -255,6 +258,11 @@ impl AdminManager {
         if let Some(a) = self.db_access.remove(&old.to_ascii_lowercase()) {
             self.db_access.insert(new.to_ascii_lowercase(), a);
         }
+    }
+
+    /// Esquece o estado de acesso de um banco apagado: outro com o mesmo nome começa do zero.
+    pub fn drop_db_access(&mut self, db: &str) {
+        self.db_access.remove(&db.trim().to_ascii_lowercase());
     }
 
     /// Access settings of `db` (defaults: read-write, MULTI_USER).
@@ -519,12 +527,13 @@ impl AdminManager {
 
     /// Runs `DBCC CHECKDB` using an explicit `data_dir` to locate `casdata.db` for raw 8KB page
     /// CRC32 checksum and slot-directory validation in addition to catalog/storage checks.
+    /// Para a pasta sem o servidor aberto: o índice ainda não construído é aviso, porque a próxima abertura o refaz.
     pub fn check_db_at(
         &self,
         catalog: &CatalogManager,
         data_dir: Option<&Path>,
     ) -> CasResult<CheckDbReport> {
-        self.check_db_in(catalog, data_dir, None)
+        self.run_check_db(catalog, data_dir, None, true)
     }
 
     /// Like `check_db_at` but verifies the explicit database `db` (error 911 if it does not exist).
@@ -534,6 +543,10 @@ impl AdminManager {
         data_dir: Option<&Path>,
         db: Option<&str>,
     ) -> CasResult<CheckDbReport> {
+        self.run_check_db(catalog, data_dir, db, false)
+    }
+
+    fn run_check_db(&self, catalog: &CatalogManager, data_dir: Option<&Path>, db: Option<&str>, offline: bool) -> CasResult<CheckDbReport> {
         let mut issues = Vec::new();
         let mut tables_checked = 0usize;
         let mut pages_checked = 0usize;
@@ -588,21 +601,9 @@ impl AdminManager {
                                 storage_cols.len()
                             ),
                         });
-                    } else {
-                        for (c_cat, c_sto) in tbl.columns.iter().zip(storage_cols.iter()) {
-                            if !c_cat.name.eq_ignore_ascii_case(&c_sto.name) {
-                                consistency_errors += 1;
-                                issues.push(CheckDbIssue {
-                                    severity: "ERROR".into(),
-                                    object: key.clone(),
-                                    page_id: None,
-                                    message: format!(
-                                        "Column name mismatch on '{}': catalog '{}', storage '{}'.",
-                                        key, c_cat.name, c_sto.name
-                                    ),
-                                });
-                            }
-                        }
+                    } else if let Some(message) = column_name_warning(tbl, &storage_cols) {
+                        tracing::warn!("DBCC CHECKDB: {message}");
+                        issues.push(CheckDbIssue { severity: "WARNING".into(), object: key.clone(), page_id: None, message });
                     }
                 }
                 Err(e) => {
@@ -616,9 +617,14 @@ impl AdminManager {
                 }
             }
 
-            match storage.scan_rows(&key) {
+            match storage.scan_rows_with_ids(&key) {
                 Ok(rows) => {
                     rows_verified += rows.len();
+                    let (errors, warnings) = index_issues(storage, tbl, &rows, offline)?;
+                    consistency_errors += errors.len();
+                    for (severity, messages) in [("ERROR", errors), ("WARNING", warnings)] {
+                        issues.extend(messages.into_iter().map(|message| CheckDbIssue { severity: severity.into(), object: key.clone(), page_id: None, message }));
+                    }
                 }
                 Err(e) => {
                     consistency_errors += 1;
@@ -646,6 +652,16 @@ impl AdminManager {
                     ),
                 });
             }
+        }
+
+        for index in storage.list_indexes().iter().filter(|index| !all_catalog_keys.contains(&index.table)) {
+            consistency_errors += 1;
+            issues.push(CheckDbIssue {
+                severity: "ERROR".into(),
+                object: index.table.clone(),
+                page_id: None,
+                message: format!("Orphan index '{}' exists in storage without a catalog table.", index.name),
+            });
         }
 
         // 3. Raw 8KB page CRC32 checksum + slot-directory integrity verification on `casdata.db`.
@@ -739,7 +755,7 @@ impl AdminManager {
             }
         }
 
-        let is_clean = allocation_errors == 0 && consistency_errors == 0 && issues.is_empty();
+        let is_clean = allocation_errors == 0 && consistency_errors == 0 && issues.iter().all(|i| i.severity == "WARNING");
         Ok(CheckDbReport {
             database: target_db.to_string(),
             tables_checked,
@@ -1257,6 +1273,56 @@ fn resolve_db_override<'a>(
     }
 }
 
+/// Colunas com nome diferente do guardado no armazenamento. O rename não o troca, e a 0.2.0 não regravava as linhas no DROP COLUMN:
+/// os dois casos são iguais aqui.
+pub fn column_name_warning(table: &TableMeta, stored: &[ColumnDef]) -> Option<String> {
+    let renamed: Vec<String> = table.columns.iter().zip(stored).filter(|(c, s)| !c.name.eq_ignore_ascii_case(&s.name))
+        .map(|(c, s)| format!("'{}' no catálogo e '{}' no armazenamento", c.name, s.name)).collect();
+    (!renamed.is_empty()).then(|| format!(
+        "Tabela '{}.{}.{}' com nome de coluna diferente: {}. É normal depois de renomear uma coluna. Se houve DROP COLUMN na versão \
+         0.2.0, os valores podem estar na coluna errada: confira os dados.",
+        table.database, table.schema, table.name, renamed.join(", ")
+    ))
+}
+
+/// Erros e avisos dos índices da tabela: os que faltam, sobram ou não correspondem ao catálogo e às linhas. Com `offline`, o que falta
+/// ou está vazio é aviso: a abertura do servidor (`reconcile_indexes`) refaz os dois casos.
+fn index_issues(storage: &StorageManager, table: &TableMeta, rows: &[(RowId, Vec<u8>)], offline: bool) -> CasResult<(Vec<String>, Vec<String>)> {
+    let (mut issues, mut warnings) = (Vec::new(), Vec::new());
+    let not_built = |name: &str| format!("Índice '{name}' ainda não construído: será refeito na próxima abertura do servidor. As chaves repetidas só são conferidas depois disso.");
+    let stored = storage.list_table_indexes(&table.storage_key);
+    let wanted: Vec<_> = table.indexes.iter().filter_map(|idx| Some((table.storage_index(idx)?, idx.filter_expr.is_some()))).collect();
+    for index in stored.iter().filter(|s| !wanted.iter().any(|(w, _)| w.name == s.name)) {
+        issues.push(format!("Index '{}' exists in storage but is missing in catalog.", index.name));
+    }
+    for (index, filtered) in &wanted {
+        let Some(found) = stored.iter().find(|s| s.name == index.name) else {
+            if offline {
+                warnings.push(not_built(&index.name));
+                continue;
+            }
+            issues.push(format!("Index '{}' exists in catalog but is missing in storage.", index.name));
+            continue;
+        };
+        if !found.same_definition(index) {
+            issues.push(format!("Index '{}' has a different definition in storage.", index.name));
+            continue;
+        }
+        let (missing, extra) = storage.index_mismatches(&index.name, rows)?;
+        if offline && missing > 0 && storage.get_index(&index.name).is_some_and(|i| i.is_empty()) {
+            warnings.push(not_built(&index.name));
+        } else if missing + extra > 0 {
+            issues.push(format!("Index '{}' does not match the table rows: {missing} rows missing, {extra} extra entries.", index.name));
+        }
+        // Fora do filtro as linhas podem repetir a chave, e o índice guarda todas.
+        let repeated = storage.get_index(&index.name).filter(|_| index.is_unique() && !filtered).map_or(0, |i| i.repeated_keys());
+        if repeated > 0 {
+            issues.push(format!("Unique index '{}' has {repeated} duplicate keys.", index.name));
+        }
+    }
+    Ok((issues, warnings))
+}
+
 fn resolve_storage_key(catalog: &CatalogManager, db: &str, schema: &str, table: &str) -> String {
     catalog
         .storage_key_for(db, schema, table)
@@ -1587,18 +1653,19 @@ mod tests {
                 "dbo",
                 "Accounts",
                 vec![
-                    make_col("Id", "INT", false, true),
+                    make_col("Id", "INT", false, false),
                     make_col("Balance", "BIGINT", false, false),
                 ],
             )
             .unwrap();
+        let key = catalog.storage_key_for("master", "dbo", "Accounts").unwrap();
         catalog
             .storage()
-            .insert_row("dbo.Accounts", b"1|1000".to_vec())
+            .insert_row(&key, b"1|1000".to_vec())
             .unwrap();
         catalog
             .storage()
-            .insert_row("dbo.Accounts", b"2|2500".to_vec())
+            .insert_row(&key, b"2|2500".to_vec())
             .unwrap();
         catalog.storage().checkpoint().unwrap();
 
@@ -1632,6 +1699,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// O nome da coluna difere do guardado no armazenamento depois de um rename, e também quando a 0.2.0 fez ADD e DROP COLUMN sem
+    /// regravar as linhas: os dois casos são iguais aqui, e por isso é aviso. Contagem diferente continua erro.
+    #[test]
+    fn checkdb_avisa_nome_de_coluna_diferente_do_armazenamento() {
+        let add = |c: &mut CatalogManager| c.alter_table_add_column_in_db("master", "dbo", "t", make_col("c", "INT", true, false)).unwrap();
+        let drop = |c: &mut CatalogManager, name: &str| c.alter_table_drop_column_in_db("master", "dbo", "t", name).unwrap();
+        let insert = |c: &mut CatalogManager, row: &str| {
+            let key = c.storage_key_for("master", "dbo", "t").unwrap();
+            c.storage().insert_row(&key, row.as_bytes().to_vec()).unwrap();
+        };
+        type Case<'a> = (&'a str, Box<dyn Fn(&mut CatalogManager) + 'a>, Option<&'a str>, usize);
+        let cases: Vec<Case> = vec![
+            ("igual", Box::new(|_| {}), None, 0),
+            ("rename", Box::new(|c| { c.rename_column_in_db("master", "dbo", "t", "v", "x").unwrap(); }), Some("'x' no catálogo e 'v' no armazenamento"), 0),
+            ("rename só de caixa", Box::new(|c| { c.rename_column_in_db("master", "dbo", "t", "v", "V").unwrap(); }), None, 0),
+            ("ADD c, DROP v", Box::new(|c| { add(c); drop(c, "v"); }), Some("'c' no catálogo e 'v' no armazenamento"), 0),
+            ("ADD c, INSERT, DROP v", Box::new(|c| { add(c); insert(c, "[3,30,8]"); drop(c, "v"); }), Some("'c' no catálogo e 'v' no armazenamento"), 0),
+            // A linha fica mais larga do que o catálogo com todos os valores certos: a largura não prova dano.
+            ("ADD c, INSERT, DROP c", Box::new(|c| { add(c); insert(c, "[3,30,8]"); drop(c, "c"); }), None, 0),
+            ("DROP v", Box::new(|c| drop(c, "v")), None, 1),
+        ];
+        for (case, change, warning, errors) in cases {
+            let dir = temp_dir("nome_de_coluna");
+            let mut catalog = CatalogManager::open(dir.clone()).unwrap();
+            catalog.create_table("dbo", "t", vec![make_col("id", "INT", false, false), make_col("v", "INT", true, false)]).unwrap();
+            insert(&mut catalog, "[1,10]");
+            change(&mut catalog);
+            let report = AdminManager::open(dir.clone()).unwrap().check_db(&catalog).unwrap();
+            assert_eq!((report.consistency_errors, report.is_clean), (errors, errors == 0), "{case}: {report:?}");
+            assert_eq!(report.to_table().rows[0][6], if errors == 0 { "OK" } else { "ERRORS_FOUND" }, "{case}");
+            let warnings: Vec<_> = report.issues.iter().filter(|i| i.severity == "WARNING").map(|i| i.message.as_str()).collect();
+            assert_eq!(warnings.len(), usize::from(warning.is_some()), "{case}: {report:?}");
+            if let Some(text) = warning {
+                assert!(warnings[0].contains("'master.dbo.t'") && warnings[0].contains(text) && warnings[0].contains("DROP COLUMN"), "{case}: {warnings:?}");
+                assert!(report.summary().contains(warnings[0]), "{case}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Sem o servidor, o índice que falta ou está vazio é aviso, porque a abertura o refaz. Com ele aberto, e quando há entradas que
+    /// não batem com as linhas, é erro.
+    #[test]
+    fn checkdb_sem_o_servidor_separa_indice_nao_construido_de_indice_errado() {
+        let dir = temp_dir("indice_nao_construido");
+        let mut catalog = CatalogManager::open(dir.clone()).unwrap();
+        catalog.create_table("dbo", "t", vec![make_col("id", "INT", false, true), make_col("v", "INT", true, false)]).unwrap();
+        let table = catalog.get_table("dbo", "t").unwrap().clone();
+        let index = table.storage_index(&table.indexes[0]).unwrap();
+        let admin = AdminManager::open(dir.clone()).unwrap();
+        let check = |catalog: &CatalogManager, case: &str, offline: (usize, usize), open: usize| {
+            let report = admin.check_db_at(catalog, Some(&dir)).unwrap();
+            let warnings = report.issues.iter().filter(|i| i.severity == "WARNING" && i.message.contains("próxima abertura do servidor")).count();
+            assert_eq!((report.consistency_errors, warnings, report.is_clean), (offline.0, offline.1, offline.0 == 0), "{case}: {report:?}");
+            let report = admin.check_db_in(catalog, Some(&dir), None).unwrap();
+            assert_eq!((report.consistency_errors, report.is_clean), (open, open == 0), "{case}: {report:?}");
+        };
+        catalog.storage().insert_row(&table.storage_key, br#"[{"I32":1},{"I32":10}]"#.to_vec()).unwrap();
+        check(&catalog, "ausente", (0, 1), 1);
+        catalog.storage().create_index(index).unwrap();
+        check(&catalog, "vazio", (0, 1), 1);
+        catalog.storage().rebuild_indexes_from_heap(None).unwrap();
+        check(&catalog, "completo", (0, 0), 0);
+        catalog.storage().insert_row(&table.storage_key, br#"[{"I32":2},{"I32":20}]"#.to_vec()).unwrap();
+        check(&catalog, "falta uma linha", (1, 0), 1);
+        drop(catalog);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn test_space_used_and_sp_help_helpers_and_sp_rename() {
         let dir = temp_dir("space_help");
@@ -1646,9 +1782,10 @@ mod tests {
                 ],
             )
             .unwrap();
+        let key = catalog.storage_key_for("master", "dbo", "Orders").unwrap();
         for i in 0..10 {
             let row = format!("{}|Customer_{}", i, i).into_bytes();
-            catalog.storage().insert_row("dbo.Orders", row).unwrap();
+            catalog.storage().insert_row(&key, row).unwrap();
         }
 
         let mut admin = AdminManager::open(dir.clone()).unwrap();
@@ -1689,7 +1826,7 @@ mod tests {
         assert_eq!(
             catalog
                 .storage_ref()
-                .scan_rows("dbo.OrdersArchive")
+                .scan_rows(&catalog.storage_key_for("master", "dbo", "OrdersArchive").unwrap())
                 .unwrap()
                 .len(),
             10
@@ -1789,7 +1926,7 @@ mod tests {
             .create_table(
                 "dbo",
                 "MasterAudit",
-                vec![make_col("Id", "INT", false, true)],
+                vec![make_col("Id", "INT", false, false)],
             )
             .unwrap();
         let master_sk = catalog
@@ -1808,7 +1945,7 @@ mod tests {
                 "dbo",
                 "Invoices",
                 vec![
-                    make_col("InvoiceId", "INT", false, true),
+                    make_col("InvoiceId", "INT", false, false),
                     make_col("Total", "DECIMAL(10,2)", false, false),
                 ],
             )

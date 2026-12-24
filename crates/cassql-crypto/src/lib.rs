@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -32,6 +32,8 @@ pub const KDF_ITERATIONS: u32 = 100_000;
 const SMK_FILE_NAME: &str = "smk.json";
 const SMK_KEK_FILE_NAME: &str = "smk.kek";
 const KEYSTORE_FILE_NAME: &str = "keystore.json";
+/// Cópia que `move_database_keys` guarda antes do primeiro rename.
+const KEYSTORE_COPY_NAME: &str = "keystore.antes-de-renomear.json";
 
 const BACKUP_MAGIC: &[u8; 8] = b"CSBKENC1";
 const BACKUP_MODE_PASSPHRASE: u8 = 1;
@@ -102,15 +104,7 @@ fn atomic_write_secret_file(path: &Path, data: &[u8]) -> CasResult<()> {
     ));
 
     {
-        let mut f = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp_path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
-        }
+        let mut f = cassql_core::private_fs::create_secret(&tmp_path)?;
         f.write_all(data)?;
         f.sync_all()?;
     }
@@ -279,6 +273,10 @@ struct CertificateEntry {
 
 #[derive(Default, Clone, Serialize, Deserialize)]
 struct DatabaseKeyStore {
+    /// Nome do banco quando as chaves foram criadas, se ele foi renomeado depois. Entra na autenticação da cifra, que não
+    /// pode ser refeita sem a senha da master key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    created_as: Option<String>,
     dmk: Option<DmkEntry>,
     symmetric_keys: BTreeMap<String, SymmetricKeyEntry>,
     certificates: BTreeMap<String, CertificateEntry>,
@@ -288,6 +286,32 @@ struct DatabaseKeyStore {
 struct KeyStoreFile {
     version: u32,
     databases: BTreeMap<String, DatabaseKeyStore>,
+}
+
+impl KeyStoreFile {
+    fn has_keys(&self) -> bool {
+        self.databases.values().any(|d| d.dmk.is_some() || !d.symmetric_keys.is_empty() || !d.certificates.is_empty())
+    }
+}
+
+/// `None`: o arquivo não existe. Ilegível é erro, nunca vazio.
+fn read_keystore(path: &Path) -> CasResult<Option<KeyStoreFile>> {
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    serde_json::from_slice(&fs::read(path)?).map(Some).map_err(|e| CasError::Storage(format!(
+        "{} ilegível (linha {}, coluna {}). Nada foi alterado; restaure o arquivo de uma cópia da pasta de dados.",
+        path.file_name().unwrap_or_default().to_string_lossy(), e.line(), e.column()
+    )))
+}
+
+/// 33094: falha na chave mestra do serviço, como no SQL Server.
+fn missing_key_files(names: &[&str]) -> CasError {
+    CasError::Sql {
+        number: 33094,
+        message: format!("Falta na pasta de dados: {}. Sem isso as chaves e os certificados existentes não abrem. Nada foi alterado; \
+            restaure de uma cópia da pasta de dados e repita o comando. Não é preciso reiniciar o servidor.", names.join(", ")),
+    }
 }
 
 struct SecretKeyBytes([u8; AES_KEY_LEN]);
@@ -331,8 +355,32 @@ impl KeyHierarchy {
         let smk_path = data_dir.join(SMK_FILE_NAME);
         let kek_path = data_dir.join(SMK_KEK_FILE_NAME);
         let keystore_path = data_dir.join(KEYSTORE_FILE_NAME);
+        let (has_smk, has_kek) = (smk_path.try_exists()?, kek_path.try_exists()?);
+        let stored = read_keystore(&keystore_path)?;
+        let copy = if stored.is_none() { read_keystore(&data_dir.join(KEYSTORE_COPY_NAME))? } else { None };
+        // Uma chave nova no lugar da perdida tornaria ilegível tudo o que a antiga cifrou.
+        if stored.as_ref().or(copy.as_ref()).is_some_and(KeyStoreFile::has_keys) && (!has_smk || stored.is_none()) {
+            let lost = [(!has_smk, SMK_FILE_NAME), (!has_smk && !has_kek && smk_passphrase.is_none(), SMK_KEK_FILE_NAME), (stored.is_none(), KEYSTORE_FILE_NAME)];
+            return Err(missing_key_files(&lost.iter().filter(|(lost, _)| *lost).map(|(_, name)| *name).collect::<Vec<_>>()));
+        }
+        // Daqui não dá para saber qual dos dois casos é: os arquivos restantes são os mesmos.
+        if stored.is_none() && (has_smk || has_kek) {
+            tracing::warn!(path = %keystore_path.display(), "keystore.json não existe e será criado vazio. É normal se a primeira criação das chaves foi \
+                interrompida. Se já havia chaves ou certificados, pare o servidor e restaure o arquivo de uma cópia da pasta de dados");
+        }
+        // Inclui chaves gravadas por versões que não restringiam a DACL no Windows.
+        for path in [&smk_path, &kek_path, &keystore_path] {
+            if path.try_exists()? { cassql_core::private_fs::protect(path); }
+        }
+        let read_kek = || -> CasResult<[u8; AES_KEY_LEN]> {
+            if !has_kek {
+                return Err(missing_key_files(&[SMK_KEK_FILE_NAME]));
+            }
+            fs::read(&kek_path)?.try_into()
+                .map_err(|_| CasError::Permission("Service Master Key wrapping key is corrupted".to_string()))
+        };
 
-        let smk = if smk_path.exists() {
+        let smk = if has_smk {
             let text = fs::read_to_string(&smk_path)?;
             let env: SmkEnvelope = serde_json::from_str(&text)?;
             let salt = BASE64_STD
@@ -350,17 +398,7 @@ impl KeyHierarchy {
                 })?;
                 derive_pbkdf2_key(pass, &salt, env.iterations)
             } else {
-                let raw = fs::read(&kek_path).map_err(|_| {
-                    CasError::Permission("Service Master Key wrapping key missing".to_string())
-                })?;
-                if raw.len() != AES_KEY_LEN {
-                    return Err(CasError::Permission(
-                        "Service Master Key wrapping key is corrupted".to_string(),
-                    ));
-                }
-                let mut k = [0u8; AES_KEY_LEN];
-                k.copy_from_slice(&raw);
-                k
+                read_kek()?
             };
 
             let cipher = Aes256GcmCipher::new(wrapping_key);
@@ -386,7 +424,8 @@ impl KeyHierarchy {
                 None => {
                     let mut kek = [0u8; AES_KEY_LEN];
                     det::fill_bytes(&mut kek);
-                    atomic_write_secret_file(&kek_path, &kek)?;
+                    // Criação interrompida: a que já existe fica. Se era perda dos outros dois arquivos, eles ainda abrem quando voltarem.
+                    if has_kek { kek = read_kek()?; } else { atomic_write_secret_file(&kek_path, &kek)?; }
                     (false, 0, kek)
                 }
             };
@@ -408,9 +447,8 @@ impl KeyHierarchy {
             SecretKeyBytes(smk_bytes)
         };
 
-        let store = if keystore_path.exists() {
-            let text = fs::read_to_string(&keystore_path)?;
-            serde_json::from_str(&text)?
+        let store = if let Some(stored) = stored {
+            stored
         } else {
             let init = KeyStoreFile {
                 version: 1,
@@ -428,6 +466,12 @@ impl KeyHierarchy {
             store: RwLock::new(store),
             open_dmks: RwLock::new(BTreeMap::new()),
         })
+    }
+
+    /// Há algo guardado em `keystore.json` em algum destes nomes de banco? Não usa a chave do serviço.
+    pub fn has_database_keys(data_dir: &Path, names: &[&str]) -> CasResult<bool> {
+        Ok(read_keystore(&data_dir.join(KEYSTORE_FILE_NAME))?
+            .is_some_and(|file| names.iter().any(|name| file.databases.contains_key(&normalize_ident(name)))))
     }
 
     /// Return the path to `keystore.json`.
@@ -464,6 +508,7 @@ impl KeyHierarchy {
             .map_err(|_| CasError::Storage("keystore lock poisoned".to_string()))?;
 
         let db_store = store_guard.databases.entry(db_key.clone()).or_default();
+        let bound_to = db_store.created_as.clone().unwrap_or_else(|| db_key.clone());
         if db_store.dmk.is_some() {
             return Err(CasError::Invalid(format!(
                 "Database Master Key already exists for database '{}'",
@@ -477,7 +522,7 @@ impl KeyHierarchy {
         let mut salt = [0u8; KDF_SALT_LEN];
         det::fill_bytes(&mut salt);
 
-        let aad = format!("casSQL-DMK-v1:{}", db_key);
+        let aad = format!("casSQL-DMK-v1:{}", bound_to);
         let mut pw_key = derive_pbkdf2_key(password, &salt, KDF_ITERATIONS);
         let pw_cipher = Aes256GcmCipher::new(pw_key);
         zeroize_bytes(&mut pw_key);
@@ -522,7 +567,7 @@ impl KeyHierarchy {
             open.0
         };
 
-        let aad = format!("casSQL-DMK-SMK-v1:{}", db_key);
+        let aad = format!("casSQL-DMK-SMK-v1:{}", self.bound_name(&db_key));
         let smk_cipher = Aes256GcmCipher::new(self.smk.0);
         let enc_by_smk = smk_cipher.encrypt(&dmk_copy, Some(aad.as_bytes()))?;
         let mut dmk_tmp = dmk_copy;
@@ -565,7 +610,7 @@ impl KeyHierarchy {
         let iterations = entry.iterations;
         drop(store_guard);
 
-        let aad = format!("casSQL-DMK-v1:{}", db_key);
+        let aad = format!("casSQL-DMK-v1:{}", self.bound_name(&db_key));
         let mut pw_key = derive_pbkdf2_key(password, &salt, iterations);
         let pw_cipher = Aes256GcmCipher::new(pw_key);
         zeroize_bytes(&mut pw_key);
@@ -610,7 +655,7 @@ impl KeyHierarchy {
         let enc = BASE64_STD
             .decode(&enc_b64)
             .map_err(|e| CasError::Serde(e.to_string()))?;
-        let aad = format!("casSQL-DMK-SMK-v1:{}", db_key);
+        let aad = format!("casSQL-DMK-SMK-v1:{}", self.bound_name(&db_key));
         let smk_cipher = Aes256GcmCipher::new(self.smk.0);
         let mut plain = smk_cipher.decrypt(&enc, Some(aad.as_bytes()))?;
         if plain.len() != AES_KEY_LEN {
@@ -725,7 +770,7 @@ impl KeyHierarchy {
 
         let mut raw_sym = [0u8; AES_KEY_LEN];
         det::fill_bytes(&mut raw_sym);
-        let aad = format!("casSQL-SYM-v1:{}:{}", db_key, sym_key_id);
+        let aad = format!("casSQL-SYM-v1:{}:{}", self.bound_name(&db_key), sym_key_id);
         let enc_sym = dmk_cipher.encrypt(&raw_sym, Some(aad.as_bytes()))?;
         zeroize_bytes(&mut raw_sym);
 
@@ -856,7 +901,7 @@ impl KeyHierarchy {
             )
         };
 
-        let aad = format!("casSQL-CERT-v1:{}:{}", db_key, cert_key);
+        let aad = format!("casSQL-CERT-v1:{}:{}", self.bound_name(&db_key), cert_key);
         let enc_priv = wrapping_cipher.encrypt(private_key_der, Some(aad.as_bytes()))?;
 
         let mut serial = [0u8; 16];
@@ -955,7 +1000,7 @@ impl KeyHierarchy {
         let enc = BASE64_STD
             .decode(&enc_b64)
             .map_err(|e| CasError::Serde(e.to_string()))?;
-        let aad = format!("casSQL-CERT-v1:{}:{}", db_key, cert_key);
+        let aad = format!("casSQL-CERT-v1:{}:{}", self.bound_name(&db_key), cert_key);
 
         let cipher = match scope {
             KeyProtectionScope::DatabaseMasterKey => {
@@ -986,6 +1031,50 @@ impl KeyHierarchy {
             CasError::NotFound(format!("certificate '{}' in database '{}'", name, db))
         })?;
         self.persist_store_locked(&store_guard)
+    }
+
+    /// Nome de banco autenticado junto com as chaves cifradas de `db_key`.
+    fn bound_name(&self, db_key: &str) -> String {
+        self.store.read().ok().and_then(|store| store.databases.get(db_key)?.created_as.clone()).unwrap_or_else(|| db_key.to_string())
+    }
+
+    /// As chaves de `old` passam para `new` (banco renomeado). As que houver em `new` são sobra de um banco que não existe
+    /// mais e ficam guardadas no arquivo com um nome que nenhum banco usa: apagá-las tornaria ilegível o que elas cifraram.
+    /// `adopt`: sem chaves em `old`, as de `new` são do próprio banco, renomeado por versão anterior, e ficam.
+    /// `original`: as de `new`, se houver, são comprovadamente do próprio banco e ficam mesmo que `old` tenha outras.
+    pub fn move_database_keys(&self, old: &str, new: &str, adopt: bool, original: bool) -> CasResult<()> {
+        let (old, new) = (normalize_ident(old), normalize_ident(new));
+        let mut store = self.store.write().map_err(|_| CasError::Storage("keystore lock poisoned".to_string()))?;
+        if (adopt && !store.databases.contains_key(&old)) || (original && store.databases.contains_key(&new)) {
+            return Ok(());
+        }
+        let mut next = store.clone();
+        for (from, to) in [(&new, format!("{new}\u{1}{}", det::uuid_v4().simple())), (&old, new.clone())] {
+            if let Some(mut keys) = next.databases.remove(from) {
+                let born = keys.created_as.take().unwrap_or_else(|| from.clone());
+                keys.created_as = (born != to).then_some(born);
+                keys.certificates.values_mut().for_each(|c| c.metadata.database = to.clone());
+                next.databases.insert(to, keys);
+            }
+        }
+        // A 0.2.0 descarta `created_as` ao regravar o arquivo, e sem ele as chaves não abrem mais: fica a cópia de antes.
+        if store.databases.get(&old).is_some_and(|d| d.created_as.is_none()) {
+            let path = self.keystore_path.with_file_name(KEYSTORE_COPY_NAME);
+            // As de bancos renomeados antes só existem na cópia anterior.
+            let previous: KeyStoreFile = fs::read(&path).ok().and_then(|json| serde_json::from_slice(&json).ok()).unwrap_or_default();
+            let mut copy = KeyStoreFile { version: store.version, ..previous };
+            copy.databases.extend(store.databases.iter().filter(|(_, d)| d.created_as.is_none()).map(|(name, d)| (name.clone(), d.clone())));
+            atomic_write_secret_file(&path, &serde_json::to_vec_pretty(&copy)?)?;
+        }
+        self.persist_store_locked(&next)?;
+        *store = next;
+        drop(store);
+        let mut open = self.open_dmks.write().map_err(|_| CasError::Storage("open DMK lock poisoned".to_string()))?;
+        open.remove(&new);
+        if let Some(key) = open.remove(&old) {
+            open.insert(new, key);
+        }
+        Ok(())
     }
 
     fn require_open_dmk(&self, db_key: &str) -> CasResult<[u8; AES_KEY_LEN]> {
@@ -1032,7 +1121,7 @@ impl KeyHierarchy {
         let enc = BASE64_STD
             .decode(&enc_b64)
             .map_err(|e| CasError::Serde(e.to_string()))?;
-        let aad = format!("casSQL-SYM-v1:{}:{}", db_key, sym_key_id);
+        let aad = format!("casSQL-SYM-v1:{}:{}", self.bound_name(&db_key), sym_key_id);
         let mut plain = dmk_cipher.decrypt(&enc, Some(aad.as_bytes()))?;
         if plain.len() != AES_KEY_LEN {
             zeroize_bytes(&mut plain);
@@ -1479,6 +1568,107 @@ mod tests {
     impl Drop for TempGuard {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Resumo de cada arquivo da pasta.
+    fn hashes(dir: &Path) -> BTreeMap<String, String> {
+        fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_file())
+            .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), to_hex_lower(&Sha256::digest(fs::read(&p).unwrap())))).collect()
+    }
+
+    /// Pasta com um certificado protegido pela chave do serviço.
+    fn with_certificate(label: &str) -> TempGuard {
+        let dir = TempGuard(temp_dir(label));
+        KeyHierarchy::open(&dir.0, None).unwrap().create_certificate("master", "c", "CN=c", b"pub", b"priv", 30).unwrap();
+        dir
+    }
+
+    fn opens_certificate(dir: &Path) -> bool {
+        KeyHierarchy::open(dir, None).unwrap().decrypt_certificate_private_key("master", "c").is_ok_and(|key| key == b"priv")
+    }
+
+    #[test]
+    fn arquivo_de_chave_perdido_e_erro_e_nada_muda() {
+        for (lost, named) in [(vec!["smk.json"], "smk.json"), (vec!["smk.json", "smk.kek"], "smk.json"), (vec!["smk.kek"], "smk.kek")] {
+            let dir = with_certificate("perdido");
+            let saved: Vec<_> = lost.iter().map(|name| (dir.0.join(name), fs::read(dir.0.join(name)).unwrap())).collect();
+            for (path, _) in &saved { fs::remove_file(path).unwrap(); }
+            let before = hashes(&dir.0);
+            for _ in 0..2 {
+                let error = KeyHierarchy::open(&dir.0, None).map(|_| ()).expect_err("abriu sem o arquivo").to_string();
+                assert!(error.contains(named) && error.contains("Nada foi alterado"), "{lost:?}: {error}");
+                assert!(hashes(&dir.0) == before, "{lost:?}: arquivos alterados");
+            }
+            for (path, data) in &saved { fs::write(path, data).unwrap(); }
+            assert!(opens_certificate(&dir.0), "{lost:?}");
+        }
+
+        // Ilegível não é vazio.
+        let dir = with_certificate("ilegivel");
+        fs::remove_file(dir.0.join("smk.json")).unwrap();
+        for bad in ["", "{", r#"{"version":1}"#] {
+            fs::write(dir.0.join("keystore.json"), bad).unwrap();
+            let before = hashes(&dir.0);
+            assert!(KeyHierarchy::open(&dir.0, None).is_err());
+            assert!(hashes(&dir.0) == before, "{bad:?}: arquivos alterados");
+        }
+    }
+
+    /// Só a cópia que o rename guarda prova que o arquivo já teve chaves.
+    #[test]
+    fn keystore_perdido_depois_de_renomear_banco_e_erro() {
+        let dir = with_certificate("copia");
+        {
+            let keys = KeyHierarchy::open(&dir.0, None).unwrap();
+            keys.create_database_master_key("k1", "Mestra#2026").unwrap();
+            keys.move_database_keys("k1", "k2", false, false).unwrap();
+        }
+        fs::remove_file(dir.0.join("keystore.json")).unwrap();
+        for named in ["keystore.json", "smk.json"] {
+            let before = hashes(&dir.0);
+            let error = KeyHierarchy::open(&dir.0, None).map(|_| ()).expect_err("abriu sem o arquivo").to_string();
+            assert!(error.contains(named), "{error}");
+            assert!(hashes(&dir.0) == before, "arquivos alterados");
+            let _ = fs::remove_file(dir.0.join("smk.json"));
+        }
+    }
+
+    /// A criação grava `smk.kek`, `smk.json` e `keystore.json`, nesta ordem. Nada depende deles antes do fim.
+    #[test]
+    fn primeira_criacao_interrompida_continua_sem_trocar_a_chave_local() {
+        for left in [&["smk.kek"][..], &["smk.kek", "smk.json"], &["smk.kek", "keystore.json"], &["keystore.json"], &[]] {
+            let dir = TempGuard(temp_dir("interrompida"));
+            drop(KeyHierarchy::open(&dir.0, None).unwrap());
+            for name in ["smk.kek", "smk.json", "keystore.json"] {
+                if !left.contains(&name) { fs::remove_file(dir.0.join(name)).unwrap(); }
+            }
+            let before = hashes(&dir.0);
+            KeyHierarchy::open(&dir.0, None).unwrap().create_certificate("master", "c", "CN=c", b"pub", b"priv", 30).unwrap();
+            assert!(opens_certificate(&dir.0), "{left:?}");
+            let after = hashes(&dir.0);
+            assert_eq!(after.len(), 3, "{left:?}");
+            for name in ["smk.kek", "smk.json"] {
+                if left.contains(&name) { assert!(before[name] == after[name], "{left:?}: {name} foi trocado"); }
+            }
+        }
+    }
+
+    /// Atalho que aponta para si mesmo: existe, mas o sistema não consegue consultá-lo, como num acesso negado.
+    #[test]
+    fn arquivo_que_nao_pode_ser_consultado_nao_e_primeira_instalacao() {
+        for name in ["smk.json", "smk.kek", "keystore.json"] {
+            let dir = with_certificate("negado");
+            let path = dir.0.join(name);
+            fs::remove_file(&path).unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&path, &path).unwrap();
+            #[cfg(windows)]
+            assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).args([&path, &path]).output().unwrap().status.success());
+            assert!(path.try_exists().is_err() && !path.exists());
+            let before = hashes(&dir.0);
+            assert!(KeyHierarchy::open(&dir.0, None).is_err(), "{name}");
+            assert!(hashes(&dir.0) == before, "{name}: arquivos alterados");
         }
     }
 

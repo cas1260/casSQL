@@ -1464,7 +1464,8 @@ fn spec_from(p: &P, mut s: ScheduleSpec, ft: usize) -> ScheduleSpec {
 
 /// Runs every step of `job` (T-SQL via `executor(database, command)`), honouring retries and
 /// on_success/on_fail actions. Detached from `AgentManager` so the caller does not hold the agent lock.
-pub fn execute_job<F>(job: &Job, invoker: &str, mut executor: F) -> Vec<JobHistoryEntry>
+/// Com `stopped` (a sessão que chamou foi encerrada), não espera outra tentativa nem começa outro passo.
+pub fn execute_job<F>(job: &Job, invoker: &str, mut executor: F, stopped: impl Fn() -> bool) -> Vec<JobHistoryEntry>
 where
     F: FnMut(&str, &str) -> Result<String, String>,
 {
@@ -1476,7 +1477,7 @@ where
         JobRunStatus::Failed
     } else {
         let mut hops = 0;
-        loop {
+        'job: loop {
             hops += 1;
             let step = &job.steps[idx];
             last = (step.step_id, step.step_name.clone());
@@ -1502,12 +1503,16 @@ where
                 if ok {
                     break;
                 }
-                if retry && step.retry_interval_secs > 0 {
-                    std::thread::sleep(Duration::from_secs(step.retry_interval_secs));
+                let (pause, wait) = (Instant::now(), Duration::from_secs(if retry { step.retry_interval_secs } else { 0 }));
+                while pause.elapsed() < wait && !stopped() {
+                    std::thread::sleep(wait.saturating_sub(pause.elapsed()).min(Duration::from_millis(50)));
+                }
+                if retry && stopped() {
+                    break 'job JobRunStatus::Canceled;
                 }
             }
             match resolve_next_step(&job.steps, idx, if ok { step.on_success } else { step.on_fail }) {
-                StepTransition::Next(n) if hops < MAX_STEP_TRANSITIONS => idx = n,
+                StepTransition::Next(n) if hops < MAX_STEP_TRANSITIONS && !stopped() => idx = n,
                 StepTransition::Next(_) => break JobRunStatus::Canceled,
                 StepTransition::Finish(s) => break s,
             }

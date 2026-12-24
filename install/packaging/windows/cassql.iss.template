@@ -1,4 +1,4 @@
-﻿; Instalador grafico do casSQL para Windows (Inno Setup 6).
+; Instalador grafico do casSQL para Windows (Inno Setup 6).
 ; Os marcadores @...@ sao substituidos por install/packaging/build-windows.ps1.
 ;
 ; O wizard coleta a senha do login `sa`, valida a politica em tempo real, registra o
@@ -169,9 +169,9 @@ Source: "@ASSETS@\step-6-active.bmp";  Flags: dontcopy
 Source: "@ASSETS@\step-6-done.bmp";    Flags: dontcopy
 
 [Dirs]
-; Na atualizacao as pastas de dados e de log ja existem e nao sao tocadas.
-Name: "{code:GetDataDir}"; Permissions: admins-full; Components: service; Check: not IsUpgrade
-Name: "{code:GetLogDir}";  Permissions: admins-full; Components: service; Check: not IsUpgrade
+; Criadas e restritas em RestrictFolders (PrepareToInstall).
+Name: "{code:GetDataDir}"; Components: service; Check: not IsUpgrade
+Name: "{code:GetLogDir}";  Components: service; Check: not IsUpgrade
 
 ; Sem secao [Icons]: os atalhos sao criados em CreateShortcuts. Depois de cada
 ; atalho do [Icons] o Inno chama SHChangeNotify com SHCNF_FLUSH, que espera todos
@@ -479,6 +479,183 @@ begin
          ExpandConstant('{app}\bin\cassql-service.exe')) = 0);
 end;
 
+{ Sem valor (silencioso sem /DATADIR ou /LOGDIR): dentro da pasta de instalacao. }
+function GetDataDir(Param: String): String;
+begin
+  if WizardSilent() then Result := Trim(CmdDataDir) else Result := Trim(NetPage.Values[2]);
+  if Result = '' then Result := ExpandConstant('{app}\data');
+end;
+
+function GetLogDir(Param: String): String;
+begin
+  if WizardSilent() then Result := Trim(CmdLogDir) else Result := Trim(NetPage.Values[3]);
+  if Result = '' then Result := ExpandConstant('{app}\logs');
+end;
+
+function InProgramFiles(const Dir: String): Boolean;
+begin
+  Result := (Pos(Uppercase(ExpandConstant('{commonpf64}\')), Uppercase(Dir)) = 1)
+    or (Pos(Uppercase(ExpandConstant('{commonpf32}\')), Uppercase(Dir)) = 1);
+end;
+
+{ Fora de Program Files o Windows deixa qualquer usuario autenticado gravar nas
+  pastas novas. O servico roda como LocalSystem: quem grava na pasta do programa
+  controla o computador. Devolve o motivo para recusar a pasta, ou vazio. }
+function UnsafeAppDirReason(const Dir: String): String;
+var
+  rec: TFindRec;
+  name: String;
+begin
+  Result := '';
+  if InProgramFiles(Dir) then exit;
+
+  { X:\pasta: um nivel acima, um usuario comum poderia renomear a pasta de cima e
+    por outra no lugar, mesmo com a do casSQL protegida. }
+  if (Length(Dir) < 4) or (Dir[2] <> ':') or (Pos('\', Copy(Dir, 4, Length(Dir))) > 0) then
+  begin
+    { A atualizacao nao escolhe pasta: recusar deixaria a versao antiga, sem protecao nenhuma. }
+    if UpgradeMode then
+    begin
+      Log('casSQL: AVISO: ' + Dir + ' depende das permissoes das pastas acima dela. Prefira Program Files.');
+      exit;
+    end;
+    Result := 'Escolha uma pasta dentro de ' + ExpandConstant('{commonpf64}')
+      + ' ou diretamente na raiz de um disco local, como C:\casSQL.';
+    exit;
+  end;
+
+  if FindFirst(Dir, rec) then
+  try
+    if (rec.Attributes and FILE_ATTRIBUTE_REPARSE_POINT) <> 0 then
+    begin
+      Result := 'A pasta ' + Dir + ' é um atalho (junção) para outro local. Escolha uma pasta comum.';
+      exit;
+    end;
+  finally
+    FindClose(rec);
+  end;
+
+  { Pasta desta instalacao, ou os dados que a desinstalacao preservou. }
+  if UpgradeMode or ServiceIsOurs() then exit;
+  if FindFirst(Dir + '\*', rec) then
+  try
+    repeat
+      name := Lowercase(rec.Name);
+      if (name <> '.') and (name <> '..') and (name <> 'data') and (name <> 'logs')
+         and (name <> 'sa-password.txt') then
+      begin
+        Result := 'A pasta ' + Dir + ' já contém outros arquivos. Escolha uma pasta nova ou vazia.';
+        exit;
+      end;
+    until not FindNext(rec);
+  finally
+    FindClose(rec);
+  end;
+end;
+
+{ Troca as permissoes herdadas por SYSTEM e Administradores (SIDs: os nomes mudam
+  com o idioma do Windows). Users: acesso extra, ou vazio. }
+function Icacls(const Path, Params: String): Boolean;
+var
+  rc: Integer;
+begin
+  { Sem a barra final: em "E:\dados\" ela escaparia a aspa. }
+  Result := Exec(ExpandConstant('{sys}\icacls.exe'), '"' + RemoveBackslashUnlessRoot(Path) + '" ' + Params,
+    '', SW_HIDE, ewWaitUntilTerminated, rc) and (rc = 0);
+  if not Result then
+    Log('casSQL: icacls falhou (' + IntToStr(rc) + ') em ' + Path);
+end;
+
+function RestrictPath(const Path, Inherit, Users: String): Boolean;
+begin
+  Result := Icacls(Path, '/setowner *S-1-5-32-544') and Icacls(Path, '/reset')
+    and Icacls(Path, '/inheritance:r /grant:r *S-1-5-18:' + Inherit + 'F *S-1-5-32-544:' + Inherit + 'F' + Users);
+end;
+
+{ Atualizacao: retira so Todos, Usuarios autenticados e Usuarios de uma pasta que
+  ja e do casSQL; acessos dados pelo administrador a outras contas ficam. }
+function CloseToUsers(const Dir, OwnFile: String): Boolean;
+begin
+  Result := not FileExists(Dir + '\' + OwnFile)
+    or (Icacls(Dir, '/inheritance:d') and Icacls(Dir, '/remove:g *S-1-1-0 *S-1-5-11 *S-1-5-32-545'));
+end;
+
+{ Pasta de dados ou de logs: restrita quando e nova, vazia ou ja do casSQL. Uma
+  pasta com outros arquivos pode ser compartilhada e fica como esta (o servidor
+  avisa no log). }
+function RestrictDataDir(const Dir, OwnFile: String): Boolean;
+var
+  rec: TFindRec;
+  empty: Boolean;
+begin
+  Result := False;
+  if not ForceDirectories(Dir) then exit;
+  if Length(RemoveBackslashUnlessRoot(Dir)) <= 3 then
+  begin
+    Log('casSQL: raiz de disco, permissoes mantidas: ' + Dir);
+    Result := True;
+    exit;
+  end;
+  empty := True;
+  if FindFirst(Dir + '\*', rec) then
+  try
+    repeat
+      if (rec.Name <> '.') and (rec.Name <> '..') then empty := False;
+    until not FindNext(rec);
+  finally
+    FindClose(rec);
+  end;
+  if empty or FileExists(Dir + '\' + OwnFile) then
+    Result := RestrictPath(Dir, '(OI)(CI)', '')
+  else
+  begin
+    Log('casSQL: pasta com outros arquivos, permissoes mantidas: ' + Dir);
+    Result := True;
+  end;
+end;
+
+{ Antes de copiar qualquer arquivo. Devolve o erro, ou vazio. }
+function RestrictFolders(): String;
+var
+  app: String;
+begin
+  Result := '';
+  app := ExpandConstant('{app}');
+  if not InProgramFiles(app) then
+    if not (ForceDirectories(app)
+        and RestrictPath(app, '(OI)(CI)', ' *S-1-5-32-545:(OI)(CI)RX')) then
+    begin
+      Result := 'Não foi possível proteger a pasta ' + app + ' contra alteração por usuários comuns.';
+      exit;
+    end;
+  if UpgradeMode then
+  begin
+    { Arquivos ja existentes podem ter permissao ou dono proprios, que a pasta nao muda. }
+    if not InProgramFiles(app) and DirExists(app + '\bin') then
+      if not (Icacls(app + '\bin', '/setowner *S-1-5-32-544 /T /L') and Icacls(app + '\bin', '/reset /T /L')) then
+        Result := 'Não foi possível proteger os programas em ' + app + '\bin.';
+    if FileExists(app + '\sa-password.txt') and not RestrictPath(app + '\sa-password.txt', '', '') then
+      Result := 'Não foi possível proteger o arquivo ' + app + '\sa-password.txt.';
+    { Pastas em outro local: o servidor protege security.json e as chaves e avisa no log. }
+    if not (CloseToUsers(app + '\data', 'security.json') and CloseToUsers(app + '\logs', 'cassql.log')) then
+      Result := 'Não foi possível restringir o acesso às pastas de dados e de logs.';
+    exit;
+  end;
+  if not IsComponentSelected('service') then exit;
+  if not (RestrictDataDir(GetDataDir(''), 'security.json') and RestrictDataDir(GetLogDir(''), 'cassql.log')) then
+    Result := 'Não foi possível restringir o acesso às pastas de dados e de logs.';
+end;
+
+{ Versao mais nova que muda o formato marca catalog.json com o byte 0xFF no inicio
+  (refuse_newer_format, em cassql-core). }
+function NewerFormat(const Dir: String): Boolean;
+var
+  raw: AnsiString;
+begin
+  Result := LoadStringFromFile(Dir + '\catalog.json', raw) and (Length(raw) > 0);
+  if Result then Result := Ord(raw[1]) = 255;
+end;
+
 { Roda antes de copiar arquivos, inclusive em modo silencioso. Um texto nao vazio
   aborta a instalacao e e mostrado ao usuario (codigo de saida 7 no silencioso). }
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -486,8 +663,27 @@ var
   path: String;
   rc: Integer;
 begin
-  Result := '';
-  if not IsComponentSelected('service') then exit;
+  Result := UnsafeAppDirReason(ExpandConstant('{app}'));
+  if Result <> '' then
+  begin
+    Log('casSQL: pasta de instalacao recusada: ' + Result);
+    exit;
+  end;
+  { Antes de parar o servico e de mudar permissoes. A atualizacao mantem a pasta atual. }
+  if UpgradeMode then path := ExpandConstant('{app}\data') else path := GetDataDir('');
+  if NewerFormat(path) then
+  begin
+    Log('casSQL: pasta de dados de versao mais nova: ' + path);
+    Result := 'A pasta de dados foi gravada por uma versão mais nova do casSQL: abra-a com essa versão.' + #13#10
+      + '    ' + path + #13#10#13#10
+      + 'Nada foi alterado; não restaure nem apague arquivos.';
+    exit;
+  end;
+  if not IsComponentSelected('service') then
+  begin
+    Result := RestrictFolders();
+    exit;
+  end;
 
   { A senha so e obrigatoria quando ha servico: instalar so as ferramentas em
     modo silencioso nao precisa dela. A atualizacao mantem a senha atual. }
@@ -500,7 +696,11 @@ begin
     exit;
   end;
 
-  if not ServiceImagePath(path) then exit;
+  if not ServiceImagePath(path) then
+  begin
+    Result := RestrictFolders();
+    exit;
+  end;
 
   if not ServiceIsOurs() then
   begin
@@ -520,6 +720,7 @@ begin
     ewWaitUntilTerminated, rc);
   { net stop: 0 parou um servico em execucao; 2 ele ja estava parado. }
   ServiceRestartPending := rc = 0;
+  Result := RestrictFolders();
 end;
 
 procedure InitializeWizard;
@@ -759,19 +960,6 @@ begin
   if WizardSilent() then Result := Trim(CmdListen) else Result := Trim(NetPage.Values[1]);
 end;
 
-{ Sem valor (silencioso sem /DATADIR ou /LOGDIR): dentro da pasta de instalacao. }
-function GetDataDir(Param: String): String;
-begin
-  if WizardSilent() then Result := Trim(CmdDataDir) else Result := Trim(NetPage.Values[2]);
-  if Result = '' then Result := ExpandConstant('{app}\data');
-end;
-
-function GetLogDir(Param: String): String;
-begin
-  if WizardSilent() then Result := Trim(CmdLogDir) else Result := Trim(NetPage.Values[3]);
-  if Result = '' then Result := ExpandConstant('{app}\logs');
-end;
-
 function UseGeneratedPassword(): Boolean;
 begin
   if WizardSilent() then Result := CmdGenerate else Result := GenerateCheck.Checked;
@@ -888,10 +1076,21 @@ begin
   { Em instalacao silenciosa nao ha pagina final para exibir a senha gerada,
     entao ela e gravada ao lado dos binarios para quem automatizou a instalacao. }
   if WizardSilent() and (GeneratedPassword <> '') then
+  begin
+    { Restringe o arquivo ainda vazio: a senha nunca fica legivel a outros usuarios. }
+    if not (SaveStringToFile(ExpandConstant('{app}\sa-password.txt'), '', False)
+        and RestrictPath(ExpandConstant('{app}\sa-password.txt'), '', '')) then
+    begin
+      Log('casSQL: nao foi possivel proteger sa-password.txt; a senha nao foi gravada.');
+      SuppressibleMsgBox('Não foi possível proteger o arquivo da senha gerada, então ela não foi '
+        + 'gravada. Repita a instalação com /SAPASSWORD.', mbError, MB_OK, IDOK);
+      exit;
+    end;
     SaveStringToFile(ExpandConstant('{app}\sa-password.txt'),
       'Senha gerada para o login `sa` do casSQL.' + #13#10
       + 'Guarde-a e apague este arquivo.' + #13#10#13#10
-      + GeneratedPassword + #13#10, False);
+      + GeneratedPassword + #13#10, True);
+  end;
 
   Result := True;
 end;

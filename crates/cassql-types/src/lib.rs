@@ -16,21 +16,26 @@ pub use decimal::{divide_by_zero_error, format_decimal, overflow_error, SqlDecim
 
 /// TYP: cancelamento cooperativo (TDS ATTENTION). O servidor marca o spid; WAITFOR e laços longos consultam.
 pub mod cancel {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     use std::sync::Mutex;
     static PENDING: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+    // Sem pedido nenhum, a consulta não pega a trava: o corpo de uma função roda a cada linha.
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
     pub fn request(spid: u16) {
         if let Ok(mut v) = PENDING.lock() {
             if !v.contains(&spid) {
                 v.push(spid);
             }
+            COUNT.store(v.len(), SeqCst);
         }
     }
     pub fn requested(spid: u16) -> bool {
-        PENDING.lock().map(|v| v.contains(&spid)).unwrap_or(false)
+        COUNT.load(SeqCst) != 0 && PENDING.lock().map(|v| v.contains(&spid)).unwrap_or(false)
     }
     pub fn clear(spid: u16) {
         if let Ok(mut v) = PENDING.lock() {
             v.retain(|s| *s != spid);
+            COUNT.store(v.len(), SeqCst);
         }
     }
 }

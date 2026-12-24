@@ -3287,6 +3287,7 @@ fn stmt_name(s: &Statement) -> &'static str {
         S::CreateServerRole { .. } => "CREATE SERVER ROLE",
         S::DropServerRole { .. } => "DROP SERVER ROLE",
         S::AlterServerRole { .. } => "ALTER SERVER ROLE",
+        S::AlterAuthorization { .. } => "ALTER AUTHORIZATION",
         S::CryptoDdl { .. } => "CRYPTOGRAPHY",
         S::Backup { .. } => "BACKUP",
         S::Restore { .. } => "RESTORE",

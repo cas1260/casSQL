@@ -17,7 +17,7 @@ use cassql_sql_parser::{
 };
 use cassql_storage::RowId;
 use cassql_txn::{LockMode, LockResource};
-use cassql_types::{Collation, SqlType, SqlValue};
+use cassql_types::{collation::{comparable, fold_char}, Collation, SqlType, SqlValue};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
@@ -1046,6 +1046,7 @@ fn exec_select_var_assign(
                     .unwrap_or(SqlValue::Null);
                 let next = apply_assign_op(&cur, *op, &rhs)?;
                 session.variables.insert(key, next);
+                session.effects += 1;
             }
         }
     }
@@ -1108,7 +1109,7 @@ pub fn eval_from_and_where(
     let mut combined = eval_table_with_joins(engine, session, &from[0], ctes, outer_row)?;
     for extra in &from[1..] {
         let right = eval_table_with_joins(engine, session, extra, ctes, outer_row)?;
-        combined = cross_join_tables(combined, right);
+        combined = cross_join_tables(engine, session, combined, right)?;
     }
 
     if let Some(wc) = where_clause {
@@ -1154,32 +1155,38 @@ fn try_index_seek_table(
     if eq_preds.is_empty() {
         return Ok(None);
     }
-    // RT: com outra transacao ativa a varredura (committed_scan) cuida da visibilidade; o seek leria nao confirmado.
-    if !engine
-        .txn
-        .lock()
-        .unwrap()
-        .other_active_undo(session.current_txn)
-        .is_empty()
-    {
-        return Ok(None);
-    }
-
-    let (tbl_meta, rids_opt) = {
+    let meta = {
         let cat = engine.catalog.lock().unwrap();
         let (db, schema, tbl_name) = resolve_object_with_synonym(&cat, &session.current_db, name);
-        let Some(meta) = cat.get_table_in_db(&db, &schema, &tbl_name).cloned() else {
+        match cat.get_table_in_db(&db, &schema, &tbl_name) {
+            Some(meta) if !cat.storage_ref().list_table_indexes(&meta.storage_key).is_empty() => meta.clone(),
+            _ => return Ok(None),
+        }
+    };
+
+    // Acquire table IS lock if inside an explicit transaction (a espera nunca segura o catálogo)
+    if let Some(tid) = session.current_txn {
+        crate::lock_wait(engine, session, tid, LockResource::Table(meta.storage_key.clone()), LockMode::IntentShared)?;
+    }
+
+    let raw_rows: Vec<Vec<u8>> = {
+        let mut cat = engine.catalog.lock().unwrap();
+        // RT: com outra transacao ativa na tabela a varredura (committed_scan) cuida da visibilidade; o seek leria nao confirmado.
+        // Conferência, busca e leitura ficam sob a mesma trava: toda escrita passa pelo catálogo e registra o undo nele.
+        if engine.txn.lock().unwrap().others_changed(session.current_txn, &meta.storage_key) {
             return Ok(None);
-        };
-        let storage = cat.storage_ref();
+        }
+        let storage = cat.storage();
         let indexes = storage.list_table_indexes(&meta.storage_key);
         if indexes.is_empty() {
             return Ok(None);
         }
         let mut matched_rids: Option<Vec<RowId>> = None;
+        let mut exact: Option<(usize, &str)> = None;
         for idx in &indexes {
-            if idx.columns.len() == 1 {
-                let idx_col = &idx.columns[0];
+            if let [place] = idx.column_indices[..] {
+                // Pela posição: o nome guardado no índice é o de quando ele foi criado, e a coluna pode ter sido renomeada.
+                let Some(idx_col) = meta.columns.get(place).map(|c| &c.name) else { continue };
                 if let Some((_, lit_val)) = eq_preds
                     .iter()
                     .find(|(c, _)| c.eq_ignore_ascii_case(idx_col))
@@ -1206,44 +1213,42 @@ fn try_index_seek_table(
                     if !family_ok {
                         continue;
                     }
-                    if let Ok(rids) = storage.index_seek(&idx.name, std::slice::from_ref(lit_val)) {
+                    let found = match lit_val {
+                        // A coluna calculada sem PERSISTED é recalculada na leitura, e o valor pode não ser o gravado na linha.
+                        SqlValue::String(_) if session.collation != Collation::default() || (meta.columns[place].computed_expr.is_some() && !meta.columns[place].is_persisted) => continue,
+                        SqlValue::String(_) => storage.index_text_rows(&idx.name, lit_val),
+                        _ => storage.index_seek(&idx.name, std::slice::from_ref(lit_val)).map(Some),
+                    };
+                    if let Ok(Some(rids)) = found {
+                        // A coluna que distingue maiúsculas e acentos fica só com o texto procurado, sem contar os espaços no fim.
+                        let collation = meta.columns[place].collation.to_ascii_uppercase();
+                        if let (SqlValue::String(text), true) = (lit_val, collation.contains("_CS_AS") || collation.contains("_BIN")) {
+                            exact = Some((place, text.trim_end_matches(' ')));
+                        }
                         matched_rids = Some(rids);
                         break;
                     }
                 }
             }
         }
-        (meta, matched_rids)
-    };
-
-    let Some(rids) = rids_opt else {
-        return Ok(None);
-    };
-
-    // Acquire table IS lock if inside an explicit transaction
-    if let Some(tid) = session.current_txn {
-        let lm = engine.txn.lock().unwrap().lock_manager().clone();
-        lm.acquire(
-            tid,
-            LockResource::Table(tbl_meta.storage_key.clone()),
-            LockMode::IntentShared,
-            cassql_core::det::lock_timeout_ms(5000),
-        )?;
-    }
-
-    let raw_rows: Vec<Vec<u8>> = {
-        let cat = engine.catalog.lock().unwrap();
-        let storage = cat.storage_ref();
+        let Some(rids) = matched_rids else {
+            return Ok(None);
+        };
         let mut out = Vec::with_capacity(rids.len());
         for rid in rids {
-            if let Some(bytes) = storage.get_row(rid)? {
+            let Some(bytes) = storage.get_row(rid)? else { continue };
+            let other_text = |(place, text): (usize, &str)| {
+                let values: Vec<SqlValue> = serde_json::from_slice(&bytes).unwrap_or_default();
+                matches!(values.get(place), Some(SqlValue::String(value)) if value.trim_end_matches(' ') != text)
+            };
+            if !exact.is_some_and(other_text) {
                 out.push(bytes);
             }
         }
         out
     };
 
-    let rel = build_rel_table_from_raw(engine, session, &tbl_meta, raw_rows, alias, ctes, outer_row)?;
+    let rel = build_rel_table_from_raw(engine, session, &meta, raw_rows, alias, ctes, outer_row)?;
     Ok(Some(rel))
 }
 
@@ -1314,7 +1319,7 @@ pub fn eval_table_with_joins(
             }
             JoinType::Cross => {
                 let right = eval_table_factor(engine, session, &join.relation, ctes, outer_row)?;
-                left = cross_join_tables(left, right);
+                left = cross_join_tables(engine, session, left, right)?;
             }
             jt => {
                 let right = eval_table_factor(engine, session, &join.relation, ctes, outer_row)?;
@@ -1389,9 +1394,13 @@ fn eval_apply_join(
             values: vec![SqlValue::Null; left.bindings.len()],
             outer: outer_row,
         };
-        if let Ok(rrel) = eval_table_factor(engine, session, right_factor, ctes, Some(&empty)) {
-            out_bindings.extend(rrel.bindings);
-            out_typed.extend(rrel.typed_cols);
+        match eval_table_factor(engine, session, right_factor, ctes, Some(&empty)) {
+            Ok(rrel) => {
+                out_bindings.extend(rrel.bindings);
+                out_typed.extend(rrel.typed_cols);
+            }
+            Err(e) if crate::is_wait_error(&e) => return Err(e),
+            Err(_) => {}
         }
     }
 
@@ -1402,13 +1411,14 @@ fn eval_apply_join(
     })
 }
 
-fn cross_join_tables(left: RelTable, right: RelTable) -> RelTable {
+fn cross_join_tables(engine: &Engine, session: &SessionState, left: RelTable, right: RelTable) -> CasResult<RelTable> {
     let mut bindings = left.bindings;
     bindings.extend(right.bindings);
     let mut typed_cols = left.typed_cols;
     typed_cols.extend(right.typed_cols);
     let mut rows = Vec::with_capacity(left.rows.len().saturating_mul(right.rows.len()));
     for lr in &left.rows {
+        crate::ensure_not_killed(engine, session)?;
         for rr in &right.rows {
             let mut r = Vec::with_capacity(lr.len() + rr.len());
             r.extend_from_slice(lr);
@@ -1416,11 +1426,11 @@ fn cross_join_tables(left: RelTable, right: RelTable) -> RelTable {
             rows.push(r);
         }
     }
-    RelTable {
+    Ok(RelTable {
         bindings,
         typed_cols,
         rows,
-    }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1452,51 +1462,31 @@ fn eval_join(
     }
     typed_cols.extend(right_typed);
 
-    // Hash Join fast path when ON clause contains a pure equi-join key between left & right
-    if let Some(on_expr) = on {
-        if let Some((l_key_expr, r_key_expr)) = extract_equi_join_keys(on_expr, &left.bindings, &right.bindings) {
-            return eval_hash_join(
-                engine,
-                session,
-                left,
-                right,
-                bindings,
-                typed_cols,
-                join_type,
-                on_expr,
-                &l_key_expr,
-                &r_key_expr,
-                ctes,
-                outer_row,
-            );
-        }
-    }
-
-    // Nested Loop Join fallback
+    let mut parts = Vec::new();
+    on.into_iter().for_each(|on| and_parts(on, &mut parts));
+    let seen = Default::default();
+    let keys = join_keys(engine, session, &parts, &left, &right, ctes, outer_row, &seen)?;
     let mut rows = Vec::new();
     let mut right_matched = vec![false; right.rows.len()];
+    let mut pair = RowContext { columns: bindings, values: Vec::with_capacity(left_len + right_len), outer: outer_row };
 
-    for lr in &left.rows {
+    for (li, lr) in left.rows.iter().enumerate() {
+        crate::check_pairs(engine, session, &seen)?;
+        let found = keys.as_ref().map(|(left_keys, map)| {
+            left_keys[li].as_ref().and_then(|key| map.get(key)).map_or(&[][..], Vec::as_slice)
+        });
+        pair.values.clear();
+        pair.values.extend_from_slice(lr);
         let mut l_matched = false;
-        for (ri, rr) in right.rows.iter().enumerate() {
-            let mut combined = Vec::with_capacity(left_len + right_len);
-            combined.extend_from_slice(lr);
-            combined.extend_from_slice(rr);
-            let ok = match on {
-                Some(cond) => {
-                    let rctx = RowContext {
-                        columns: bindings.clone(),
-                        values: combined.clone(),
-                        outer: outer_row,
-                    };
-                    eval_bool(engine, session, cond, &rctx, ctes, None)?
-                }
-                None => true,
-            };
-            if ok {
+        for i in 0..found.map_or(right.rows.len(), <[usize]>::len) {
+            crate::check_pairs(engine, session, &seen)?;
+            let ri = found.map_or(i, |found| found[i]);
+            pair.values.truncate(left_len);
+            pair.values.extend_from_slice(&right.rows[ri]);
+            if pair_matches(engine, session, &parts, &pair, ctes)? {
                 l_matched = true;
                 right_matched[ri] = true;
-                rows.push(combined);
+                rows.push(pair.values.clone());
             }
         }
         if !l_matched && matches!(join_type, JoinType::Left | JoinType::Full) {
@@ -1518,101 +1508,102 @@ fn eval_join(
     }
 
     Ok(RelTable {
-        bindings,
+        bindings: pair.columns,
         typed_cols,
         rows,
     })
 }
 
+/// Todas as partes do ON valem para o par. O erro de conversão só conta se nenhuma outra parte descartar o par: a ordem em que elas
+/// foram escritas não muda o resultado.
+fn pair_matches(engine: &Engine, session: &mut SessionState, parts: &[&Expr], pair: &RowContext<'_>, ctes: &CteMap) -> CasResult<bool> {
+    let mut failed = None;
+    for part in parts {
+        match eval_bool(engine, session, part, pair, ctes, None) {
+            Ok(true) => {}
+            Ok(false) => return Ok(false),
+            Err(error @ CasError::Sql { number: 241 | 245 | 8114 | 8169, .. }) => {
+                failed.get_or_insert(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    failed.map_or(Ok(true), Err)
+}
+
+/// Chave de cada linha da esquerda (`None` se for NULL) e posições das linhas da direita por chave, pela primeira igualdade do ON em
+/// que todos os valores dos dois lados têm o mesmo tipo; sem nenhuma, pela primeira em que cada lado tem um tipo só, com os valores na
+/// forma em que o `=` os compara. Se algum não converte, ou se a expressão dá erro, vale a comparação par a par: o erro só conta se
+/// algum par chegar a ele. O da espera por trava, o KILL e o cancelamento encerram o comando.
 #[allow(clippy::too_many_arguments)]
-fn eval_hash_join(
+fn join_keys(
     engine: &Engine,
     session: &mut SessionState,
-    left: RelTable,
-    right: RelTable,
-    bindings: Vec<ColumnBinding>,
-    typed_cols: Vec<TypedColumn>,
-    join_type: JoinType,
-    on_expr: &Expr,
-    l_key_expr: &Expr,
-    r_key_expr: &Expr,
+    parts: &[&Expr],
+    left: &RelTable,
+    right: &RelTable,
     ctes: &CteMap,
     outer_row: Option<&RowContext<'_>>,
-) -> CasResult<RelTable> {
+    seen: &std::cell::Cell<usize>,
+) -> CasResult<Option<JoinKeys>> {
     let collation = session.collation;
-    let left_len = left.bindings.len();
-    let right_len = right.bindings.len();
-
-    // Build hash table on right side
-    let mut hash_map: HashMap<Vec<u8>, Vec<usize>> = HashMap::with_capacity(right.rows.len());
-    for (ri, rr) in right.rows.iter().enumerate() {
-        let rctx = RowContext {
-            columns: right.bindings.clone(),
-            values: rr.clone(),
-            outer: outer_row,
-        };
-        let kv = eval_expr(engine, session, r_key_expr, &rctx, ctes, None)?;
-        if !kv.is_null() {
-            let hkey = sql_value_group_key(&[kv], collation);
-            hash_map.entry(hkey).or_default().push(ri);
-        }
-    }
-
-    let mut rows = Vec::new();
-    let mut right_matched = vec![false; right.rows.len()];
-
-    for lr in &left.rows {
-        let lctx = RowContext {
-            columns: left.bindings.clone(),
-            values: lr.clone(),
-            outer: outer_row,
-        };
-        let lkv = eval_expr(engine, session, l_key_expr, &lctx, ctes, None)?;
-        let mut l_matched = false;
-        if !lkv.is_null() {
-            let hkey = sql_value_group_key(&[lkv], collation);
-            if let Some(candidates) = hash_map.get(&hkey) {
-                for &ri in candidates {
-                    let rr = &right.rows[ri];
-                    let mut combined = Vec::with_capacity(left_len + right_len);
-                    combined.extend_from_slice(lr);
-                    combined.extend_from_slice(rr);
-                    let rctx = RowContext {
-                        columns: bindings.clone(),
-                        values: combined.clone(),
-                        outer: outer_row,
-                    };
-                    if eval_bool(engine, session, on_expr, &rctx, ctes, None)? {
-                        l_matched = true;
-                        right_matched[ri] = true;
-                        rows.push(combined);
+    for convert in [false, true] {
+        for part in parts {
+            let Some((left_key, right_key)) = extract_equi_join_keys(part, &left.bindings, &right.bindings) else {
+                continue;
+            };
+            let mut values = |rel: &RelTable, key: &Expr| -> CasResult<Option<Vec<SqlValue>>> {
+                let mut row = RowContext { columns: rel.bindings.clone(), values: Vec::new(), outer: outer_row };
+                let mut out = Vec::with_capacity(rel.rows.len());
+                for values in &rel.rows {
+                    crate::check_pairs(engine, session, seen)?;
+                    row.values.clone_from(values);
+                    match eval_expr(engine, session, key, &row, ctes, None) {
+                        Ok(value) => out.push(value),
+                        Err(e) if crate::is_wait_error(&e) => return Err(e),
+                        Err(_) => return Ok(None),
                     }
                 }
+                Ok(Some(out))
+            };
+            let Some(right_values) = values(right, &right_key)? else { continue };
+            let Some(left_values) = values(left, &left_key)? else { continue };
+            let sample = |values: &[SqlValue]| values.iter().find(|v| convert && !v.is_null()).cloned();
+            let (left_sample, right_sample) = (sample(&left_values), sample(&right_values));
+            let mut kind = None;
+            let Some(right_keys) = side_keys(right_values, left_sample.as_ref(), &mut kind, collation) else { continue };
+            if convert {
+                kind = None;
             }
-        }
-        if !l_matched && matches!(join_type, JoinType::Left | JoinType::Full) {
-            let mut combined = Vec::with_capacity(left_len + right_len);
-            combined.extend_from_slice(lr);
-            combined.resize(left_len + right_len, SqlValue::Null);
-            rows.push(combined);
+            let Some(left_keys) = side_keys(left_values, right_sample.as_ref(), &mut kind, collation) else { continue };
+            let mut map = RowsByKey::with_capacity(right_keys.len());
+            for (i, key) in right_keys.into_iter().enumerate() {
+                if let Some(key) = key {
+                    map.entry(key).or_default().push(i);
+                }
+            }
+            return Ok(Some((left_keys, map)));
         }
     }
+    Ok(None)
+}
 
-    if matches!(join_type, JoinType::Right | JoinType::Full) {
-        for (ri, rr) in right.rows.iter().enumerate() {
-            if !right_matched[ri] {
-                let mut combined = vec![SqlValue::Null; left_len];
-                combined.extend_from_slice(rr);
-                rows.push(combined);
-            }
+/// Chaves de um lado do JOIN, se todos os valores têm o tipo `kind`; com `other`, um valor do outro lado, na forma em que o `=` compara.
+fn side_keys(values: Vec<SqlValue>, other: Option<&SqlValue>, kind: &mut Option<u8>, collation: Collation) -> Option<Vec<Option<Vec<u8>>>> {
+    values.into_iter().map(|value| {
+        if value.is_null() {
+            return Some(None);
         }
-    }
-
-    Ok(RelTable {
-        bindings,
-        typed_cols,
-        rows,
-    })
+        let converted = match other {
+            Some(other) => Some(comparable(&value, other).ok()??),
+            None => None,
+        };
+        let key = pair_key(value, collation);
+        if key[0] == 0x0C || *kind.get_or_insert(key[0]) != key[0] {
+            return None;
+        }
+        Some(Some(converted.map_or(key, |value| pair_key(value, collation))))
+    }).collect()
 }
 
 fn extract_equi_join_keys(
@@ -1645,6 +1636,149 @@ fn extract_equi_join_keys(
             }
         }
         _ => None,
+    }
+}
+
+fn and_parts<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+    match e {
+        Expr::Binary { left, op: BinOp::And, right } => {
+            and_parts(left, out);
+            and_parts(right, out);
+        }
+        e => out.push(e),
+    }
+}
+
+/// Chave de um lado da igualdade: igual sempre que o `=` é, com a mesma dobra de letras (`fold_char`). Em `datetimeoffset`, ele compara o
+/// instante, e não o fuso.
+fn pair_key(value: SqlValue, collation: Collation) -> Vec<u8> {
+    let value = match value {
+        SqlValue::String(s) if !collation.is_case_sensitive() => {
+            let accents = collation != Collation::SqlLatin1GeneralCp1CiAi;
+            SqlValue::String(s.chars().map(|c| match fold_char(c) {
+                (_, accent) if accents && accent != 0 => char::from_u32(accent).unwrap_or(c),
+                (base, _) => base,
+            }).collect())
+        }
+        SqlValue::DateTimeOffset(instant, _) => SqlValue::DateTimeOffset(instant, 0),
+        value => value,
+    };
+    sql_value_group_key(&[value], collation)
+}
+
+/// Posições das linhas por chave.
+type RowsByKey = HashMap<Vec<u8>, Vec<usize>>;
+/// Chave de cada linha da esquerda e linhas da direita por chave.
+type JoinKeys = (Vec<Option<Vec<u8>>>, RowsByKey);
+
+/// FROM de um UPDATE ou DELETE cujo alvo não está nele: produto cartesiano com a tabela alvo, sem guardar os pares. Cada linha do
+/// alvo vale uma vez, com a primeira linha do FROM que satisfaz o WHERE (qual delas, o SQL Server também não garante).
+/// ponytail: sem igualdade entre o alvo e o FROM, o tempo cresce com o produto das duas tabelas.
+pub(crate) struct OutsidePairs {
+    rel: RelTable,
+    /// Partes do WHERE que só citam o alvo, e as que citam os dois; as só do FROM já filtraram `rel`.
+    own: Vec<Expr>,
+    both: Vec<Expr>,
+    /// Chave do alvo, tipo e linhas de `rel` por chave.
+    key: Option<(Expr, u8, RowsByKey)>,
+    seen: std::cell::Cell<usize>,
+}
+
+impl OutsidePairs {
+    pub(crate) fn new(
+        engine: &Engine,
+        session: &mut SessionState,
+        from: &[TableWithJoins],
+        where_clause: Option<&Expr>,
+        ctes: &CteMap,
+        target: &[ColumnBinding],
+    ) -> CasResult<Self> {
+        let mut rel = eval_from_and_where(engine, session, from, None, ctes, None)?;
+        let mut parts = Vec::new();
+        where_clause.into_iter().for_each(|w| and_parts(w, &mut parts));
+        let (mut own, mut both, mut only_from) = (Vec::new(), Vec::new(), Vec::new());
+        for part in parts {
+            let mut sides = (false, false, false);
+            expr_column_sides(part, target, &rel.bindings, &mut sides);
+            match sides {
+                (_, false, false) => own.push(part.clone()),
+                (false, true, false) => only_from.push(part),
+                _ => both.push(part.clone()),
+            }
+        }
+        let row = |rel: &RelTable, values: Vec<SqlValue>| RowContext { columns: rel.bindings.clone(), values, outer: None };
+        if !only_from.is_empty() {
+            let mut kept = Vec::new();
+            'rows: for values in std::mem::take(&mut rel.rows) {
+                let rctx = row(&rel, values);
+                for part in &only_from {
+                    if !eval_bool(engine, session, part, &rctx, ctes, None)? {
+                        continue 'rows;
+                    }
+                }
+                kept.push(rctx.values);
+            }
+            rel.rows = kept;
+        }
+        let mut key = None;
+        if let Some((left, right)) = both.iter().find_map(|part| extract_equi_join_keys(part, target, &rel.bindings)) {
+            let mut map = RowsByKey::new();
+            for (i, values) in rel.rows.iter().enumerate() {
+                let value = eval_expr(engine, session, &right, &row(&rel, values.clone()), ctes, None)?;
+                if !value.is_null() {
+                    map.entry(pair_key(value, session.collation)).or_default().push(i);
+                }
+            }
+            // O primeiro byte da chave é o tipo: com tipos diferentes, valores iguais têm chaves diferentes, e vale a comparação
+            // par a par; em `vector`, também.
+            let kinds: HashSet<u8> = map.keys().map(|k| k[0]).collect();
+            key = kinds.iter().next().filter(|kind| kinds.len() == 1 && **kind != 0x0C).map(|kind| (left, *kind, map));
+        }
+        Ok(Self { rel, own, both, key, seen: Default::default() })
+    }
+
+    /// Contexto do alvo com a primeira linha do FROM que o casa.
+    pub(crate) fn first(
+        &self,
+        engine: &Engine,
+        session: &mut SessionState,
+        mut row: RowContext<'static>,
+        ctes: &CteMap,
+    ) -> CasResult<Option<RowContext<'static>>> {
+        crate::check_pairs(engine, session, &self.seen)?;
+        if self.rel.rows.is_empty() {
+            return Ok(None);
+        }
+        for part in &self.own {
+            if !eval_bool(engine, session, part, &row, ctes, None)? {
+                return Ok(None);
+            }
+        }
+        let mut found: Option<&[usize]> = None;
+        if let Some((left, kind, map)) = &self.key {
+            let value = eval_expr(engine, session, left, &row, ctes, None)?;
+            if value.is_null() {
+                return Ok(None);
+            }
+            let key = pair_key(value, session.collation);
+            if key[0] == *kind {
+                found = Some(map.get(&key).map_or(&[], Vec::as_slice));
+            }
+        }
+        let width = row.values.len();
+        row.columns.extend(self.rel.bindings.iter().cloned());
+        'pairs: for i in 0..found.map_or(self.rel.rows.len(), <[usize]>::len) {
+            crate::check_pairs(engine, session, &self.seen)?;
+            row.values.truncate(width);
+            row.values.extend_from_slice(&self.rel.rows[found.map_or(i, |found| found[i])]);
+            for part in &self.both {
+                if !eval_bool(engine, session, part, &row, ctes, None)? {
+                    continue 'pairs;
+                }
+            }
+            return Ok(Some(row));
+        }
+        Ok(None)
     }
 }
 
@@ -2027,7 +2161,9 @@ fn eval_table_function(
         cat.get_function_in_db(&db, &schema, name.name()).cloned()
     };
     if let Some(udf) = udf_opt {
-        let rs = procedural::exec_table_udf(engine, session, &udf, &eval_args)?;
+        let rs = crate::sec::in_module(engine, session, &udf.database, &udf.definition_sql, |s| {
+            procedural::exec_table_udf(engine, s, &udf, &eval_args)
+        })?;
         let mut rel = RelTable::from_result_set(rs, Some(table_alias));
         if let Some(a) = alias {
             rel.apply_alias(a);
@@ -2082,6 +2218,7 @@ fn eval_named_table(
         && name.database().unwrap_or(&session.current_db).eq_ignore_ascii_case("msdb")
         && cassql_agent::AgentManager::is_msdb_table(raw_name)
     {
+        crate::sec::check_agent(engine, session, "SELECT", raw_name)?;
         let t = engine.agent.lock().unwrap().msdb_table(raw_name);
         if let Some(t) = t {
             let mut rel = RelTable::from_result_set(
@@ -2141,6 +2278,10 @@ fn eval_named_table(
         }
     };
     if let Some(schema) = legacy_schema.or_else(|| name.schema()) {
+        // o catálogo de outro banco exige acesso a ele (916)
+        if let Some(db) = name.database().filter(|_| schema.eq_ignore_ascii_case("sys") || schema.eq_ignore_ascii_case("INFORMATION_SCHEMA")) {
+            crate::sec::check_foreign_db(engine, session, db)?;
+        }
         if schema.eq_ignore_ascii_case("sys") {
             let db_ctx = name.database().unwrap_or(&session.current_db);
             if let Some(mut rs) = query_live_dmv_or_security_view(engine, session, db_ctx, raw_name) {
@@ -2172,7 +2313,8 @@ fn eval_named_table(
             let db_ctx = name.database().unwrap_or(&session.current_db).to_string();
             let cat = engine.catalog.lock().unwrap();
             if let Some((cols, mut rows)) = query_system_view(&cat, &db_ctx, schema, raw_name) {
-                crate::sec::filter_metadata_rows(engine, session, &cat, &db_ctx, schema, &cols, &mut rows);
+                crate::sec::filter_metadata_rows(engine, session, &cat, &db_ctx, (schema, raw_name), &cols, &mut rows);
+                crate::sec::fill_database_owner(engine, raw_name, &cols, &mut rows);
                 cat_shift_datetimes_to_local(&mut rows); // CAT
                 let typed_cols = cols
                     .iter()
@@ -2229,7 +2371,8 @@ fn eval_named_table(
     // 5. Regular catalog tables & views (with synonym resolution!)
     enum CatalogSource {
         Table(TableMeta),
-        View(String),
+        /// banco e definição
+        View(String, String),
     }
 
     let source = {
@@ -2262,7 +2405,7 @@ fn eval_named_table(
             }
             CatalogSource::Table(tbl.clone())
         } else if let Some(view) = cat.get_view_in_db(&db, &schema, &obj_name) {
-            CatalogSource::View(view.definition_sql.clone())
+            CatalogSource::View(view.database.clone(), view.definition_sql.clone())
         } else {
             return Err(CasError::Sql {
                 number: 208,
@@ -2272,16 +2415,22 @@ fn eval_named_table(
     };
 
     match source {
-        CatalogSource::View(def_sql) => {
-            let pre = crate::eval::preprocess_sql_with_catalog(engine, session, &def_sql);
-            let stmts = parse_sql(&pre)?;
-            let Some(Statement::Query(view_q)) = stmts.into_iter().next() else {
-                return Err(CasError::Sql {
-                    number: 4413,
-                    message: format!("View '{}' has invalid definition.", name.full_name()),
-                });
-            };
-            let rs = execute_query_with_outer(engine, session, &view_q, ctes, outer_row)?;
+        CatalogSource::View(view_db, def_sql) => {
+            // o corpo vale no banco da view, e a cadeia de propriedade dela não alcança os outros
+            // ponytail: confere todas as colunas do corpo; quem só tem SELECT em algumas, na tabela de outro banco, recebe 230
+            // mesmo sem pedir as demais.
+            let rs = crate::sec::in_module(engine, session, &view_db, "", |s| {
+                let pre = crate::eval::preprocess_sql_with_catalog(engine, s, &def_sql);
+                let stmts = parse_sql(&pre)?;
+                let Some(Statement::Query(view_q)) = stmts.into_iter().next() else {
+                    return Err(CasError::Sql {
+                        number: 4413,
+                        message: format!("View '{}' has invalid definition.", name.full_name()),
+                    });
+                };
+                crate::sec::check_select_query(engine, s, &view_q)?;
+                execute_query_with_outer(engine, s, &view_q, ctes, outer_row)
+            })?;
             let mut rel = RelTable::from_result_set(rs, Some(default_alias));
             if let Some(a) = alias {
                 rel.apply_alias(a);
@@ -2291,13 +2440,7 @@ fn eval_named_table(
         CatalogSource::Table(meta) => {
             // Acquire IS lock if inside an explicit transaction
             if let Some(tid) = session.current_txn.filter(|_| cassql_core::det::current().is_none()) {
-                let lm = engine.txn.lock().unwrap().lock_manager().clone();
-                lm.acquire(
-                    tid,
-                    LockResource::Table(meta.storage_key.clone()),
-                    LockMode::IntentShared,
-                    cassql_core::det::lock_timeout_ms(5000),
-                )?;
+                crate::lock_wait(engine, session, tid, LockResource::Table(meta.storage_key.clone()), LockMode::IntentShared)?;
             }
             // RT: leitura READ COMMITTED (esconde nao confirmado de outras transacoes).
             let raw_rows = crate::committed_scan(engine, session, &meta.storage_key)?;
@@ -2415,10 +2558,14 @@ fn build_rel_table_from_raw(
                     values: vals.clone(),
                     outer: outer_row,
                 };
-                if let Ok(v) = eval_expr(engine, session, cexpr, &rctx, ctes, None) {
-                    if let Some(slot) = vals.get_mut(*idx) {
-                        *slot = v;
+                match crate::sec::in_table_db(session, meta, |s| eval_expr(engine, s, cexpr, &rctx, ctes, None)) {
+                    Ok(v) => {
+                        if let Some(slot) = vals.get_mut(*idx) {
+                            *slot = v;
+                        }
                     }
+                    Err(e) if crate::is_wait_error(&e) => return Err(e),
+                    Err(_) => {}
                 }
             }
         }
@@ -3442,6 +3589,48 @@ pub fn string_table_to_result_set(cols: Vec<String>, rows: Vec<Vec<String>>) -> 
 // Core SELECT pipeline: FROM -> WHERE -> GROUP BY/HAVING -> WINDOW -> PROJECT
 //                       -> DISTINCT -> ORDER BY -> TOP / OFFSET-FETCH
 // ============================================================================
+
+/// Colunas de uma view simples, sem ler linha nenhuma: a tabela entra vazia. `None`: outra forma de consulta. O FROM é montado
+/// antes do WHERE, e a agregação sem GROUP BY gera uma linha: nelas `WHERE 1 = 0` não impede que o corpo seja avaliado.
+pub(crate) fn simple_view_columns(engine: &Engine, session: &mut SessionState, q: &Query) -> CasResult<Option<ResultSet>> {
+    let Some((sel, base)) = simple_view(q) else { return Ok(None) };
+    let aggregate = sel.projection.iter().any(|i| matches!(i, SelectItem::Expr { expr, .. } if expr_contains_aggregate(expr)));
+    if aggregate || !q.order_by.is_empty() || q.offset_fetch.is_some() {
+        return Ok(None);
+    }
+    let meta = {
+        let cat = engine.catalog.lock().unwrap();
+        let (db, schema, name) = resolve_object_with_synonym(&cat, &session.current_db, base);
+        cat.get_table_in_db(&db, &schema, &name).cloned()
+    };
+    let Some(meta) = meta else { return Ok(None) };
+    let mut sel = sel.clone();
+    sel.where_clause = None;
+    if let TableFactor::Table { name, alias, .. } = &mut sel.from[0].relation {
+        alias.get_or_insert_with(|| TableAlias { name: name.name().to_string(), columns: Vec::new() });
+        *name = ObjectName::single("#~view");
+    }
+    session.temp_tables.insert("#~view".into(), (meta, Vec::new()));
+    let result = execute_select(engine, session, &sel, &CteMap::new(), None, &[], None);
+    session.temp_tables.remove("#~view");
+    result.map(Some)
+}
+
+/// View de uma tabela só, sem DISTINCT, TOP, GROUP BY, HAVING nem CTE: o SELECT e o nome no FROM.
+pub(crate) fn simple_view(q: &Query) -> Option<(&Select, &ObjectName)> {
+    let SetExpr::Select(sel) = &q.body else { return None };
+    let simple = !sel.distinct
+        && sel.top.is_none()
+        && sel.group_by.is_empty()
+        && sel.having.is_none()
+        && sel.from.len() == 1
+        && sel.from[0].joins.is_empty()
+        && q.ctes.is_empty();
+    match &sel.from.first()?.relation {
+        TableFactor::Table { name, .. } if simple => Some((sel, name)),
+        _ => None,
+    }
+}
 
 fn execute_select(
     engine: &Engine,
@@ -5461,6 +5650,9 @@ fn materialize_select_into(
     let mut cat = engine.catalog.lock().unwrap();
     let meta = cat.create_table_in_db(&db, &schema, raw_name, cols_meta)?;
     let sk = meta.storage_key.clone();
+    if let Some(tid) = session.current_txn {
+        crate::log_new_table(engine, tid, &cat, &meta)?;
+    }
     let mut inserted = 0usize;
     for row in &rs.rows {
         let bytes = serde_json::to_vec(row)?;
@@ -6064,5 +6256,143 @@ mod qry_tests {
         assert_eq!(r.typed_rows[0][0], SqlValue::I32(2999));
         assert!(t.elapsed().as_secs() < 20, "lento: {:?}", t.elapsed());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod join_key_tests {
+    use super::*;
+    use cassql_types::{datetime::TICKS_PER_DAY, sql_eq, SqlBool};
+
+    const SEED: u64 = 0x0C05_5015_2026_1224;
+    const PER_PAIR: usize = 20_000;
+
+    struct Rng(u64);
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n
+        }
+        fn pick<T: Clone>(&mut self, from: &[T]) -> T {
+            from[self.below(from.len() as u64) as usize].clone()
+        }
+    }
+
+    /// Valor pequeno, para haver muitas igualdades, ou de borda.
+    fn value(kind: &str, r: &mut Rng) -> SqlValue {
+        let small = r.below(13) as i64 - 6;
+        let border = r.below(6) == 0;
+        let day = 20_000 + r.below(6) as i64;
+        let ticks = day * TICKS_PER_DAY + r.pick(&[0, 0, 0, 1, 33_333, TICKS_PER_DAY / 2, TICKS_PER_DAY - 1]);
+        match kind {
+            "bit" => SqlValue::Bool(small > 0),
+            "tinyint" => SqlValue::I8(if border { r.pick(&[127, -128, -1]) } else { small.unsigned_abs() as i8 }),
+            "smallint" => SqlValue::I16(if border { r.pick(&[i16::MAX, i16::MIN, 255, 128]) } else { small as i16 }),
+            "int" => SqlValue::I32(if border { r.pick(&[i32::MAX, i32::MIN, 100, 16_777_217]) } else { small as i32 }),
+            "bigint" => SqlValue::I64(if border { r.pick(&[i64::MAX, i64::MIN, 1 << 53, (1 << 53) + 1, 100]) } else { small }),
+            "decimal" => {
+                let scale = r.below(7) as u8;
+                let extra = if r.below(3) == 0 { r.below(10) as i128 } else { 0 };
+                if border {
+                    let (value, scale) = r.pick(&[(i64::MAX as i128, 0), (1 << 53, 0), (((1 << 53) + 1) * 100, 2), (25, 2), (1, 1), (10_i128.pow(37), 0), (10_i128.pow(37), 37)]);
+                    SqlValue::Decimal { value, scale }
+                } else {
+                    SqlValue::Decimal { value: small as i128 * 10_i128.pow(scale as u32) + extra, scale }
+                }
+            }
+            "float" => SqlValue::F64(if border { r.pick(&[-0.0, 0.1, 0.25, 9_007_199_254_740_992.0, 9.223_372_036_854_776e18, 1e300, 1e-9, f64::INFINITY]) } else { small as f64 / r.pick(&[1.0, 1.0, 2.0]) }),
+            "real" => SqlValue::F32(if border { r.pick(&[-0.0, 0.1, 0.25, 16_777_216.0, 3.0e38]) } else { small as f32 }),
+            "date" => SqlValue::Date(day as _),
+            "datetime" => SqlValue::DateTime(ticks as _),
+            "time" => SqlValue::Time((ticks - day * TICKS_PER_DAY) as _),
+            "datetimeoffset" => SqlValue::DateTimeOffset(ticks as _, r.pick(&[0, 60, -180])),
+            "guid" => SqlValue::Guid([r.below(5) as u8 * 0x3A; 16]),
+            // texto de um valor do outro tipo, escrito de várias formas
+            text => {
+                let from = text.strip_prefix("texto de ").unwrap();
+                let mut s = value(from, r).to_string_repr();
+                match r.below(9) {
+                    0 => s = format!(" {s} "),
+                    1 => s = s.to_uppercase(),
+                    2 => s = s.to_lowercase(),
+                    3 if !s.starts_with('-') => s = format!("+{s}"),
+                    4 if !s.starts_with('-') => s = format!("000{s}"),
+                    5 if s.contains('.') => s.push_str("00"),
+                    5 => s.push_str(".0"),
+                    6 => s = r.pick(&["", "  ", "1e0", "1E2", "-0", "-0.0", ".5", "5.", "x", "$1", "1,000", "2024-10-04", "20241004"]).to_string(),
+                    _ => {}
+                }
+                SqlValue::String(s)
+            }
+        }
+    }
+
+    /// Tipos com o mesmo primeiro byte na chave: entre eles, o JOIN usa `pair_key` direto, sem converter.
+    fn family(kind: &str) -> &str {
+        match kind {
+            "bit" | "tinyint" | "smallint" | "int" | "bigint" => "inteiro",
+            "float" | "real" => "float",
+            other => other,
+        }
+    }
+
+    /// Toda igualdade do `=` tem de dar a mesma chave, a convertida e, entre tipos da mesma família, a direta; e todo erro do `=` tem de
+    /// levar ao par a par.
+    #[test]
+    fn chave_convertida_concorda_com_o_igual() {
+        let numbers = ["bit", "tinyint", "smallint", "int", "bigint", "decimal", "float", "real"];
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        for (i, a) in numbers.iter().enumerate() {
+            pairs.extend(numbers[i + 1..].iter().map(|b| (a.to_string(), b.to_string())));
+            pairs.extend([a.to_string(), "int".into(), "decimal".into()].map(|from| (a.to_string(), format!("texto de {from}"))));
+        }
+        pairs.push(("date".into(), "datetime".into()));
+        for a in ["date", "datetime", "time", "datetimeoffset", "guid"] {
+            pairs.push((a.into(), format!("texto de {a}")));
+        }
+        pairs.push(("datetime".into(), "texto de date".into()));
+        pairs.push(("date".into(), "texto de datetime".into()));
+        pairs.push(("decimal".into(), "decimal".into()));
+        let mut r = Rng(SEED);
+        let (mut total, mut wrong) = (0, Vec::new());
+        for (ka, kb) in &pairs {
+            let (mut equal, mut errors, mut extra, mut direct_equal) = (0, 0, 0, 0);
+            for _ in 0..PER_PAIR {
+                let (a, b) = (value(ka, &mut r), value(kb, &mut r));
+                let (a, b) = if r.below(2) == 0 { (a, b) } else { (b, a) };
+                let key = |v: &SqlValue, other: &SqlValue| comparable(v, other).ok().flatten().map(|v| pair_key(v, Collation::default()));
+                let keys = (key(&a, &b), key(&b, &a));
+                let same = keys.0.is_some() && keys.0 == keys.1;
+                let direct = [&a, &b].map(|v| pair_key(v.clone(), Collation::default()));
+                let is_direct = direct[0][0] == direct[1][0];
+                let bad = match sql_eq(&a, &b, Collation::default()) {
+                    // sem chave num dos lados, o JOIN volta ao par a par, e não perde nada
+                    Ok(SqlBool::True) => {
+                        equal += 1;
+                        direct_equal += is_direct as usize;
+                        (is_direct && direct[0] != direct[1]) || (!same && keys.0.is_some() && keys.1.is_some())
+                    }
+                    Ok(_) => {
+                        extra += same as usize;
+                        false
+                    }
+                    Err(_) => {
+                        errors += 1;
+                        keys.0.is_some() && keys.1.is_some()
+                    }
+                };
+                total += 1;
+                if bad && wrong.len() < 40 {
+                    wrong.push(format!("{ka} e {kb}, chave direta {is_direct}: {a:?} {b:?}"));
+                }
+            }
+            println!("SORTEIO {ka} e {kb}: {PER_PAIR} pares, iguais {equal}, erro do `=` {errors}, chave igual sem o `=` {extra}, iguais pela chave direta {direct_equal}");
+            assert_eq!(direct_equal, if family(ka) == family(kb) { equal } else { 0 }, "{ka} e {kb}: o sorteio não passou pela chave que o JOIN usa");
+            assert!(equal > 200, "{ka} e {kb}: só {equal} igualdades, o sorteio não prova nada");
+        }
+        println!("SORTEIO semente {SEED:#x}, {} pares de tipos, {total} comparações", pairs.len());
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
     }
 }

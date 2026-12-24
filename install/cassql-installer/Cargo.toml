@@ -11,6 +11,7 @@ name = "cassql-installer"
 path = "src/main.rs"
 
 [dependencies]
+cassql-core = { path = "../../crates/cassql-core" }
 cassql-auth = { path = "../../crates/cassql-auth" }
 cassql-platform = { path = "../../crates/cassql-platform" }
 clap.workspace = true

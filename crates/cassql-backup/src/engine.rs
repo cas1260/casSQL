@@ -436,6 +436,8 @@ pub struct BackupOptions {
     pub set_guid: Option<String>,
     /// BAK: write the msdb history record (only the first stripe file does).
     pub record_history: bool,
+    /// Linhas confirmadas, por storage key, das tabelas que uma transação aberta mudou: vão no lugar das gravadas.
+    pub committed_rows: std::collections::HashMap<String, Vec<Vec<u8>>>,
 }
 
 impl Default for BackupOptions {
@@ -460,6 +462,7 @@ impl Default for BackupOptions {
             all_devices: Vec::new(),
             set_guid: None,
             record_history: true,
+            committed_rows: Default::default(),
         }
     }
 }
@@ -926,7 +929,10 @@ pub fn backup_database_with_objects(
         } else {
             format!("{}.{}", tm.schema, tm.name)
         };
-        let rows = catalog.storage_ref().scan_rows(&sk)?;
+        let rows = match opts.committed_rows.get(&sk) {
+            Some(rows) => rows.clone(),
+            None => catalog.storage_ref().scan_rows(&sk)?,
+        };
         for r in &rows {
             total_row_bytes += r.len() as u64;
         }
@@ -1354,6 +1360,26 @@ pub fn restore_headeronly(backup_path: &Path) -> CasResult<Vec<BackupHeaderInfo>
     Ok(headers)
 }
 
+/// Falta o fim de um conjunto ou do arquivo: a gravação foi interrompida, ou o arquivo foi cortado. O CRC do arquivo inteiro fica
+/// no bloco final, e um conjunto posterior pode ter sumido.
+fn is_incomplete(container: &MtfContainer) -> bool {
+    container.is_cassql_backup() && (container.eotm.is_none() || container.sets.iter().any(|set| set.eset.is_none()))
+}
+
+/// O arquivo de backup do casSQL está sem o fim?
+pub fn backup_is_incomplete(backup_path: &Path) -> CasResult<bool> {
+    Ok(is_incomplete(&open_container(&mut open_backup_file(backup_path)?, backup_path)?))
+}
+
+/// Certificado de servidor que cifrou o conjunto `file_number` (a partir de 1). `None`: não cifrado, ou não é do casSQL.
+pub fn backup_encryptor(backup_path: &Path, file_number: usize) -> CasResult<Option<String>> {
+    let mut f = open_backup_file(backup_path)?;
+    let container = open_container(&mut f, backup_path)?;
+    let set = container.sets.get(file_number.saturating_sub(1));
+    let Some(csmd) = set.and_then(|set| set.find_stream(b"CSMD")) else { return Ok(None) };
+    Ok(parse_csmd(&read_stream_data(&mut f, csmd)?)?.encryptor)
+}
+
 /// `RESTORE FILELISTONLY`: list logical & physical files in backup set `file_number` (1-based).
 pub fn restore_filelistonly(
     backup_path: &Path,
@@ -1464,6 +1490,9 @@ pub fn restore_verifyonly_opts(
     }
     let mut f = open_backup_file(backup_path)?;
     let container = open_container(&mut f, backup_path)?;
+    if is_incomplete(&container) {
+        return Err(CasError::Storage(format!("backup verification failed: '{}' is incomplete, its closing blocks are missing", backup_path.display())));
+    }
     let checked_file_number = file_number.max(1);
     let set = container.get_set(checked_file_number).map_err(|_| {
         sql_err(
@@ -2142,6 +2171,7 @@ fn restore_database_full_in_dir(
             rows_restored += tdata.rows.len();
             catalog.storage().insert_rows_bulk(&sk, tdata.rows.clone())?;
         }
+        warnings.extend(cassql_catalog::reconcile_indexes(&mut catalog)?);
         catalog.storage().checkpoint()?;
     }
 

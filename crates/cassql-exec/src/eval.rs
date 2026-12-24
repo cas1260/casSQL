@@ -135,7 +135,11 @@ pub(crate) fn run_subquery(
         Some(None) => {} // correlacionada: executa por linha
         None if active => {
             // tenta sem o contexto externo; falhar (207 etc.) indica correlacao -> marca e cai no caminho normal
-            let attempt = query::execute_query_with_outer(engine, session, subquery, ctes, None);
+            let attempt = match query::execute_query_with_outer(engine, session, subquery, ctes, None) {
+                // Trava que não veio não é correlação: tentar de novo esperaria o prazo outra vez.
+                Err(e) if crate::is_wait_error(&e) => return Err(e),
+                attempt => attempt,
+            };
             let result = attempt.ok().map(|rs| std::rc::Rc::new(build_subq_result(rs, collation)));
             SUBQ_CACHE.with(|c| {
                 c.borrow_mut().map.insert(
@@ -1408,6 +1412,7 @@ pub fn eval_expr(
     overrides: Option<&HashMap<String, SqlValue>>,
 ) -> CasResult<SqlValue> {
     let _depth_guard = EvalDepthGuard::enter()?;
+    crate::ensure_not_killed(engine, session)?;
     // QRY: mapa vazio (SELECT sem agregado) nao paga o `format!("{:?}")` por no da expressao.
     if let Some(map) = overrides.filter(|m| !m.is_empty()) {
         let key = expr_key(expr);
@@ -2414,9 +2419,16 @@ fn eval_function_expr(
                     .first()
                     .map(|v| v.to_string_repr())
                     .unwrap_or_default();
-                let (db, schema, seq_name) = resolve_three_part_str(&session.current_db, &seq_str);
+                let names_db = session.names_db.as_ref();
+                let (db, schema, seq_name) = resolve_three_part_str(names_db.unwrap_or(&session.current_db), &seq_str);
+                // a sequência do DEFAULT não exige permissão de quem insere; a função, sim
+                if names_db != Some(&db) {
+                    crate::sec::check_foreign_object(engine, session, (&db, &schema, &seq_name), cassql_auth::Permission::Update)?;
+                }
+                crate::check_writable(engine, session, &db)?;
                 let mut cat = engine.catalog.lock().unwrap();
                 let next_val = cat.next_sequence_value_in_db(&db, &schema, &seq_name)?;
+                session.effects += 1;
                 return Ok(SqlValue::I64(next_val));
             }
             "OBJECT_ID" => {
@@ -2438,6 +2450,7 @@ fn eval_function_expr(
                     return Ok(SqlValue::Null);
                 }
                 let (db, schema, obj) = resolve_three_part_str(&session.current_db, &cleaned);
+                crate::sec::check_foreign_db(engine, session, &db)?;
                 let cat = engine.catalog.lock().unwrap();
                 return Ok(cat
                     .get_object_id(&db, &schema, &obj)
@@ -2603,6 +2616,7 @@ fn eval_function_expr(
                 let raw = eval_args[0].to_string_repr().trim().replace(['[', ']'], "");
                 let colname = eval_args[1].to_string_repr();
                 let (db, schema, obj) = resolve_three_part_str(&session.current_db, &raw);
+                crate::sec::check_foreign_db(engine, session, &db)?;
                 let meta = if raw.starts_with('#') {
                     session.temp_tables.get(&raw.to_ascii_lowercase()).map(|(m, _)| m.clone())
                 } else {
@@ -2651,6 +2665,9 @@ fn eval_function_expr(
                     let key = format!("ctx:{}", eval_args[0].to_string_repr().to_ascii_lowercase());
                     return Ok(session.variables.get(&key).cloned().unwrap_or(SqlValue::Null));
                 }
+                let raw = eval_args[0].to_string_repr().trim().replace(['[', ']'], "");
+                let (db, schema, obj) = resolve_three_part_str(&session.current_db, &raw);
+                crate::sec::check_foreign_db(engine, session, &db)?;
                 let cat = engine.catalog.lock().unwrap();
                 if upper == "OBJECT_DEFINITION" {
                     let oid = eval_args[0].to_i64()? as i32;
@@ -2679,8 +2696,6 @@ fn eval_function_expr(
                     return Ok(def.map(SqlValue::String).unwrap_or(SqlValue::Null));
                 }
                 // IDENT_SEED/IDENT_INCR('[schema.]table'), INDEX_COL('table', index_id, key_id)
-                let raw = eval_args[0].to_string_repr().trim().replace(['[', ']'], "");
-                let (db, schema, obj) = resolve_three_part_str(&session.current_db, &raw);
                 let Some(t) = cat.get_table_in_db(&db, &schema, &obj) else {
                     return Ok(SqlValue::Null);
                 };
@@ -2916,7 +2931,8 @@ fn eval_function_expr(
                 }
                 let db_name = db_val.to_string_repr();
                 let exists = engine.catalog.lock().unwrap().database_exists(&db_name);
-                return Ok(SqlValue::I32(if exists { 1 } else { 0 }));
+                let access = exists && crate::sec::check_foreign_db(engine, session, &db_name).is_ok();
+                return Ok(SqlValue::I32(if access { 1 } else { 0 }));
             }
             // ponytail: o valor nao carrega o tipo SQL; so literais N'..' e REPLICATE de literal sao
             // tratados aqui (DATALENGTH em bytes UTF-16; REPLICATE limitado a 8000/4000 sem tipo max).
@@ -2963,7 +2979,7 @@ fn eval_function_expr(
 
     // 4. User-defined scalar function lookup in catalog (check if schema-qualified OR exists in dbo)
     {
-        let db = name.database().unwrap_or(&session.current_db).to_string();
+        let db = name.database().unwrap_or(session.names_db.as_ref().unwrap_or(&session.current_db)).to_string();
         let schema = name.schema().unwrap_or("dbo").to_string();
         let udf_opt = {
             let cat = engine.catalog.lock().unwrap();
@@ -2977,7 +2993,10 @@ fn eval_function_expr(
                     eval_args[i] = SqlValue::String(procedural::DEFAULT_ARG_MARK.to_string());
                 }
             }
-            return procedural::exec_scalar_udf(engine, session, &udf, &eval_args);
+            crate::sec::check_foreign_object(engine, session, (&udf.database, &udf.schema, &udf.name), cassql_auth::Permission::Execute)?;
+            return crate::sec::in_module(engine, session, &udf.database, &udf.definition_sql, |s| {
+                procedural::exec_scalar_udf(engine, s, &udf, &eval_args)
+            });
         }
     }
 

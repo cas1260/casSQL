@@ -504,6 +504,8 @@ impl Permission {
 pub struct Caller {
     pub login: String,
     pub as_user: Option<String>,
+    /// Banco em que `as_user` vale; nos outros ele é o guest (TRUSTWORTHY não existe aqui).
+    pub as_db: Option<String>,
 }
 
 impl Caller {
@@ -511,6 +513,7 @@ impl Caller {
         Self {
             login: login.to_string(),
             as_user: None,
+            as_db: None,
         }
     }
 }
@@ -913,6 +916,58 @@ fn default_owner() -> String {
     "sa".to_string()
 }
 
+/// De onde veio a segurança do banco renomeado.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecurityRename {
+    /// Do nome atual.
+    Moved,
+    /// Do nome novo: o atual não tinha nenhuma.
+    Adopted,
+    /// Do nome novo, comprovadamente do próprio banco. A do nome atual continua lá.
+    Original,
+}
+
+/// O que o RESTORE faz com as permissões de um nome.
+pub enum PermissionFate {
+    /// São do objeto que agora tem este nome, em geral o mesmo.
+    Belongs(String),
+    /// O nome tem um objeto, sem prova de que é o mesmo: o GRANT sai e o DENY fica.
+    Doubt,
+    /// O nome voltou para um objeto que traz as próprias permissões.
+    Discard,
+    /// Não há objeto com o nome: a sobra fica até alguém criar outro.
+    Keep,
+}
+
+impl PermissionEntry {
+    /// Comando que refaz a permissão.
+    fn grant_statement(&self) -> String {
+        let quote = |name: &str| format!("[{}]", name.replace(']', "]]"));
+        let object = self.object.as_deref().unwrap_or_default();
+        let on = match (self.class, object.split_once('.')) {
+            (PermClass::Object, Some((schema, name))) => format!("{}.{}", quote(schema), quote(name)),
+            (PermClass::Schema, _) => format!("SCHEMA::{}", quote(object)),
+            _ => quote(object),
+        };
+        let columns: Vec<String> = self.columns.iter().map(|c| quote(c)).collect();
+        let columns = if columns.is_empty() { String::new() } else { format!(" ({})", columns.join(", ")) };
+        let option = if self.state == PermissionState::GrantWithGrantOption { " WITH GRANT OPTION" } else { "" };
+        format!("GRANT {}{columns} ON {on} TO {}{option}", self.permission, quote(&self.grantee))
+    }
+
+    fn is_on(&self, class: PermClass, object: &str) -> bool {
+        self.class == class && self.object.is_some() && object_matches(&self.object, &Some(object.to_ascii_lowercase()))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct PermissionImage {
+    db: String,
+    class: PermClass,
+    object: String,
+    entries: Vec<PermissionEntry>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DatabaseSecurity {
     next_principal_id: i32,
@@ -1094,7 +1149,7 @@ pub struct AuthManager {
     security_path: PathBuf,
     audit_path: PathBuf,
     state: RwLock<AuthState>,
-    /// SEC: contexto de seguranca por sessao (pilha de EXECUTE AS, SQL dinamico). Chave = spid.
+    /// SEC: contexto de seguranca por sessao (pilha de EXECUTE AS). Chave = spid.
     sessions: Mutex<HashMap<u16, SessionSec>>,
     /// Falhas do logon Raft por login, só neste nó: o estado replicado não muda.
     cluster_failures: Mutex<HashMap<String, (u32, std::time::Instant)>>,
@@ -1104,19 +1159,37 @@ pub struct AuthManager {
 #[derive(Debug, Clone)]
 struct ExecCtx {
     saved_login: String,
-    saved_user: Option<String>,
+    saved_user: Option<(String, String)>,
     no_revert: bool,
 }
 
 #[derive(Debug, Clone, Default)]
 struct SessionSec {
     stack: Vec<ExecCtx>,
-    /// Usuario de banco impersonado (EXECUTE AS USER) — desliga o bypass de sysadmin.
-    as_user: Option<String>,
-    /// SQL dinamico dentro de procedure: quebra a cadeia de propriedade.
-    dynamic: bool,
+    /// Os níveis abaixo deste são de quem chamou o módulo em execução: o REVERT de dentro não os alcança.
+    floor: usize,
+    /// Usuario de banco impersonado (EXECUTE AS USER) e o banco dele — desliga o bypass de sysadmin.
+    as_user: Option<(String, String)>,
     /// Login original da conexao (ORIGINAL_LOGIN()).
     original_login: Option<String>,
+}
+
+impl SessionSec {
+    fn push(&mut self, caller: &Caller, as_user: Option<(String, String)>, no_revert: bool) {
+        self.original_login.get_or_insert_with(|| caller.login.clone());
+        let saved_user = std::mem::replace(&mut self.as_user, as_user);
+        self.stack.push(ExecCtx { saved_login: caller.login.clone(), saved_user, no_revert });
+    }
+
+    /// Volta um nível e devolve o login dele.
+    fn pop(&mut self) -> Option<String> {
+        let ctx = self.stack.pop()?;
+        self.as_user = ctx.saved_user;
+        if self.stack.is_empty() {
+            self.original_login = None;
+        }
+        Some(ctx.saved_login)
+    }
 }
 
 impl fmt::Debug for AuthManager {
@@ -1160,7 +1233,7 @@ impl AuthManager {
         let security_path = data_dir.join(SECURITY_FILE_NAME);
         let audit_path = data_dir.join(AUDIT_LOG_FILE_NAME);
 
-        let (state, bootstrapped) = if security_path.exists() {
+        let (state, bootstrapped) = if security_path.try_exists()? {
             let content = fs::read_to_string(&security_path)?;
             let mut loaded: AuthState = serde_json::from_str(&content)?;
             let now = det::now_utc();
@@ -1224,6 +1297,10 @@ impl AuthManager {
                 target: Some("sa".to_string()),
                 database: Some("master".to_string()),
             })?;
+        }
+        // Inclui arquivos gravados por versões que não restringiam a DACL no Windows.
+        for path in [&mgr.security_path, &mgr.audit_path] {
+            if path.exists() { cassql_core::private_fs::protect(path); }
         }
 
         Ok(mgr)
@@ -2217,7 +2294,7 @@ impl AuthManager {
         for role in db_sec.roles.values_mut() {
             role.members.remove(&user_key);
         }
-        db_sec.permissions.retain(|p| p.grantee != user_key);
+        db_sec.permissions.retain(|p| p.grantee != user_key && !(p.class == PermClass::User && p.object.as_deref() == Some(user_key.as_str())));
 
         self.persist_state_locked(&guard)?;
         drop(guard);
@@ -2328,7 +2405,7 @@ impl AuthManager {
         for role in db_sec.roles.values_mut() {
             role.members.remove(&role_key);
         }
-        db_sec.permissions.retain(|p| p.grantee != role_key);
+        db_sec.permissions.retain(|p| p.grantee != role_key && !(p.class == PermClass::Role && p.object.as_deref() == Some(role_key.as_str())));
 
         self.persist_state_locked(&guard)?;
         drop(guard);
@@ -2890,15 +2967,7 @@ impl AuthManager {
         let tmp_path = self.data_dir.join(tmp_name);
 
         {
-            let mut file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&tmp_path)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
-            }
+            let mut file = cassql_core::private_fs::create_secret(&tmp_path)?;
             file.write_all(json.as_bytes())?;
             file.sync_all()?;
         }
@@ -2950,6 +3019,8 @@ pub enum Verdict {
 struct Ctx {
     sysadmin: bool,
     dbo: bool,
+    /// CONTROL SERVER: pode tudo em qualquer banco, mas não é dbo e o DENY vale.
+    control: bool,
     user: String,
     effective: BTreeSet<String>,
 }
@@ -3017,8 +3088,43 @@ impl AuthState {
     }
 
     /// Contexto de seguranca do chamador no banco; `None` = sem acesso ao banco (erro 916).
-    fn resolve_ctx(&self, login_key: &str, as_user: Option<&str>, db_key: &str) -> Option<Ctx> {
-        self.resolve_ctx_with_guest_policy(login_key, as_user, db_key, false)
+    fn resolve_ctx(&self, caller: &Caller, db_key: &str) -> Option<Ctx> {
+        // Fora do banco em que foi assumido, o usuário não é ninguém: sobra o guest. O login dele também não vale.
+        let home = caller.as_db.as_deref().is_some_and(|db| normalize_ident(db) == db_key);
+        let as_user = caller.as_user.as_deref().map(|user| if home { user } else { "" });
+        self.resolve_ctx_with_guest_policy(&normalize_ident(&caller.login), as_user, db_key, false)
+    }
+
+    fn may_impersonate_login(&self, caller: &Caller, target_key: &str) -> bool {
+        let login_key = normalize_ident(&caller.login);
+        caller.as_user.is_none()
+            && (self.login_is_sysadmin(&login_key)
+                || login_key == target_key
+                || self.server_perm(&login_key, Permission::ControlServer, None)
+                || self.server_perm(&login_key, Permission::Impersonate, Some(target_key)))
+    }
+
+    /// `(login, usuário)` de quem passa a executar como `target` no banco; `None` = não existe ou `caller` não pode.
+    fn impersonation(&self, caller: &Caller, db_key: &str, target: &str, check: bool) -> Option<(String, String)> {
+        let target_key = normalize_ident(target);
+        let dbs = self.db_view(db_key);
+        let user = dbs.users.get(&target_key)?;
+        if check {
+            let ctx = self.resolve_ctx(caller, db_key)?;
+            let entry = |deny: bool| dbs.permissions.iter().any(|p| {
+                p.class == PermClass::User
+                    && p.object.as_deref() == Some(target_key.as_str())
+                    && matches!(p.permission, Permission::Impersonate | Permission::Control)
+                    && (p.state == PermissionState::Deny) == deny
+                    && ctx.effective.contains(&p.grantee)
+            });
+            if !(ctx.sysadmin || ctx.dbo || ctx.user == target_key || entry(false) || (ctx.control && !entry(true))) {
+                return None;
+            }
+        }
+        let mapped = if target_key == "dbo" { normalize_ident(&dbs.owner_login) } else { user.login_name.clone() };
+        let login = self.logins.get(&mapped).map_or_else(|| caller.login.clone(), |l| l.name.clone());
+        Some((login, user.name.clone()))
     }
 
     fn resolve_ctx_with_guest_policy(&self, login_key: &str, as_user: Option<&str>, db_key: &str, check_guest_connect: bool) -> Option<Ctx> {
@@ -3026,6 +3132,7 @@ impl AuthState {
             return Some(Ctx {
                 sysadmin: true,
                 dbo: true,
+                control: true,
                 user: "dbo".to_string(),
                 effective: BTreeSet::new(),
             });
@@ -3048,11 +3155,17 @@ impl AuthState {
             }
         };
         let guest_fallback = user_key.is_none();
+        let control = as_user.is_none() && self.server_perm(login_key, Permission::ControlServer, None);
+        // Sem usuário no banco, o nome é o do login, que pode ser também o de um usuário de outro login: só o public vale.
+        let unmapped = guest_fallback && control;
         let user_key = user_key.or_else(|| {
+            if unmapped {
+                return Some(login_key.to_string());
+            }
             (GUEST_DATABASES.contains(&db_key) || db.users.contains_key("guest")).then(|| "guest".to_string())
         })?;
-        let mut effective = db.effective_principals(&user_key);
-        if user_key == "dbo" {
+        let mut effective = db.effective_principals(if unmapped { "public" } else { &user_key });
+        if user_key == "dbo" && !unmapped {
             effective.insert("db_owner".to_string());
         }
         let dbo = !guest_fallback && (user_key == "dbo" || effective.contains("db_owner"));
@@ -3069,6 +3182,7 @@ impl AuthState {
         Some(Ctx {
             sysadmin: false,
             dbo,
+            control,
             user: user_key,
             effective,
         })
@@ -3087,7 +3201,7 @@ impl AuthState {
         }
         let target = format!("{}.{}", schema, name);
         let (imp_grant, imp_deny) = implied_perm(&ctx.effective, perm);
-        let mut table_grant = imp_grant;
+        let mut table_grant = imp_grant || ctx.control;
         let mut table_deny_hard = imp_deny;
         let mut obj_deny = false;
         let mut col_grant: BTreeSet<String> = BTreeSet::new();
@@ -3312,16 +3426,9 @@ impl AuthManager {
         self.sessions.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Usuario de banco impersonado (`EXECUTE AS USER`) na sessao, se houver.
-    pub fn session_as_user(&self, spid: u16) -> Option<String> {
-        self.sess().get(&spid).and_then(|s| s.as_user.clone())
-    }
-
     pub fn caller(&self, spid: u16, login: &str) -> Caller {
-        Caller {
-            login: login.to_string(),
-            as_user: self.session_as_user(spid),
-        }
+        let (as_user, as_db) = self.sess().get(&spid).and_then(|s| s.as_user.clone()).unzip();
+        Caller { login: login.to_string(), as_user, as_db }
     }
 
     pub fn original_login(&self, spid: u16, current: &str) -> String {
@@ -3335,18 +3442,39 @@ impl AuthManager {
         self.sess().remove(&spid);
     }
 
-    /// SQL dinamico dentro de procedure quebra a cadeia de propriedade; devolve o valor anterior.
-    pub fn set_dynamic(&self, spid: u16, on: bool) -> bool {
-        let mut s = self.sess();
-        if !on && !s.contains_key(&spid) {
-            return false;
-        }
-        let e = s.entry(spid).or_default();
-        std::mem::replace(&mut e.dynamic, on)
+    /// Entrada de módulo ou de `EXEC ('..')`: o contexto trocado lá dentro acaba junto. `run_as` é o usuário do `WITH EXECUTE AS`,
+    /// `(quem chama, banco, usuário)`. Devolve a marca para `end_module` e o login efetivo, se mudou.
+    pub fn begin_module(&self, spid: u16, run_as: Option<(&Caller, &str, &str)>) -> CasResult<((usize, usize), Option<String>)> {
+        let Some((caller, db, user)) = run_as else {
+            let mut sessions = self.sess();
+            let Some(s) = sessions.get_mut(&spid) else { return Ok(((0, 0), None)) };
+            let base = s.stack.len();
+            return Ok(((base, std::mem::replace(&mut s.floor, base)), None));
+        };
+        let (login, user) = self.rd()?.impersonation(caller, &normalize_ident(db), user, false)
+            .ok_or_else(|| exec_as_user_error(user))?;
+        let mut sessions = self.sess();
+        let s = sessions.entry(spid).or_default();
+        let base = s.stack.len();
+        s.push(caller, Some((user, db.to_string())), false);
+        Ok(((base, std::mem::replace(&mut s.floor, base + 1)), Some(login)))
     }
 
-    pub fn is_dynamic(&self, spid: u16) -> bool {
-        self.sess().get(&spid).is_some_and(|s| s.dynamic)
+    /// Saída do módulo: desfaz o que ficou aberto nele. Devolve o login a restaurar.
+    pub fn end_module(&self, spid: u16, (base, floor): (usize, usize)) -> Option<String> {
+        let mut sessions = self.sess();
+        let s = sessions.get_mut(&spid)?;
+        s.floor = floor;
+        let mut login = None;
+        while s.stack.len() > base {
+            login = s.pop();
+        }
+        login
+    }
+
+    /// `caller` pode criar no banco um módulo que executa como `user`?
+    pub fn can_impersonate(&self, caller: &Caller, db: &str, user: &str) -> bool {
+        self.rd().is_ok_and(|g| g.impersonation(caller, &normalize_ident(db), user, true).is_some())
     }
 
     /// Ha EXECUTE AS ativo (usuario impersonado ou login trocado)?
@@ -3364,52 +3492,18 @@ impl AuthManager {
         target: &str,
         no_revert: bool,
     ) -> CasResult<(String, Option<String>)> {
-        let login_key = normalize_ident(&caller.login);
         let target_key = normalize_ident(target);
         let guard = self.rd()?;
         let (new_login, new_user) = if user_target {
-            let db_key = normalize_ident(db);
-            let ctx = guard
-                .resolve_ctx(&login_key, caller.as_user.as_deref(), &db_key)
+            let (login, user) = guard.impersonation(caller, &normalize_ident(db), target, true)
                 .ok_or_else(|| exec_as_user_error(target))?;
-            let dbs = guard.db_view(&db_key);
-            let Some(urec) = dbs.users.get(&target_key) else {
-                return Err(exec_as_user_error(target));
-            };
-            let allowed = ctx.sysadmin
-                || ctx.dbo
-                || ctx.user == target_key
-                || dbs.permissions.iter().any(|p| {
-                    p.class == PermClass::User
-                        && p.object.as_deref() == Some(target_key.as_str())
-                        && matches!(p.permission, Permission::Impersonate | Permission::Control)
-                        && matches!(p.state, PermissionState::Grant | PermissionState::GrantWithGrantOption)
-                        && ctx.effective.contains(&p.grantee)
-                });
-            if !allowed {
-                return Err(exec_as_user_error(target));
-            }
-            let mapped = if target_key == "dbo" {
-                normalize_ident(&dbs.owner_login)
-            } else {
-                urec.login_name.clone()
-            };
-            let login_disp = guard
-                .logins
-                .get(&mapped)
-                .map(|l| l.name.clone())
-                .unwrap_or_else(|| caller.login.clone());
-            (login_disp, Some(urec.name.clone()))
+            (login, Some(user))
         } else {
             let Some(trec) = guard.logins.get(&target_key) else {
                 return Err(exec_as_login_error(target));
             };
-            let caller_sys = caller.as_user.is_none() && guard.login_is_sysadmin(&login_key);
-            let allowed = caller_sys
-                || login_key == target_key
-                || guard.server_perm(&login_key, Permission::ControlServer, None)
-                || guard.server_perm(&login_key, Permission::Impersonate, Some(&target_key));
-            if !allowed {
+            // o usuário assumido não leva os direitos de servidor do login: como dbo, o dono do banco virava o próprio sa
+            if !guard.may_impersonate_login(caller, &target_key) {
                 return Err(exec_as_login_error(target));
             }
             (trec.name.clone(), None)
@@ -3417,31 +3511,18 @@ impl AuthManager {
         drop(guard);
         let mut sessions = self.sess();
         let s = sessions.entry(spid).or_default();
-        if s.original_login.is_none() {
-            s.original_login = Some(caller.login.clone());
-        }
-        s.stack.push(ExecCtx {
-            saved_login: caller.login.clone(),
-            saved_user: s.as_user.clone(),
-            no_revert,
-        });
-        s.as_user = new_user.clone();
+        s.push(caller, new_user.clone().map(|user| (user, db.to_string())), no_revert);
         Ok((new_login, new_user))
     }
 
     /// Desempilha um EXECUTE AS. `None` = nada a reverter (ou WITH NO REVERT).
-    pub fn revert(&self, spid: u16) -> Option<(String, Option<String>)> {
+    pub fn revert(&self, spid: u16) -> Option<String> {
         let mut sessions = self.sess();
         let s = sessions.get_mut(&spid)?;
-        if s.stack.last().is_none_or(|c| c.no_revert) {
+        if s.stack.len() <= s.floor || s.stack.last().is_none_or(|c| c.no_revert) {
             return None;
         }
-        let ctx = s.stack.pop()?;
-        s.as_user = ctx.saved_user.clone();
-        if s.stack.is_empty() {
-            s.original_login = None;
-        }
-        Some((ctx.saved_login, ctx.saved_user))
+        s.pop()
     }
 
     // -------------------------------------------------------------- autorizacao
@@ -3449,8 +3530,7 @@ impl AuthManager {
     /// Usuario de banco do chamador em `db` (`dbo`, o usuario mapeado, `guest`), ou `None` sem acesso.
     pub fn current_db_user(&self, caller: &Caller, db: &str) -> Option<String> {
         let guard = self.rd().ok()?;
-        let key = normalize_ident(&caller.login);
-        let ctx = guard.resolve_ctx(&key, caller.as_user.as_deref(), &normalize_ident(db))?;
+        let ctx = guard.resolve_ctx(caller, &normalize_ident(db))?;
         let dbs = guard.db_view(&normalize_ident(db));
         dbs.users
             .get(&ctx.user)
@@ -3462,9 +3542,8 @@ impl AuthManager {
     /// O chamador consegue acessar o banco (USE / login com banco default)?
     pub fn check_db_access(&self, caller: &Caller, db: &str) -> CasResult<()> {
         let guard = self.rd()?;
-        let key = normalize_ident(&caller.login);
         if guard
-            .resolve_ctx(&key, caller.as_user.as_deref(), &normalize_ident(db))
+            .resolve_ctx(caller, &normalize_ident(db))
             .is_some()
         {
             Ok(())
@@ -3485,7 +3564,7 @@ impl AuthManager {
     pub fn is_dbo(&self, caller: &Caller, db: &str) -> bool {
         let Ok(guard) = self.rd() else { return false };
         guard
-            .resolve_ctx(&normalize_ident(&caller.login), caller.as_user.as_deref(), &normalize_ident(db))
+            .resolve_ctx(caller, &normalize_ident(db))
             .is_some_and(|c| c.dbo)
     }
 
@@ -3501,7 +3580,7 @@ impl AuthManager {
     ) -> Verdict {
         let Ok(guard) = self.rd() else { return Verdict::Denied };
         let db_key = normalize_ident(db);
-        let Some(ctx) = guard.resolve_ctx(&normalize_ident(&caller.login), caller.as_user.as_deref(), &db_key) else {
+        let Some(ctx) = guard.resolve_ctx(caller, &db_key) else {
             return Verdict::Denied;
         };
         let dbs = guard.db_view(&db_key);
@@ -3523,7 +3602,7 @@ impl AuthManager {
     ) -> CasResult<()> {
         let guard = self.rd()?;
         let db_key = normalize_ident(db);
-        let Some(ctx) = guard.resolve_ctx(&normalize_ident(&caller.login), caller.as_user.as_deref(), &db_key) else {
+        let Some(ctx) = guard.resolve_ctx(caller, &db_key) else {
             return Err(db_access_error(&caller.login, db));
         };
         let dbs = guard.db_view(&db_key);
@@ -3550,7 +3629,7 @@ impl AuthManager {
     pub fn authorize_database(&self, caller: &Caller, db: &str, perm: Permission) -> CasResult<()> {
         let guard = self.rd()?;
         let db_key = normalize_ident(db);
-        let Some(ctx) = guard.resolve_ctx(&normalize_ident(&caller.login), caller.as_user.as_deref(), &db_key) else {
+        let Some(ctx) = guard.resolve_ctx(caller, &db_key) else {
             return Err(db_access_error(&caller.login, db));
         };
         let dbs = guard.db_view(&db_key);
@@ -3564,7 +3643,7 @@ impl AuthManager {
     pub fn authorize_schema_alter(&self, caller: &Caller, db: &str, schema: &str) -> CasResult<()> {
         let guard = self.rd()?;
         let db_key = normalize_ident(db);
-        let Some(ctx) = guard.resolve_ctx(&normalize_ident(&caller.login), caller.as_user.as_deref(), &db_key) else {
+        let Some(ctx) = guard.resolve_ctx(caller, &db_key) else {
             return Err(db_access_error(&caller.login, db));
         };
         let dbs = guard.db_view(&db_key);
@@ -3609,7 +3688,7 @@ impl AuthManager {
         }
     }
 
-    /// TDE basico: registra `ALTER DATABASE x SET ENCRYPTION ON|OFF` (estado apenas; o motor nao cifra paginas).
+    /// Marca de TDE do banco (estado apenas; o motor não cifra páginas, por isso `SET ENCRYPTION ON` é recusado antes daqui).
     pub fn set_database_encryption(&self, db: &str, on: bool) -> CasResult<()> {
         let db_key = normalize_ident(db);
         let mut guard = self.wr()?;
@@ -3623,7 +3702,7 @@ impl AuthManager {
         self.persist_state_locked(&guard)
     }
 
-    /// Bancos com TDE ligado: `(nome, ultima_alteracao)`.
+    /// Bancos com a marca de TDE, gravada só por versões que a aceitavam sem cifrar: `(nome, ultima_alteracao)`.
     pub fn encrypted_databases(&self) -> Vec<(String, DateTime<Utc>)> {
         self.rd()
             .map(|g| {
@@ -3657,6 +3736,53 @@ impl AuthManager {
         self.persist_state_locked(&guard)
     }
 
+    /// ALTER AUTHORIZATION ON DATABASE e `sp_changedbowner`: exige TAKE OWNERSHIP no banco e poder assumir o login que o recebe.
+    /// ponytail: o ROLLBACK não desfaz, como nos demais comandos de segurança fora de objeto.
+    pub fn change_database_owner(&self, caller: &Caller, db: &str, login: &str) -> CasResult<()> {
+        let missing = |kind: &str, name: &str| sql_err(15151, format!("Cannot find the {kind} '{name}', because it does not exist or you do not have permission."));
+        let (db_key, login_key) = (normalize_ident(db), normalize_ident(login));
+        let mut state = self.wr()?;
+        let mut guard = state.clone();
+        let allowed = guard.resolve_ctx(caller, &db_key).is_some_and(|ctx| {
+            matches!(AuthState::verdict(&guard.db_view(&db_key), &ctx, "", "", Permission::TakeOwnership, &[]), Verdict::Allowed)
+        });
+        if !allowed {
+            return Err(missing("database", db));
+        }
+        if matches!(db_key.as_str(), "master" | "model" | "tempdb") {
+            return Err(sql_err(15109, "Cannot change the owner of the master, model, tempdb or distribution database."));
+        }
+        if !guard.may_impersonate_login(caller, &login_key) {
+            return Err(missing("principal", login));
+        }
+        let Some(record) = guard.logins.get(&login_key) else {
+            return Err(if guard.server_roles.contains_key(&login_key) {
+                sql_err(15353, "An entity of type database cannot be owned by a role, a group, an approle, or by principals mapped to certificates or asymmetric keys.")
+            } else {
+                missing("principal", login)
+            });
+        };
+        if guard.db_view(&db_key).users.iter().any(|(key, user)| key != "dbo" && user.matches_login(&login_key, Some(record))) {
+            return Err(sql_err(15110, "The proposed new database owner is already a user or aliased in the database."));
+        }
+        let name = record.name.clone();
+        let dbs = guard.databases.entry(db_key.clone()).or_insert_with(|| DatabaseSecurity::new_bootstrapped(det::now_utc()));
+        dbs.owner_login = name.clone();
+        if let Some(dbo) = dbs.users.get_mut("dbo") {
+            dbo.login_name = login_key;
+        }
+        self.persist_state_locked(&guard)?;
+        *state = guard;
+        drop(state);
+        self.append_audit(&AuditEvent::AdminAction {
+            timestamp: det::now_utc(),
+            actor: caller.login.clone(),
+            action: "CHANGE_DATABASE_OWNER".to_string(),
+            target: Some(name),
+            database: Some(db_key),
+        })
+    }
+
     pub fn database_owner(&self, db: &str) -> String {
         self.rd()
             .map(|g| g.db_view(&normalize_ident(db)).owner_login.clone())
@@ -3676,14 +3802,158 @@ impl AuthManager {
         Ok(())
     }
 
-    /// Renomeia a seguranca de um banco (ALTER DATABASE ... MODIFY NAME).
-    pub fn rename_database_security(&self, old: &str, new: &str) -> CasResult<()> {
+    /// Renomeia a seguranca de um banco (ALTER DATABASE ... MODIFY NAME) criado em `created_at_ms`.
+    pub fn rename_database_security(&self, old: &str, new: &str, created_at_ms: i64) -> CasResult<SecurityRename> {
+        let (old, new) = (normalize_ident(old), normalize_ident(new));
         let mut guard = self.wr()?;
-        if let Some(d) = guard.databases.remove(&normalize_ident(old)) {
-            guard.databases.insert(normalize_ident(new), d);
-            self.persist_state_locked(&guard)?;
+        // Versões anteriores deixavam a segurança no nome antigo. O CREATE DATABASE grava o banco e a segurança dele no mesmo
+        // comando: entre os dois registros, o do próprio banco é o que nasceu com ele. Sem essa prova, vale o do nome atual.
+        // ponytail: banco restaurado na 0.2.0 só ganhava o registro no primeiro usuário e fica sem prova; um id do banco no
+        // registro resolveria, se um dia for preciso.
+        let born_together = |key: &str| {
+            let age = guard.databases.get(key)?.users.get("dbo")?.created_at.timestamp_millis() - created_at_ms;
+            (0..=5_000).contains(&age).then_some(age)
+        };
+        if born_together(&new).is_some_and(|age| born_together(&old).is_none_or(|current| age < current)) {
+            return Ok(SecurityRename::Original);
         }
-        Ok(())
+        // Banco sem segurança própria foi renomeado por versão anterior: se o nome volta, a que ficou nele vale.
+        let Some(moved) = guard.databases.remove(&old) else { return Ok(SecurityRename::Adopted) };
+        // O que houver no nome novo é sobra de um banco que não existe mais.
+        let stale = guard.databases.insert(new.clone(), moved.clone());
+        let saved = self.persist_state_locked(&guard);
+        if saved.is_err() {
+            guard.databases.remove(&new);
+            guard.databases.extend(stale.map(|d| (new, d)).into_iter().chain([(old, moved)]));
+        }
+        saved.map(|()| SecurityRename::Moved)
+    }
+
+    // ---------------------------------------------------- permissões de um securável
+    // Elas são guardadas pelo nome. O DROP não as apaga: quem cria, renomeia ou transfere para o nome limpa a sobra.
+
+    /// `edit` diz se mudou algo. Sem conseguir gravar, a memória volta ao que era.
+    fn edit_permissions(&self, db: &str, edit: impl FnOnce(&mut DatabaseSecurity) -> bool) -> CasResult<()> {
+        let db_key = normalize_ident(db);
+        let mut guard = self.wr()?;
+        let Some(dbs) = guard.databases.get_mut(&db_key) else { return Ok(()) };
+        let before = dbs.permissions.clone();
+        if !edit(dbs) {
+            return Ok(());
+        }
+        let saved = self.persist_state_locked(&guard);
+        if let (Err(_), Some(dbs)) = (&saved, guard.databases.get_mut(&db_key)) {
+            dbs.permissions = before;
+        }
+        saved
+    }
+
+    /// Permissões do securável agora, para o ROLLBACK e a recuperação.
+    pub fn permission_image(&self, db: &str, class: PermClass, object: &str) -> CasResult<String> {
+        let guard = self.rd()?;
+        let entries = guard.db_view(&normalize_ident(db)).permissions.iter().filter(|p| p.is_on(class, object)).cloned().collect();
+        Ok(serde_json::to_string(&PermissionImage { db: db.to_string(), class, object: object.to_ascii_lowercase(), entries })?)
+    }
+
+    /// Volta à imagem. Quem recebeu a permissão e foi removido do banco nesse meio tempo não volta.
+    pub fn restore_permissions(&self, image: &str) -> CasResult<()> {
+        let image: PermissionImage = serde_json::from_str(image)?;
+        self.edit_permissions(&image.db, |dbs| {
+            dbs.permissions.retain(|p| !p.is_on(image.class, &image.object));
+            let back: Vec<_> = image.entries.into_iter().filter(|p| p.grantee == "guest" || dbs.has_principal(&p.grantee)).collect();
+            dbs.permissions.extend(back);
+            true
+        })
+    }
+
+    pub fn has_permissions(&self, db: &str, class: PermClass, object: &str) -> bool {
+        self.rd().is_ok_and(|g| g.db_view(&normalize_ident(db)).permissions.iter().any(|p| p.is_on(class, object)))
+    }
+
+    pub fn clear_permissions(&self, db: &str, class: PermClass, object: &str) -> CasResult<()> {
+        self.edit_permissions(db, |dbs| {
+            let len = dbs.permissions.len();
+            dbs.permissions.retain(|p| !p.is_on(class, object));
+            dbs.permissions.len() != len
+        })
+    }
+
+    /// O nome novo fica com as permissões do antigo, e só com elas.
+    pub fn copy_object_permissions(&self, db: &str, from: &str, to: &str) -> CasResult<()> {
+        self.edit_permissions(db, |dbs| {
+            let mut copies: Vec<_> = dbs.permissions.iter().filter(|p| p.is_on(PermClass::Object, from)).cloned().collect();
+            copies.iter_mut().for_each(|p| p.object = Some(to.to_ascii_lowercase()));
+            let len = dbs.permissions.len();
+            dbs.permissions.retain(|p| !p.is_on(PermClass::Object, to));
+            let changed = dbs.permissions.len() != len || !copies.is_empty();
+            dbs.permissions.extend(copies);
+            changed
+        })
+    }
+
+    /// Com `also`, o que vale para `column` passa a valer também para ela; sem, a coluna sai das permissões.
+    pub fn change_column_permissions(&self, db: &str, object: &str, column: &str, also: Option<&str>) -> CasResult<()> {
+        let column = column.to_ascii_lowercase();
+        self.edit_permissions(db, |dbs| {
+            let mut changed = false;
+            for p in dbs.permissions.iter_mut().filter(|p| p.is_on(PermClass::Object, object) && p.columns.contains(&column)) {
+                match also {
+                    Some(also) => p.columns.push(also.to_ascii_lowercase()),
+                    None => p.columns.retain(|c| *c != column),
+                }
+                changed = true;
+            }
+            dbs.permissions.retain(|p| !(p.col_scoped && p.columns.is_empty()));
+            changed
+        })
+    }
+
+    /// Objetos (`schema.nome`) e schemas que têm alguma permissão guardada.
+    pub fn permission_names(&self, db: &str) -> Vec<(PermClass, String)> {
+        let Ok(guard) = self.rd() else { return Vec::new() };
+        let dbs = guard.db_view(&normalize_ident(db));
+        let names = |class: PermClass| -> BTreeSet<String> {
+            dbs.permissions.iter().filter(|p| p.class == class).filter_map(|p| p.object.clone())
+                .map(|name| if class == PermClass::Object && !name.contains('.') { format!("dbo.{name}") } else { name }).collect()
+        };
+        [PermClass::Object, PermClass::Schema].into_iter().flat_map(|class| names(class).into_iter().map(move |name| (class, name))).collect()
+    }
+
+    /// Aplica o destino das permissões de cada nome. Devolve os GRANT retirados, como comandos.
+    pub fn settle_permissions(&self, db: &str, fates: &[(PermClass, String, PermissionFate)]) -> CasResult<Vec<String>> {
+        let mut lost = Vec::new();
+        self.edit_permissions(db, |dbs| {
+            let mut changed = false;
+            for mut p in std::mem::take(&mut dbs.permissions) {
+                let fate = fates.iter().find(|(class, name, _)| p.is_on(*class, name));
+                let gone = match fate {
+                    Some((_, name, PermissionFate::Belongs(to))) => {
+                        if name != to {
+                            p.object = Some(to.clone());
+                            changed = true;
+                        }
+                        false
+                    }
+                    Some((.., PermissionFate::Doubt)) if p.state != PermissionState::Deny => {
+                        lost.push(p.grant_statement());
+                        true
+                    }
+                    Some((.., PermissionFate::Discard)) => true,
+                    _ => false,
+                };
+                changed |= gone;
+                if !gone {
+                    dbs.permissions.push(p);
+                }
+            }
+            changed
+        })?;
+        Ok(lost)
+    }
+
+    /// O chamador pode conceder? Conferido antes de travar o nome do objeto.
+    pub fn may_grant(&self, caller: &Caller, db: &str, spec: &PermSpec) -> bool {
+        self.rd().is_ok_and(|g| self.can_grant(&g, caller, &normalize_ident(db), spec))
     }
 
     // ---------------------------------------------------- GRANT / DENY / REVOKE
@@ -3696,8 +3966,7 @@ impl AuthManager {
         db_key: &str,
         spec: &PermSpec,
     ) -> bool {
-        let login_key = normalize_ident(&caller.login);
-        let Some(ctx) = guard.resolve_ctx(&login_key, caller.as_user.as_deref(), db_key) else {
+        let Some(ctx) = guard.resolve_ctx(caller, db_key) else {
             return false;
         };
         if ctx.sysadmin || ctx.dbo {
@@ -3714,7 +3983,7 @@ impl AuthManager {
         if matches!(AuthState::verdict(&dbs, &ctx, schema, name, spec.permission, &spec.columns), Verdict::Denied) {
             return false;
         }
-        if ctx.effective.contains("db_securityadmin") { return true; }
+        if ctx.control || ctx.effective.contains("db_securityadmin") { return true; }
         dbs.permissions.iter().any(|p| {
             p.state == PermissionState::GrantWithGrantOption
                 && ctx.effective.contains(&p.grantee)
@@ -3758,7 +4027,7 @@ impl AuthManager {
             });
         }
         let grantor = grantor_as.map(normalize_ident).unwrap_or_else(|| {
-            guard.resolve_ctx(&normalize_ident(&caller.login), caller.as_user.as_deref(), &db_key)
+            guard.resolve_ctx(caller, &db_key)
                 .map(|ctx| ctx.user).unwrap_or_default()
         });
         let now = det::now_utc();
@@ -4069,6 +4338,9 @@ impl AuthManager {
                     if p.grantee == user_key {
                         p.grantee = nk.clone();
                     }
+                    if p.class == PermClass::User && p.object.as_deref() == Some(user_key.as_str()) {
+                        p.object = Some(nk.clone());
+                    }
                 }
             }
         }
@@ -4147,6 +4419,9 @@ impl AuthManager {
             if p.grantee == ok {
                 p.grantee = nk.clone();
             }
+            if p.class == PermClass::Role && p.object.as_deref() == Some(ok.as_str()) {
+                p.object = Some(nk.clone());
+            }
         }
         self.persist_state_locked(&guard)
     }
@@ -4196,11 +4471,25 @@ impl AuthManager {
         }))
     }
 
+    pub fn is_fixed_role(&self, db: &str, role: &str) -> bool {
+        self.rd().is_ok_and(|g| g.db_view(&normalize_ident(db)).roles.get(&normalize_ident(role)).is_some_and(|r| r.is_fixed_role))
+    }
+
+    /// Há DENY que cubra `perm` neste papel ou usuário, dado ao chamador, a um papel dele ou a public?
+    pub fn principal_denied(&self, caller: &Caller, db: &str, class: PermClass, name: &str, perm: Permission) -> bool {
+        let Ok(guard) = self.rd() else { return true };
+        let db_key = normalize_ident(db);
+        let Some(ctx) = guard.resolve_ctx(caller, &db_key) else { return true };
+        let name = normalize_ident(name);
+        guard.db_view(&db_key).permissions.iter().any(|p| p.class == class && p.state == PermissionState::Deny
+            && p.object.as_deref() == Some(name.as_str()) && p.permission.covers(perm) && ctx.effective.contains(&p.grantee))
+    }
+
     /// Pode alterar o papel/usuario? dbo/db_owner/sysadmin, db_securityadmin (papeis), db_accessadmin (usuarios), ALTER ANY *.
     pub fn can_manage_principals(&self, caller: &Caller, db: &str, users: bool) -> bool {
         let Ok(guard) = self.rd() else { return false };
         let db_key = normalize_ident(db);
-        let Some(ctx) = guard.resolve_ctx(&normalize_ident(&caller.login), caller.as_user.as_deref(), &db_key) else {
+        let Some(ctx) = guard.resolve_ctx(caller, &db_key) else {
             return false;
         };
         if ctx.sysadmin || ctx.dbo {
@@ -4214,8 +4503,8 @@ impl AuthManager {
         {
             return false;
         }
-        ctx.effective.contains(role)
-            || ctx.effective.contains("db_securityadmin")
+        ctx.control
+            || ctx.effective.contains(role)
             || dbs.permissions.iter().any(|p| {
                 ctx.effective.contains(&p.grantee)
                     && p.class == PermClass::Database
@@ -4424,8 +4713,11 @@ impl AuthManager {
             .ok_or_else(|| sql_err(15014, format!("'{}' is not a known fixed role.", role)))?;
         let target = guard.logins.get(login_key)
             .ok_or_else(|| sql_err(15007, format!("'{}' is not a valid login or you do not have permission.", login)))?;
+        if caller.as_user.is_some() {
+            return Err(sql_err(15247, "User does not have permission to perform this action."));
+        }
         let ckey = normalize_ident(&caller.login);
-        let sys = caller.as_user.is_none() && guard.login_is_sysadmin(&ckey);
+        let sys = guard.login_is_sysadmin(&ckey);
         let member = guard.logins.get(&ckey).is_some_and(|l| l.server_roles.contains(role_key));
         let secadmin = guard.logins.get(&ckey).is_some_and(|l| l.server_roles.contains("securityadmin"));
         if !sys && !guard.server_perm(&ckey, Permission::AlterAnyServerRole, None)
@@ -4436,12 +4728,12 @@ impl AuthManager {
         {
             return Err(sql_err(15247, "User does not have permission to perform this action."));
         }
-        let owner = caller.as_user.is_none() && !role_record.is_fixed_role
+        let owner = !role_record.is_fixed_role
             && normalize_ident(&role_record.owner_login) == ckey;
         let allowed = sys
             || owner
             || (role_key != "sysadmin" && (member || secadmin))
-            || (caller.as_user.is_none() && guard.server_perm(&ckey, Permission::AlterAnyServerRole, None));
+            || guard.server_perm(&ckey, Permission::AlterAnyServerRole, None);
         if !allowed {
             return Err(sql_err(15247, "User does not have permission to perform this action."));
         }
@@ -4513,7 +4805,7 @@ impl AuthManager {
                 k
             }
             None => {
-                let ctx = g.resolve_ctx(&normalize_ident(&caller.login), caller.as_user.as_deref(), &db_key)?;
+                let ctx = g.resolve_ctx(caller, &db_key)?;
                 if ctx.sysadmin {
                     return Some(role_key == "public" || role_key == "db_owner");
                 }
@@ -4806,7 +5098,7 @@ impl AuthManager {
     pub fn db_roles_of(&self, caller: &Caller, db: &str) -> Vec<String> {
         let Ok(g) = self.rd() else { return Vec::new() };
         let db_key = normalize_ident(db);
-        let Some(ctx) = g.resolve_ctx(&normalize_ident(&caller.login), caller.as_user.as_deref(), &db_key) else {
+        let Some(ctx) = g.resolve_ctx(caller, &db_key) else {
             return Vec::new();
         };
         let dbs = g.db_view(&db_key);

@@ -346,6 +346,45 @@ fn run_file_list(path: &Path, file: usize) -> Result<String> {
     Ok(serde_json::to_string_pretty(&files)?)
 }
 
+/// Um banco novo não pode herdar as chaves e os usuários que sobraram no nome dele. Só o servidor sabe tirá-los do caminho.
+fn check_restore_name(backup_path: &Path, target_dir: &Path, db: Option<&str>, file: usize) -> Result<()> {
+    let name = match db {
+        Some(db) => db.to_string(),
+        None => match restore_headeronly(backup_path)?.into_iter().find(|h| h.position == file) {
+            Some(header) => header.database_name,
+            None => return Ok(()),
+        },
+    };
+    let listed = |file_name: &str| -> Result<bool> {
+        let path = target_dir.join(file_name);
+        if !path.try_exists()? {
+            return Ok(false);
+        }
+        let unreadable = || format!("{file_name} ilegível. Nada foi alterado; restaure o arquivo de uma cópia da pasta de dados");
+        let content: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?).with_context(unreadable)?;
+        Ok(content["databases"].as_object().with_context(unreadable)?.contains_key(&name.trim().to_ascii_lowercase()))
+    };
+    // Com um RESTORE interrompido na pasta, o catálogo ainda pode voltar atrás: não prova que o banco existe.
+    if !target_dir.join(cassql_catalog::PENDING_RESTORE).try_exists()? && listed("catalog_meta.json")? {
+        return Ok(());
+    }
+    let mut left = Vec::new();
+    if cassql_crypto::KeyHierarchy::has_database_keys(target_dir, &[&name])? {
+        left.push("chaves ou certificados (keystore.json)");
+    }
+    if listed("security.json")? {
+        left.push("usuários e permissões (security.json)");
+    }
+    if !left.is_empty() {
+        bail!(
+            "O banco '{name}' não existe nesta pasta, mas o nome ainda guarda {} de outro banco, e o restaurado os herdaria. Nada foi \
+             alterado. Use RESTORE DATABASE pelo servidor, que separa o que era do banco antigo.",
+            left.join(" e ")
+        );
+    }
+    Ok(())
+}
+
 fn run_restore(
     backup_path: &Path,
     target_dir: &Path,
@@ -371,6 +410,7 @@ fn run_restore(
         decryption_key,
         ..RestoreOptions::default()
     };
+    check_restore_name(backup_path, target_dir, opts.target_db_name.as_deref(), opts.file_number)?;
     let report = restore_database_full(backup_path, target_dir, &opts)
         .with_context(|| format!("restore failed from '{}'", backup_path.display()))?;
     Ok(serde_json::to_string_pretty(&report)?)
@@ -1590,6 +1630,9 @@ mod tests {
         let rest_val: serde_json::Value = serde_json::from_str(&rest_json).unwrap();
         assert_eq!(rest_val["db_name"], "CliDB");
         assert_eq!(rest_val["rows_restored"], 2);
+        let restored: serde_json::Value = serde_json::from_str(&run_checkdb(&dst_dir, "CliDB").unwrap()).unwrap();
+        assert_eq!(restored["issues"], serde_json::json!([]));
+        assert_eq!(restored["is_clean"], true);
 
         // 6. checkdb on a master data_dir (clean + corrupted detection)
         let chk_dir = temp_dir("chk");
@@ -1604,17 +1647,24 @@ mod tests {
                 ],
             )
             .unwrap();
+            let sk = cat.storage_key_for("master", "dbo", "Accounts").unwrap();
             cat.storage()
-                .insert_row("dbo.Accounts", b"1|Alice".to_vec())
+                .insert_row(&sk, b"1|Alice".to_vec())
                 .unwrap();
             cat.storage()
-                .insert_row("dbo.Accounts", b"2|Bob".to_vec())
+                .insert_row(&sk, b"2|Bob".to_vec())
                 .unwrap();
             cat.storage().checkpoint().unwrap();
         }
         let chk_json = run_checkdb(&chk_dir, "master").unwrap();
         let chk_val: serde_json::Value = serde_json::from_str(&chk_json).unwrap();
+        // Só com avisos o comando termina bem.
         assert_eq!(chk_val["is_clean"], true);
+        assert_eq!(chk_val["consistency_errors"], 0);
+        // O catálogo tem a PRIMARY KEY, e o índice dela ainda não foi construído: só o servidor faz isso, ao abrir.
+        assert_eq!(chk_val["issues"].as_array().unwrap().len(), 1);
+        assert_eq!(chk_val["issues"][0]["severity"], "WARNING");
+        assert!(chk_val["issues"][0]["message"].as_str().unwrap().contains("próxima abertura do servidor"));
         assert_eq!(chk_val["tables_checked"], 1);
         assert_eq!(chk_val["rows_verified"], 2);
         assert!(chk_val["pages_checked"].as_u64().unwrap() >= 1);
@@ -1623,6 +1673,58 @@ mod tests {
         let _ = std::fs::remove_dir_all(&bak_dir);
         let _ = std::fs::remove_dir_all(&dst_dir);
         let _ = std::fs::remove_dir_all(&chk_dir);
+    }
+
+    /// Chaves e usuários que sobraram num nome são de um banco que não existe mais: o restaurado não pode herdá-los.
+    #[test]
+    fn restore_offline_nao_herda_chaves_nem_usuarios_que_sobraram_no_nome() {
+        let (src, dst) = (temp_dir("sobra_src"), temp_dir("sobra_dst"));
+        let bak = src.join("o.bak");
+        {
+            let mut cat = CatalogManager::open(src.clone()).unwrap();
+            cat.create_database("ComChave").unwrap();
+            cat.storage().checkpoint().unwrap();
+        }
+        run_backup(&src, "ComChave", &bak, false, false, None).unwrap();
+        {
+            let mut cat = CatalogManager::open(dst.clone()).unwrap();
+            cat.create_database("existe").unwrap();
+            cat.storage().checkpoint().unwrap();
+            let keys = cassql_crypto::KeyHierarchy::open(&dst, None).unwrap();
+            for db in ["comchave", "existe"] {
+                keys.create_certificate(db, "c", "CN=c", b"pub", b"priv", 30).unwrap();
+            }
+        }
+        std::fs::write(dst.join("security.json"), r#"{"databases":{"master":{},"comusuario":{},"existe":{}}}"#).unwrap();
+        let files = || -> std::collections::BTreeMap<_, _> {
+            std::fs::read_dir(&dst).unwrap().map(|e| e.unwrap().path()).map(|p| (p.clone(), std::fs::read(&p).unwrap_or_default())).collect()
+        };
+        let restore = |db: Option<&str>, replace| run_restore(&bak, &dst, db.map(String::from), replace, false, 1, None);
+        let refused = |db: Option<&str>, named: &str| {
+            let before = files();
+            let error = format!("{:#}", restore(db, true).expect_err(named));
+            assert!(error.contains(named), "{db:?}: {error}");
+            assert!(files() == before, "{db:?}: a recusa alterou a pasta");
+        };
+        // Sem --db, o nome vem do arquivo de backup.
+        refused(None, "keystore.json");
+        refused(Some(" COMCHAVE "), "keystore.json");
+        refused(Some("ComUsuario"), "security.json");
+
+        // Ilegível não quer dizer sem chaves nem usuários.
+        for name in ["keystore.json", "security.json"] {
+            let whole = std::fs::read(dst.join(name)).unwrap();
+            for bad in ["", "{", r#"{"version":1}"#] {
+                std::fs::write(dst.join(name), bad).unwrap();
+                refused(Some("livre"), name);
+                // Por cima de banco existente continua como antes.
+                restore(Some("existe"), true).unwrap();
+            }
+            std::fs::write(dst.join(name), whole).unwrap();
+        }
+        restore(Some("existe"), true).unwrap();
+        restore(Some("livre"), false).unwrap();
+        for dir in [src, dst] { let _ = std::fs::remove_dir_all(dir); }
     }
 
     #[test]

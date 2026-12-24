@@ -19,6 +19,10 @@ use tracing::{debug, error, info, warn};
 mod cluster;
 
 const AGENT_TICK_INTERVAL: Duration = Duration::from_secs(5);
+/// Da parada pedida até o KILL dos comandos em execução, e até desistir do flush. O Windows dá 5 s ao desligar.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
+const SHUTDOWN_LIMIT: Duration = Duration::from_secs(3);
+const SHUTDOWN_EXPIRED: &str = "Parada sem flush: um comando não terminou no prazo. A próxima abertura recupera pelo WAL o que foi confirmado e desfaz o resto.";
 const DIRECTORY_LOCK: &str = "cluster-server.lock";
 
 struct DataDirectory {
@@ -28,7 +32,7 @@ struct DataDirectory {
 
 impl DataDirectory {
     fn lock(path: &Path) -> CasResult<Self> {
-        std::fs::create_dir_all(path)?;
+        cassql_core::private_fs::create_private_dir(path)?;
         let path = std::fs::canonicalize(path)?;
         let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true)
             .open(path.join(DIRECTORY_LOCK))?;
@@ -188,7 +192,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for TeeMakeWriter {
 }
 
 fn init_logging(log_dir: &Path) -> CasResult<PathBuf> {
-    std::fs::create_dir_all(log_dir)?;
+    cassql_core::private_fs::create_private_dir(log_dir)?;
     let log_path = log_dir.join("cassql.log");
     let file = OpenOptions::new()
         .create(true)
@@ -313,16 +317,37 @@ async fn run_agent_scheduler(engine: Arc<Engine>, mut shutdown_rx: watch::Receiv
 
                 let eng = engine.clone();
                 let handle = tokio::runtime::Handle::current();
+                let stop = shutdown_rx.clone();
                 let tick_res = tokio::task::spawn_blocking(move || {
                     let mut count = 0;
                     for job in due {
+                        if *stop.borrow() {
+                            break;
+                        }
                         if eng.agent.lock().map_err(|_| CasError::Storage("agent lock poisoned".into()))?
                             .get_job(job.job_id) != Some(&job) {
                             continue;
                         }
-                        let entries = handle.block_on(cassql_agent::AgentManager::execute_steps(
-                            &job, |db, cmd| std::future::ready(run_agent_step(&eng, &db, &cmd)),
-                        ));
+                        // Na parada, o passo seguinte não começa e a pausa entre tentativas acaba.
+                        let steps = cassql_agent::AgentManager::execute_steps(&job, |db, cmd| {
+                            // Em variável: dentro da expressão, o empréstimo duraria o passo inteiro e prenderia o aviso de parada.
+                            let stopped = *stop.borrow();
+                            let step = (!stopped).then(|| {
+                                cassql_exec::sec::check_agent_owner(&eng, &job.owner).and_then(|()| run_agent_step(&eng, &db, &cmd))
+                            });
+                            async { match step { Some(result) => result, None => std::future::pending().await } }
+                        });
+                        let mut stopping = stop.clone();
+                        let entries = handle.block_on(async {
+                            tokio::select! {
+                                entries = steps => entries,
+                                _ = stopping.wait_for(|stop| *stop) => vec![cassql_agent::JobHistoryEntry {
+                                    run_id: uuid::Uuid::new_v4(), job_id: job.job_id, step_id: 0, status: cassql_agent::JobRunStatus::Canceled,
+                                    message: "Trabalho cancelado pela parada do servidor.".into(), started_at: now,
+                                    duration_ms: (Utc::now() - now).num_milliseconds().max(0) as u64,
+                                }],
+                            }
+                        });
                         count += entries.len();
                         eng.agent.lock().map_err(|_| CasError::Storage("agent lock poisoned".into()))?
                             .finish_scheduled_job(&job, now, entries)?;
@@ -363,6 +388,28 @@ fn run_agent_step(engine: &Engine, db: &str, cmd: &str) -> Result<String, String
     result.map_err(|e| e.to_string())
 }
 
+/// Espera o motor não ter outro dono: comando, conexão, login e Agent têm, cada um, uma cópia. Depois disso ninguém mais grava.
+async fn take_engine(mut engine: Arc<Engine>) -> Result<Engine, Arc<Engine>> {
+    let start = std::time::Instant::now();
+    loop {
+        engine = match Arc::try_unwrap(engine) {
+            Ok(engine) => return Ok(engine),
+            Err(shared) => shared,
+        };
+        if start.elapsed() >= SHUTDOWN_LIMIT {
+            return Err(engine);
+        }
+        if start.elapsed() >= SHUTDOWN_GRACE {
+            // A cada volta: o Agent abre uma sessão por passo. A 51 é a do próprio motor e não executa nada aqui.
+            for session in engine.diag.list_sessions().into_iter().filter(|session| session.session_id != 51) {
+                engine.diag.kill_session(session.session_id);
+                cassql_types::cancel::request(session.session_id as u16);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 fn flush_engine_on_shutdown(engine: &Engine) -> CasResult<()> {
     info!("Flushing storage checkpoint and WAL before exit");
     let mut cat = engine.catalog.lock().map_err(|_| CasError::Storage("catalog lock poisoned".into()))?;
@@ -384,16 +431,23 @@ fn flush_engine_on_shutdown(engine: &Engine) -> CasResult<()> {
 fn main() -> CasResult<()> {
     // Iniciado pelo SCM (`sc.exe start`): roda como servico nativo. Console e WinSW seguem direto.
     #[cfg(windows)]
-    if cassql_platform::run_as_windows_service(|| match run() {
+    if cassql_platform::run_as_windows_service(|| service_exit_code(run()))? {
+        return Ok(());
+    }
+    run()
+}
+
+/// Prazo vencido numa parada que o Windows pediu não é falha do serviço: o motivo já está no log. No console continua sendo erro.
+#[cfg(windows)]
+fn service_exit_code(result: CasResult<()>) -> u32 {
+    match result {
         Ok(()) => 0,
+        Err(CasError::Storage(message)) if message == SHUTDOWN_EXPIRED => 0,
         Err(e) => {
             error!(error = %e, "casSQL service terminated with error");
             1
         }
-    })? {
-        return Ok(());
     }
-    run()
 }
 
 fn run() -> CasResult<()> {
@@ -424,13 +478,28 @@ fn run_server(cli: &Cli, server_cfg: &ServerConfig) -> CasResult<()> {
             std::process::abort();
         }));
     }
+    // Antes da trava, que criaria um arquivo na pasta. No Raft o motor em uso pode estar na pasta de uma geração.
+    let data_dir = &server_cfg.data_dir;
+    let newer = cassql_core::version::refuse_newer_format(data_dir)
+        .and_then(|()| cluster::active_engine_dir(data_dir).map_or(Ok(()), |dir| cassql_core::version::refuse_newer_format(&dir)));
+    if let Err(error) = newer {
+        init_logging(&server_cfg.log_dir)?;
+        error!(data_dir = %data_dir.display(), %error, "Pasta de dados recusada");
+        return Err(error);
+    }
     // A trava sobrevive ao runtime, inclusive a tarefas bloqueantes ainda em execução.
     let directory = DataDirectory::lock(&server_cfg.data_dir)?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(16 * 1024 * 1024)
         .build()?;
-    rt.block_on(async_main(cli, server_cfg, &directory))
+    let result = rt.block_on(async_main(cli, server_cfg, &directory));
+    if result.is_err() && server_cfg.cluster.mode == cassql_core::ClusterMode::Standalone {
+        // Um comando que venceu o prazo da parada ainda usa a pasta: não esperar por ele, e só soltar a trava no fim do processo.
+        rt.shutdown_background();
+        std::mem::forget(directory);
+    }
+    result
 }
 
 async fn async_main(cli: &Cli, server_cfg: &ServerConfig, directory: &DataDirectory) -> CasResult<()> {
@@ -463,6 +532,12 @@ async fn run_standalone(
         buffer_pool_pages = server_cfg.buffer_pool_pages,
         "Starting casSQL Server"
     );
+    if cassql_core::private_fs::open_to_users(&server_cfg.data_dir, false) {
+        warn!(
+            data_dir = %server_cfg.data_dir.display(),
+            "SECURITY WARNING: usuários comuns têm acesso à pasta de dados. Restrinja-a a SYSTEM, Administradores e à conta do serviço."
+        );
+    }
 
     // Opening Engine initializes catalog, storage, auth, agent, admin, diag and runs WAL crash recovery.
     let engine = Arc::new(Engine::open_with_buffer_pool(
@@ -532,17 +607,28 @@ async fn run_standalone(
     );
     cassql_platform::notify_service_ready();
 
-    match shutdown_signal.await {
+    let requested = match shutdown_signal.await {
         Ok(sig) => {
             info!(signal = ?sig, "Shutdown signal received; initiating graceful shutdown");
+            true
         }
         Err(e) => {
             error!(error = %e, "Failed while waiting for shutdown signal; shutting down");
+            false
         }
-    }
+    };
 
     let _ = shutdown_tx.send(true);
 
+    let engine = match take_engine(engine).await {
+        Ok(engine) => engine,
+        Err(engine) => {
+            warn!(limit_secs = SHUTDOWN_LIMIT.as_secs(), "{SHUTDOWN_EXPIRED}");
+            // Fechar o motor também gravaria.
+            std::mem::forget(engine);
+            return Err(CasError::Storage(if requested { SHUTDOWN_EXPIRED.into() } else { format!("Espera pelo sinal de parada falhou. {SHUTDOWN_EXPIRED}") }));
+        }
+    };
     match server_handle.await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => warn!(error = %e, "TDS server exited with error"),
@@ -552,7 +638,9 @@ async fn run_standalone(
         warn!(error = %e, "Agent scheduler task join error");
     }
 
-    flush_engine_on_shutdown(&engine)?;
+    flush_engine_on_shutdown(&engine).inspect_err(|e| error!(error = %e, "Falha no flush da parada"))?;
+    // Fechar pode gravar (com tabela ilegível sempre grava): só depois a parada é limpa.
+    drop(engine);
     info!("casSQL Server shut down cleanly");
     Ok(())
 }
@@ -611,6 +699,111 @@ mod tests {
         drop(engine);
         drop(directory);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Só há flush e aviso de parada limpa quando ninguém mais tem o motor: o comando longo cai pelo KILL; quem não solta vence o prazo.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn parada_toma_a_posse_do_motor_ou_vence_o_prazo() {
+        let dir = std::env::temp_dir().join(format!("cassql_srv_parada_{}", Uuid::new_v4()));
+        let engine = Arc::new(Engine::open(dir.clone()).unwrap());
+        engine.execute_in_session_strict(&mut engine.new_session(), "CREATE TABLE t(v int); INSERT t VALUES (0)").unwrap();
+        // O cancelamento vale para o processo inteiro, pelo spid: aqui um que nenhum outro teste alcança.
+        for _ in 0..1000 { engine.close_session(&mut engine.new_session()); }
+        let em_uso = engine.clone();
+        let comando = tokio::task::spawn_blocking(move || {
+            let mut sess = em_uso.new_session();
+            let fim = em_uso.execute_in_session_strict(&mut sess, "WHILE 1 = 1 UPDATE t SET v = v + 1").map(|_| ());
+            em_uso.close_session(&mut sess);
+            fim
+        });
+        let inicio = std::time::Instant::now();
+        let engine = take_engine(engine).await.unwrap_or_else(|_| panic!("o comando não parou no prazo"));
+        assert!((SHUTDOWN_GRACE..SHUTDOWN_LIMIT).contains(&inicio.elapsed()), "{:?}", inicio.elapsed());
+        assert!(matches!(comando.await.unwrap(), Err(CasError::Sql { number: 596, .. })));
+
+        let engine = Arc::new(engine);
+        let preso = engine.clone();
+        let inicio = std::time::Instant::now();
+        let Err(engine) = take_engine(engine).await else { panic!("tomou a posse com o motor em uso") };
+        assert!(inicio.elapsed() >= SHUTDOWN_LIMIT);
+        drop((engine, preso));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn parada_interrompe_a_pausa_do_agent_e_avanca_a_agenda() {
+        use cassql_agent::{JobRunStatus, JobSchedule, JobStep};
+
+        let dir = std::env::temp_dir().join(format!("cassql_srv_pausa_{}", Uuid::new_v4()));
+        let engine = Arc::new(Engine::open(dir.clone()).unwrap());
+        let sql = |sql: &str| engine.execute_in_session_strict(&mut engine.new_session(), sql).unwrap().typed_rows;
+        sql("CREATE TABLE t(v int)");
+        let job = {
+            let mut agent = engine.agent.lock().unwrap();
+            let job = agent.create_job("carga", "", "sa").unwrap().job_id;
+            let mut step = JobStep::new(1, "um", "master", "INSERT t VALUES (1); THROW 50000, 'falha', 1");
+            (step.retry_attempts, step.retry_interval_secs) = (5, 600);
+            agent.add_step(job, step).unwrap();
+            agent.add_schedule(job, JobSchedule::interval("hora", 3600, Utc::now()).unwrap()).unwrap();
+            job
+        };
+        let (stop, stopped) = watch::channel(false);
+        let agenda = tokio::spawn(run_agent_scheduler(engine.clone(), stopped));
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while sql("SELECT v FROM t").is_empty() { tokio::time::sleep(Duration::from_millis(50)).await; }
+        }).await.unwrap();
+        stop.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(1), agenda).await.expect("a pausa segurou a parada").unwrap();
+        let agent = engine.agent.lock().unwrap();
+        assert_eq!(agent.get_history(Some(job)).iter().map(|h| (h.step_id, h.status)).collect::<Vec<_>>(), [(0, JobRunStatus::Canceled)]);
+        assert!(agent.due_jobs(Utc::now()).is_empty());
+        drop(agent);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// O passo do Agent em execução não segura o aviso de parada: cai pelo KILL, dentro do prazo.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn parada_nao_espera_o_passo_do_agent() {
+        use cassql_agent::{JobSchedule, JobStep};
+
+        let dir = std::env::temp_dir().join(format!("cassql_srv_passo_{}", Uuid::new_v4()));
+        let engine = Arc::new(Engine::open(dir.clone()).unwrap());
+        // Spids que os outros testes não alcançam, como no teste do prazo.
+        for _ in 0..2000 { engine.close_session(&mut engine.new_session()); }
+        engine.execute_in_session_strict(&mut engine.new_session(), "CREATE TABLE t(v int)").unwrap();
+        {
+            let mut agent = engine.agent.lock().unwrap();
+            let job = agent.create_job("longo", "", "sa").unwrap().job_id;
+            agent.add_step(job, JobStep::new(1, "um", "master", "INSERT t VALUES (1); WAITFOR DELAY '00:00:10'; INSERT t VALUES (2)")).unwrap();
+            agent.add_schedule(job, JobSchedule::interval("hora", 3600, Utc::now()).unwrap()).unwrap();
+        }
+        let (stop, stopped) = watch::channel(false);
+        let agenda = tokio::spawn(run_agent_scheduler(engine.clone(), stopped));
+        let linhas = |engine: &Engine| engine.execute_in_session_strict(&mut engine.new_session(), "SELECT v FROM t").unwrap().typed_rows.len();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while linhas(&engine) == 0 { tokio::time::sleep(Duration::from_millis(50)).await; }
+        }).await.unwrap();
+        let inicio = std::time::Instant::now();
+        stop.send_replace(true);
+        assert!(inicio.elapsed() < Duration::from_secs(1), "o passo segurou o aviso por {:?}", inicio.elapsed());
+        let engine = take_engine(engine).await.unwrap_or_else(|_| panic!("o passo não parou no prazo"));
+        assert!(inicio.elapsed() < SHUTDOWN_LIMIT, "{:?}", inicio.elapsed());
+        agenda.await.unwrap();
+        assert_eq!(linhas(&engine), 1);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn servico_so_informa_sucesso_na_parada_limpa_ou_com_prazo_vencido() {
+        assert_eq!(service_exit_code(Ok(())), 0);
+        assert_eq!(service_exit_code(Err(CasError::Storage(SHUTDOWN_EXPIRED.into()))), 0);
+        for erro in [CasError::Storage("WAL lock poisoned".into()), CasError::Storage(format!("Espera pelo sinal de parada falhou. {SHUTDOWN_EXPIRED}")),
+            CasError::Io(std::io::Error::other("disco cheio"))]
+        {
+            assert_eq!(service_exit_code(Err(erro)), 1);
+        }
     }
 
     #[test]

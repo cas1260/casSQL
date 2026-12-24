@@ -10,6 +10,145 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o 
 
 ---
 
+## [0.2.1] - 2026-12-24
+
+### Corrigido
+
+- **IMPORTANTE, alteração perdida e valor desfeito gravado:** na 0.2.0, sem deadlock e sem erro, quando duas sessões gravavam na mesma linha, a que esperava usava o valor lido antes da espera. Se a outra desfazia a transação ou perdia a conexão, o valor desfeito voltava para a tabela, mesmo que a segunda só alterasse outra coluna. Se a outra confirmava, a alteração dela podia ser apagada. Excluir uma linha e desfazer, enquanto outra sessão inseria a mesma chave, deixava a chave repetida e o índice incompleto. Agora a linha é relida depois da espera. `TRUNCATE` e as ações em cascata também esperam as transações abertas. **A atualização não conserta valores já gravados errados, e o `CHECKDB` da 0.2.0 não os acusa:** confira saldos, estoques e contadores que várias sessões alteram ao mesmo tempo.
+- **Leitura não confirmada:** consultas podiam mostrar dado que outra transação ainda podia desfazer.
+- **`OUTPUT ... INTO` em tabela comum:** passa a respeitar a transação, o log e os índices. As linhas sobreviviam ao `ROLLBACK`. O destino agora também confere `NOT NULL`, `CHECK`, chaves e FK.
+- **Chaves e FK:** transações simultâneas podiam gerar chave duplicada, linha filha sem pai ou erro 2627 por linha depois desfeita.
+- **Renomear banco:** usuários e permissões acompanham o `ALTER DATABASE ... MODIFY NAME` e o `sp_renamedb`. Antes ficavam no nome antigo, e um banco novo com esse nome os herdava. Bancos renomeados em versões anteriores continuam sem os usuários e as chaves: renomeie-os de volta para recuperá-los e, se quiser, troque o nome de novo. Na volta valem os usuários e as chaves originais, e não os criados depois no nome trocado. Faça isso antes de criar, restaurar ou renomear outro banco para o nome antigo, porque os usuários guardados nele são descartados. Em banco restaurado em versão anterior, se houver usuários nos dois nomes, valem os do nome atual.
+- **`CONSTRAINT nome DEFAULT` na coluna:** o nome dado é preservado em `CREATE TABLE` e `ALTER TABLE ... ADD`. Restrições já criadas mantêm o nome gerado.
+- **Exclusão em cascata:** alcança todos os níveis. Antes as linhas netas ficavam órfãs.
+- **Chaves e certificados do banco:** acompanham o banco renomeado, e um banco criado com um nome já usado começa sem chaves. Antes ele herdava as do banco anterior.
+- **`DROP INDEX` com o nome em outra caixa:** o índice saía do catálogo, mas continuava recusando duplicatas. Para limpar um que já esteja assim, repita o `DROP INDEX`.
+- **`ALTER TABLE` regrava as linhas existentes:** `DROP COLUMN` fazia a coluna seguinte mostrar o valor da excluída; `ADD` não preenchia `DEFAULT` de coluna `NOT NULL` nem `IDENTITY`; `ALTER COLUMN` não convertia os dados. Erro, `ROLLBACK` ou queda deixam a tabela inteira no estado anterior.
+- **Permissão nas procedures de sistema:** `sp_rename` e `sp_renamedb` exigem poder alterar o objeto ou o banco; antes qualquer login renomeava tabelas, procedures e bancos. `sp_addmessage` e `sp_dropmessage` exigem `serveradmin`; `sp_addumpdevice` e `sp_dropdevice`, `diskadmin`; `sp_delete_backuphistory` e `sp_delete_database_backuphistory`, `sysadmin`.
+- **`sp_rename`:** lê `@objname`, `@newname` e `@objtype` pelo nome, em qualquer ordem; faltar um deles dá 201, e argumento a mais, 8144. Desfazer a troca de nome de uma procedure, view, função ou gatilho para um nome com ponto não deixa mais o objeto duplicado.
+- **`BACKUP ... WITH ENCRYPTION`:** com master key em `master`, o comando falhava com 33111, e o `RESTORE` nunca usava o certificado, então o backup cifrado não podia ser restaurado. Agora volta, inclusive o gerado na 0.2.0, desde que o certificado e a master key de `master` ainda existam no servidor. Sem o certificado, o erro é 33111 e o banco existente não muda. O casSQL ainda não exporta certificados: perdido o servidor, o backup cifrado não abre em outro. Mantenha também um backup sem cifra em local protegido.
+- **Backup incompleto:** `RESTORE VERIFYONLY` aprovava, até com `CHECKSUM`, um arquivo sem os blocos finais, em que um backup posterior podia ter sumido. Agora recusa. O `RESTORE` continua aceitando o conjunto inteiro que houver nele e avisa.
+- **Senhas no log de depuração:** com `RUST_LOG=debug` ou `trace`, o `cassql.log` recebia o texto dos comandos, inclusive senhas. Agora registra só o tamanho do lote e o número do erro. Apague os logs gravados nesses níveis e troque as senhas usadas neles.
+- **Comando recusado com o nome de uma tabela existente** (`SELECT ... INTO t`, `CREATE VIEW t`) dentro de transação: o `ROLLBACK` podia esvaziar a tabela que outra sessão tinha alterado e confirmado.
+- **`DROP TABLE` de tabela ilegível** é recusado dentro de transação, porque o `ROLLBACK` a devolvia vazia. Fora de transação continua permitido.
+- **Comandos de estrutura em transação:** `DROP TABLE a, b` que falha no meio devolve as tabelas no `ROLLBACK`; o `ROLLBACK` de uma sessão não desfaz mais gatilhos e schemas confirmados por outra; e um banco com alteração de estrutura em aberto não pode ser renomeado, apagado nem substituído (erros 5030, 3702 e 3101).
+- **Renomear tabela (`sp_rename`) ou trocá-la de schema** não perde mais dados se o servidor cair, inclusive na troca de tabela dentro de transação. Tabela apagada e recriada com o mesmo nome não recebe mais linhas da anterior na recuperação.
+- **`DROP`, `CREATE` e índices com transação aberta em outra sessão:** o `ROLLBACK` de uma sessão podia apagar a tabela, as linhas ou o índice que outra tinha confirmado. Agora o nome e a tabela ficam reservados até o fim da transação.
+- **`BACKUP` com transação aberta:** leva só o que está confirmado. Antes gravava alterações que podiam ser desfeitas. Com alteração de estrutura ainda não confirmada no banco, é recusado (3023).
+- **`RESTORE` com um nome já usado por outro banco:** não herda mais os usuários e as chaves que versões anteriores deixavam nesse nome.
+- **Carga e `ALTER TABLE` mais rápidos:** o arquivo de dados fica aberto, em vez de ser aberto e fechado a cada página.
+- **Recuperação depois de uma queda do servidor:**
+  - o servidor podia não abrir mais quando uma transação aberta tinha mudado uma linha de página;
+  - alteração não confirmada podia ficar gravada depois de um `ROLLBACK` até um savepoint;
+  - linhas confirmadas podiam sumir em tabela com linhas idênticas;
+  - linha com mais de 7.000 bytes alterada em transação aberta podia ficar ilegível;
+  - uma segunda queda, durante a recuperação, podia duplicar linhas.
+- **`KILL` e `ROLLBACK IMMEDIATE`** interrompem o lote em execução; nada dele é gravado depois.
+- **Outros casos da recuperação depois de uma queda:**
+  - tabela alterada duas vezes na mesma transação podia perder as linhas confirmadas se o servidor caísse de novo durante a recuperação;
+  - tabela criada por `SELECT INTO` em transação não confirmada continuava existindo;
+  - página que não chegou inteira ao disco é refeita pelo log. Sem isso, só a tabela dela fica ilegível, com aviso no `cassql.log`;
+  - falha de disco durante a recuperação interrompe a abertura sem cortar o log, e a próxima abertura recomeça;
+  - índices que não correspondem ao catálogo são refeitos na abertura, e o `DBCC CHECKDB` passa a conferi-los.
+- **Deadlock (1205) encerra a transação da vítima:** ela continuava aberta. O programa que repetia a transação ficava dentro da antiga, o `COMMIT` não gravava, e tudo se perdia, sem erro, quando a conexão fechava. Quem confirmava depois do 1205 podia gravar a transação pela metade. Agora ela é desfeita no fim do lote, e um `ROLLBACK` depois disso, sem conferir `@@TRANCOUNT`, dá 3903, como no SQL Server. Dentro de `CATCH` ela só pode ler: gravar ou confirmar dá 3930, e o lote que termina sem `ROLLBACK` dá 3998.
+- **`XACT_ABORT ON` em procedure chamada pelo programa (`CommandType.StoredProcedure`):** um erro com a transação já aberta passa a desfazê-la, como no lote. Antes o `COMMIT` gravava o que veio antes do erro. `Rollback()` depois do erro continua funcionando; `Commit()` passa a falhar; o texto `ROLLBACK` dá 3903, salvo com `IF @@TRANCOUNT > 0`.
+- **Cancelar a consulta (botão Cancelar, `SqlCommand.Cancel`, tempo limite do cliente)** encerra o lote inteiro, inclusive em `TRY`, procedure, gatilho e `WHILE`. Antes só o comando em curso parava: os seguintes, e o `CATCH`, rodavam e gravavam. O comando em curso é desfeito. A transação aberta continua aberta com `XACT_ABORT OFF` e é desfeita com `ON`.
+- **`SET LOCK_TIMEOUT` vale nas esperas por trava:** a espera durava sempre 5 s, qualquer que fosse o valor. Agora segue o que a sessão pediu, e 0 não espera. O reset da conexão do pool volta ao padrão. O comando só aceita número inteiro: variável dá 102, como no SQL Server.
+- **`sp_getapplock`:** em deadlock devolve -3, e não mais -1; a transação continua aberta. O `KILL` e o cancelamento interrompem a espera na hora. Com prazo 0, nunca dá deadlock.
+- **Busca em coluna de texto com índice** perdia, sem erro, as linhas que só diferem em maiúsculas: `WHERE nome = 'ana'` não achava `'Ana'`. Agora acha as mesmas linhas que a leitura da tabela. A coluna passa a guardar a collation declarada, ou a do banco.
+- **`JOIN` entre colunas de tipos diferentes** (`int` com `varchar`, `decimal` ou `float`, `date` com `datetime`) agora acha os pares. Antes não achava nenhum, sem avisar, e um `DELETE` com `LEFT JOIN ... WHERE b.id IS NULL` podia apagar a tabela inteira.
+- **`UPDATE` e `DELETE` com `FROM`:** alvo ambíguo é recusado (1011, 1012, 1013 ou 8154), assim como CTE ou subconsulta como alvo pelo `FROM` (4405) e view com `INSTEAD OF` em `JOIN` (414 ou 415). `MERGE` com uma CTE como alvo também é recusado: antes gravava na tabela que tivesse o nome da CTE.
+- **`İ` e `i`** agora são diferentes no `=` e no `JOIN`, como no SQL Server. Continuam iguais em collation sem acento (`CI_AI`).
+- **`WHILE` e `GOTO`** não param mais em 100.000 voltas. O laço parava no meio com o erro 50000, e o resto do lote gravava.
+- **Muitas mensagens (`PRINT`) num lote** não deixam mais a resposta cada vez mais lenta.
+- **Parada do servidor:** um comando demorado não impede mais a parada limpa. Ele tem cerca de 1 s para terminar e depois é interrompido e desfeito.
+- **`RESTORE` e índices:** o `RESTORE` não refazia os índices. Os criados com `CREATE UNIQUE INDEX` deixavam de recusar valores repetidos, mesmo após reiniciar. Agora são refeitos no servidor e na linha de comando. Se o backup já tiver repetidas, as linhas são mantidas, novas são recusadas, e um aviso cita a tabela e o índice.
+- **Banco recriado ou restaurado com o mesmo nome:** depois de `DROP DATABASE`, o banco novo herdava `SINGLE_USER`, `RESTRICTED_USER` ou `READ_ONLY` do apagado. Para limpar um banco que já ficou assim, use `ALTER DATABASE [banco] SET MULTI_USER` ou `SET READ_WRITE`.
+- **Banco em `READ_ONLY` ou `OFFLINE`:** a gravação vinda de outro banco agora é recusada (3906 e 942). Vale para nome de três partes, sinônimo, gatilho, `NEXT VALUE FOR` e `DEFAULT` com sequência desse banco. Pela view, decide o banco da tabela base.
+- **`sp_rename` para um nome já usado** apagava o índice, a restrição, a view, a procedure, a função ou o gatilho, mesmo dando erro. Agora recusa com 15335 sem mudar nada. `ALTER SCHEMA ... TRANSFER` para um esquema que já tem o nome dá 15530.
+- **Dono do banco:** `ALTER AUTHORIZATION ON DATABASE` e `sp_changedbowner` trocam o dono, com as permissões do SQL Server, e `sys.databases` e `sp_helpdb` mostram o dono real. Em schema, objeto ou papel, `ALTER AUTHORIZATION` continua sem efeito, e agora avisa.
+- **`cassql-cli`:** `checkdb` mostra índice ainda não construído como aviso, e não como erro. `restore` recusa, sem alterar nada, um nome que ainda guarda chaves, certificados ou usuários de um banco que não existe mais; use o `RESTORE DATABASE` pelo servidor.
+
+### Segurança
+
+- **casSQL Agent:** criar, alterar, executar e consultar trabalhos passa a exigir `sysadmin` (erro 229). Antes qualquer login podia criar um trabalho, que rodava como `sa`. Trabalhos cujo dono não é `sysadmin` deixam de executar: revise-os e troque o dono com `sp_update_job`.
+- **Instalador Windows:** fora de `Program Files`, a pasta do programa não fica mais gravável por usuários comuns, também na atualização. Só aceita pasta nova na raiz de um disco.
+- **Arquivos secretos no Windows:** `security.json`, chaves, auditoria e `sa-password.txt` ficam restritos a SYSTEM, Administradores e ao dono.
+- **Permissões são do objeto, não do nome:** acompanham `sp_rename` de objeto e coluna, e não passam para outro objeto criado com o nome antigo. `ROLLBACK`, savepoint e queda devolvem as que a transação mudou em objetos. `RESTORE` sobre banco existente não entrega mais a um objeto o `GRANT` dado a outro; na dúvida, o `GRANT` sai, com o comando para refazê-lo na mensagem e no log, e o `DENY` fica.
+- **Gravar por uma view** exige `SELECT` nela para ler colunas (`WHERE`, `OUTPUT`, `SET col += 1`; erro 229).
+- **View, gatilho e `DEFAULT` que usam outro banco** passam a conferir as permissões nele. Veja os Limites.
+- **Papéis e usuários:** só quem pode alterar o papel inclui ou retira membros, e só `db_owner` ou `sysadmin` mexem nos papéis fixos. `DENY ALTER` e `DENY CONTROL` num papel ou usuário passam a valer, salvo para o dono do banco, `sysadmin` e `ALTER USER ... WITH LOGIN` sem outra opção, que exige `CONTROL` no banco. `sp_change_users_login` exige `db_owner` ou o dono do banco.
+- **Chaves de criptografia:** se `smk.json` faltasse, o servidor criava outra chave e substituía a `smk.kek`, sem aviso, e as chaves existentes deixavam de abrir. Agora o comando falha com o erro 33094, diz qual arquivo falta e não altera nenhum. Devolva o arquivo e repita o comando.
+
+### Atenção
+
+- **Leituras não reservam linhas:** `UPDLOCK`, `HOLDLOCK`, `XLOCK`, `REPEATABLE READ` e `SERIALIZABLE` são aceitos, mas outra sessão pode alterar o que você leu, e gravar depois apaga a alteração dela sem erro. Prefira um só comando: `UPDATE t SET saldo = saldo - 1 WHERE id = 1`. Se precisar ler antes, comece a transação com `UPDATE t SET saldo = saldo WHERE id = 1` em todos os programas que gravam a linha. Isso só reserva linha que já existe.
+- **Se você usou `RESTORE` na 0.2.0 ou copiou a pasta de dados sem o `indexes.json`, procure valores repetidos** nos índices criados com `CREATE UNIQUE INDEX`. Esta versão os refaz ao abrir, mantém as linhas e recusa novas repetidas. O `DBCC CHECKDB` acusa erro até você corrigir as antigas.
+- **Confira as tabelas que passaram por `DROP COLUMN` em versão anterior:** os valores podem estar na coluna errada, e a atualização não os conserta. Antes de atualizar, pare o servidor, copie a pasta de dados e compare os valores dessas tabelas. Se a linha tem mais valores que colunas, o `ALTER TABLE` que mexe em colunas é recusado (4922).
+- **O `DBCC CHECKDB` não encontra todos esses casos.** Ele avisa quando o nome da coluna difere do armazenamento, o que também acontece depois de um rename normal. Ele não avisa se:
+  - a coluna excluída foi criada de novo com o mesmo nome, no fim da tabela;
+  - outra coluna recebeu depois o nome da excluída;
+  - um `ALTER TABLE` desta versão já regravou a tabela. Nesse caso, o aviso fica só no `cassql.log`.
+- `ALTER TABLE` recusa coluna usada por chave, índice, `CHECK`, FK ou coluna calculada (4922), `NOT NULL` sem `DEFAULT` em tabela com linhas (4901) e `NOT NULL` com valores nulos (515). Também espera as transações abertas na tabela.
+- **Para voltar à 0.2.0 com banco renomeado que tenha master key ou certificado:** ela não abre essas chaves. A cada banco renomeado pela primeira vez, o servidor guarda as chaves dele em `keystore.antes-de-renomear.json`, na pasta de dados. Volte o nome do banco ainda nesta versão, pare o servidor e restaure essa cópia como `keystore.json`; chaves criadas depois dela se perdem.
+- `ALTER TABLE` que muda colunas copia a tabela para a memória e bloqueia o servidor durante a gravação. O espaço das linhas antigas no arquivo não é reaproveitado.
+- **Pare o servidor normalmente antes de atualizar.** Se a 0.2.0 caiu, abra a pasta direto nesta versão, que recupera melhor. Ainda assim, o log que ela deixa numa queda não identifica linhas idênticas de tabela sem chave, e algumas podem se perder.
+- Depois de uma queda, a recuperação guarda na memória as linhas citadas no log e pode deixar no arquivo de dados algumas páginas sem uso.
+- **Para voltar à 0.2.0 depois de uma queda,** abra e encerre antes a pasta uma vez nesta versão. Sem isso, a 0.2.0 pode recuperar dados errados.
+- **Quem disputa a mesma linha ou chave agora espera** até 5 s, ou o que a sessão pedir com `SET LOCK_TIMEOUT`, e pode receber 1222 ou 1205:
+  - **1222 (prazo esgotado):** a transação continua aberta. Repita o comando ou faça `ROLLBACK`. Com `SET XACT_ABORT ON` ela é desfeita.
+  - **1205 (deadlock):** a transação acabou. Fora de `CATCH`, repita-a desde o `BEGIN TRANSACTION`; dentro de `CATCH`, faça antes `IF @@TRANCOUNT > 0 ROLLBACK`.
+  - **Na 0.2.0,** faça `IF @@TRANCOUNT > 0 ROLLBACK` depois de todo 1205, também fora de `CATCH`.
+- **`JOIN` entre número e texto que não converte agora dá erro 245;** antes, não achava nenhuma linha e não avisava. O erro pode aparecer mesmo quando o `WHERE` descartaria esse texto. Use `TRY_CAST` na coluna de texto. Um único texto que não converte, ou uma coluna com tipos misturados, também deixa a consulta lenta.
+- **Em `INSERT`, `UPDATE` e `DELETE` por uma view, use o nome da coluna na view.** Antes o `WHERE` e o `SET` só aceitavam o nome da tabela; quem escreveu assim passa a receber 207 ou 4104. Em `CREATE VIEW v AS SELECT x AS a FROM t`, troque `UPDATE v SET a = 1 WHERE x = 5` por `... WHERE a = 5`.
+- **Tabela com `UNIQUE` ou `PRIMARY KEY` sobre chaves já repetidas:** `ADD`, `ALTER` e `DROP COLUMN` são recusados com o erro 1505, sem alterar os dados. Apague as repetidas ou remova a restrição com `ALTER TABLE ... DROP CONSTRAINT`.
+- **Desempenho:** a primeira abertura refaz os índices (cerca de 7,5 s em 1 milhão de linhas com dois índices). O `RESTORE` demora mais em bancos com índices, e isso se repete a cada log aplicado. Gravar em tabela com índice em coluna de texto pode ficar mais lento; esse custo não foi medido com segurança.
+- **A `cassql-cli` (`checkdb` e `backup`) precisa de permissão de gravação na pasta de dados.** Na primeira vez em que abre uma pasta da 0.2.0, ela refaz os índices e grava nela. Para conferir sem alterar, use uma cópia gravável.
+- **Guarde juntos, na mesma cópia, `smk.json`, `smk.kek` e `keystore.json`**, em local protegido: quem tem os três pode abrir as chaves. O `.bak` não os inclui. Com as chaves já abertas em memória, a falta de um arquivo só aparece depois de reiniciar.
+- **Papéis comuns dentro de `db_owner`:** quem pode alterar o papel comum pode se incluir nele e receber tudo o que o `db_owner` pode, como no SQL Server. Evite.
+- **`GRANT`, `DENY` e `REVOKE` em objeto** esperam a transação que o mudou (1222), e o `ROLLBACK` os desfaz; em schema e banco, não. Restaurar backup de outro servidor retira os `GRANT` dos objetos substituídos. Confira os `GRANT` de schema depois de restaurar. Permissões herdadas por engano em versões anteriores não são corrigidas.
+- **`CREATE INDEX` e `DROP INDEX` dentro de transação:** se o servidor cair antes do `COMMIT`, a mudança no índice permanece. Depois de uma queda, confira os índices.
+- **Pasta de dados de versão mais nova:** se uma versão futura mudar o formato, o servidor, a linha de comando e o instalador recusam abri-la, sem alterar nada. O instalador só confere a pasta `data` dentro da pasta de instalação.
+- **Volta para a 0.2.0 com tabela ilegível:** antes, apague-a com `DROP TABLE` nesta versão e pare o servidor normalmente. Sem isso, a 0.2.0 abre sem avisar e pode esvaziar os índices de outras tabelas: as linhas continuam lá, mas as buscas por chave deixam de achá-las.
+
+### Limites conhecidos
+
+- **`RESTORE` recusado com "Páginas inválidas no staging do RESTORE" (824):** uma página danificada de linha grande (mais de 7.000 bytes) impede o `RESTORE` de qualquer banco, mesmo depois de apagar a tabela. O passo a passo está no [README](README.md#restore-recusado-por-página-danificada).
+- **Arquivo da pasta de dados preso por outro programa** (antivírus, backup, nuvem) durante `CREATE TABLE`: se o servidor cair depois, a tabela e as linhas confirmadas podem se perder. Tire a pasta de dados desses programas. Existe também na 0.2.0.
+- **Permissão retirada durante a espera:** o comando que já esperava a tabela quando o `DENY` foi confirmado junto com o `ALTER TABLE` ainda termina com a permissão antiga.
+- **`SET LOCK_TIMEOUT -1`, ou sem `SET`, espera 5 s,** e não sem limite. `sp_getapplock` sem `@LockTimeout` espera 1 s, e a trava obtida depois de esperar devolve 0, e não 1: teste `@r < 0`.
+- **`IF`, `WHILE`, `SET`, `DECLARE`, cursor e argumento de `EXEC`** que esperam um `ALTER TABLE` podem receber 1222. Repita o comando.
+- **Dentro do `CATCH` de quem recebeu 1205:** `ALTER DATABASE`, `DBCC CHECKIDENT ... RESEED` e `sp_addextendedproperty` ainda executam. Faça `ROLLBACK` antes deles.
+- **Erro de conversão (245) com `XACT_ABORT OFF`**, fora de `TRY`: o restante do lote continua e grava, e a transação segue aberta. No SQL Server, o lote para e a transação é desfeita. Em `TRY`, um `COMMIT` no `CATCH` grava o que veio antes do erro. O mesmo vale para gravar em banco `READ_ONLY` dentro de transação (3906). Use `SET XACT_ABORT ON`, ou `TRY` com `ROLLBACK` no `CATCH`.
+- **Cancelar uma gravação grande** só tem efeito quando ela termina; então ela é desfeita. Desfazer pode demorar bem mais que o comando: com 100 mil linhas, o `DELETE` levou 2,6 s e o `ROLLBACK`, 79 s.
+- **Resultados e mensagens de um lote** ficam na memória até ele acabar. Passar de 5 milhões, somadas as procedures que chama, dá o erro 701. O teto conta itens, e não bytes: linhas largas podem esgotar a memória antes. Use `SET NOCOUNT ON` e tire `PRINT` e `SELECT` do laço.
+- **`CHECK` e `FOREIGN KEY` em tabela com dados:** `ALTER TABLE ... ADD CONSTRAINT` e `WITH CHECK CHECK CONSTRAINT` não conferem as linhas existentes, e `is_not_trusted` mostra sempre 0. Procure as violações antes de criar a restrição.
+- **`MERGE`** não dispara o gatilho de `UPDATE`, não aceita tabela temporária nem variável de tabela como alvo (208) e, com tipos diferentes, compara linha a linha, como o `UPDATE` e o `DELETE` com o alvo fora do `FROM`.
+- **Colunas `_CS_AS` e binárias:** as comparações ainda ignoram maiúsculas, e `WHERE coluna = 'a'` também devolve `'A'`. Em coluna criada nesta versão com índice só nela, a consulta com o valor escrito no texto devolve só `'a'`, que é o certo; com parâmetro, devolve os dois. `PRIMARY KEY` e `UNIQUE` recusam `'A'` quando já existe `'a'`. Coluna criada na 0.2.0 precisa de `ALTER COLUMN ... COLLATE`. `COLLATE` com nome inexistente é aceito.
+- **`CREATE UNIQUE INDEX` em coluna de texto** compara o texto exato e aceita `'A1'` e `'a1'` juntos, como na 0.2.0; o SQL Server recusa. `PRIMARY KEY` e a restrição `UNIQUE` recusam. Para não aceitar repetidas que só mudam maiúsculas, use a restrição.
+- **Texto:** `'AB'` e `'AB' + CHAR(0)` são diferentes; no SQL Server são iguais em várias collations. Em `CI_AI`, `İ` e `i` são iguais no `=` e no `JOIN`, mas não em `IN`, `GROUP BY`, `DISTINCT` e `UNIQUE`.
+- **`ON` do `JOIN`:** em `RIGHT` e `FULL JOIN`, um texto que não converte não dá 245 se outra condição descartar o par. Divisão por zero e estouro podem dar erro mesmo quando uma condição escrita depois descartaria o par: escreva-a antes.
+- **`localhost,1433`** pode esgotar o tempo de conexão. Use `127.0.0.1,1433`.
+- **Banco `READ_ONLY`:** `UPDATE`, `DELETE` e `INSERT ... SELECT` são recusados mesmo sem linhas a gravar. Criar `DEFAULT` com sequência de outro banco é aceito.
+- **`RESTORE` de backup do SQL Server sobre um banco existente** em `SINGLE_USER` ou `RESTRICTED_USER`: ele continua assim, mesmo que `sys.databases` mostre `MULTI_USER`. Execute `ALTER DATABASE [banco] SET MULTI_USER`.
+- **Nomes:** `ADD CONSTRAINT` aceita o nome da `PRIMARY KEY` de outra tabela, e `sp_rename` alcança só uma delas. `sp_rename` com nome só de espaços é recusado (15004).
+- **Segurança, mais permissivo que o SQL Server:** `IDENT_CURRENT` devolve valor sem permissão na tabela; `INSERT` não exige `EXECUTE` na função do `DEFAULT` do próprio banco; `ROLLBACK` não desfaz a troca de dono do banco; `sp_adduser` sem papel funciona para `db_accessadmin` e `db_owner`; `GRANT ALTER ON ROLE::db_owner` é aceito sem efeito.
+- **Segurança, mais restritivo:** `TRUSTWORTHY` e `DB_CHAINING ON` dão 5058; gatilhos `ON DATABASE` e `ON ALL SERVER` dão 40517; view sobre outro banco, fora a de uma tabela só, exige `SELECT` nas tabelas; `UPDATE` e `DELETE` por view de outro banco com subconsulta ou função no `WHERE` dão 40517; o dono dado em `CREATE ROLE ... AUTHORIZATION` é ignorado; `ALTER` ou `CONTROL` só naquele papel não muda os membros.
+- **Cluster, três gerações por nó:** voltar de uma queda com gravação nova e instalar um snapshot criam, cada um, uma pasta `engine-<uuid>`. Nenhuma é apagada sozinha. Com três, o nó não instala snapshot e, na próxima queda com gravação nova, não abre (`Limite de gerações SQL Raft atingido`). Os dados confirmados continuam nos outros nós. O [README](README.md#cluster-raft-experimental) diz como liberar espaço.
+- **Cluster, queda durante um snapshot:** se um nó cair enquanto instala um snapshot recebido, ou enquanto grava o log, ele pode não voltar a abrir. Preserve a pasta e substitua o nó por um de ID novo (exige TLS por nó). Não reuse o mesmo ID com a pasta vazia.
+- **Cluster, disco lento:** se o disco do líder parar por cerca de 2 s ou mais numa gravação, o cluster pode trocar de líder, e a escrita em curso pode ficar com resultado incerto: confira antes de repetir.
+
+### Alterado
+
+- **Docker:** imagem pronta `webfinan/cassql` (Intel/AMD de 64 bits), só com o motor e a linha de comando, e com checagem de saúde. O `docker-compose.yml` passa a usá-la, em vez de compilar o código.
+- **TDE:** `ALTER DATABASE ... SET ENCRYPTION ON` passa a falhar com o erro 33106, assim como `= ON`, `SUSPEND` e `RESUME`. Antes era aceito e `sys.dm_database_encryption_keys` informava `ENCRYPTED`, mas nenhum dado era cifrado em disco. `SET ENCRYPTION OFF` continua aceito e limpa a marca de versões anteriores; enquanto ela existir, o servidor avisa no log ao abrir.
+
+### Removido
+
+- Rastreio temporário de SQL em arquivo pela variável de ambiente `CASSQL_W2_TRACE`.
+
+---
+
 ## [0.2.0] - 2026-12-21
 
 Primeira publicação da `0.2.0`. Reúne as mudanças abaixo e as de "Concluído no código em 2026-12-11", que estavam prontas e não tinham sido publicadas. Pré-lançamento anterior: `v0.2.0-rc.1`.

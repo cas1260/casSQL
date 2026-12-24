@@ -1,10 +1,10 @@
 pub mod system_views;
 
 use cassql_core::{CasError, CasResult};
-use cassql_storage::{ColumnDef, IndexKind, IndexMeta as StorageIndexMeta, StorageManager, TableDef};
-use cassql_types::{SqlType, SqlValue};
+use cassql_storage::{ColumnDef, IndexKind, IndexMeta, StorageManager, TableDef};
+use cassql_types::SqlType;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -476,7 +476,6 @@ impl ColumnMeta {
         self.max_length = len;
         self.precision = prec;
         self.scale = scale;
-        self.collation = if is_character_type(&ut.base_type) { DEFAULT_COLLATION.to_string() } else { String::new() };
         if ut.not_null && !explicit_null && !self.is_identity {
             self.nullable = false;
         }
@@ -530,7 +529,8 @@ impl ColumnMeta {
         self
     }
 
-    fn normalize_type_metadata(&mut self, db_collation: &str) {
+    /// Coluna de texto sem collation declarada herda a do banco.
+    pub fn normalize_type_metadata(&mut self, db_collation: &str) {
         let (parsed_len, parsed_prec, parsed_scale) = parse_type_attributes(&self.type_name);
         if self.max_length == 0 {
             self.max_length = parsed_len;
@@ -545,7 +545,7 @@ impl ColumnMeta {
             if self.collation.is_empty() {
                 self.collation = db_collation.to_string();
             }
-        } else if self.collation == DEFAULT_COLLATION {
+        } else {
             // Non-character columns have NULL collation in SQL Server
             self.collation.clear();
         }
@@ -811,6 +811,27 @@ pub struct TableMeta {
     pub modified_at_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partition_map: Option<Box<TablePartitionMap>>,
+}
+
+impl TableMeta {
+    /// O índice `idx` como fica no armazenamento.
+    pub fn storage_index(&self, idx: &IndexCatalogMeta) -> Option<IndexMeta> {
+        let names: Vec<String> = idx.columns.iter().map(|c| c.name.clone()).collect();
+        let places: Vec<usize> = names.iter().filter_map(|n| self.columns.iter().position(|c| c.name.eq_ignore_ascii_case(n))).collect();
+        if places.is_empty() {
+            return None;
+        }
+        let kind = if idx.is_unique {
+            IndexKind::Unique
+        } else if idx.is_clustered {
+            IndexKind::Clustered
+        } else if idx.filter_expr.is_some() {
+            IndexKind::Filtered
+        } else {
+            IndexKind::Nonclustered
+        };
+        Some(IndexMeta::new(format!("{}::{}", self.storage_key, idx.name), self.storage_key.clone(), names, places, kind))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1095,6 +1116,9 @@ pub struct DatabaseSnapshot {
 /// RT2: imagem de um objeto do catalogo (e dos triggers da tabela) para desfazer DDL no ROLLBACK.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DdlSnap {
+    /// O nome é também de uma tabela, em que o comando não mexe e que não travou: o undo não a toca.
+    #[serde(default)]
+    keep_table: bool,
     db: String,
     key: String,
     table: Option<TableMeta>,
@@ -1115,6 +1139,8 @@ pub struct DdlRestored {
     /// A tabela voltou ao catalogo e o storage foi recriado vazio: reinserir linhas e reconstruir indices.
     pub recreated: bool,
     pub table: Option<TableMeta>,
+    /// Armazenamento que saiu do catálogo. Quem chama decide se o apaga: quando o undo é refeito, pode ser o dos dados confirmados.
+    pub replaced: Option<String>,
 }
 
 /// CAT: extended property (`sp_addextendedproperty`, `sys.extended_properties`). `class`: 0 database, 1 object/column,
@@ -1222,6 +1248,7 @@ fn regular_file(path: &Path) -> CasResult<bool> {
 
 /// O marcador existe até o ponto de confirmação. Antes disso prevalece a versão anterior.
 pub fn recover_pending_restore(dir: &Path) -> CasResult<()> {
+    cassql_core::version::refuse_newer_format(dir)?;
     let marker = dir.join(PENDING_RESTORE);
     if !regular_file(&marker)? {
         return Ok(());
@@ -1233,6 +1260,7 @@ pub fn recover_pending_restore(dir: &Path) -> CasResult<()> {
     if !rollback.symlink_metadata()?.is_dir() {
         return Err(CasError::Storage("Diretório de reversão inválido".into()));
     }
+    cassql_core::version::refuse_newer_format(&rollback)?;
     let names: Vec<_> = pending.files.iter().map(|(name, _)| name.as_str()).collect();
     let valid = names.split_last().is_some_and(|(state, rest)| {
         state.strip_prefix("restore_state_").and_then(|s| s.strip_suffix(".json"))
@@ -1273,8 +1301,70 @@ pub fn recover_pending_restore(dir: &Path) -> CasResult<()> {
     Ok(())
 }
 
+pub fn table_label(cat: &CatalogManager, key: &str) -> String {
+    cat.find_table_by_storage_key(key).map_or(key.to_string(), |t| format!("{}.{}.{}", t.database, t.schema, t.name))
+}
+
+/// O catálogo e os índices são gravados em arquivos diferentes, e uma queda entre os dois os deixa em desacordo. Vale o catálogo:
+/// índice que ele não tem sai do armazenamento, e o que falta, difere ou ficou vazio é refeito a partir das linhas. Sem
+/// divergência, nenhuma tabela é lida. Devolve um aviso por índice único refeito sobre chaves repetidas.
+pub fn reconcile_indexes(cat: &mut CatalogManager) -> CasResult<Vec<String>> {
+    let short = |index: &IndexMeta| index.name.strip_prefix(&format!("{}::", index.table)).unwrap_or(&index.name).to_string();
+    let mut wanted: BTreeMap<String, IndexMeta> = cat.list_databases().iter().flat_map(|d| cat.tables_in_db(&d.name))
+        .filter(|t| cat.storage_ref().has_table(&t.storage_key))
+        .flat_map(|t| t.indexes.iter().filter_map(|idx| t.storage_index(idx)))
+        .map(|index| (index.name.clone(), index)).collect();
+    // Fora do filtro as linhas podem repetir a chave, e o índice guarda todas.
+    let filtered: BTreeSet<String> = cat.list_databases().iter().flat_map(|d| cat.tables_in_db(&d.name))
+        .flat_map(|t| t.indexes.iter().filter(|idx| idx.filter_expr.is_some()).map(|idx| format!("{}::{}", t.storage_key, idx.name))).collect();
+    let mut rebuild = BTreeSet::new();
+    let mut stored = cat.storage_ref().list_indexes();
+    stored.sort_by(|a, b| a.name.cmp(&b.name));
+    for stored in stored {
+        if !wanted.get(&stored.name).is_some_and(|w| w.same_definition(&stored)) {
+            cat.storage().drop_index(&stored.name)?;
+            tracing::warn!(table = %table_label(cat, &stored.table), index = %short(&stored), columns = %stored.columns.join(", "), unique = stored.is_unique(), "Índice removido: não está no catálogo ou tem outra definição");
+            continue;
+        }
+        wanted.remove(&stored.name);
+        if cat.storage_ref().get_index(&stored.name).is_some_and(|index| index.is_empty()) {
+            rebuild.insert(stored.table);
+        }
+    }
+    for index in wanted.values() {
+        rebuild.insert(index.table.clone());
+        cat.storage().create_index(index.clone())?;
+    }
+    rebuild.retain(|table| cat.storage_ref().table_pages(table).is_ok_and(|pages| !pages.is_empty()));
+    cat.storage().rebuild_indexes_from_heap(Some(&rebuild))?;
+    let mut changed = cat.storage().take_rebuilt_indexes();
+    changed.extend(wanted.keys().cloned());
+    let mut warnings = Vec::new();
+    for name in changed {
+        let Some(index) = cat.storage_ref().get_index(&name) else { continue };
+        let (table, short) = (table_label(cat, &index.meta.table), short(&index.meta));
+        if cat.storage_ref().is_unreadable(&index.meta.table) {
+            tracing::warn!(%table, index = %short, "Índice não refeito: a tabela tem dados ilegíveis");
+            continue;
+        }
+        if wanted.contains_key(&name) {
+            tracing::warn!(%table, index = %short, rows = index.len(), "Índice criado: estava no catálogo e faltava no armazenamento");
+        } else if !index.is_empty() {
+            tracing::info!(%table, index = %short, rows = index.len(), "Índice refeito a partir das linhas");
+        }
+        let repeated = if index.meta.is_unique() && !filtered.contains(&name) { index.repeated_keys() } else { 0 };
+        if repeated > 0 {
+            tracing::warn!(%table, index = %short, repeated, "Índice único com chaves repetidas: as linhas continuam na tabela, e só as novas repetições são recusadas");
+            warnings.push(format!("Índice único '{short}' da tabela '{table}' com {repeated} chaves repetidas: as linhas continuam na tabela, e só as novas repetições são recusadas."));
+        }
+    }
+    Ok(warnings)
+}
+
 pub struct CatalogManager {
     data_dir: PathBuf,
+    // Ver `plan_table_change`.
+    planning: bool,
     current_db: String,
     databases: HashMap<String, DatabaseMeta>,
     tables: HashMap<String, TableMeta>,
@@ -1347,7 +1437,7 @@ impl CatalogManager {
         std::fs::create_dir_all(&data_dir)?;
         let storage = StorageManager::open_with_buffer_pool(data_dir.clone(), buffer_pool_pages)?;
         let path = data_dir.join("catalog_meta.json");
-        let existed = path.exists();
+        let existed = path.try_exists()?;
         let cf = if existed {
             let s = std::fs::read_to_string(&path)?;
             serde_json::from_str::<CatalogFile>(&s)?
@@ -1361,6 +1451,7 @@ impl CatalogManager {
 
         let mut mgr = Self {
             data_dir,
+            planning: false,
             current_db: "master".to_string(),
             databases: HashMap::new(),
             tables: HashMap::new(),
@@ -1555,11 +1646,29 @@ impl CatalogManager {
         )
     }
 
+    /// Chave das tabelas gravadas por versão antiga, que não a guardava. As novas usam `new_storage_key`.
     fn compute_storage_key(db: &str, schema: &str, name: &str) -> String {
         if db.eq_ignore_ascii_case("master") {
             format!("{}.{}", schema, name)
         } else {
             format!("{}.{}.{}", db, schema, name)
+        }
+    }
+
+    /// Chave que nenhuma outra tabela usou: o WAL endereça linhas por ela, e a tabela apagada, renomeada ou desfeita não pode
+    /// ser confundida com outra que ocupe o nome. `id` sai do contador de `object_id`, igual em todos os nós do cluster.
+    fn new_storage_key(db: &str, schema: &str, name: &str, id: i32) -> String {
+        format!("{}#{}", Self::compute_storage_key(db, schema, name), id)
+    }
+
+    /// Uma queda entre criar o armazenamento e gravar o catálogo repete o número: a chave que sobrou lá é pulada.
+    fn free_storage_key(&mut self, db: &str, schema: &str, name: &str) -> (i32, String) {
+        loop {
+            let id = self.alloc_object_id();
+            let key = Self::new_storage_key(db, schema, name, id);
+            if !self.storage.has_table(&key) {
+                return (id, key);
+            }
         }
     }
 
@@ -1597,6 +1706,16 @@ impl CatalogManager {
             || self.triggers.contains_key(&k)
             || self.sequences.contains_key(&k)
             || self.synonyms.contains_key(&k)
+    }
+
+    /// Tabela do schema que tem a restrição.
+    pub fn constraint_table(&self, db: &str, schema: &str, name: &str) -> Option<TableMeta> {
+        self.list_tables_in_db(db, Some(schema)).into_iter().find(|t| t.constraints.iter().any(|c| c.name.eq_ignore_ascii_case(name)))
+    }
+
+    /// Objetos e restrições dividem os nomes do schema. O índice só divide os da própria tabela.
+    pub fn object_name_taken(&self, db: &str, schema: &str, name: &str) -> bool {
+        self.object_name_exists_in_schema(db, schema, name) || self.constraint_table(db, schema, name).is_some()
     }
 
     pub fn data_dir(&self) -> &PathBuf {
@@ -1740,6 +1859,11 @@ impl CatalogManager {
             .get_mut(&key)
             .ok_or_else(|| CasError::NotFound(format!("database '{}'", name)))?;
         db.state = state;
+        if state != DatabaseState::Online {
+            for table in self.tables.values().filter(|t| t.database.eq_ignore_ascii_case(name)) {
+                self.storage.forget_text_rows(&table.storage_key);
+            }
+        }
         self.persist()
     }
 
@@ -2114,7 +2238,7 @@ impl CatalogManager {
             col.normalize_type_metadata(&db_collation);
         }
 
-        let storage_key = Self::compute_storage_key(&db_canon, &schema_canon, name);
+        let (object_id, storage_key) = self.free_storage_key(&db_canon, &schema_canon, name);
         let cols_def: Vec<ColumnDef> = columns
             .iter()
             .map(|c| ColumnDef {
@@ -2130,7 +2254,6 @@ impl CatalogManager {
         })?;
 
         let now = now_epoch_ms();
-        let object_id = self.alloc_object_id();
         let mut constraints: Vec<ConstraintMeta> = Vec::new();
         let mut indexes: Vec<IndexCatalogMeta> = Vec::new();
 
@@ -2324,18 +2447,17 @@ impl CatalogManager {
             return Err(CasError::Invalid("A tabela particionada não pode ser removida localmente".into()));
         }
         if let Some(removed) = self.tables.remove(&key) {
-            let _ = self.storage.drop_table(&removed.storage_key);
             // Also drop triggers attached to this table
             self.triggers.retain(|_, tr| {
                 !(tr.database.eq_ignore_ascii_case(&removed.database)
                     && tr.table_schema.eq_ignore_ascii_case(&removed.schema)
                     && tr.table_name.eq_ignore_ascii_case(&removed.name))
             });
-        } else {
-            let legacy_storage_key = Self::compute_storage_key(db, schema, name);
-            let _ = self.storage.drop_table(&legacy_storage_key);
+            // Antes de apagar as linhas: uma queda no meio não pode deixar a tabela no catálogo e já vazia.
+            self.persist()?;
+            let _ = self.storage.drop_table(&removed.storage_key);
         }
-        self.persist()
+        Ok(())
     }
 
     pub fn get_table(&self, schema: &str, name: &str) -> Option<&TableMeta> {
@@ -2409,6 +2531,11 @@ impl CatalogManager {
         out
     }
 
+    /// Como `list_tables_in_db`, sem ordem e sem copiar as tabelas.
+    pub fn tables_in_db<'a>(&'a self, db: &'a str) -> impl Iterator<Item = &'a TableMeta> {
+        self.tables.values().filter(move |t| t.database.eq_ignore_ascii_case(db))
+    }
+
     pub fn table_exists(&self, schema: &str, name: &str) -> bool {
         self.table_exists_in_db(&self.current_db, schema, name)
     }
@@ -2426,9 +2553,22 @@ impl CatalogManager {
         self.tables.values().find(|t| t.storage_key == storage_key)
     }
 
-    /// Atomically renames a table (catalog metadata, triggers, storage rows, and B-Tree indexes)
-    /// within `db` under a single catalog mutation, avoiding drop-and-reacquire races or global `current_db` drift.
+    /// Atomically renames a table (catalog metadata and triggers) within `db` under a single catalog mutation. The storage key
+    /// stays the same: rows, indexes, locks, undo and WAL records keep addressing the table by it.
     pub fn rename_table_in_db(
+        &mut self,
+        db: &str,
+        old_schema: &str,
+        old_name: &str,
+        new_schema: &str,
+        new_name: &str,
+    ) -> CasResult<(String, String, String, String)> {
+        let names = self.rename_table_meta(db, old_schema, old_name, new_schema, new_name)?;
+        self.persist()?;
+        Ok(names)
+    }
+
+    fn rename_table_meta(
         &mut self,
         db: &str,
         old_schema: &str,
@@ -2460,88 +2600,9 @@ impl CatalogManager {
             )));
         }
 
-        let old_storage_key = old_tbl.storage_key.clone();
-        let new_storage_key = Self::compute_storage_key(&old_tbl.database, &target_schema, new_trimmed);
-        let rows = self.storage.scan_rows(&old_storage_key)?;
-
-        if new_storage_key != old_storage_key {
-            let cols_def: Vec<ColumnDef> = old_tbl
-                .columns
-                .iter()
-                .map(|c| ColumnDef {
-                    name: c.name.clone(),
-                    type_name: c.type_name.clone(),
-                    nullable: c.nullable,
-                })
-                .collect();
-            self.storage.create_table(TableDef {
-                name: new_storage_key.clone(),
-                columns: cols_def,
-                pages: vec![],
-            })?;
-            let mut inserted_rids = Vec::with_capacity(rows.len());
-            for raw in &rows {
-                match self.storage.insert_row_returning_id(&new_storage_key, raw.clone()) {
-                    Ok(rid) => inserted_rids.push((rid, raw)),
-                    Err(e) => {
-                        let _ = self.storage.drop_table(&new_storage_key);
-                        return Err(e);
-                    }
-                }
-            }
-
-            // Recreate backing B-Tree indexes under the new storage key
-            for idx in &old_tbl.indexes {
-                let col_names: Vec<String> = idx.columns.iter().map(|c| c.name.clone()).collect();
-                let col_idxs: Vec<usize> = col_names
-                    .iter()
-                    .filter_map(|cn| {
-                        old_tbl
-                            .columns
-                            .iter()
-                            .position(|mc| mc.name.eq_ignore_ascii_case(cn))
-                    })
-                    .collect();
-                if col_idxs.is_empty() {
-                    continue;
-                }
-                let kind = if idx.is_unique {
-                    IndexKind::Unique
-                } else if idx.is_clustered {
-                    IndexKind::Clustered
-                } else if idx.filter_expr.is_some() {
-                    IndexKind::Filtered
-                } else {
-                    IndexKind::Nonclustered
-                };
-                let mut sm = StorageIndexMeta::new(
-                    format!("{}::{}", new_storage_key, idx.name),
-                    new_storage_key.clone(),
-                    col_names,
-                    col_idxs,
-                    kind,
-                );
-                sm.unique = idx.is_unique;
-                let _ = self.storage.create_index(sm);
-            }
-            for (rid, raw) in inserted_rids {
-                if let Ok(vals) = serde_json::from_slice::<Vec<SqlValue>>(raw) {
-                    let _ = self
-                        .storage
-                        .maintain_indexes_on_insert(&new_storage_key, &vals, rid);
-                }
-            }
-
-            for im in self.storage.list_table_indexes(&old_storage_key) {
-                let _ = self.storage.drop_index(&im.name);
-            }
-            let _ = self.storage.drop_table(&old_storage_key);
-        }
-
         let mut new_tbl = old_tbl.clone();
         new_tbl.schema = target_schema.clone();
         new_tbl.name = new_trimmed.to_string();
-        new_tbl.storage_key = new_storage_key;
         new_tbl.modified_at_ms = now_epoch_ms();
         for c in &mut new_tbl.constraints {
             c.schema = target_schema.clone();
@@ -2562,7 +2623,6 @@ impl CatalogManager {
             }
         }
 
-        self.persist()?;
         Ok((
             old_tbl.schema,
             old_tbl.name,
@@ -2680,18 +2740,22 @@ impl CatalogManager {
             })?;
 
         let old_key = Self::obj_key(db, obj_schema, obj_name);
+        let taken = self.object_name_taken(db, &target_canon, obj_name);
+        let in_use = || CasError::Sql { number: 15530, message: format!("The object with name \"{obj_name}\" already exists.") };
 
-        // 1. Table (moves storage key, rows, indexes, constraints, triggers, and updates incoming FK refs)
+        // 1. Table (updates constraints, triggers and incoming FK refs)
         if let Some(tbl) = self.tables.get(&old_key).cloned() {
             if !tbl.schema.eq_ignore_ascii_case(&target_canon) {
-                let (old_sch, old_nm, new_sch, _) = self.rename_table_in_db(
+                if taken {
+                    return Err(in_use());
+                }
+                let (old_sch, old_nm, new_sch, _) = self.rename_table_meta(
                     &tbl.database,
                     &tbl.schema,
                     &tbl.name,
                     &target_canon,
                     &tbl.name,
                 )?;
-                let mut fk_updated = false;
                 for other in self.tables.values_mut() {
                     if !other.database.eq_ignore_ascii_case(&tbl.database) {
                         continue;
@@ -2707,14 +2771,11 @@ impl CatalogManager {
                                 && ref_table.eq_ignore_ascii_case(&old_nm)
                             {
                                 *ref_schema = new_sch.clone();
-                                fk_updated = true;
                             }
                         }
                     }
                 }
-                if fk_updated {
-                    self.persist()?;
-                }
+                self.persist()?;
             }
             return Ok(());
         }
@@ -2727,14 +2788,9 @@ impl CatalogManager {
                         return Ok(());
                     }
                     let new_key = Self::obj_key(&cur.database, &target_canon, &cur.name);
-                    if self.$map.contains_key(&new_key) {
-                        return Err(CasError::Sql {
-                            number: 2714,
-                            message: format!(
-                                "There is already an object named '{}' in the database.",
-                                cur.name
-                            ),
-                        });
+                    // O tipo não divide os nomes com os objetos.
+                    if self.$map.contains_key(&new_key) || (taken && stringify!($map) != "user_types") {
+                        return Err(in_use());
                     }
                     let mut moved = self.$map.remove(&old_key).unwrap();
                     moved.schema = target_canon;
@@ -2938,6 +2994,36 @@ impl CatalogManager {
         target.collation = column.collation;
         tbl.modified_at_ms = now_epoch_ms();
         self.persist()
+    }
+
+    /// Executa `change` sobre a definição de uma tabela sem gravar nada e a devolve como estava: serve para saber como ela
+    /// ficaria. O resultado só passa a valer com `replace_table`.
+    pub fn plan_table_change<T>(
+        &mut self,
+        table: &TableMeta,
+        change: impl FnOnce(&mut Self) -> CasResult<T>,
+    ) -> CasResult<T> {
+        self.planning = true;
+        let planned = change(self);
+        self.planning = false;
+        self.tables.insert(Self::obj_key(&table.database, &table.schema, &table.name), table.clone());
+        planned
+    }
+
+    /// Com `true`, o que mudar fica só na memória; `false` grava tudo de uma vez.
+    pub fn hold_persist(&mut self, hold: bool) -> CasResult<()> {
+        self.planning = hold;
+        self.persist()
+    }
+
+    pub fn replace_table(&mut self, table: TableMeta) -> CasResult<()> {
+        self.tables.insert(Self::obj_key(&table.database, &table.schema, &table.name), table);
+        self.persist()
+    }
+
+    /// Chave para regravar as linhas da tabela em outro lugar.
+    pub fn next_storage_key(&mut self, table: &TableMeta) -> String {
+        self.free_storage_key(&table.database, &table.schema, &table.name).1
     }
 
     /// Allocates and persists the next IDENTITY value for the table's identity column.
@@ -4002,7 +4088,10 @@ impl CatalogManager {
 
     // CAT2: user-defined types (alias / table type)
     pub fn create_user_type_in_db(&mut self, db: &str, mut ut: UserTypeMeta) -> CasResult<UserTypeMeta> {
-        let (db_canon, schema_canon, _) = self.resolve_db_and_schema(db, &ut.schema)?;
+        let (db_canon, schema_canon, db_collation) = self.resolve_db_and_schema(db, &ut.schema)?;
+        for col in &mut ut.columns {
+            col.normalize_type_metadata(&db_collation);
+        }
         let key = Self::obj_key(&db_canon, &schema_canon, &ut.name);
         let builtin = SqlType::from_name(&ut.name).is_some()
             || matches!(ut.name.to_ascii_lowercase().as_str(), "text" | "ntext" | "image" | "geography" | "geometry" | "hierarchyid");
@@ -4570,7 +4659,8 @@ impl CatalogManager {
         // Import tables and ensure corresponding storage tables exist
         for mut tbl in snapshot.tables {
             tbl.database = target_name.clone();
-            tbl.storage_key = Self::compute_storage_key(&target_name, &tbl.schema, &tbl.name);
+            // Número novo: o `object_id` vem do backup e pode ser o de uma tabela que já existe.
+            tbl.storage_key = self.free_storage_key(&target_name, &tbl.schema, &tbl.name).1;
             if tbl.object_id == 0 {
                 tbl.object_id = self.alloc_object_id();
             } else if tbl.object_id >= self.next_object_id {
@@ -4601,6 +4691,10 @@ impl CatalogManager {
                 columns: cols_def,
                 pages: vec![],
             })?;
+            // Vazios: quem importa as linhas os preenche com `reconcile_indexes`.
+            for index in tbl.indexes.iter().filter_map(|idx| tbl.storage_index(idx)) {
+                self.storage.create_index(index)?;
+            }
             let key = Self::obj_key(&target_name, &tbl.schema, &tbl.name);
             self.tables.insert(key, tbl);
         }
@@ -4677,6 +4771,19 @@ impl CatalogManager {
     // RT2: snapshots granulares para DDL transacional (ROLLBACK de DROP/ALTER/CREATE ...).
     // ponytail: restaura so o objeto capturado (e os triggers da tabela); identity de tabela volta ao valor da captura.
     pub fn ddl_capture(&self, db: &str, schema: &str, name: &str) -> Vec<u8> {
+        serde_json::to_vec(&self.ddl_snap(db, schema, name)).unwrap_or_default()
+    }
+
+    /// Para comando que não mexe em tabela existente (`CREATE TYPE t`, ou `CREATE VIEW t` recusado): a tabela de mesmo nome não
+    /// está travada, e devolver a imagem dela desfaria o que outra sessão confirmasse.
+    pub fn ddl_capture_beside_table(&self, db: &str, schema: &str, name: &str) -> Vec<u8> {
+        let mut s = self.ddl_snap(db, schema, name);
+        s.keep_table = s.table.take().is_some();
+        s.table_triggers.clear();
+        serde_json::to_vec(&s).unwrap_or_default()
+    }
+
+    fn ddl_snap(&self, db: &str, schema: &str, name: &str) -> DdlSnap {
         let key = Self::obj_key(db, schema, name);
         let table = self.tables.get(&key).cloned();
         let table_triggers: Vec<TriggerMeta> = match &table {
@@ -4688,7 +4795,7 @@ impl CatalogManager {
                 .collect(),
             None => Vec::new(),
         };
-        let s = DdlSnap {
+        DdlSnap {
             db: db.to_string(),
             view: self.views.get(&key).cloned(),
             procedure: self.procedures.get(&key).cloned(),
@@ -4701,8 +4808,8 @@ impl CatalogManager {
             table,
             table_triggers,
             schemas: None,
-        };
-        serde_json::to_vec(&s).unwrap_or_default()
+            keep_table: false,
+        }
     }
 
     /// RT2: captura a lista de schemas do banco (CREATE/DROP SCHEMA).
@@ -4720,6 +4827,7 @@ impl CatalogManager {
             user_type: None,
             table_triggers: Vec::new(),
             schemas: self.databases.get(&Self::db_key(db)).map(|d| d.schemas.clone()),
+            keep_table: false,
         };
         serde_json::to_vec(&s).unwrap_or_default()
     }
@@ -4743,13 +4851,39 @@ impl CatalogManager {
             self.persist()?;
             return Ok(out);
         }
-        let cur = self.tables.get(&s.key).cloned();
+        let cur = self.tables.get(&s.key).filter(|_| !s.keep_table).cloned();
         if let Some(c) = &cur {
             self.triggers.retain(|_, tr| !Self::trigger_on(tr, c));
         }
         match s.table {
-            Some(t) => {
+            Some(mut t) => {
                 let sk = t.storage_key.clone();
+                // A tabela pode estar com outro nome (sp_rename, ALTER SCHEMA), que sai do catálogo. O contador IDENTITY não
+                // volta: outra sessão pode ter confirmado linhas com os valores já entregues.
+                // Ou com as linhas regravadas em outra chave (ALTER TABLE), que também sai.
+                let same = |n: &&TableMeta| {
+                    n.storage_key == sk || (n.object_id == t.object_id && n.database.eq_ignore_ascii_case(&t.database))
+                };
+                if let Some(now) = self.tables.values().find(same).cloned() {
+                    if now.storage_key != sk {
+                        out.replaced = Some(now.storage_key.clone());
+                    }
+                    self.triggers.retain(|_, tr| !Self::trigger_on(tr, &now));
+                    self.tables.remove(&Self::obj_key(&now.database, &now.schema, &now.name));
+                    if let (Some(old), Some(new)) =
+                        (t.columns.iter_mut().find(|c| c.is_identity), now.columns.iter().find(|c| c.is_identity))
+                    {
+                        let ahead = if old.identity_increment < 0 {
+                            new.identity_current < old.identity_current
+                        } else {
+                            new.identity_current > old.identity_current
+                        };
+                        if new.identity_has_generated && (ahead || !old.identity_has_generated) {
+                            old.identity_current = new.identity_current;
+                            old.identity_has_generated = true;
+                        }
+                    }
+                }
                 if !self.storage.list_tables().iter().any(|n| n == &sk) {
                     let cols_def: Vec<ColumnDef> = t
                         .columns
@@ -4773,7 +4907,7 @@ impl CatalogManager {
             None => {
                 if let Some(c) = cur {
                     self.tables.remove(&s.key);
-                    let _ = self.storage.drop_table(&c.storage_key);
+                    out.replaced = Some(c.storage_key);
                 }
             }
         }
@@ -4847,6 +4981,9 @@ impl CatalogManager {
     }
 
     fn persist(&self) -> CasResult<()> {
+        if self.planning {
+            return Ok(());
+        }
         cassql_core::det::ensure_writable()?;
         self.storage.ensure_writable()?;
         let (staged, target) = self.stage_catalog(&self.catalog_file())?;

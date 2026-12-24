@@ -9,7 +9,7 @@ pub use btree::{encode_key, encode_sql_value, BTreeIndex, IndexKind, IndexMeta};
 pub use buffer_pool::{BufferPool, BufferPoolStats};
 pub use heap::HeapTable;
 pub use lob::{LobManager, LobPointer, MAX_INLINE_RECORD_SIZE};
-pub use manager::{IntegrityReport, PageCorruption, StorageManager};
+pub use manager::{readable, IntegrityReport, PageCorruption, StorageManager};
 pub use page::{Page, PageHeader, RowId, Slot, PAGE_SIZE};
 
 use cassql_core::CasResult;

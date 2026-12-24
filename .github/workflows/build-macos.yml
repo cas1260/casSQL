@@ -43,14 +43,14 @@ jobs:
           test -z "$(git status --porcelain)"
           awk '/^\[workspace.package\]$/ { found=1; next } /^\[/ { found=0 } found && /^version = "0\.2\.0"$/ { ok=1 } END { exit !ok }' Cargo.toml
           chmod +x install/packaging/macos-studio-app.sh
-          bash install/packaging/build-macos.sh --version 0.2.0 --arch universal
+          bash install/packaging/build-macos.sh --version 0.2.1 --arch universal
 
       - name: Verificar imagem, arquitetura e payload
         shell: bash
         run: |
           set -euo pipefail
-          dmg="dist/casSQL-0.2.0-universal.dmg"
-          pkg="dist/casSQL-0.2.0-universal.pkg"
+          dmg="dist/casSQL-0.2.1-universal.dmg"
+          pkg="dist/casSQL-0.2.1-universal.pkg"
           hdiutil verify "${dmg}"
           work="$(mktemp -d)"
           mnt="${work}/mnt"
@@ -59,7 +59,7 @@ jobs:
           trap 'hdiutil detach "${mnt}" -quiet' EXIT
           test -x "${mnt}/casSQL Setup.app/Contents/MacOS/casSQL Setup"
           test -x "${mnt}/cas Management Studio.app/Contents/MacOS/casstudio"
-          cmp "${pkg}" "${mnt}/casSQL-0.2.0.pkg"
+          cmp "${pkg}" "${mnt}/casSQL-0.2.1.pkg"
           pkgutil --expand-full "${pkg}" "${work}/expanded"
           for bin in cassql cassql-cli cassql-installer casstudio; do
             test -x "${mnt}/${bin}"
@@ -75,25 +75,25 @@ jobs:
           hdiutil detach "${mnt}" -quiet
           trap - EXIT
           for bin in cassql cassql-cli cassql-installer casstudio; do
-            "${work}/expanded/Payload/usr/local/bin/${bin}" --version | grep -Fx "${bin} 0.2.0"
+            "${work}/expanded/Payload/usr/local/bin/${bin}" --version | grep -Fx "${bin} 0.2.1"
           done
-          (cd dist && shasum -a 256 -c casSQL-0.2.0-universal.dmg.sha256 casSQL-0.2.0-universal.pkg.sha256)
+          (cd dist && shasum -a 256 -c casSQL-0.2.1-universal.dmg.sha256 casSQL-0.2.1-universal.pkg.sha256)
           {
             printf 'Revisão das fontes: %s\n' "${CASSQL_SOURCE_SHA}"
             printf 'Revisão do workflow: %s\n' "${GITHUB_WORKFLOW_SHA}"
-            printf 'Versão: 0.2.0\nArquitetura: universal (x86_64 e arm64)\n'
+            printf 'Versão: 0.2.1\nArquitetura: universal (x86_64 e arm64)\n'
             printf 'Pacotes não assinados e não notarizados.\n'
-            cat dist/casSQL-0.2.0-universal.dmg.sha256 dist/casSQL-0.2.0-universal.pkg.sha256
+            cat dist/casSQL-0.2.1-universal.dmg.sha256 dist/casSQL-0.2.1-universal.pkg.sha256
           } > dist/evidencia-macos.txt
 
       - name: Enviar artefatos do Actions
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: macos-universal-0.2.0-${{ env.CASSQL_SOURCE_SHA }}
+          name: macos-universal-0.2.1-${{ env.CASSQL_SOURCE_SHA }}
           path: |
-            dist/casSQL-0.2.0-universal.dmg
-            dist/casSQL-0.2.0-universal.pkg
-            dist/casSQL-0.2.0-universal.dmg.sha256
-            dist/casSQL-0.2.0-universal.pkg.sha256
+            dist/casSQL-0.2.1-universal.dmg
+            dist/casSQL-0.2.1-universal.pkg
+            dist/casSQL-0.2.1-universal.dmg.sha256
+            dist/casSQL-0.2.1-universal.pkg.sha256
             dist/evidencia-macos.txt
           if-no-files-found: error

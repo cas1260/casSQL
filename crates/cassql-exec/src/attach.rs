@@ -137,17 +137,22 @@ pub(crate) fn exec_restore_ms(
     let summary = import_new_database(engine, session, &mut reader, &work)?;
     if let Some(old) = existing {
         let mut cat = engine.catalog.lock().unwrap();
-        if let Err(e) = cat.drop_database(&old.name) {
+        let in_use = || sql_err(3101, format!("Exclusive access could not be obtained because the database '{}' is in use.", old.name));
+        let free = if crate::has_open_ddl(engine, &old.name) { Err(in_use()) } else { Ok(()) };
+        if let Err(e) = free.and_then(|()| cat.drop_database(&old.name)) {
             let _ = cat.drop_database(&work);
             return Err(e);
         }
         // the old database is gone: never throw away the restored one, even if it keeps the work name
-        cat.rename_database(&work, &name).map_err(|e| {
+        let renamed = cat.rename_database(&work, &name).map_err(|e| {
             sql_err(3013, format!("The backup was restored as database '{work}', but renaming it to '{name}' failed: {e}"))
         })?;
         drop(cat);
+        let owner = engine.auth.database_owner(&old.name);
         let _ = engine.auth.drop_database_security(&old.name);
-        let _ = engine.auth.rename_database_security(&work, &name);
+        let _ = engine.auth.rename_database_security(&work, &name, renamed.created_at_ms);
+        // o dono continua o mesmo, como no RESTORE de um backup do casSQL
+        engine.auth.set_database_owner(&name, &owner)?;
         let mut adm = engine.admin.lock().unwrap();
         let mut acc = adm.db_access(&name);
         if acc.read_only {
@@ -204,8 +209,12 @@ fn import_new_database(
     reader: &mut MdfReader,
     name: &str,
 ) -> CasResult<Summary> {
-    engine.catalog.lock().unwrap().create_database(name)?;
-    let _ = engine.auth.set_database_owner(name, &session.login_name);
+    {
+        let mut cat = engine.catalog.lock().unwrap();
+        crate::sec::check_new_name(engine, &cat, name)?;
+        cat.create_database(name)?;
+    }
+    crate::claim_database_name(engine, session, name)?;
     import(engine, reader, name, session.session_id).inspect_err(|_| {
         let _ = engine.catalog.lock().unwrap().drop_database(name);
         let _ = engine.auth.drop_database_security(name);

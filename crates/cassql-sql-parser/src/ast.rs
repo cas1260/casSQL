@@ -631,6 +631,7 @@ pub enum AlterTableAction {
     AlterColumn {
         name: String,
         data_type: DataType,
+        collation: Option<String>,
         nullable: Option<bool>,
     },
     DropColumn(Vec<String>),
@@ -1276,6 +1277,11 @@ pub enum Statement {
     /// SEC: `DROP SERVER ROLE r`.
     DropServerRole {
         name: String,
+    },
+    /// SEC: `ALTER AUTHORIZATION ON DATABASE::db TO login`; `database` é None nas outras classes, sem dono a trocar.
+    AlterAuthorization {
+        database: Option<String>,
+        owner: String,
     },
     /// SEC: `ALTER SERVER ROLE r ADD|DROP MEMBER login`.
     AlterServerRole {

@@ -41,5 +41,8 @@ VOLUME /var/lib/cassql
 
 EXPOSE 1433
 
+# Só confere se a porta aceita conexão: não precisa da senha e vale também com TLS.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s CMD ["bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/1433"]
+
 ENTRYPOINT ["cassql"]
 CMD ["--data-dir", "/var/lib/cassql", "--log-dir", "/var/log/cassql", "--listen", "0.0.0.0", "--port", "1433"]

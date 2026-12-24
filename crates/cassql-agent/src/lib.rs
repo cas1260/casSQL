@@ -617,7 +617,7 @@ impl AgentManager {
     pub fn open_for_raft(data_dir: PathBuf) -> CasResult<Self> {
         std::fs::create_dir_all(&data_dir)?;
         let path = data_dir.join(AGENT_FILE_NAME);
-        let store = if path.exists() {
+        let store = if path.try_exists()? {
             let raw = std::fs::read_to_string(&path)?;
             serde_json::from_str(&raw)?
         } else {
@@ -1682,6 +1682,20 @@ mod tests {
     }
 
     #[test]
+    fn sessao_encerrada_interrompe_a_pausa_entre_tentativas() {
+        let mut m = AgentManager::in_memory();
+        let id = m.create_job("J", "", "sa").unwrap().job_id;
+        let mut step = JobStep::new(1, "um", "master", "boom");
+        (step.retry_attempts, step.retry_interval_secs) = (3, 600);
+        m.add_step(id, step).unwrap();
+        let encerrada = std::cell::Cell::new(false);
+        let inicio = Instant::now();
+        let entries = execute_job(m.get_job(id).unwrap(), "User sa", |_, _| { encerrada.set(true); Err("boom".into()) }, || encerrada.get());
+        assert!(inicio.elapsed() < Duration::from_secs(5));
+        assert_eq!(entries.iter().map(|e| (e.step_id, e.status)).collect::<Vec<_>>(), [(1, JobRunStatus::Retry), (0, JobRunStatus::Canceled)]);
+    }
+
+    #[test]
     fn test_agt_tsql_procs_tables_and_runner() {
         let mut m = AgentManager::in_memory();
         let o = m.call_proc("sp_add_job", &[named("job_name", s("J1")), named("job_id", SqlValue::Null)], "sa").unwrap();
@@ -1701,7 +1715,7 @@ mod tests {
         assert_eq!(m.msdb_table("sysjobhistory").unwrap().cols[7].1, SqlType::Int);
 
         let job = m.get_job_by_name("J1").unwrap().clone();
-        let entries = execute_job(&job, "User sa", |db, cmd| if cmd == "boom" { Err("syntax".into()) } else { Ok(format!("ran in {}", db)) });
+        let entries = execute_job(&job, "User sa", |db, cmd| if cmd == "boom" { Err("syntax".into()) } else { Ok(format!("ran in {}", db)) }, || false);
         assert_eq!(entries.iter().map(|e| (e.step_id, e.status)).collect::<Vec<_>>(), vec![(1, JobRunStatus::Succeeded), (2, JobRunStatus::Failed), (0, JobRunStatus::Failed)]);
         m.record_run(job.job_id, entries).unwrap();
         let h = m.msdb_table("sysjobhistory").unwrap();
@@ -1715,7 +1729,7 @@ mod tests {
         // non-TSQL subsystem fails with a clear message
         let mut j2 = job.clone();
         j2.steps[0].subsystem = "CmdExec".into();
-        let e2 = execute_job(&j2, "User sa", |_, _| Ok("x".into()));
+        let e2 = execute_job(&j2, "User sa", |_, _| Ok("x".into()), || false);
         assert!(e2[0].message.contains("not supported"));
     }
 

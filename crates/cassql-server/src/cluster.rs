@@ -628,6 +628,8 @@ impl Applier for Machine {
             Err(error) => return Err(error),
         };
         if !metadata.is_dir() || !is_plain_entry(&metadata) { return Err(std::io::Error::other("Geração de recuperação SQL inválida")); }
+        // Queda depois de refazer os índices e antes de gravá-los: o snapshot dá uma geração nova, já sem o marcador.
+        if path.join("indexes.dirty").try_exists()? { return Ok(false); }
         if recovery_files(&path).map_err(std::io::Error::other)? != proof.files { return Ok(false); }
         verify_checkpoint_wal(&path).map_err(std::io::Error::other)?;
         let engine = Engine::open_verified_raft_checkpoint(path, self.buffer_pool_pages).map_err(std::io::Error::other)?;
@@ -2368,7 +2370,7 @@ fn check_engine_generation_capacity(root: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn active_engine_dir(root: &Path) -> CasResult<PathBuf> {
+pub(crate) fn active_engine_dir(root: &Path) -> CasResult<PathBuf> {
     let Some(generation) = engine_selector(root)? else { return Ok(root.to_path_buf()); };
     let path = root.join(format!("engine-{}", generation.generation));
     let metadata = path.symlink_metadata()?;
@@ -3141,6 +3143,82 @@ mod tests {
         assert_eq!(reopened.engine().unwrap()
             .execute_in_session_strict(&mut SessionState::default(), "SELECT v FROM t WHERE id=9").unwrap().typed_rows,
             vec![vec![SqlValue::I32(42)]]);
+    }
+
+    /// Geração deixada pela 0.2.0, com índices no formato 2: a retomada os refaz. Se o nó cai antes de gravá-los, o marcador
+    /// fica; a partida seguinte volta ao snapshot uma única vez, e a geração nova é retomada sem gastar outra vaga.
+    #[test]
+    fn indices_refeitos_na_retomada_gastam_uma_geracao_so() {
+        let root = std::env::temp_dir().join(format!("cassql_indices_retomada_{}", Uuid::new_v4()));
+        let password = cassql_auth::generate_random_sa_password();
+        cassql_auth::AuthManager::open_with_sa_password(&root, Some(&password)).unwrap();
+        let abrir = || Machine { shard_group: Some(2), ..Machine::for_raft(root.clone(), 16) };
+        let imagem = root.join("imagem.fixture");
+        {
+            let machine = abrir();
+            machine.apply_shard_command(&ShardCommand::CreateTable("CREATE TABLE t(id INT PRIMARY KEY, v INT NOT NULL)".into()), DetSeed::fresh()).unwrap();
+            machine.engine().unwrap().execute_in_session_strict(&mut SessionState::default(), "INSERT t(id,v) VALUES(9,42)").unwrap();
+            assert!(machine.capture_snapshot(&mut File::create_new(&imagem).unwrap()).unwrap());
+        }
+        // O número do formato tem o mesmo tamanho: os comprimentos gravados na imagem continuam certos.
+        let formato = |path: &Path, de: &[u8], para: &[u8]| {
+            let mut bytes = fs::read(path).unwrap();
+            let at = bytes.windows(de.len()).position(|w| w == de).expect("formato dos índices");
+            bytes[at..at + de.len()].copy_from_slice(para);
+            fs::write(path, bytes).unwrap();
+        };
+        let (atual, antigo) = (br#""format":3,"#, br#""format":2,"#);
+        formato(&imagem, atual, antigo);
+        let epoch = LeaderEpoch { term: 1, node_id: 1 };
+        let recuperar = |machine: &Machine| {
+            let mut candidate = machine.prepare_recovery(File::open(&imagem).unwrap(), epoch).unwrap();
+            let proof = candidate.checkpoint().unwrap().unwrap();
+            let dir = root.join(format!("engine-{}", proof.generation));
+            // A prova vale para os índices já refeitos, sem marcador.
+            assert!(!dir.join("indexes.dirty").exists());
+            assert!(fs::read_to_string(dir.join("indexes.json")).unwrap().contains(r#""format":3,"#));
+            assert_eq!(recovery_files(&dir).unwrap(), proof.files);
+            candidate.preserve_checkpoint();
+            candidate.publish(7, epoch).unwrap();
+            (proof, dir)
+        };
+        let geracoes = || fs::read_dir(&root).unwrap().flatten().filter(|entry| {
+            entry.file_name().to_str().and_then(|name| name.strip_prefix("engine-")).is_some_and(|id| Uuid::parse_str(id).is_ok())
+        }).count();
+        let confere = |machine: &Machine| assert_eq!(machine.engine().unwrap()
+            .execute_in_session_strict(&mut SessionState::default(), "SELECT v FROM t WHERE id=9").unwrap().typed_rows, vec![vec![SqlValue::I32(42)]]);
+
+        let machine = abrir();
+        let (mut proof, dir) = recuperar(&machine);
+        confere(&machine);
+        drop(machine);
+
+        formato(&dir.join("indexes.json"), atual, antigo);
+        proof.files = recovery_files(&dir).unwrap();
+        let machine = abrir();
+        assert!(machine.resume_recovery(&proof, 7, epoch).unwrap());
+        confere(&machine);
+        assert!(dir.join("indexes.dirty").exists(), "o marcador precisa estar no disco enquanto os índices refeitos não estão");
+        drop(machine);
+
+        // O disco de uma queda logo depois da retomada: os índices antigos e o marcador.
+        formato(&dir.join("indexes.json"), atual, antigo);
+        File::create(dir.join("indexes.dirty")).unwrap();
+        let machine = abrir();
+        assert!(!machine.resume_recovery(&proof, 7, epoch).unwrap());
+        let (proof, dir) = recuperar(&machine);
+        confere(&machine);
+        drop(machine);
+        assert_eq!(geracoes(), 2);
+        for _ in 0..ENGINE_GENERATION_LIMIT + 1 {
+            let machine = abrir();
+            assert!(machine.resume_recovery(&proof, 7, epoch).unwrap());
+            confere(&machine);
+            assert!(!dir.join("indexes.dirty").exists());
+            drop(machine);
+            assert_eq!(geracoes(), 2);
+        }
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

@@ -1796,6 +1796,38 @@ async fn e2e_cluster_tds_quorum_failover_and_read_only() {
     }
 }
 
+/// Binário real em nível de depuração: nenhum valor enviado pelo cliente chega aos logs.
+#[tokio::test]
+async fn e2e_logs_nao_recebem_segredos() {
+    let root = TempDirGuard::new("log_segredo");
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let password = cassql_auth::generate_random_sa_password();
+    let logs = root.path().join("logs");
+    let _server = tokio::process::Command::new(env!("CARGO_BIN_EXE_cassql"))
+        .arg("--data-dir").arg(root.path().join("data")).arg("--log-dir").arg(&logs).args(["--port", &port.to_string()])
+        .env(cassql_auth::ENV_SA_PASSWORD, &password).env("RUST_LOG", "debug").kill_on_drop(true)
+        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    tokio::time::timeout(Duration::from_secs(120), async {
+        while TcpStream::connect(addr).await.is_err() { tokio::time::sleep(Duration::from_millis(80)).await; }
+    }).await.expect("servidor não abriu a porta");
+    let mut client = TdsClient::connect_and_login(addr, "sa", &password, "master").await;
+    client.batch("CREATE TABLE cofre (pin varchar(40) PRIMARY KEY)").await.assert_no_errors("tabela");
+    for sql in ["CREATE LOGIN a WITH PASSWORD = 'm4rca'", "CREATE LOGIN a WITH PASX = 'x'm4rca'", "ALTER LOGIN sa WITH PASX = m4rca",
+        "EXEC('CREATE USER u WITH PASS' + 'WORD = ''m4rca''')", "SELECT CAST('a''m4rca' AS int)", "RAISERROR('valor m4rca recusado', 16, 1)",
+        "INSERT cofre VALUES ('m4rca'); INSERT cofre VALUES ('m4rca')", "SELECT 1 -- m4rca"] {
+        client.batch(sql).await;
+        client.rpc(&RpcRequest {
+            headers: AllHeaders::default(), proc: RpcProc::Special(SpecialProcId::SpExecuteSql), option_flags: 0,
+            params: vec![RpcParam { name: String::new(), status_flags: 0, sql_type: SqlType::NVarChar { max: None }, value: SqlValue::String(sql.to_string()) }],
+        }).await;
+    }
+    let text: String = std::fs::read_dir(&logs).unwrap().flatten().map(|f| String::from_utf8_lossy(&std::fs::read(f.path()).unwrap()).into_owned()).collect();
+    let leaks: Vec<_> = text.lines().filter(|line| line.contains("m4rca")).collect();
+    assert!(leaks.is_empty(), "{} linhas com o segredo:\n{}", leaks.len(), leaks.join("\n"));
+    assert!(text.contains("Executing TDS SQL batch") && text.contains("number=2627"), "{text}");
+}
+
 // ============================================================================
 // TEST A: TDS Auth & Handshake (PreLogin, Login7 obfuscation, LOGINACK, 18456)
 // ============================================================================
@@ -2811,6 +2843,7 @@ async fn e2e_test_j_concurrency_acid_rollback_savepoint_and_crash_recovery() {
             WalRecordType::Insert {
                 table: sk.clone(),
                 data: committed_row,
+                rid: None,
             },
         )
         .unwrap();
@@ -2829,6 +2862,7 @@ async fn e2e_test_j_concurrency_acid_rollback_savepoint_and_crash_recovery() {
             WalRecordType::Insert {
                 table: sk,
                 data: uncommitted_row,
+                rid: None,
             },
         )
         .unwrap();

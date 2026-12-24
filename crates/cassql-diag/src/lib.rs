@@ -160,6 +160,8 @@ pub struct DiagnosticsRegistry {
     inner: Arc<RwLock<DiagnosticsState>>,
     /// Contador de KILL: conexões ociosas acordam e conferem se a própria sessão saiu do registro.
     kills: Arc<tokio::sync::watch::Sender<u64>>,
+    /// Quantidade em `killed`; evita o lock na conferência feita a cada expressão avaliada.
+    killed_count: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Default for DiagnosticsRegistry {
@@ -173,6 +175,7 @@ impl DiagnosticsRegistry {
         Self {
             inner: Arc::new(RwLock::new(DiagnosticsState::new())),
             kills: Arc::new(tokio::sync::watch::channel(0).0),
+            killed_count: Arc::default(),
         }
     }
 
@@ -181,11 +184,18 @@ impl DiagnosticsRegistry {
         if let Ok(mut guard) = self.inner.write() {
             if let Some(session) = guard.sessions.remove(&session_id) {
                 guard.killed.insert(session_id, session.database_name);
+                self.killed_count.store(guard.killed.len(), std::sync::atomic::Ordering::SeqCst);
             }
             guard.connections.remove(&session_id);
             guard.requests.retain(|(sid, _), _| *sid != session_id);
         }
         self.kills.send_modify(|count| *count = count.wrapping_add(1));
+    }
+
+    /// A sessão recebeu KILL e a conexão dona ainda não terminou?
+    pub fn is_killed(&self, session_id: i32) -> bool {
+        self.killed_count.load(std::sync::atomic::Ordering::SeqCst) != 0
+            && self.inner.read().is_ok_and(|guard| guard.killed.contains_key(&session_id))
     }
 
     /// Há sessão encerrada por KILL ainda desfazendo trabalho neste banco?
@@ -205,7 +215,10 @@ impl DiagnosticsRegistry {
 
     pub fn register_session(&self, session: SessionInfo) {
         if let Ok(mut guard) = self.inner.write() {
-            guard.sessions.insert(session.session_id, session);
+            // KILL entre a criação da sessão e o fim do LOGIN7: o novo registro não a ressuscita.
+            if !guard.killed.contains_key(&session.session_id) {
+                guard.sessions.insert(session.session_id, session);
+            }
         }
     }
 
@@ -213,6 +226,7 @@ impl DiagnosticsRegistry {
         if let Ok(mut guard) = self.inner.write() {
             guard.sessions.remove(&session_id);
             guard.killed.remove(&session_id);
+            self.killed_count.store(guard.killed.len(), std::sync::atomic::Ordering::SeqCst);
             guard.connections.remove(&session_id);
             guard.requests.retain(|(sid, _), _| *sid != session_id);
         }
@@ -347,14 +361,6 @@ impl DiagnosticsRegistry {
         rows: u64,
         succeeded: bool,
     ) -> u64 {
-        // W2TRACE-BEGIN (temporary)
-        if let Ok(p) = std::env::var("CASSQL_W2_TRACE") {
-            use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
-                let _ = writeln!(f, "-----ok={}\n{}", succeeded, sql);
-            }
-        }
-        // W2TRACE-END
         let normalized = normalize_sql(sql);
         let hash = fnv1a_64(normalized.as_bytes());
         let now = Utc::now();

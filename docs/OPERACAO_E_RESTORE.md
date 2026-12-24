@@ -1,6 +1,6 @@
 # Guia de Operação, Segurança, Monitoramento e Backup/Restore — casSQL
 
-Este manual reúne os procedimentos operacionais reais do **casSQL** (`0.2.0`), cobrindo compilação multiplataforma (**Windows x64 MSVC**, **macOS** e **Linux**), execução via **Docker / Docker Compose**, configuração segura do servidor `cassql`, uso completo do `cassql-cli` (incluindo TLS 8.0, `--file` e `CASSQL_PASSWORD`), instalação como serviço nativo (**macOS `launchd`**, **Linux `systemd`** e **Windows via WinSW/NSSM**), operações de Backup e Restore (`.bak` / MTF 1.0), segurança, monitoramento via DMVs/`DBCC CHECKDB` e resolução de problemas.
+Este manual reúne os procedimentos operacionais reais do **casSQL** (`0.2.1`), cobrindo compilação multiplataforma (**Windows x64 MSVC**, **macOS** e **Linux**), execução via **Docker / Docker Compose**, configuração segura do servidor `cassql`, uso completo do `cassql-cli` (incluindo TLS 8.0, `--file` e `CASSQL_PASSWORD`), instalação como serviço nativo (**macOS `launchd`**, **Linux `systemd`** e **Windows via WinSW/NSSM**), operações de Backup e Restore (`.bak` / MTF 1.0), segurança, monitoramento via DMVs/`DBCC CHECKDB` e resolução de problemas.
 
 Todos os comandos, flags, arquivos e comportamentos documentados aqui foram verificados diretamente no código-fonte e em testes ao vivo em **2026-11-30**.
 
@@ -144,18 +144,17 @@ $env:RUST_LOG = "info"
 
 ### 3.3. Execução via Docker e Docker Compose
 
-O repositório inclui [`Dockerfile`](../Dockerfile) (build multi-stage `rust:bookworm` → `debian:bookworm-slim`, executando com usuário sem privilégios `cassql`, instalando `cassql` e `cassql-cli` em `/usr/local/bin/`) e [`docker-compose.yml`](../docker-compose.yml):
+A imagem pronta é [`webfinan/cassql`](https://hub.docker.com/r/webfinan/cassql), gerada pelo [`Dockerfile`](../Dockerfile) (`rust:bookworm` → `debian:bookworm-slim`, usuário sem privilégios `cassql`, com `cassql` e `cassql-cli` em `/usr/local/bin/`). O [`docker-compose.yml`](../docker-compose.yml) a usa. O passo a passo, com atualização, backup e TLS, está em "Docker", no [`README.md`](../README.md#docker).
 
 ```bash
-cp .env.example .env
-# Edite .env definindo uma senha forte em CASSQL_SA_PASSWORD
-
-docker compose up -d --build
+# .env: CASSQL_SA_PASSWORD='UmaSenhaForteSua'
+docker compose up -d
 docker compose logs -f cassql
 ```
 
-- A porta `1433` é mapeada apenas em `127.0.0.1:1433:1433` no host por padrão.
-- O Compose exige explicitamente `CASSQL_SA_PASSWORD` (`${CASSQL_SA_PASSWORD:?...}`), alinhado à recusa do servidor em expor `0.0.0.0` dentro do container com senha padrão.
+- A porta `1433` fica só em `127.0.0.1` por padrão. `CASSQL_BIND` e `CASSQL_PORT`, no `.env`, mudam o endereço e a porta.
+- O Compose exige `CASSQL_SA_PASSWORD`, e o servidor recusa subir no contêiner sem ela.
+- A checagem de saúde confere, a cada 30 s, se a porta aceita conexão.
 - Os dados e logs são preservados nos volumes nomeados `cassql_data` (`/var/lib/cassql`) e `cassql_logs` (`/var/log/cassql`).
 
 ### 3.4. Sequência de Startup e Desligamento Gracioso

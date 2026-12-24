@@ -109,6 +109,9 @@ pub fn run(req: &InstallRequest) -> Result<InstallPlan> {
 
     // Gerenciadores de serviço (SCM/systemd/launchd) não herdam o diretório atual: tudo absoluto.
     let req = &absolutize(req)?;
+    if req.apply {
+        cassql_core::version::refuse_newer_format(&req.data_dir)?;
+    }
 
     let mut written_files = Vec::new();
     let mut notes = Vec::new();
@@ -190,6 +193,17 @@ pub fn run(req: &InstallRequest) -> Result<InstallPlan> {
                 written_files.push(dest);
             }
             notes.push(spec.notes.clone());
+            if req.target == TargetOs::current() {
+                // Quem grava na pasta troca o executável (ou planta uma DLL) e o serviço o roda como LocalSystem.
+                let folder = req.binary.parent().filter(|dir| cassql_core::private_fs::open_to_users(dir, true));
+                if folder.is_some() || cassql_core::private_fs::open_to_users(&req.binary, true) {
+                    notes.push(format!(
+                        "ATENÇÃO: usuários comuns podem alterar '{}'. Mova o casSQL para Program Files ou restrinja a pasta \
+                         antes de registrar o serviço, que roda como LocalSystem.",
+                        req.binary.display()
+                    ));
+                }
+            }
             (
                 spec.service_name,
                 vec![
@@ -281,7 +295,7 @@ fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
 
 /// Grava (ou regrava) a senha do `sa` no `security.json` do diretório de dados.
 fn apply_sa_password(data_dir: &Path, password: &str) -> Result<()> {
-    std::fs::create_dir_all(data_dir)
+    cassql_core::private_fs::create_private_dir(data_dir)
         .with_context(|| format!("não foi possível criar '{}'", data_dir.display()))?;
     let auth = AuthManager::open_with_sa_password(data_dir, Some(password))
         .map_err(|e| anyhow!("falha ao abrir o armazenamento de segurança: {}", e))?;
@@ -384,6 +398,32 @@ mod tests {
             bad.binary = dir.join("inexistente");
             assert!(run(&bad).is_err());
 
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Pasta marcada por versão mais nova: recusa antes de gravar a senha, a configuração ou os arquivos do serviço.
+    #[test]
+    fn pasta_de_versao_mais_nova_nao_recebe_nada() {
+        for (i, target) in [TargetOs::Linux, TargetOs::Macos, TargetOs::Windows].into_iter().enumerate() {
+            let dir = std::env::temp_dir().join(format!("cassql_installer_nova_{}_{}", std::process::id(), i));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("data")).unwrap();
+            std::fs::write(dir.join("cassql"), b"fake binary").unwrap();
+            std::fs::write(dir.join("data").join("catalog.json"), b"\xFF{}").unwrap();
+
+            let error = run(&req(&dir, target)).unwrap_err().to_string();
+            assert!(error.contains("versão mais nova do casSQL"), "{error}");
+            // O instalador do Windows recusa antes de chamar este e repete o texto.
+            let inno = include_str!("../../packaging/windows/cassql.iss.template");
+            let text = error.split_once(": ").unwrap().1;
+            for sentence in text.split_inclusive(". ") {
+                assert!(inno.contains(sentence.trim()), "{sentence}");
+            }
+            let names = |d: &Path| -> Vec<_> { std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name()).collect() };
+            assert_eq!(names(&dir.join("data")), ["catalog.json"]);
+            assert_eq!(std::fs::read(dir.join("data").join("catalog.json")).unwrap(), b"\xFF{}");
+            assert_eq!(names(&dir).len(), 2, "só o binário e a pasta de dados");
             let _ = std::fs::remove_dir_all(&dir);
         }
     }

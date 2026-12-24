@@ -19,7 +19,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          # Fixo: compilar num Ubuntu mais novo exigiria uma glibc mais nova de quem instala.
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             archive_ext: tar.gz
             bin_ext: ""
@@ -127,7 +128,7 @@ jobs:
             os: macos-latest
             target: universal
           - kind: linux-deb
-            os: ubuntu-latest
+            os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
 
     steps:

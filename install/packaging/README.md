@@ -13,7 +13,7 @@ binários já compilados.
 
 ```powershell
 .\install\packaging\build-windows.ps1
-.\install\packaging\build-windows.ps1 -Version 0.2.0 -SkipBuild
+.\install\packaging\build-windows.ps1 -Version 0.2.1 -SkipBuild
 ```
 
 | Artefato | Conteúdo |
@@ -85,7 +85,7 @@ antes de copiar arquivos (código 7):
 setup.exe /VERYSILENT /SAPASSWORD="SuaSenhaForte!2026"
 setup.exe /VERYSILENT /GENERATEPASSWORD
 setup.exe /VERYSILENT /SAPASSWORD="..." /PORT=1433 /LISTEN=127.0.0.1 ^
-          /DATADIR="E:\dados\casSQL" /LOGDIR="E:\logs\casSQL" /DIR="C:\casSQL"
+          /DATADIR="E:\dados\casSQL" /LOGDIR="E:\logs\casSQL"
 
 rem Atualizar uma instalação existente (sem senha; nada muda além dos programas):
 setup.exe /VERYSILENT
@@ -95,7 +95,12 @@ setup.exe /VERYSILENT /TYPE=tools
 ```
 
 Com `/GENERATEPASSWORD` em modo silencioso, a senha gerada fica em
-`<destino>\sa-password.txt`. Guarde-a e apague o arquivo.
+`<destino>\sa-password.txt`, legível só por SYSTEM e Administradores. Guarde-a e apague o arquivo.
+
+**Pasta de instalação (`/DIR`):** prefira o padrão, em `Program Files`. Fora dele o instalador só aceita uma
+pasta nova na raiz de um disco (como `C:\casSQL`) e retira dela a escrita de usuários comuns, porque o serviço
+roda como LocalSystem. As pastas de dados e de logs novas ficam restritas a SYSTEM e Administradores; uma pasta
+que já tenha outros arquivos mantém as permissões, e o servidor avisa no log se usuários comuns tiverem acesso.
 
 O `cassql-service.exe` é o WinSW, baixado por `windows\Get-WinSW.ps1` e aceito só se o
 SHA256 bater com o valor fixado no script. `cassql.exe` já é um serviço nativo do Windows
@@ -118,7 +123,7 @@ casSQL-setup.exe /EXTRACT=C:\x   apenas extrai
 
 ```bash
 install/packaging/build-linux.sh
-install/packaging/build-linux.sh --version 0.2.0 --arch amd64 --skip-build
+install/packaging/build-linux.sh --version 0.2.1 --arch amd64 --skip-build
 ```
 
 | Artefato | Requer |
@@ -208,10 +213,10 @@ Para assinar os artefatos macOS no CI, defina o secret `CASSQL_CODESIGN_ID`.
 ## Verificação
 
 ```bash
-sha256sum -c dist/cassql_0.2.0_amd64.deb.sha256   # Linux / macOS (shasum -a 256 -c)
+sha256sum -c dist/cassql_0.2.1_amd64.deb.sha256   # Linux / macOS (shasum -a 256 -c)
 ```
 
 ```powershell
-(Get-FileHash dist\casSQL-0.2.0-x86_64-setup.exe -Algorithm SHA256).Hash
-Get-Content dist\casSQL-0.2.0-x86_64-setup.exe.sha256
+(Get-FileHash dist\casSQL-0.2.1-x86_64-setup.exe -Algorithm SHA256).Hash
+Get-Content dist\casSQL-0.2.1-x86_64-setup.exe.sha256
 ```

@@ -18,3 +18,4 @@ rand.workspace = true
 base64.workspace = true
 tokio-rustls.workspace = true
 rustls.workspace = true
+tracing.workspace = true

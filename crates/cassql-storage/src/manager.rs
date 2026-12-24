@@ -1,12 +1,12 @@
-use crate::btree::{BTreeIndex, IndexMeta};
+use crate::btree::{encode_key, BTreeIndex, IndexMeta, TextRows};
 use crate::buffer_pool::{BufferPool, BufferPoolStats};
 use crate::lob::{LobManager, LobPointer, MAX_INLINE_RECORD_SIZE};
-use crate::page::{Page, RowId, PAGE_FLAG_LOB, SLOT_FLAG_LOB_PTR};
+use crate::page::{Page, RowId, PAGE_FLAG_LOB, PAGE_HEADER_SIZE, PAGE_SIZE, SLOT_FLAG_LOB_PTR, SLOT_SIZE};
 use crate::{ColumnDef, StorageEngine, TableDef};
 use cassql_core::{CasError, CasResult, TxnId};
 use cassql_types::SqlValue;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -70,9 +70,10 @@ impl From<ColumnDefSer> for ColumnDef {
 }
 
 /// Version of the encoded index keys. 2 = temporal values keyed in 100 ns ticks (before: microseconds).
-const INDEX_KEY_FORMAT: u32 = 2;
+/// 3 = as mesmas chaves; a 0.2.0, que grava 2, podia deixar vazio o índice de tabelas sadias depois de uma queda com outra ilegível.
+const INDEX_KEY_FORMAT: u32 = 3;
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Serialize, Deserialize, Default)]
 struct IndexStore {
     /// Absent (0) in files written before the tick format: the keys are rebuilt from the heap on open.
     #[serde(default)]
@@ -85,6 +86,14 @@ struct IndexStore {
 struct IndexStoreRef<'a> {
     format: u32,
     indexes: &'a HashMap<String, BTreeIndex>,
+}
+
+/// `None` para o que está ilegível no disco. Erro do sistema, como a gravação da página que sai do cache, não é isso.
+pub fn readable<T>(read: CasResult<T>) -> CasResult<Option<T>> {
+    match read {
+        Err(error @ CasError::Io(_)) => Err(error),
+        read => Ok(read.ok()),
+    }
 }
 
 fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> CasResult<()> {
@@ -117,6 +126,13 @@ pub struct StorageManager {
     indexes_dirty: bool,
     // O slot conserva a imagem no disco; o mapa só identifica o dono durante a aplicação.
     delete_reservations: HashMap<TxnId, BTreeSet<RowId>>,
+    // Páginas LOB das versões substituídas: até o fim da transação o disco ainda pode apontar para elas.
+    replaced_lobs: Vec<LobPointer>,
+    txn_lobs: HashMap<TxnId, Vec<LobPointer>>,
+    // Tabelas com linha ou página ilegível: os índices delas estão incompletos e não podem ser usados.
+    unreadable: BTreeSet<String>,
+    // Índices refeitos das linhas desde a abertura, para o log.
+    rebuilt: BTreeSet<String>,
     // PERF: versao por tabela (contador global monotonico entre instancias) para caches derivados do executor.
     versions: HashMap<String, u64>,
 }
@@ -129,26 +145,30 @@ impl StorageManager {
     }
 
     pub fn open_with_buffer_pool(data_dir: PathBuf, buffer_pool_pages: usize) -> CasResult<Self> {
+        cassql_core::version::refuse_newer_format(&data_dir)?;
         std::fs::create_dir_all(&data_dir)?;
         let db_path = data_dir.join("casdata.db");
         let bp = BufferPool::open(db_path, buffer_pool_pages.max(16))?;
         let catalog_path = data_dir.join("catalog.json");
-        let catalog = if catalog_path.exists() {
-            let s = std::fs::read_to_string(&catalog_path)?;
-            serde_json::from_str(&s).unwrap_or_default()
+        let catalog = if catalog_path.try_exists()? {
+            // Um catálogo vazio no lugar do ilegível perderia as páginas de todas as tabelas no próximo checkpoint.
+            serde_json::from_slice(&std::fs::read(&catalog_path)?)
+                .map_err(|e| CasError::Storage(format!("catalog.json ilegível: {e}. Nada foi alterado; restaure o arquivo de uma cópia da pasta.")))?
         } else {
             Catalog::default()
         };
         let indexes_path = data_dir.join("indexes.json");
-        let index_store: IndexStore = if indexes_path.exists() {
-            let s = std::fs::read_to_string(&indexes_path)?;
-            serde_json::from_str(&s).unwrap_or_default()
+        let index_store: IndexStore = if indexes_path.try_exists()? {
+            serde_json::from_slice(&std::fs::read(&indexes_path)?).unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "indexes.json ilegível: os índices serão refeitos a partir das linhas");
+                IndexStore::default()
+            })
         } else {
             IndexStore::default()
         };
-        // Indices gravados com chaves no formato antigo (microssegundos) sao refeitos do heap uma unica vez.
+        // Indices gravados no formato antigo sao refeitos do heap uma unica vez.
         let old_keys = !index_store.indexes.is_empty() && index_store.format < INDEX_KEY_FORMAT;
-        let needs_rebuild = old_keys || data_dir.join("indexes.dirty").exists();
+        let dirty = data_dir.join("indexes.dirty").try_exists()?;
         let mut sm = Self {
             recovery_required: false,
             data_dir,
@@ -156,13 +176,19 @@ impl StorageManager {
             catalog,
             indexes: index_store.indexes,
             catalog_dirty: false,
-            indexes_dirty: needs_rebuild,
+            indexes_dirty: dirty,
             delete_reservations: HashMap::new(),
+            replaced_lobs: Vec::new(),
+            txn_lobs: HashMap::new(),
+            unreadable: BTreeSet::new(),
+            rebuilt: BTreeSet::new(),
             versions: HashMap::new(),
         };
-        if needs_rebuild {
+        if old_keys || dirty {
+            // No disco antes de tudo: com tabela ilegível o marcador fica, e a próxima queda depende dele.
+            sm.mark_indexes_dirty()?;
             // PERF: queda com indices nao gravados: reconstroi do heap (linhas em JSON; as demais sao ignoradas).
-            let _ = sm.rebuild_indexes_from_heap();
+            sm.rebuild_indexes_from_heap(None)?;
         }
         Ok(sm)
     }
@@ -179,22 +205,39 @@ impl StorageManager {
         Ok(())
     }
 
-    fn rebuild_indexes_from_heap(&mut self) -> CasResult<()> {
+    /// Refaz os índices das tabelas de `only`, ou todos.
+    pub fn rebuild_indexes_from_heap(&mut self, only: Option<&BTreeSet<String>>) -> CasResult<()> {
         let tables: Vec<String> = self
             .indexes
             .values()
             .map(|i| i.meta.table.clone())
+            .filter(|t| only.is_none_or(|only| only.contains(t)))
             .collect::<std::collections::HashSet<_>>()
             .into_iter()
             .collect();
-        for idx in self.indexes.values_mut() {
+        if tables.is_empty() {
+            return Ok(());
+        }
+        if only.is_some() {
+            self.mark_indexes_dirty()?;
+        }
+        for (name, idx) in self.indexes.iter_mut().filter(|(_, idx)| tables.contains(&idx.meta.table)) {
             idx.clear();
+            self.rebuilt.insert(name.clone());
         }
         for t in tables {
             if !self.catalog.tables.contains_key(&t) {
                 continue;
             }
-            for (rid, raw) in self.scan_rows_with_ids(&t)? {
+            let (rows, complete) = self.scan_readable_rows(&t)?;
+            if complete {
+                self.unreadable.remove(&t);
+            } else {
+                // Fica vazio, e não com linhas a menos: a leitura por ele dá erro, e a próxima abertura tenta de novo.
+                self.unreadable.insert(t.clone());
+                continue;
+            }
+            for (rid, raw) in rows {
                 let Ok(vals) = serde_json::from_slice::<Vec<SqlValue>>(&raw) else {
                     continue;
                 };
@@ -202,13 +245,32 @@ impl StorageManager {
                     if idx.meta.table != t {
                         continue;
                     }
-                    if let Ok(key) = Self::extract_index_key(&idx.meta, &vals) {
-                        let _ = idx.insert_unchecked(&key, rid);
-                    }
+                    let _ = idx.insert_unchecked(&Self::extract_index_key(&idx.meta, &vals), rid);
                 }
             }
         }
         Ok(())
+    }
+
+    pub fn take_rebuilt_indexes(&mut self) -> BTreeSet<String> {
+        std::mem::take(&mut self.rebuilt)
+    }
+
+    pub fn is_unreadable(&self, table: &str) -> bool {
+        self.unreadable.contains(table)
+    }
+
+    /// Linhas de `rows` que o índice não tem e entradas dele que não são de nenhuma delas.
+    pub fn index_mismatches(&self, name: &str, rows: &[(RowId, Vec<u8>)]) -> CasResult<(usize, usize)> {
+        let index = self.indexes.get(name).ok_or_else(|| CasError::NotFound(name.into()))?;
+        let mut expected: HashMap<RowId, Vec<u8>> = rows.iter().filter_map(|(rid, raw)| {
+            let vals = serde_json::from_slice::<Vec<SqlValue>>(raw).ok()?;
+            Some((*rid, encode_key(&Self::extract_index_key(&index.meta, &vals))))
+        }).collect();
+        // A linha encontrada sai: repetida no índice, ela sobra, e o que restar é o que falta.
+        let mut extra = 0;
+        index.for_each(&mut |key, rid| if expected.get(&rid).is_some_and(|k| k == key) { expected.remove(&rid); } else { extra += 1 });
+        Ok((expected.len(), extra))
     }
 
     fn save_catalog(&self) -> CasResult<()> {
@@ -272,9 +334,9 @@ impl StorageManager {
             .clone();
         let mut bp = self.bp.lock().unwrap();
         for pid in pages {
-            let page = bp.get(pid)?;
+            let page = bp.get(pid).map_err(|e| Self::unreadable_table(table, e))?;
             for (slot_id, raw, flags) in page.iter_records_with_slots_and_flags() {
-                let row = Self::decode_payload(&mut bp, raw, flags)?;
+                let row = Self::decode_payload(&mut bp, raw, flags).map_err(|e| Self::unreadable_table(table, e))?;
                 f(RowId::new(pid, slot_id), &row)?;
             }
         }
@@ -334,22 +396,23 @@ impl StorageManager {
             return Err(CasError::NotFound(name.into()));
         };
         self.bump(name);
-        {
+        self.unreadable.remove(name);
+        let cleared = (|| {
             let mut bp = self.bp.lock().unwrap();
             for pid in meta.pages {
-                if let Ok(page) = bp.get(pid) {
+                if let Some(page) = readable(bp.get(pid))? {
                     for (_, raw, flags) in page.iter_records_with_slots_and_flags() {
                         if flags & SLOT_FLAG_LOB_PTR != 0 {
                             if let Ok(ptr) = LobPointer::from_bytes(&raw) {
-                                let _ = LobManager::delete_lob(&mut bp, ptr);
+                                LobManager::delete_lob(&mut bp, ptr)?;
                             }
                         }
                     }
                 }
-                let _ = bp.put(Page::new(pid), true);
+                bp.put(Page::new(pid), true)?;
             }
-            let _ = bp.flush();
-        }
+            bp.flush()
+        })();
         let to_remove: Vec<String> = self
             .indexes
             .iter()
@@ -362,7 +425,8 @@ impl StorageManager {
             }
             self.save_indexes()?;
         }
-        self.save_catalog()
+        self.save_catalog()?;
+        cleared
     }
 
     pub fn table_columns(&self, name: &str) -> CasResult<Vec<ColumnDef>> {
@@ -381,6 +445,10 @@ impl StorageManager {
             .get(name)
             .ok_or_else(|| CasError::NotFound(name.into()))?;
         Ok(m.pages.clone())
+    }
+
+    pub fn has_table(&self, name: &str) -> bool {
+        self.catalog.tables.contains_key(name)
     }
 
     pub fn list_tables(&self) -> Vec<String> {
@@ -530,11 +598,99 @@ impl StorageManager {
         let mut out = Vec::new();
         let mut bp = self.bp.lock().unwrap();
         for pid in pages {
-            let page = bp.get(pid)?;
+            let page = bp.get(pid).map_err(|e| Self::unreadable_table(table, e))?;
             for (slot_id, raw, flags) in page.iter_records_with_slots_and_flags() {
-                let row = Self::decode_payload(&mut bp, raw, flags)?;
+                let row = Self::decode_payload(&mut bp, raw, flags).map_err(|e| Self::unreadable_table(table, e))?;
                 out.push((RowId::new(pid, slot_id), row));
             }
+        }
+        Ok(out)
+    }
+
+    fn unreadable_table(table: &str, error: CasError) -> CasError {
+        CasError::Storage(format!("A tabela '{table}' tem dados ilegíveis no disco e precisa ser restaurada de um backup: {error}"))
+    }
+
+    /// Como `scan_rows_with_ids`, sem as linhas e páginas ilegíveis, e se não havia nenhuma: antes da recuperação, uma linha não
+    /// confirmada pode apontar para páginas LOB que não chegaram ao disco.
+    #[allow(clippy::type_complexity)]
+    pub fn scan_readable_rows(&self, table: &str) -> CasResult<(Vec<(RowId, Vec<u8>)>, bool)> {
+        let (mut out, mut complete) = (Vec::new(), true);
+        let pages = self.table_pages(table)?;
+        let mut bp = self.bp.lock().unwrap();
+        for pid in pages {
+            let Some(page) = readable(bp.get(pid))? else {
+                complete = false;
+                continue;
+            };
+            for (slot_id, raw, flags) in page.iter_records_with_slots_and_flags() {
+                match readable(Self::decode_payload(&mut bp, raw, flags))? {
+                    Some(row) => out.push((RowId::new(pid, slot_id), row)),
+                    None => complete = false,
+                }
+            }
+        }
+        Ok((out, complete))
+    }
+
+    /// Antes de recuperar: página citada que não chegou ao arquivo passa a existir, ilegível. Sem isto ela seria lida como vazia,
+    /// ou o número dela iria para outra tabela.
+    pub fn reserve_pages(&mut self, cited: u64) -> CasResult<()> {
+        let listed = self.catalog.tables.values().flat_map(|t| &t.pages).map(|pid| pid + 1).max().unwrap_or(0);
+        self.bp.lock().unwrap().extend(cited.max(listed))
+    }
+
+    pub fn unreadable_pages(&self) -> CasResult<BTreeSet<u64>> {
+        let bp = self.bp.lock().unwrap();
+        let mut out = BTreeSet::new();
+        for pid in 0..bp.num_pages() {
+            if !bp.read_page_raw_for_verify(pid)?.verify_checksum() {
+                out.insert(pid);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Esvazia a página: tudo que ela tinha está no WAL.
+    pub fn clear_page(&mut self, pid: u64) -> CasResult<()> {
+        self.bp.lock().unwrap().put(Page::new(pid), true)
+    }
+
+    /// Destino das páginas que ficaram ilegíveis depois da recuperação: a que nenhuma linha usa vira vazia; as demais ficam como
+    /// estão, para a leitura dar erro, e voltam com a tabela de cada uma.
+    pub fn settle_unreadable_pages(&mut self, mut pages: BTreeSet<u64>) -> CasResult<Vec<(String, u64)>> {
+        let mut out = Vec::new();
+        if pages.is_empty() {
+            return Ok(out);
+        }
+        let mut bp = self.bp.lock().unwrap();
+        for (table, pid) in self.catalog.tables.iter().flat_map(|(name, t)| t.pages.iter().map(move |pid| (name, *pid))) {
+            if pages.remove(&pid) {
+                out.push((table.clone(), pid));
+                continue;
+            }
+            let Some(page) = readable(bp.get(pid))? else { continue };
+            for (_, raw, _) in page.iter_records_with_slots_and_flags().into_iter().filter(|(_, _, flags)| flags & SLOT_FLAG_LOB_PTR != 0) {
+                let Ok(ptr) = LobPointer::from_bytes(&raw) else {
+                    out.push((table.clone(), pid));
+                    continue;
+                };
+                let (mut next, mut visited) = (ptr.head_page_id, BTreeSet::new());
+                while !pages.contains(&next) {
+                    if !visited.insert(next) {
+                        out.push((table.clone(), next));
+                        break;
+                    }
+                    let Some((following, _, _)) = readable(bp.get(next))?.and_then(|page| LobManager::verify_lob_page(&page).ok()) else { break };
+                    next = following;
+                }
+                if pages.remove(&next) {
+                    out.push((table.clone(), next));
+                }
+            }
+        }
+        for pid in pages {
+            bp.put(Page::new(pid), true)?;
         }
         Ok(out)
     }
@@ -552,47 +708,93 @@ impl StorageManager {
         Ok(Some(row))
     }
 
-    /// A recuperação precisa manter o slot referenciado pelos demais registros do WAL.
-    pub fn restore_wal_row(&mut self, table: &str, rid: RowId, row: &[u8]) -> CasResult<()> {
+    /// Deixa as linhas citadas no WAL como `rows` manda (`None`: ausente), qualquer que seja a versão da página no disco, e as
+    /// demais como estão. Os slots não mudam. Devolve os das linhas que não couberam. Só na recuperação: nenhuma reserva vale.
+    /// As páginas LOB da versão anterior não são liberadas: o ponteiro pode citar páginas perdidas que já são de outra linha.
+    /// ponytail: elas ficam sem uso; varrê-las se o arquivo crescer.
+    pub fn restore_wal_page(&mut self, table: &str, pid: u64, rows: &BTreeMap<u16, Option<&[u8]>>) -> CasResult<Vec<u16>> {
         self.ensure_writable()?;
+        let mut left_out = Vec::new();
         let mut bp = self.bp.lock().unwrap();
-        if rid.page_id >= bp.num_pages() {
-            return Err(CasError::Storage(format!("Página do WAL ausente: {rid:?}")));
+        while pid >= bp.num_pages() {
+            bp.allocate_page()?;
         }
-        let old = bp.get(rid.page_id)?;
+        let old = bp.get(pid)?;
         if old.header.flags == PAGE_FLAG_LOB
-            || old.has_delete_reservations()
-            || self.catalog.tables.iter().any(|(name, t)| name != table && t.pages.contains(&rid.page_id))
+            || (old.has_delete_reservations() && !self.delete_reservations.is_empty())
+            || self.catalog.tables.iter().any(|(name, t)| name != table && t.pages.contains(&pid))
         {
-            return Err(CasError::Storage(format!("Página incompatível com a tabela do WAL: {rid:?}")));
+            return Err(CasError::Storage(format!("Página {pid} incompatível com a tabela do WAL")));
         }
-        let (payload, flags) = Self::encode_payload(&mut bp, row)?;
-        let mut page = Page::new(rid.page_id);
-        for slot in 0..=rid.slot_id.max(old.header.num_slots.saturating_sub(1)) {
-            let previous = old.read_record_with_flags(slot);
-            let (data, flags) = if slot == rid.slot_id {
-                (payload.as_slice(), flags)
-            } else if let Some((data, flags)) = &previous {
-                (data.as_slice(), *flags)
-            } else {
-                (&[][..], 0)
+        let last = rows.iter().filter(|(_, row)| row.is_some()).map(|(slot, _)| slot + 1).max().unwrap_or(0);
+        let num_slots = old.header.num_slots.max(last);
+        let current: Vec<_> = (0..num_slots).map(|slot| old.read_record_with_flags(slot)).collect();
+        let stored = |row: &[u8]| if row.len() > MAX_INLINE_RECORD_SIZE { LobPointer::ENCODED_SIZE } else { row.len() };
+        // As linhas de fora do WAL têm o espaço garantido.
+        let mut used = PAGE_HEADER_SIZE + num_slots as usize * SLOT_SIZE
+            + current.iter().zip(0..).filter(|(_, slot)| !rows.contains_key(slot)).flat_map(|(row, _)| row).map(|(raw, _)| raw.len()).sum::<usize>();
+        let mut page = Page::new(pid);
+        for (slot, now) in (0..num_slots).zip(current) {
+            let wanted = match rows.get(&slot) {
+                None => now,
+                Some(row) => {
+                    let mut row = *row;
+                    if let Some(image) = row {
+                        if used + stored(image) > PAGE_SIZE {
+                            left_out.push(slot);
+                            row = None;
+                        } else {
+                            used += stored(image);
+                        }
+                    }
+                    let same = match (&now, row) {
+                        (Some((raw, flags)), Some(image)) => Self::decode_payload(&mut bp, raw.clone(), *flags).is_ok_and(|now| now == image),
+                        _ => false,
+                    };
+                    if same {
+                        now
+                    } else {
+                        row.map(|image| Self::encode_payload(&mut bp, image)).transpose()?
+                    }
+                }
             };
+            let (data, flags) = wanted.as_ref().map_or((&[][..], 0), |(data, flags)| (data.as_slice(), *flags));
             if page.insert_record_with_flags(data, flags) != Some(slot) {
-                return Err(CasError::Storage(format!("Sem espaço para restaurar {rid:?}")));
+                return Err(CasError::Storage(format!("Sem espaço para restaurar a página {pid}")));
             }
-            if slot != rid.slot_id && previous.is_none() {
+            if wanted.is_none() {
                 page.delete_record(slot);
             }
         }
-        let meta = self.catalog.tables.get_mut(table).ok_or_else(|| CasError::NotFound(table.into()))?;
         bp.put(page, true)?;
         drop(bp);
-        if !meta.pages.contains(&rid.page_id) {
-            meta.pages.push(rid.page_id);
+        self.list_page(table, pid)?;
+        Ok(left_out)
+    }
+
+    pub fn list_page(&mut self, table: &str, pid: u64) -> CasResult<()> {
+        let meta = self.catalog.tables.get_mut(table).ok_or_else(|| CasError::NotFound(table.into()))?;
+        if !meta.pages.contains(&pid) {
+            meta.pages.push(pid);
             self.catalog_dirty = true;
         }
         self.bump(table);
         Ok(())
+    }
+
+    /// As versões LOB substituídas desde a última chamada são de `txn`. Chamar antes de soltar o catálogo.
+    pub fn keep_replaced_lobs(&mut self, txn: TxnId) {
+        if !self.replaced_lobs.is_empty() {
+            self.txn_lobs.entry(txn).or_default().append(&mut self.replaced_lobs);
+        }
+    }
+
+    /// Libera as versões LOB que `txn` substituiu. Só depois do registro Commit ou Abort: até ali a queda precisa delas.
+    pub fn free_replaced_lobs(&mut self, txn: TxnId) {
+        let mut bp = self.bp.lock().unwrap();
+        for ptr in self.txn_lobs.remove(&txn).unwrap_or_default() {
+            let _ = LobManager::delete_lob(&mut bp, ptr);
+        }
     }
 
     pub fn update_row(&mut self, table: &str, rid: RowId, new_row: Vec<u8>) -> CasResult<RowId> {
@@ -648,9 +850,7 @@ impl StorageManager {
                 bp.put(page, true)?;
                 destination
             };
-            if let Some(ptr) = old_lob {
-                let _ = LobManager::delete_lob(&mut bp, ptr);
-            }
+            self.replaced_lobs.extend(old_lob);
             result
         };
         if new_page {
@@ -682,10 +882,8 @@ impl StorageManager {
         let deleted = page.delete_record(rid.slot_id);
         if deleted {
             bp.put(page, true)?;
-            if let Some(ptr) = lob_ptr {
-                let _ = LobManager::delete_lob(&mut bp, ptr);
-            }
             drop(bp);
+            self.replaced_lobs.extend(lob_ptr);
             self.bump(table); // PERF: sem flush por linha (durabilidade no commit)
         }
         Ok(deleted)
@@ -836,6 +1034,8 @@ impl StorageManager {
                 meta.name
             )));
         }
+        // O índice é gravado vazio e preenchido depois: sem o marcador, uma queda no meio o deixaria valendo sem as linhas.
+        self.mark_indexes_dirty()?;
         let name = meta.name.clone();
         self.indexes.insert(name, BTreeIndex::new(meta));
         self.save_indexes()
@@ -865,12 +1065,52 @@ impl StorageManager {
             .collect()
     }
 
+    fn ensure_complete(&self, index: &IndexMeta) -> CasResult<()> {
+        if self.unreadable.contains(&index.table) {
+            return Err(Self::unreadable_table(&index.table, CasError::Storage(format!("índice '{}' incompleto", index.name))));
+        }
+        Ok(())
+    }
+
     pub fn index_seek(&self, index_name: &str, key: &[SqlValue]) -> CasResult<Vec<RowId>> {
         let idx = self
             .indexes
             .get(index_name)
             .ok_or_else(|| CasError::NotFound(index_name.into()))?;
+        self.ensure_complete(&idx.meta)?;
         Ok(idx.seek_eq(key))
+    }
+
+    /// Linhas em que a coluna do índice pode ser igual ao texto `value`; quem chama aplica o `=`. `None`: não coube na memória.
+    /// Montado das linhas, e não do índice, que pode vir errado de versão anterior.
+    pub fn index_text_rows(&mut self, index_name: &str, value: &SqlValue) -> CasResult<Option<Vec<RowId>>> {
+        let idx = self.indexes.get(index_name).ok_or_else(|| CasError::NotFound(index_name.into()))?;
+        self.ensure_complete(&idx.meta)?;
+        if idx.text_rows.is_none() {
+            if !TextRows::fits(idx.len().max(idx.text_need)) {
+                return Ok(None);
+            }
+            let (mut rows, mut fits, mut total) = (TextRows::default(), true, 0);
+            self.for_each_row(&idx.meta.table, |rid, raw| {
+                total += 1;
+                if fits {
+                    let values: Vec<SqlValue> = serde_json::from_slice(raw).unwrap_or_default();
+                    fits = rows.insert(&Self::extract_index_key(&idx.meta, &values)[0], rid);
+                }
+                Ok(())
+            })?;
+            let idx = self.indexes.get_mut(index_name).unwrap();
+            if !fits {
+                idx.text_need = total;
+                return Ok(None);
+            }
+            idx.text_rows = Some(rows);
+        }
+        Ok(self.indexes[index_name].text_rows.as_ref().map(|rows| rows.candidates(value)))
+    }
+
+    pub fn forget_text_rows(&mut self, table: &str) {
+        self.indexes.values_mut().filter(|idx| idx.meta.table == table).for_each(|idx| idx.text_rows = None);
     }
 
     pub fn index_range_scan(
@@ -883,33 +1123,13 @@ impl StorageManager {
             .indexes
             .get(index_name)
             .ok_or_else(|| CasError::NotFound(index_name.into()))?;
+        self.ensure_complete(&idx.meta)?;
         Ok(idx.range_scan(min, max))
     }
 
-    fn extract_index_key(meta: &IndexMeta, row_values: &[SqlValue]) -> CasResult<Vec<SqlValue>> {
-        let mut key = Vec::with_capacity(meta.column_indices.len());
-        for &col_idx in &meta.column_indices {
-            let v = row_values.get(col_idx).ok_or_else(|| {
-                CasError::Invalid(format!(
-                    "column index {} out of bounds for index '{}'",
-                    col_idx, meta.name
-                ))
-            })?;
-            key.push(v.clone());
-        }
-        Ok(key)
-    }
-
-    // Durante o replay uma cópia posterior da mesma chave pode já estar em outra página.
-    pub fn restore_wal_indexes(&mut self, table: &str, vals: &[SqlValue], rid: RowId) -> CasResult<()> {
-        if self.indexes.values().any(|idx| idx.meta.table == table) {
-            self.mark_indexes_dirty()?;
-            for idx in self.indexes.values_mut().filter(|idx| idx.meta.table == table) {
-                let key = Self::extract_index_key(&idx.meta, vals)?;
-                idx.insert_unchecked(&key, rid)?;
-            }
-        }
-        Ok(())
+    /// Coluna que falta na linha, acrescentada por versão que não regravava as linhas, vale NULL, como na leitura.
+    fn extract_index_key(meta: &IndexMeta, row_values: &[SqlValue]) -> Vec<SqlValue> {
+        meta.column_indices.iter().map(|&i| row_values.get(i).cloned().unwrap_or(SqlValue::Null)).collect()
     }
 
     pub fn maintain_indexes_on_insert(
@@ -918,7 +1138,23 @@ impl StorageManager {
         row_values: &[SqlValue],
         rid: RowId,
     ) -> CasResult<()> {
-        let idx_names: Vec<String> = self
+        self.index_row(table, row_values, rid, None)
+    }
+
+    pub fn maintain_indexes_on_update(&mut self, table: &str, old: (&[SqlValue], RowId), new: (&[SqlValue], RowId)) -> CasResult<()> {
+        self.maintain_indexes_on_delete(table, old.0, old.1)?;
+        self.index_row(table, new.0, new.1, Some(old.0))
+    }
+
+    /// Devolve aos índices uma linha que já era da tabela. Um índice único refeito sobre linhas repetidas a recusaria, e a busca
+    /// por ele deixaria de achá-la.
+    pub fn restore_index_row(&mut self, table: &str, row_values: &[SqlValue], rid: RowId) -> CasResult<()> {
+        self.index_row(table, row_values, rid, Some(row_values))
+    }
+
+    /// `before`: a linha como estava; a chave que ela já tinha não é conferida de novo.
+    fn index_row(&mut self, table: &str, row_values: &[SqlValue], rid: RowId, before: Option<&[SqlValue]>) -> CasResult<()> {
+        let mut idx_names: Vec<String> = self
             .indexes
             .iter()
             .filter(|(_, idx)| idx.meta.table == table)
@@ -927,21 +1163,27 @@ impl StorageManager {
         if idx_names.is_empty() {
             return Ok(());
         }
+        // Com mais de uma chave repetida, o erro cita sempre o mesmo índice.
+        idx_names.sort();
+        self.ensure_complete(&self.indexes[&idx_names[0]].meta)?;
 
         // Pre-validate all unique constraints before mutating any index
         let mut prepared = Vec::with_capacity(idx_names.len());
         for name in &idx_names {
             let idx = self.indexes.get(name).unwrap();
-            let key = Self::extract_index_key(&idx.meta, row_values)?;
-            idx.check_unique_violation(&key, rid)?;
+            let key = Self::extract_index_key(&idx.meta, row_values);
+            let had = |old: &[SqlValue]| encode_key(&Self::extract_index_key(&idx.meta, old)) == encode_key(&key);
+            if idx.meta.is_unique() && !before.is_some_and(had) {
+                idx.check_unique_violation(&key, rid)?;
+            }
             prepared.push((name.clone(), key));
         }
 
         // PERF: indices ficam em memoria; indexes.json so e regravado em checkpoint()/Drop (antes: a cada linha).
-        self.mark_indexes_dirty()?;
+        self.mark_indexes_dirty().inspect_err(|_| self.forget_text_rows(table))?;
         for (name, key) in prepared {
             if let Some(idx) = self.indexes.get_mut(&name) {
-                idx.insert(&key, rid)?;
+                idx.insert_unchecked(&key, rid)?;
             }
         }
         Ok(())
@@ -967,7 +1209,7 @@ impl StorageManager {
         for name in idx_names {
             let key = {
                 let idx = self.indexes.get(&name).unwrap();
-                Self::extract_index_key(&idx.meta, row_values)?
+                Self::extract_index_key(&idx.meta, row_values)
             };
             if let Some(idx) = self.indexes.get_mut(&name) {
                 idx.delete(&key, rid);
@@ -1027,7 +1269,8 @@ impl StorageManager {
             self.save_indexes()?;
         }
         // PERF: heap e indices gravados e consistentes: o marcador de "indices defasados" pode sair.
-        if self.indexes_dirty {
+        // Com tabela ilegível o marcador fica: cada abertura refaz os índices e volta a encontrá-la.
+        if self.indexes_dirty && self.unreadable.is_empty() {
             let _ = std::fs::remove_file(self.data_dir.join("indexes.dirty"));
             self.indexes_dirty = false;
         }
@@ -1350,8 +1593,8 @@ mod tests {
         };
         let path = dir.join("indexes.json");
         let old = std::fs::read_to_string(&path).unwrap();
-        assert!(old.contains(r#""format":2"#));
-        std::fs::write(&path, old.replace(r#""format":2,"#, "")).unwrap();
+        assert!(old.contains(r#""format":3"#));
+        std::fs::write(&path, old.replace(r#""format":3,"#, "")).unwrap();
 
         {
             let sm = StorageManager::open(dir.clone()).unwrap();
@@ -1359,7 +1602,7 @@ mod tests {
             assert!(sm.index_seek("ix_at", &[SqlValue::DateTime(micros)]).unwrap().is_empty());
         }
         // o fechamento regravou o arquivo no formato atual: a proxima abertura nao reconstroi de novo
-        assert!(std::fs::read_to_string(&path).unwrap().contains(r#""format":2"#));
+        assert!(std::fs::read_to_string(&path).unwrap().contains(r#""format":3"#));
         assert!(!dir.join("indexes.dirty").exists());
         let sm = StorageManager::open(dir.clone()).unwrap();
         assert_eq!(sm.index_seek("ix_at", &[SqlValue::DateTime(micros * 10)]).unwrap(), vec![rid]);
@@ -1401,6 +1644,95 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn tabela(name: &str) -> TableDef {
+        TableDef { name: name.into(), columns: vec![ColumnDef { name: "v".into(), type_name: "INT".into(), nullable: false }], pages: Vec::new() }
+    }
+
+    /// Cadeia de linha grande em ciclo e ponteiro inválido: só a tabela deles fica ilegível, e a abertura termina.
+    #[test]
+    fn linha_grande_danificada_nao_prende_nem_impede_a_abertura() {
+        for cycle in [false, true] {
+            let (done, wait) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut sm = StorageManager::open(temp_dir("lob_danificado")).unwrap();
+                sm.create_table(tabela("t")).unwrap();
+                sm.create_table(tabela("outra")).unwrap();
+                sm.insert_row("outra", vec![2; 10]).unwrap();
+                let rid = sm.insert_row_returning_id("t", vec![1; 20_000]).unwrap();
+                let lost = {
+                    let mut bp = sm.bp.lock().unwrap();
+                    let mut page = bp.get(rid.page_id).unwrap();
+                    let raw = page.read_record(rid.slot_id).unwrap();
+                    if cycle {
+                        let first = LobPointer::from_bytes(&raw).unwrap().head_page_id;
+                        let (mut lob, s) = (bp.get(first).unwrap(), PAGE_HEADER_SIZE);
+                        lob.data[s + 4..s + 12].copy_from_slice(&first.to_le_bytes());
+                        let len = u32::from_le_bytes(lob.data[s + 12..s + 16].try_into().unwrap()) as usize;
+                        let crc = crc32fast::hash(&[&lob.data[s..s + 20], &lob.data[s + 24..s + 24 + len]].concat());
+                        lob.data[s + 20..s + 24].copy_from_slice(&crc.to_le_bytes());
+                        lob.update_header();
+                        assert_eq!(LobManager::verify_lob_page(&lob).unwrap().0, first);
+                        bp.put(lob, true).unwrap();
+                    } else {
+                        let at = page.data.windows(raw.len()).position(|w| w == raw).unwrap();
+                        page.data[at] ^= 0xFF;
+                        page.update_header();
+                        bp.put(page, true).unwrap();
+                    }
+                    bp.allocate_page().unwrap()
+                };
+                let out = sm.settle_unreadable_pages(BTreeSet::from([lost])).unwrap();
+                assert_eq!(out.iter().map(|(table, _)| table.as_str()).collect::<Vec<_>>(), ["t"]);
+                assert!(sm.scan_rows("t").is_err());
+                assert_eq!(sm.scan_rows("outra").unwrap().len(), 1);
+                done.send(()).unwrap();
+            });
+            wait.recv_timeout(std::time::Duration::from_secs(20)).unwrap_or_else(|e| panic!("ciclo={cycle}: {e}"));
+        }
+    }
+
+    /// Índice com uma chave só em 100 mil linhas: a conferência passa uma vez por ele.
+    #[test]
+    fn conferencia_de_indice_com_chaves_iguais_nao_e_quadratica() {
+        let mut sm = StorageManager::open(temp_dir("confere_indice")).unwrap();
+        sm.create_table(tabela("t")).unwrap();
+        sm.create_index(IndexMeta::new("ix", "t", vec!["v".into()], vec![0], IndexKind::Nonclustered)).unwrap();
+        let row = serde_json::to_vec(&[SqlValue::I32(7)]).unwrap();
+        for _ in 0..100_000 {
+            let rid = sm.insert_row_returning_id("t", row.clone()).unwrap();
+            sm.maintain_indexes_on_insert("t", &[SqlValue::I32(7)], rid).unwrap();
+        }
+        let mut rows = sm.scan_rows_with_ids("t").unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(sm.index_mismatches("ix", &rows).unwrap(), (0, 0));
+        let elapsed = started.elapsed();
+        println!("conferência: {elapsed:?}");
+        assert!(elapsed.as_secs() < 5, "{elapsed:?}");
+        // Uma linha que o índice não tem, uma entrada sem linha e uma linha com outra chave, que conta nos dois.
+        rows.push((RowId::new(9_999_999, 0), row));
+        rows.remove(0);
+        rows[0].1 = serde_json::to_vec(&[SqlValue::I32(8)]).unwrap();
+        assert_eq!(sm.index_mismatches("ix", &rows).unwrap(), (2, 2));
+    }
+
+    /// Arquivo de índice danificado, com a mesma linha duas vezes na chave: a repetida sobra, e não esconde a linha que falta.
+    #[test]
+    fn conferencia_de_indice_com_entrada_repetida() {
+        let mut sm = StorageManager::open(temp_dir("entrada_repetida")).unwrap();
+        sm.create_table(tabela("t")).unwrap();
+        sm.create_index(IndexMeta::new("ix", "t", vec!["v".into()], vec![0], IndexKind::Nonclustered)).unwrap();
+        let row = serde_json::to_vec(&[SqlValue::I32(7)]).unwrap();
+        let rid = sm.insert_row_returning_id("t", row.clone()).unwrap();
+        sm.maintain_indexes_on_insert("t", &[SqlValue::I32(7)], rid).unwrap();
+        let mut index = serde_json::to_value(&sm.indexes["ix"]).unwrap();
+        let entries = index["root"]["Leaf"]["values"][0].as_array_mut().unwrap();
+        entries.push(entries[0].clone());
+        sm.indexes.insert("ix".into(), serde_json::from_value(index).unwrap());
+        assert_eq!(sm.index_mismatches("ix", &sm.scan_rows_with_ids("t").unwrap()).unwrap(), (0, 1));
+        sm.insert_row_returning_id("t", row).unwrap();
+        assert_eq!(sm.index_mismatches("ix", &sm.scan_rows_with_ids("t").unwrap()).unwrap(), (1, 1));
+    }
+
     #[test]
     fn test_storage_manager_open_with_buffer_pool_capacity() {
         let dir_default = temp_dir("bp_default");
@@ -1420,5 +1752,65 @@ mod tests {
         assert_eq!(sm_min.buffer_pool_stats().capacity, 16);
         drop(sm_min);
         let _ = std::fs::remove_dir_all(&dir_min);
+    }
+
+    /// No teto, quem não coube não lê nada para tentar de novo, até haver folga. Exclusão, TRUNCATE, DROP e banco fechado devolvem o espaço.
+    #[test]
+    fn teto_das_linhas_por_texto() {
+        use crate::btree::{IndexKind, TEXT_ROWS};
+        let dir = std::env::temp_dir().join(format!("cassql_teto_texto_{}", uuid::Uuid::new_v4()));
+        let mut sm = StorageManager::open(dir.clone()).unwrap();
+        let text = |i: usize| SqlValue::String(format!("Nome {i}"));
+        let fill = |sm: &mut StorageManager, table: &str, rows: std::ops::Range<usize>, indexed: bool| {
+            rows.map(|i| {
+                let row = [text(i)];
+                let rid = sm.insert_row_returning_id(table, serde_json::to_vec(&row).unwrap()).unwrap();
+                if indexed { sm.maintain_indexes_on_insert(table, &row, rid).unwrap(); }
+                rid
+            }).collect::<Vec<_>>()
+        };
+        // (linhas achadas, leu páginas, entradas na conta)
+        let find = |sm: &mut StorageManager, table: &str| {
+            let read = |sm: &StorageManager| { let s = sm.buffer_pool_stats(); s.hits + s.misses };
+            let before = read(sm);
+            let found = sm.index_text_rows(&format!("{table}::ix"), &text(5)).unwrap().map(|rows| rows.len());
+            (found, read(sm) > before, TEXT_ROWS.load(std::sync::atomic::Ordering::Relaxed))
+        };
+        for table in ["a", "b", "c"] {
+            sm.create_table(TableDef { name: table.into(), columns: vec![], pages: vec![] }).unwrap();
+            sm.create_index(IndexMeta::new(format!("{table}::ix"), table, vec!["k".into()], vec![0], IndexKind::Nonclustered)).unwrap();
+        }
+        let mut rids = fill(&mut sm, "a", 0..600, true);
+        fill(&mut sm, "b", 0..600, true);
+        assert_eq!(find(&mut sm, "a"), (Some(1), true, 600));
+        for _ in 0..3 {
+            assert_eq!(find(&mut sm, "b"), (None, false, 600), "não cabe junto com o outro");
+            assert_eq!(find(&mut sm, "a"), (Some(1), false, 600), "continua montado");
+        }
+        rids.extend(fill(&mut sm, "a", 600..1000, true));
+        assert_eq!(find(&mut sm, "a"), (Some(1), false, 1000));
+        rids.extend(fill(&mut sm, "a", 1000..1001, true));
+        assert_eq!(find(&mut sm, "a"), (None, false, 0), "cresceu além do teto");
+        let remove = |sm: &mut StorageManager, i: usize| {
+            sm.maintain_indexes_on_delete("a", &[text(i)], rids[i]).unwrap();
+            assert!(sm.delete_row("a", rids[i]).unwrap());
+        };
+        (910..1001).for_each(|i| remove(&mut sm, i));
+        assert_eq!(find(&mut sm, "a"), (None, false, 0), "ainda sem folga");
+        (900..910).for_each(|i| remove(&mut sm, i));
+        assert_eq!(find(&mut sm, "a"), (Some(1), true, 900));
+        sm.forget_text_rows("a");
+        assert_eq!(find(&mut sm, "b"), (Some(1), true, 600), "banco do outro fechado");
+        sm.truncate_table("b").unwrap();
+        assert_eq!(find(&mut sm, "b"), (Some(0), true, 0));
+        sm.drop_table("b").unwrap();
+        assert_eq!(find(&mut sm, "a"), (Some(1), true, 900));
+        sm.drop_index("a::ix").unwrap();
+        // Índice com entradas a menos, de versão anterior: a montagem para no meio, uma vez só.
+        fill(&mut sm, "c", 0..1100, false);
+        assert_eq!(find(&mut sm, "c"), (None, true, 0));
+        assert_eq!(find(&mut sm, "c"), (None, false, 0));
+        drop(sm);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

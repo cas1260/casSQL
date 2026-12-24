@@ -15,3 +15,7 @@ chrono.workspace = true
 tracing.workspace = true
 rand.workspace = true
 sha2.workspace = true
+
+# Já presente no Cargo.lock; usado só para a DACL de arquivos secretos.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization"] }

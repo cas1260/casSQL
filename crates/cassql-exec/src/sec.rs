@@ -10,12 +10,14 @@ use cassql_auth::{
 };
 use cassql_core::{CasError, CasResult};
 use cassql_sql_parser::{
-    AlterRoleAction, AlterTableAction, ColumnConstraint, ColumnDef, Cte, ExecuteAsKind, Expr, FunctionArg, GroupByExpr,
-    InsertSource, MergeClause, MergeMatchedAction, ObjectName, OutputClause, PermissionAction, Query, SelectItem, SetExpr,
+    AlterRoleAction, AlterTableAction, AssignOp, ColumnConstraint, ColumnDef, Cte, ExecuteAsKind, Expr, FunctionArg, GroupByExpr,
+    InsertSource, Literal, MergeClause, MergeMatchedAction, ObjectName, OutputClause, PermissionAction, Query, Select, SelectItem, SetExpr,
     Statement, TableConstraint, TableFactor, TableWithJoins, WindowFrameBound,
 };
 use cassql_types::{SqlType, SqlValue};
+use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::rc::Rc;
 use std::str::FromStr;
 
 fn sql_err(number: i32, message: impl Into<String>) -> CasError {
@@ -46,6 +48,11 @@ fn ensure_not_logged_in(engine: &Engine, name: &str) -> CasResult<()> {
         return Err(sql_err(15434, format!("Could not drop login '{}' as the user is currently logged in.", name)));
     }
     Ok(())
+}
+
+/// O login é o da própria sessão? Sob EXECUTE AS USER não: o dbo assumido alterava o login do dono do banco, em geral o sa.
+fn is_own_login(c: &Caller, login: &str) -> bool {
+    c.as_user.is_none() && login.eq_ignore_ascii_case(&c.login)
 }
 
 fn no_perm() -> CasError {
@@ -110,6 +117,66 @@ fn resolve_table_or_view(engine: &Engine, session: &SessionState, name: &ObjectN
     None
 }
 
+/// Colunas de uma consulta pelo texto dela, sem executá-la. Vazio: não deu para saber.
+fn query_columns(cat: &cassql_catalog::CatalogManager, db: &str, q: &Query, depth: u8) -> Vec<String> {
+    let mut body = &q.body;
+    let sel = loop {
+        match body {
+            SetExpr::Select(sel) => break sel,
+            SetExpr::Query(q) => body = &q.body,
+            SetExpr::SetOperation { left, .. } => body = left,
+            SetExpr::Values(_) => return Vec::new(),
+        }
+    };
+    let mut items = Vec::new();
+    crate::from_items(&sel.from, &mut items);
+    let of_item = |item: &TableFactor| match item {
+        TableFactor::Table { name, .. } => {
+            let (db, schema, name) = resolve_object_with_synonym(cat, db, name);
+            match (cat.get_table_in_db(&db, &schema, &name), cat.get_view_in_db(&db, &schema, &name)) {
+                (Some(t), _) => t.columns.iter().map(|c| c.name.to_ascii_lowercase()).collect(),
+                (None, Some(v)) if depth > 0 => view_columns(cat, &db, &v.definition_sql, depth - 1),
+                _ => Vec::new(),
+            }
+        }
+        TableFactor::Derived { subquery, .. } if depth > 0 => query_columns(cat, db, subquery, depth - 1),
+        _ => Vec::new(),
+    };
+    let mut out = Vec::new();
+    for item in &sel.projection {
+        match item {
+            SelectItem::Wildcard => out.extend(items.iter().flat_map(|i| of_item(i))),
+            SelectItem::QualifiedWildcard(p) => {
+                let q = p.last().map_or("", String::as_str);
+                out.extend(items.iter().filter(|i| crate::exposed_name(i).is_some_and(|(n, _)| n.eq_ignore_ascii_case(q))).flat_map(|i| of_item(i)));
+            }
+            SelectItem::Expr { alias: Some(name), .. } | SelectItem::Expr { expr: Expr::Identifier(name), .. } => out.push(name.to_ascii_lowercase()),
+            SelectItem::Expr { expr: Expr::CompoundIdentifier(p), .. } => out.extend(p.last().map(|n| n.to_ascii_lowercase())),
+            SelectItem::Expr { .. } | SelectItem::VarAssign { .. } => {}
+        }
+    }
+    out
+}
+
+fn view_columns(cat: &cassql_catalog::CatalogManager, db: &str, definition: &str, depth: u8) -> Vec<String> {
+    match cassql_sql_parser::parse_sql(definition).ok().and_then(|s| s.into_iter().next()) {
+        Some(Statement::Query(q)) => query_columns(cat, db, &q, depth),
+        _ => Vec::new(),
+    }
+}
+
+/// Alvo de INSERT, UPDATE ou DELETE com as colunas também quando é view, e se é view.
+fn resolve_dml(engine: &Engine, session: &SessionState, name: &ObjectName) -> Option<(Resolved, bool)> {
+    let mut r = resolve_table_or_view(engine, session, name)?;
+    let cat = engine.catalog.lock().unwrap();
+    let view = cat.get_table_in_db(&r.db, &r.schema, &r.name).is_none();
+    if view {
+        r.cols = cat.get_view_in_db(&r.db, &r.schema, &r.name).map(|v| view_columns(&cat, &r.db, &v.definition_sql, 8)).unwrap_or_default();
+    }
+    drop(cat);
+    Some((r, view))
+}
+
 fn db_schema_of(session: &SessionState, name: &ObjectName) -> (String, String) {
     (
         name.database().unwrap_or(&session.current_db).to_string(),
@@ -120,7 +187,23 @@ fn db_schema_of(session: &SessionState, name: &ObjectName) -> (String, String) {
     )
 }
 
-/// SELECT/INSERT/... sobre tabela ou view; `cols` vazio = objeto inteiro, `[""]` = "alguma coluna".
+/// Objeto do banco do módulo em execução: vale a cadeia de propriedade (todo objeto é do dbo). Em outro banco conta quem chama,
+/// porque não há DB_CHAINING. DDL não encadeia e não passa por aqui.
+fn authorize(
+    engine: &Engine,
+    session: &SessionState,
+    c: &Caller,
+    (db, schema, name): (&str, &str, &str),
+    perm: Permission,
+    cols: &[String],
+) -> CasResult<()> {
+    if session.chain_db.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(db)) {
+        return Ok(());
+    }
+    engine.auth.authorize_object(c, db, schema, name, perm, cols)
+}
+
+/// SELECT/INSERT/... sobre tabela ou view; `cols` vazio = objeto inteiro, `[""]` = "alguma coluna". `custom` é o erro do DDL.
 fn check_obj(
     engine: &Engine,
     session: &SessionState,
@@ -134,9 +217,7 @@ fn check_obj(
         return Ok(());
     };
     match custom {
-        None => engine
-            .auth
-            .authorize_object(c, &r.db, &r.schema, &r.name, perm, cols),
+        None => c_authorize(engine, session, c, &r, perm, cols),
         Some((number, message)) => {
             if engine.auth.can(c, &r.db, Some(&r.schema), Some(&r.name), perm, cols) == Verdict::Allowed {
                 Ok(())
@@ -162,6 +243,8 @@ struct Refs<'a> {
     funcs: Vec<&'a ObjectName>,
     /// funções de tabela no FROM (`FROM dbo.f(..)`, `CROSS APPLY dbo.f(..)`): as de usuário exigem SELECT
     tvfs: Vec<&'a ObjectName>,
+    /// sequências de `NEXT VALUE FOR` no texto: exigem UPDATE nelas (no DEFAULT da tabela, não)
+    seqs: Vec<&'a str>,
 }
 
 /// Tabela já resolvida de um SELECT, com o alias: serve de escopo externo para a subconsulta correlata.
@@ -169,6 +252,8 @@ struct Refs<'a> {
 struct OuterTable {
     r: Resolved,
     alias: Option<String>,
+    /// Anota a coluna lida em vez de conferi-la.
+    read: Option<Rc<RefCell<BTreeSet<String>>>>,
 }
 
 impl OuterTable {
@@ -238,6 +323,9 @@ fn expr_refs<'a>(e: &'a Expr, r: &mut Refs<'a>) {
         }
         Expr::Function { name, args, over, within_group, .. } => {
             r.funcs.push(name);
+            if let (true, [FunctionArg::Expr(Expr::Literal(Literal::String(seq)))]) = (name.name().eq_ignore_ascii_case("NEXT_VALUE_FOR"), &args[..]) {
+                r.seqs.push(seq);
+            }
             for a in args {
                 match a {
                     FunctionArg::Expr(x) => expr_refs(x, r),
@@ -365,7 +453,7 @@ fn check_exprs<'a>(
 ) -> CasResult<()> {
     let mut refs = Refs::default();
     exprs.into_iter().for_each(|e| expr_refs(e, &mut refs));
-    check_user_funcs(engine, session, c, &refs.funcs, &refs.tvfs)?;
+    check_user_funcs(engine, session, c, &refs)?;
     for q in refs.subs {
         check_query(engine, session, c, q, ctes, outer)?;
     }
@@ -375,23 +463,29 @@ fn check_exprs<'a>(
 /// Função de usuário chamada NO TEXTO do statement: a escalar exige EXECUTE e a de tabela exige SELECT (como no SQL Server). A
 /// chamada dentro de DEFAULT, CHECK, coluna computada, view ou procedure não passa por aqui (cadeia de propriedade), e as funções
 /// embutidas não estão no catálogo. Antes um login sem permissão (inclusive com DENY) lia a tabela pelo corpo da função (NEO3A r17).
-fn check_user_funcs(engine: &Engine, session: &SessionState, c: &Caller, scalar: &[&ObjectName], tvf: &[&ObjectName]) -> CasResult<()> {
-    if scalar.is_empty() && tvf.is_empty() {
+fn check_user_funcs(engine: &Engine, session: &SessionState, c: &Caller, refs: &Refs) -> CasResult<()> {
+    if refs.funcs.is_empty() && refs.tvfs.is_empty() {
         return Ok(());
     }
-    let achadas: Vec<(cassql_catalog::FunctionMeta, Permission)> = {
+    let achadas: Vec<((String, String, String), Permission)> = {
         let cat = engine.catalog.lock().unwrap();
         let busca = |n: &ObjectName| {
-            cat.get_function_in_db(n.database().unwrap_or(&session.current_db), n.schema().unwrap_or("dbo"), n.name()).cloned()
+            cat.get_function_in_db(n.database().unwrap_or(&session.current_db), n.schema().unwrap_or("dbo"), n.name())
+                .map(|f| (f.database.clone(), f.schema.clone(), f.name.clone()))
         };
-        scalar
+        let sequencia = |raw: &str| {
+            let (db, schema, name) = crate::eval::resolve_three_part_str(&session.current_db, raw);
+            cat.get_sequence_in_db(&db, &schema, &name).is_some().then_some((db, schema, name))
+        };
+        refs.funcs
             .iter()
             .filter_map(|n| busca(n).map(|f| (f, Permission::Execute)))
-            .chain(tvf.iter().filter_map(|n| busca(n).map(|f| (f, Permission::Select))))
+            .chain(refs.tvfs.iter().filter_map(|n| busca(n).map(|f| (f, Permission::Select))))
+            .chain(refs.seqs.iter().filter_map(|n| sequencia(n).map(|s| (s, Permission::Update))))
             .collect()
     };
-    for (f, perm) in achadas {
-        engine.auth.authorize_object(c, &f.database, &f.schema, &f.name, perm, &[])?;
+    for ((db, schema, name), perm) in achadas {
+        authorize(engine, session, c, (&db, &schema, &name), perm, &[])?;
     }
     Ok(())
 }
@@ -467,7 +561,7 @@ fn check_set_expr<'a>(
             // tabelas derivadas do FROM entram em `refs.subs` depois das subconsultas das expressões
             let derivadas = refs.subs.len() - antes;
             on.iter().for_each(|e| expr_refs(e, &mut refs));
-            check_user_funcs(engine, session, c, &refs.funcs, &refs.tvfs)?;
+            check_user_funcs(engine, session, c, &refs)?;
             let mut scope: Vec<OuterTable> = Vec::new();
             for (name, alias) in &tables {
                 if name.parts.len() == 1 && ctes.contains(&name.name().to_ascii_lowercase()) {
@@ -497,8 +591,8 @@ fn check_set_expr<'a>(
                 } else {
                     cols.into_iter().collect()
                 };
-                c_authorize(engine, c, &r, Permission::Select, &cols)?;
-                scope.push(OuterTable { r, alias: alias.clone() });
+                c_authorize(engine, session, c, &r, Permission::Select, &cols)?;
+                scope.push(OuterTable { r, alias: alias.clone(), read: None });
             }
             // Coluna que nenhuma tabela DESTE select tem vem do escopo de fora (subconsulta correlata): `SELECT nome,
             // (SELECT t.seg) FROM dbo.seg t` lia `seg` sem SELECT na coluna, porque a subconsulta sem FROM não tem tabela a
@@ -514,7 +608,10 @@ fn check_set_expr<'a>(
                     continue;
                 }
                 if let Some(t) = outer.iter().rev().find(|t| (q.is_empty() || t.qual_ok(q)) && t.r.cols.contains(col)) {
-                    c_authorize(engine, c, &t.r, Permission::Select, std::slice::from_ref(col))?;
+                    match &t.read {
+                        Some(read) => drop(read.borrow_mut().insert(col.clone())),
+                        None => c_authorize(engine, session, c, &t.r, Permission::Select, std::slice::from_ref(col))?,
+                    }
                 }
             }
             let mut dentro = outer.to_vec();
@@ -539,8 +636,8 @@ fn check_output(engine: &Engine, session: &SessionState, c: &Caller, target: &Ob
             SelectItem::Expr { expr, .. } | SelectItem::VarAssign { expr, .. } => expr_refs(expr, &mut refs),
         }
     }
-    if let Some(r) = resolve_table_or_view(engine, session, target) {
-        // só as colunas da tabela alvo (`inserted.c`, `deleted.c`); as das outras tabelas do FROM já exigiram SELECT inteiro
+    if let Some((r, _)) = resolve_dml(engine, session, target) {
+        // só as colunas da tabela alvo (`inserted.c`, `deleted.c`); as das outras tabelas do FROM são de `check_from`
         let cols: BTreeSet<String> = refs
             .cols
             .iter()
@@ -548,12 +645,12 @@ fn check_output(engine: &Engine, session: &SessionState, c: &Caller, target: &Ob
             .map(|(_, col)| col.clone())
             .collect();
         if refs.star {
-            c_authorize(engine, c, &r, Permission::Select, &[])?;
+            c_authorize(engine, session, c, &r, Permission::Select, &[])?;
         } else if !cols.is_empty() {
-            c_authorize(engine, c, &r, Permission::Select, &cols.into_iter().collect::<Vec<_>>())?;
+            c_authorize(engine, session, c, &r, Permission::Select, &cols.into_iter().collect::<Vec<_>>())?;
         }
     }
-    check_user_funcs(engine, session, c, &refs.funcs, &refs.tvfs)?;
+    check_user_funcs(engine, session, c, &refs)?;
     for q in refs.subs {
         check_query(engine, session, c, q, &mut Vec::new(), &[])?;
     }
@@ -563,8 +660,8 @@ fn check_output(engine: &Engine, session: &SessionState, c: &Caller, target: &Ob
     Ok(())
 }
 
-fn c_authorize(engine: &Engine, c: &Caller, r: &Resolved, perm: Permission, cols: &[String]) -> CasResult<()> {
-    engine.auth.authorize_object(c, &r.db, &r.schema, &r.name, perm, cols)
+fn c_authorize(engine: &Engine, session: &SessionState, c: &Caller, r: &Resolved, perm: Permission, cols: &[String]) -> CasResult<()> {
+    authorize(engine, session, c, (&r.db, &r.schema, &r.name), perm, cols)
 }
 
 // ============================================================================
@@ -576,18 +673,173 @@ fn db_owner_or_sysadmin(engine: &Engine, c: &Caller, db: &str) -> bool {
         || (c.as_user.is_none() && engine.auth.database_owner(db).eq_ignore_ascii_case(&c.login))
 }
 
-/// Quem precisa ser conferido; `None` = passa direto: dentro de procedure/trigger/função (cadeia de propriedade, salvo SQL
-/// dinâmico), autenticação desligada / login interno, ou sysadmin (sem EXECUTE AS USER).
+/// Quem precisa ser conferido; `None` = passa direto: autenticação desligada, ou sysadmin sem EXECUTE AS USER. Dentro de módulo
+/// também se confere: a cadeia de propriedade é decidida por objeto, em `authorize`.
 fn caller_to_check(engine: &Engine, session: &SessionState) -> Option<Caller> {
-    // o trigger encadeia como a procedure: `INSERT` na tabela com trigger que grava a auditoria dava 229 falso (NEO4B r18)
-    if (session.proc_depth > 0 || session.trigger_depth > 0) && !engine.auth.is_dynamic(session.session_id) {
-        return None;
-    }
     let c = caller(engine, session);
-    if unchecked(engine, session, &c) {
+    (!unchecked(engine, session, &c)).then_some(c)
+}
+
+/// Executa `run` no banco do módulo, com a cadeia de propriedade dele, ou sem cadeia (`None`: SQL dinâmico e `#p`). O banco
+/// corrente volta no fim, também depois de um `USE`.
+fn scoped<T>(engine: &Engine, session: &mut SessionState, module_db: Option<&str>, run: impl FnOnce(&mut SessionState) -> CasResult<T>) -> CasResult<T> {
+    let db = session.current_db.clone();
+    if let Some(module_db) = module_db {
+        session.current_db = module_db.to_string();
+    }
+    let chain = std::mem::replace(&mut session.chain_db, module_db.map(str::to_string));
+    let names_db = session.names_db.take();
+    let result = run(session);
+    session.names_db = names_db;
+    session.chain_db = chain;
+    restore_db(engine, session, db);
+    result
+}
+
+/// Banco da tabela, quando não é o da sessão. `#temp` e variável de tabela usam o da sessão.
+pub(crate) fn foreign_table_db<'a>(session: &SessionState, meta: &'a cassql_catalog::TableMeta) -> Option<&'a str> {
+    (!meta.database.eq_ignore_ascii_case(&session.current_db) && !is_special(&meta.name)).then_some(meta.database.as_str())
+}
+
+/// CHECK, coluna calculada e ALTER TABLE ADD: a expressão roda no banco da tabela, com a cadeia de propriedade dele.
+pub(crate) fn in_table_db<T>(session: &mut SessionState, meta: &cassql_catalog::TableMeta, run: impl FnOnce(&mut SessionState) -> T) -> T {
+    let Some(db) = foreign_table_db(session, meta).map(str::to_string) else { return run(session) };
+    let chain = session.chain_db.replace(db.clone());
+    let current = std::mem::replace(&mut session.current_db, db);
+    let result = run(session);
+    session.current_db = current;
+    session.chain_db = chain;
+    result
+}
+
+/// O banco em que a sessão estava pode ter sido renomeado ou apagado lá dentro: aí fica o atual.
+fn restore_db(engine: &Engine, session: &mut SessionState, db: String) {
+    if session.current_db == db || !engine.catalog.lock().unwrap().database_exists(&db) {
+        return;
+    }
+    engine.diag.update_session_database(session.session_id as i32, &db);
+    session.current_db = db;
+    if let Some(partial) = &mut session.partial_out {
+        partial.db_changed_to = None;
+    }
+}
+
+fn with_context<T>(
+    engine: &Engine,
+    session: &mut SessionState,
+    run_as: Option<(&str, &str)>,
+    run: impl FnOnce(&mut SessionState) -> CasResult<T>,
+) -> CasResult<T> {
+    let c = run_as.map(|_| caller(engine, session));
+    let run_as = c.as_ref().zip(run_as).map(|(c, (db, user))| (c, db, user));
+    let (mark, login) = engine.auth.begin_module(session.session_id, run_as)?;
+    if let Some(login) = login {
+        session.login_name = login;
+    }
+    let result = run(session);
+    if let Some(login) = engine.auth.end_module(session.session_id, mark) {
+        session.login_name = login;
+        refresh_user_name(engine, session);
+    }
+    result
+}
+
+/// Corpo de procedure, função, gatilho ou view: roda no banco do módulo e, com `WITH EXECUTE AS`, como o usuário indicado.
+pub(crate) fn in_module<T>(
+    engine: &Engine,
+    session: &mut SessionState,
+    db: &str,
+    definition: &str,
+    run: impl FnOnce(&mut SessionState) -> CasResult<T>,
+) -> CasResult<T> {
+    let user = module_user(definition);
+    with_context(engine, session, user.as_deref().map(|user| (db, user)), |s| scoped(engine, s, Some(db), run))
+}
+
+/// SQL dinâmico e `#p`: sem cadeia de propriedade. `own_context`: o EXECUTE AS e o REVERT de dentro acabam com ele, como no
+/// `EXEC ('..')`; o `sp_executesql` usa o contexto de quem chama.
+pub(crate) fn in_dynamic<T>(
+    engine: &Engine,
+    session: &mut SessionState,
+    own_context: bool,
+    run: impl FnOnce(&mut SessionState) -> CasResult<T>,
+) -> CasResult<T> {
+    if own_context {
+        with_context(engine, session, None, |s| scoped(engine, s, None, run))
+    } else {
+        scoped(engine, session, None, run)
+    }
+}
+
+/// `EXEC banco.dbo.sp_x`: a procedure de sistema roda no banco citado, que exige acesso.
+pub(crate) fn in_database<T>(engine: &Engine, session: &mut SessionState, db: &str, run: impl FnOnce(&mut SessionState) -> CasResult<T>) -> CasResult<T> {
+    check_foreign_db(engine, session, db)?;
+    let saved = std::mem::replace(&mut session.current_db, db.to_string());
+    let result = run(session);
+    restore_db(engine, session, saved);
+    result
+}
+
+/// Usuário do `WITH EXECUTE AS` no cabeçalho do módulo; OWNER é o dbo, dono de tudo aqui.
+/// ponytail: SELF roda como quem chama, porque o catálogo não guarda quem criou o módulo; nunca dá acesso a mais.
+fn module_user(definition: &str) -> Option<String> {
+    use cassql_sql_lexer::Token;
+    if !definition.to_ascii_lowercase().contains("exec") {
         return None;
     }
-    Some(c)
+    let toks = cassql_sql_lexer::tokenize(definition).ok()?;
+    let mut depth = 0i32;
+    for (i, t) in toks.iter().enumerate() {
+        match t {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            Token::As if depth <= 0 => {
+                if !matches!(i.checked_sub(1).map(|p| &toks[p]), Some(Token::Exec | Token::Execute)) {
+                    return None; // o AS que abre o corpo
+                }
+                return match toks.get(i + 1)? {
+                    Token::StringLit(user) | Token::NStringLit(user) => Some(user.clone()),
+                    Token::Ident(w) if w.eq_ignore_ascii_case("owner") => Some("dbo".into()),
+                    _ => None,
+                };
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Criar módulo que executa como outro usuário exige poder personificá-lo: senão o db_ddladmin viraria dbo.
+pub(crate) fn check_module_user(engine: &Engine, session: &SessionState, db: &str, definition: &str) -> CasResult<()> {
+    match module_user(definition) {
+        Some(user) if !session.auth_disabled && !engine.auth.can_impersonate(&caller(engine, session), db, &user) => {
+            Err(sql_err(15151, cannot_find("user", &user, "execute as")))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Banco citado num nome de três partes, fora do atual: exige acesso (916), como ler as views de sistema dele.
+pub(crate) fn check_foreign_db(engine: &Engine, session: &SessionState, db: &str) -> CasResult<()> {
+    if db.eq_ignore_ascii_case(&session.current_db) || !engine.catalog.lock().unwrap().database_exists(db) {
+        return Ok(());
+    }
+    caller_to_check(engine, session).map_or(Ok(()), |c| engine.auth.check_db_access(&c, db))
+}
+
+/// Função ou sequência de outro banco avaliada fora do texto do comando (DEFAULT, CHECK, coluna computada): conta quem chama.
+pub(crate) fn check_foreign_object(engine: &Engine, session: &SessionState, obj: (&str, &str, &str), perm: Permission) -> CasResult<()> {
+    if obj.0.eq_ignore_ascii_case(&session.current_db) {
+        return Ok(());
+    }
+    caller_to_check(engine, session).map_or(Ok(()), |c| authorize(engine, session, &c, obj, perm, &[]))
+}
+
+/// ALTER na tabela, para o que não é um comando de DDL (`SET IDENTITY_INSERT`).
+pub(crate) fn check_alter_table(engine: &Engine, session: &SessionState, table: &ObjectName) -> CasResult<()> {
+    caller_to_check(engine, session).map_or(Ok(()), |c| {
+        check_obj(engine, session, &c, table, Permission::Alter, &[], Some((1088, obj_not_found("{}"))))
+    })
 }
 
 /// SELECT nas tabelas da consulta de um cursor, conferido no `OPEN`: o caminho procedural abria o cursor sem conferir, e um
@@ -611,11 +863,20 @@ pub(crate) fn check_expr_subqueries(engine: &Engine, session: &SessionState, e: 
     let Some(c) = caller_to_check(engine, session) else {
         return Ok(());
     };
-    check_user_funcs(engine, session, &c, &refs.funcs, &refs.tvfs)?;
+    check_user_funcs(engine, session, &c, &refs)?;
     for q in refs.subs {
         check_query(engine, session, &c, q, &mut Vec::new(), &[])?;
     }
     Ok(())
+}
+
+/// A expressão cita tabela, função de usuário ou sequência, que se resolvem pelo banco em que ela roda?
+pub(crate) fn names_objects(engine: &Engine, session: &SessionState, e: &Expr) -> bool {
+    let mut refs = Refs::default();
+    expr_refs(e, &mut refs);
+    let cat = engine.catalog.lock().unwrap();
+    !refs.subs.is_empty() || !refs.seqs.is_empty()
+        || refs.funcs.iter().any(|f| f.parts.len() > 1 || cat.get_function_in_db(&session.current_db, "dbo", f.name()).is_some())
 }
 
 /// SELECT nas subconsultas (e EXECUTE nas funções de usuário) de expressões soltas do statement (`VALUES`, `TOP`, `SET`/`WHERE`
@@ -646,8 +907,8 @@ fn check_subs_outer<'a>(
 
 /// A tabela alvo de um UPDATE/DELETE como escopo de fora das subconsultas (vazio se for `#temp`, variável de tabela ou CTE).
 fn dml_outer(engine: &Engine, session: &SessionState, target: &ObjectName, alias: &str) -> Vec<OuterTable> {
-    resolve_table_or_view(engine, session, target)
-        .map(|r| vec![OuterTable { r, alias: Some(alias.to_string()) }])
+    resolve_dml(engine, session, target)
+        .map(|(r, _)| vec![OuterTable { r, alias: Some(alias.to_string()), read: None }])
         .unwrap_or_default()
 }
 
@@ -666,8 +927,11 @@ fn check_dml_reads<'a>(
 ) -> CasResult<()> {
     let mut refs = Refs::default();
     exprs.into_iter().for_each(|e| expr_refs(e, &mut refs));
-    let lidas: Vec<String> = match resolve_table_or_view(engine, session, target) {
-        Some(r) => {
+    let alvo = resolve_dml(engine, session, target);
+    // pela view, como no SQL Server, `WHERE 1 = 1` não lê coluna e não exige SELECT; citada no FROM, `check_from` já o exige
+    let exige_alguma = exige_alguma && !alvo.as_ref().is_some_and(|(r, view)| *view && !r.cols.is_empty());
+    let lidas: Vec<String> = match alvo {
+        Some((r, _)) => {
             let nome = r.name.to_ascii_lowercase();
             let cols: BTreeSet<String> = refs
                 .cols
@@ -686,6 +950,49 @@ fn check_dml_reads<'a>(
         return check_obj(engine, session, c, target, Permission::Select, &[String::new()], None);
     }
     Ok(())
+}
+
+/// Colunas da view `target` que o comando lê (SET, WHERE, TOP, OUTPUT e subconsultas), com os nomes dela. Vazio também para quem
+/// não é conferido.
+pub(crate) fn view_columns_read(
+    engine: &Engine,
+    session: &SessionState,
+    stmt: &Statement,
+    target: &ObjectName,
+    alias: &str,
+) -> CasResult<Vec<String>> {
+    let (Some(c), Some((r, _))) = (caller_to_check(engine, session), resolve_dml(engine, session, target)) else { return Ok(Vec::new()) };
+    let (Statement::Insert { ctes, output, .. } | Statement::Update { ctes, output, .. } | Statement::Delete { ctes, output, .. }) = stmt else {
+        return Ok(Vec::new());
+    };
+    let mut exprs: Vec<&Expr> = Vec::new();
+    let mut cols: BTreeSet<String> = BTreeSet::new();
+    if let Statement::Update { assignments, .. } = stmt {
+        exprs.extend(assignments.iter().map(|a| &a.value));
+        cols.extend(assignments.iter().filter(|a| a.op != AssignOp::Eq).map(|a| a.target.name().to_ascii_lowercase()));
+    }
+    if let Statement::Update { top, where_clause, .. } | Statement::Delete { top, where_clause, .. } = stmt {
+        exprs.extend(where_clause);
+        exprs.extend(top.iter().map(|t| &*t.count));
+    }
+    for item in output.iter().flat_map(|o| &o.items) {
+        match item {
+            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => cols.extend(r.cols.iter().cloned()),
+            SelectItem::Expr { expr, .. } | SelectItem::VarAssign { expr, .. } => exprs.push(expr),
+        }
+    }
+    let mut refs = Refs::default();
+    exprs.iter().for_each(|e| expr_refs(e, &mut refs));
+    let read = Rc::new(RefCell::new(cols));
+    let outer: Vec<OuterTable> = [alias, "inserted", "deleted"].iter()
+        .map(|a| OuterTable { r: r.clone(), alias: Some(a.to_ascii_lowercase()), read: Some(read.clone()) }).collect();
+    read.borrow_mut().extend(refs.cols.iter().filter(|(q, _)| q.is_empty() || outer.iter().any(|t| t.qual_ok(q))).map(|(_, col)| col.clone()));
+    let mut names: Vec<String> = ctes.iter().map(|c| c.name.to_ascii_lowercase()).collect();
+    for q in refs.subs {
+        check_query(engine, session, &c, q, &mut names, &outer)?;
+    }
+    let read = read.borrow();
+    Ok(read.iter().filter(|col| r.cols.contains(col)).cloned().collect())
 }
 
 /// Expressões de DEFAULT, CHECK e coluna computada de uma definição de tabela `#temp` ou `@t`. Chamam função de usuário com a
@@ -754,21 +1061,80 @@ pub(crate) fn check_extended_property(
     }
 }
 
+/// `sp_rename`: ALTER no objeto, ou na tabela do gatilho ou da restrição, e no schema de destino quando ele muda (Learn, sp_rename,
+/// Permissions). Sem cadeia de propriedade, como `check_extended_property`.
+pub(crate) fn check_rename(
+    engine: &Engine,
+    session: &SessionState,
+    (db, schema, name): (&str, &str, &str),
+    new_schema: Option<&str>,
+) -> CasResult<()> {
+    let Some(c) = caller_to_check(engine, session) else { return Ok(()) };
+    if db_owner_or_sysadmin(engine, &c, db) || engine.auth.is_dbo(&c, db) {
+        return Ok(());
+    }
+    // Na mesma ordem em que o `sp_rename` procura o nome.
+    let parent = {
+        let cat = engine.catalog.lock().unwrap();
+        if cat.table_exists_in_db(db, schema, name)
+            || cat.get_view_in_db(db, schema, name).is_some()
+            || cat.get_procedure_in_db(db, schema, name).is_some()
+            || cat.get_function_in_db(db, schema, name).is_some()
+        {
+            None
+        } else if let Some(t) = cat.get_trigger_in_db(db, schema, name) {
+            Some((t.table_schema.clone(), t.table_name.clone()))
+        } else {
+            cat.list_tables_in_db(db, Some(schema)).into_iter()
+                .find(|t| t.constraints.iter().any(|x| x.name.eq_ignore_ascii_case(name)))
+                .map(|t| (t.schema.clone(), t.name.clone()))
+        }
+    };
+    let (schema, name) = parent.as_ref().map_or((schema, name), |(s, n)| (s.as_str(), n.as_str()));
+    if engine.auth.can(&c, db, Some(schema), Some(name), Permission::Alter, &[]) != Verdict::Allowed {
+        return Err(no_perm());
+    }
+    new_schema.map_or(Ok(()), |new| engine.auth.authorize_schema_alter(&c, db, new))
+}
+
+/// `sp_renamedb`: a permissão do `ALTER DATABASE`, também dentro de procedure.
+pub(crate) fn check_renamedb(engine: &Engine, session: &SessionState, db: &str) -> CasResult<()> {
+    caller_to_check(engine, session).map_or(Ok(()), |c| check_alter_database(engine, &c, db))
+}
+
+fn check_alter_database(engine: &Engine, c: &Caller, name: &str) -> CasResult<()> {
+    let exists = engine.catalog.lock().unwrap().database_exists(name);
+    if exists
+        && !db_owner_or_sysadmin(engine, c, name)
+        && !engine.auth.has_server_permission(c, Permission::AlterAnyDatabase)
+        && !engine.auth.is_dbo(c, name)
+    {
+        return Err(sql_err(
+            5011,
+            format!(
+                "User does not have permission to alter database '{}', the database does not exist, or the database is not in a state that allows access checks.",
+                name
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Procedure de sistema restrita a um papel fixo de servidor; o sysadmin sempre passa.
+pub(crate) fn require_server_role(engine: &Engine, session: &SessionState, role: &str) -> CasResult<()> {
+    let Some(c) = caller_to_check(engine, session) else { return Ok(()) };
+    if c.as_user.is_none() && engine.auth.server_roles_of(&c.login).iter().any(|r| r.eq_ignore_ascii_case(role)) {
+        return Ok(());
+    }
+    Err(no_perm())
+}
+
 // ============================================================================
 // Visibilidade de metadados (Learn, "Metadata visibility configuration"): o login vê nos catálogos só os objetos em que tem
 // alguma permissão (ou VIEW DEFINITION), e só a própria sessão sem VIEW SERVER STATE. Antes qualquer login via o nome e o texto
 // de todas as tabelas, views e procedures, e a lista de sessões (NEO3A r17, item 13). Sem cadeia de propriedade: vale dentro de
 // procedure também, como no SQL Server.
 // ============================================================================
-
-/// `None` = vê tudo (sysadmin, autenticação desligada, login interno).
-fn metadata_caller(engine: &Engine, session: &SessionState) -> Option<Caller> {
-    let c = caller(engine, session);
-    if unchecked(engine, session, &c) {
-        return None;
-    }
-    Some(c)
-}
 
 fn sees_object(engine: &Engine, c: &Caller, db: &str, schema: &str, name: &str) -> bool {
     db_owner_or_sysadmin(engine, c, db)
@@ -780,12 +1146,12 @@ fn sees_object(engine: &Engine, c: &Caller, db: &str, schema: &str, name: &str) 
 
 /// O objeto `db.schema.name` é visível para a sessão (`OBJECT_DEFINITION`, `sp_helptext`).
 pub(crate) fn metadata_visible(engine: &Engine, session: &SessionState, db: &str, schema: &str, name: &str) -> bool {
-    metadata_caller(engine, session).is_none_or(|c| sees_object(engine, &c, db, schema, name))
+    caller_to_check(engine, session).is_none_or(|c| sees_object(engine, &c, db, schema, name))
 }
 
 /// A sessão vê as outras sessões (`sys.dm_exec_sessions`, `requests`, `connections`, `sysprocesses`, `sp_who`).
 pub(crate) fn sees_all_sessions(engine: &Engine, session: &SessionState) -> bool {
-    metadata_caller(engine, session).is_none_or(|c| view_server_state(engine, &c))
+    caller_to_check(engine, session).is_none_or(|c| view_server_state(engine, &c))
 }
 
 /// Tira das linhas de uma view de catálogo (`sys.*`, `INFORMATION_SCHEMA.*`) os objetos que a sessão não vê. A linha de
@@ -798,12 +1164,21 @@ pub(crate) fn filter_metadata_rows(
     session: &SessionState,
     cat: &cassql_catalog::CatalogManager,
     db: &str,
-    view_schema: &str,
+    (view_schema, view): (&str, &str),
     cols: &[String],
     rows: &mut Vec<Vec<SqlValue>>,
 ) {
-    let Some(c) = metadata_caller(engine, session) else { return };
+    let Some(c) = caller_to_check(engine, session) else { return };
     let pos = |n: &str| cols.iter().position(|x| x.eq_ignore_ascii_case(n));
+    // o usuário assumido perde o VIEW ANY DATABASE do login: vê o banco atual, o master e o tempdb
+    if c.as_user.is_some() && ["databases", "sysdatabases"].iter().any(|v| v.eq_ignore_ascii_case(view)) {
+        let Some(i) = pos("name") else { return };
+        rows.retain(|r| r.get(i).is_some_and(|v| {
+            let name = v.to_string_repr();
+            ["master", "tempdb", session.current_db.as_str()].iter().any(|d| d.eq_ignore_ascii_case(&name))
+        }));
+        return;
+    }
     let mut by_name: std::collections::HashMap<(String, String), bool> = std::collections::HashMap::new();
     let mut vis = |s: &str, n: &str| {
         *by_name
@@ -1032,6 +1407,19 @@ pub(crate) fn check_stmt(engine: &Engine, session: &SessionState, stmt: &Stateme
             return Err(sql_err(1074, "Creation of temporary functions is not allowed."));
         }
         Statement::CreateTable { columns, constraints, .. } => no_subquery_in_def(columns, constraints)?,
+        // O MERGE gravava na tabela de mesmo nome, e não na de dentro da CTE. Antes da permissão, para a resposta não dizer se a tabela existe.
+        Statement::Merge { ctes, target, .. }
+            if target.parts.len() == 1 && ctes.iter().any(|c| c.name.eq_ignore_ascii_case(target.name())) =>
+        {
+            return Err(sql_err(40517, format!(
+                "O casSQL não aceita CTE como alvo do MERGE: '{}' é uma CTE deste comando. Para gravar em uma tabela, informe o esquema ou dê outro nome à CTE.",
+                target.name()
+            )));
+        }
+        // não há gatilho de DDL: aceito, o comando respondia sucesso ou desligava o gatilho de tabela com esse nome
+        Statement::EnableDisableTrigger { on: None, .. } => {
+            return Err(sql_err(40517, "ENABLE/DISABLE TRIGGER ... ON DATABASE | ALL SERVER is not supported: casSQL has no DDL or logon triggers."));
+        }
         Statement::AlterTable { actions, .. } => {
             for a in actions {
                 match a {
@@ -1074,30 +1462,35 @@ pub(crate) fn check_stmt(engine: &Engine, session: &SessionState, stmt: &Stateme
         }
         Statement::Update { ctes, top, target, assignments, output, from, where_clause, .. } => {
             let names = check_stmt_ctes(engine, session, &c, ctes)?;
-            let alias = target.name().to_ascii_lowercase();
-            let target = alias_target(target, from);
+            let (target, alias) = crate::dml_target(engine, session, ctes, target, from)?;
+            let alias = alias.as_deref().unwrap_or(target.name()).to_ascii_lowercase();
             let cols: Vec<String> = assignments.iter().map(|a| a.target.name().to_ascii_lowercase()).collect();
             check_obj(engine, session, &c, &target, Permission::Update, &cols, None)?;
             // SELECT nas colunas que o SET e o WHERE leem (Learn, UPDATE, Permissions). Antes bastava "alguma coluna" e só com WHERE
             // ou FROM: `UPDATE t SET id = CASE WHEN seg LIKE 'S%' THEN 1/0 ELSE 1 END` lia `seg` sem SELECT (NEO4A r18)
-            let lidas = assignments.iter().map(|a| &a.value).chain(where_clause.iter());
+            // `SET c += 1` pela view lê `c`
+            let view = resolve_dml(engine, session, &target).is_some_and(|(_, view)| view);
+            let somadas: Vec<Expr> =
+                assignments.iter().filter(|a| view && a.op != AssignOp::Eq).map(|a| Expr::Identifier(a.target.name().to_string())).collect();
+            let lidas = assignments.iter().map(|a| &a.value).chain(where_clause.iter()).chain(&somadas);
             check_dml_reads(engine, session, &c, &target, &alias, lidas, where_clause.is_some() || !from.is_empty())?;
-            check_from(engine, session, &c, from, &names)?;
             check_output(engine, session, &c, &target, output)?;
             let exprs = assignments.iter().map(|a| &a.value).chain(where_clause).chain(top.iter().map(|t| &*t.count));
             let outer = dml_outer(engine, session, &target, &alias);
+            check_from(engine, session, &c, from, exprs.clone(), output, &names, &outer)?;
             check_subs_outer(engine, session, &c, exprs, &names, &outer)
         }
         Statement::Delete { ctes, top, target, output, from, where_clause, .. } => {
             let names = check_stmt_ctes(engine, session, &c, ctes)?;
-            let alias = target.name().to_ascii_lowercase();
-            let target = alias_target(target, from);
+            let (target, alias) = crate::dml_target(engine, session, ctes, target, from)?;
+            let alias = alias.as_deref().unwrap_or(target.name()).to_ascii_lowercase();
             check_obj(engine, session, &c, &target, Permission::Delete, &[], None)?;
             check_dml_reads(engine, session, &c, &target, &alias, where_clause.iter(), where_clause.is_some() || !from.is_empty())?;
-            check_from(engine, session, &c, from, &names)?;
             check_output(engine, session, &c, &target, output)?;
+            let exprs = where_clause.iter().chain(top.iter().map(|t| &*t.count));
             let outer = dml_outer(engine, session, &target, &alias);
-            check_subs_outer(engine, session, &c, where_clause.iter().chain(top.iter().map(|t| &*t.count)), &names, &outer)
+            check_from(engine, session, &c, from, exprs.clone(), output, &names, &outer)?;
+            check_subs_outer(engine, session, &c, exprs, &names, &outer)
         }
         // "Requires the ALTER ANY CONNECTION permission" (Learn: KILL); antes qualquer login derrubava a sessão de outro (NEO2A r16)
         Statement::Kill { spid } => {
@@ -1106,13 +1499,11 @@ pub(crate) fn check_stmt(engine: &Engine, session: &SessionState, stmt: &Stateme
             }
             check_subs(engine, session, &c, [spid], &[])
         }
-        Statement::Merge { ctes, target, source, on, clauses, output, .. } => {
+        Statement::Merge { ctes, target, target_alias, source, on, clauses, output } => {
             let names = check_stmt_ctes(engine, session, &c, ctes)?;
             check_output(engine, session, &c, target, output)?;
             // a origem do MERGE (`USING dbo.t`) e as expressões das cláusulas não eram conferidas: um usuário sem SELECT copiava a
             // tabela para uma #temp (mesma classe dos caminhos do NEO2A r16, achado na revisão da correção)
-            let src = TableWithJoins { relation: source.clone(), joins: Vec::new() };
-            check_from(engine, session, &c, std::slice::from_ref(&src), &names)?;
             let mut exprs: Vec<&Expr> = vec![on];
             for cl in clauses {
                 match cl {
@@ -1128,8 +1519,13 @@ pub(crate) fn check_stmt(engine: &Engine, session: &SessionState, stmt: &Stateme
                     }
                 }
             }
-            check_subs(engine, session, &c, exprs, &names)?;
-            check_obj(engine, session, &c, target, Permission::Select, &[String::new()], None)?;
+            let alias = target_alias.clone().map(|name| cassql_sql_parser::TableAlias { name, columns: Vec::new() });
+            // O MERGE grava na tabela, mesmo com uma CTE de mesmo nome: com o nome completo, `check_set_expr` não a toma pela CTE.
+            let name = resolve_table_or_view(engine, session, target)
+                .map_or_else(|| target.clone(), |r| ObjectName { parts: vec![r.db, r.schema, r.name] });
+            let from = [TableFactor::Table { name, alias, hints: Vec::new() }, source.clone()]
+                .map(|relation| TableWithJoins { relation, joins: Vec::new() });
+            check_from(engine, session, &c, &from, exprs, output, &names, &[])?;
             for cl in clauses {
                 match cl {
                     MergeClause::Matched { action: MergeMatchedAction::Update(_), .. }
@@ -1166,19 +1562,25 @@ pub(crate) fn check_stmt(engine: &Engine, session: &SessionState, stmt: &Stateme
         Statement::CreateFunction { name, .. } => create_check(engine, session, &c, name, Permission::CreateFunction),
         Statement::CreateSchema { .. } => engine.auth.authorize_database(&c, db, Permission::CreateSchema),
         Statement::AlterSchema { name, transfer } => {
-            check_obj(
-                engine,
-                session,
-                &c,
-                transfer,
-                Permission::Control,
-                &[],
-                Some((15151, cannot_find("object", "{}", "transfer"))),
-            )?;
-            engine.auth.authorize_schema_alter(&c, db, name)
+            // qualquer objeto, e no banco dele: só a tabela e a view eram conferidas, e o schema era o do banco atual
+            let (d, sc) = db_schema_of(session, transfer);
+            if engine.auth.can(&c, &d, Some(&sc), Some(transfer.name()), Permission::Control, &[]) != Verdict::Allowed {
+                return Err(sql_err(15151, cannot_find("object", transfer.name(), "transfer")));
+            }
+            engine.auth.authorize_schema_alter(&c, &d, name)
+        }
+        Statement::DropSchema { name, .. } => {
+            let can = |schema, name, perm| engine.auth.can(&c, db, schema, name, perm, &[]) == Verdict::Allowed;
+            if can(Some(name.as_str()), Some(""), Permission::Control) || can(None, None, Permission::AlterAnySchema)
+                || engine.auth.db_roles_of(&c, db).iter().any(|r| r.eq_ignore_ascii_case("db_ddladmin"))
+            {
+                return Ok(());
+            }
+            Err(sql_err(15151, cannot_find("schema", name, "drop")))
         }
         Statement::AlterTable { name, actions } => {
-            check_obj(engine, session, &c, name, Permission::Alter, &[], Some((4902, obj_not_found("{}"))))?;
+            let number = if matches!(actions[..], [AlterTableAction::EnableTrigger { .. }]) { 1088 } else { 4902 };
+            check_obj(engine, session, &c, name, Permission::Alter, &[], Some((number, obj_not_found("{}"))))?;
             let mut exprs: Vec<&Expr> = Vec::new();
             if is_special(name.name()) {
                 for a in actions {
@@ -1191,10 +1593,44 @@ pub(crate) fn check_stmt(engine: &Engine, session: &SessionState, stmt: &Stateme
             }
             check_subs(engine, session, &c, exprs, &[])
         }
-        Statement::CreateIndex { table, .. } | Statement::CreateTrigger { table, .. } => check_obj(
+        Statement::CreateIndex { table, .. } | Statement::AlterIndex { table, .. } => check_obj(
             engine, session, &c, table, Permission::Alter, &[],
             Some((1088, obj_not_found("{}"))),
         ),
+        Statement::CreateTrigger { name, table, .. } | Statement::AlterTrigger { name, table, .. } => {
+            if matches!(stmt, Statement::AlterTrigger { .. }) {
+                check_trigger(engine, session, &c, name, "alter")?;
+            }
+            // o gatilho é criado na tabela do banco DELE: `CREATE TRIGGER outro.dbo.tg ON dbo.t` conferia a do banco atual
+            let (d, _) = db_schema_of(session, name);
+            let table = ObjectName::from_parts(vec![d, table.schema().unwrap_or("dbo").to_string(), table.name().to_string()]);
+            check_obj(engine, session, &c, &table, Permission::Alter, &[], Some((1088, obj_not_found("{}"))))
+        }
+        Statement::DropTrigger { names, .. } => names.iter().try_for_each(|n| check_trigger(engine, session, &c, n, "drop")),
+        Statement::EnableDisableTrigger { names, on: Some(table), .. } => {
+            let (d, sc) = db_schema_of(session, table);
+            let first = engine.catalog.lock().unwrap().list_triggers_for_table(&d, &sc, table.name()).into_iter().next();
+            // ALL numa tabela sem gatilho não faz nada, e o SQL Server aceita de qualquer um
+            let Some(first) = first else { return Ok(()) };
+            let cited = names.first().map_or(first.name, |n| n.name().to_string());
+            check_obj(engine, session, &c, table, Permission::Alter, &[], Some((1088, obj_not_found(&cited))))
+        }
+        Statement::CreateSequence { name, .. } => create_in_schema(engine, session, &c, name, no_perm),
+        Statement::CreateSynonym { name, .. } => create_in_schema(engine, session, &c, name, || {
+            sql_err(262, format!("CREATE SYNONYM permission denied in database '{db}'."))
+        }),
+        Statement::CreateType { name, .. } => create_in_schema(engine, session, &c, name, || {
+            sql_err(262, format!("CREATE TYPE permission denied in database '{db}'."))
+        }),
+        Statement::AlterSequence { name, .. } => check_alter_any(engine, session, &c, name, || sql_err(15151, cannot_find("sequence", name.name(), "alter"))),
+        Statement::DropSequence { names, .. } => names.iter().try_for_each(|n| {
+            check_alter_any(engine, session, &c, n, || sql_err(3701, cannot_find("sequence", n.name(), "drop")))
+        }),
+        Statement::DropSynonym { name, .. } => check_alter_any(engine, session, &c, name, || sql_err(3701, cannot_find("synonym", name.name(), "drop"))),
+        Statement::DropType { names, .. } => names.iter().try_for_each(|n| {
+            check_alter_any(engine, session, &c, n, || sql_err(218, format!(
+                "Could not find the type '{}'. Either it does not exist or you do not have the necessary permission.", n.full_name())))
+        }),
         Statement::DropIndex { table: Some(t), .. } => check_obj(
             engine, session, &c, t, Permission::Alter, &[],
             Some((1088, obj_not_found("{}"))),
@@ -1234,27 +1670,12 @@ pub(crate) fn check_stmt(engine: &Engine, session: &SessionState, stmt: &Stateme
         }
         Statement::CreateDatabase { .. } => engine.auth.authorize_create_database(&c),
         Statement::AttachDatabase { .. } => engine.auth.authorize_create_database(&c),
-        Statement::AlterDatabase { name, .. } => {
-            let exists = engine.catalog.lock().unwrap().database_exists(name);
-            if exists
-                && !db_owner_or_sysadmin(engine, &c, name)
-                && !engine.auth.has_server_permission(&c, Permission::AlterAnyDatabase)
-                && !engine.auth.is_dbo(&c, name)
-            {
-                return Err(sql_err(
-                    5011,
-                    format!(
-                        "User does not have permission to alter database '{}', the database does not exist, or the database is not in a state that allows access checks.",
-                        name
-                    ),
-                ));
-            }
-            Ok(())
-        }
+        Statement::AlterDatabase { name, .. } => check_alter_database(engine, &c, name),
+
         Statement::DropDatabase { names, .. } => {
             for n in names {
                 let exists = engine.catalog.lock().unwrap().database_exists(n);
-                if exists && !db_owner_or_sysadmin(engine, &c, n) {
+                if exists && !db_owner_or_sysadmin(engine, &c, n) && !engine.auth.has_server_permission(&c, Permission::ControlServer) {
                     return Err(sql_err(
                         3701,
                         format!("Cannot drop the database '{}', because it does not exist or you do not have permission.", n),
@@ -1334,6 +1755,22 @@ pub(crate) fn require_sysadmin(engine: &Engine, session: &SessionState, command:
     Err(sql_err(2571, format!("User '{}' does not have permission to run {}.", c.login, command)))
 }
 
+/// Procedures e tabelas do Agent: só sysadmin, porque os passos dos trabalhos rodam como `sa`.
+pub(crate) fn check_agent(engine: &Engine, session: &SessionState, verb: &str, object: &str) -> CasResult<()> {
+    if unchecked(engine, session, &caller(engine, session)) {
+        return Ok(());
+    }
+    Err(sql_err(229, format!("The {verb} permission was denied on the object '{object}', database 'msdb', schema 'dbo'.")))
+}
+
+/// Trabalho de quem não é (ou deixou de ser) sysadmin não executa: versões anteriores deixavam qualquer login criá-lo.
+pub fn check_agent_owner(engine: &Engine, owner: &str) -> Result<(), String> {
+    if engine.auth.is_sysadmin_caller(&Caller::login(owner)) {
+        return Ok(());
+    }
+    Err(format!("The job owner '{owner}' is not a member of the sysadmin role. The step was not executed."))
+}
+
 /// DBCC que verifica ou encolhe o banco inteiro (CHECKDB, CHECKTABLE, CHECKALLOC, CHECKCATALOG, CHECKFILEGROUP, SHRINKDATABASE,
 /// SHRINKFILE): sysadmin ou db_owner (Learn, "Permissions" de cada comando). O `CHECKTABLE` do casSQL verifica o banco todo e
 /// devolve a contagem de linhas de todas as tabelas, por isso exige o banco e não só a tabela. Antes qualquer login rodava (NEO3A r17).
@@ -1343,7 +1780,7 @@ pub(crate) fn check_dbcc_db(engine: &Engine, session: &SessionState, command: &s
     if unchecked(engine, session, &c) {
         return Ok(());
     }
-    if db_owner_or_sysadmin(engine, &c, db) || engine.auth.is_dbo(&c, db) {
+    if db_owner_or_sysadmin(engine, &c, db) || engine.auth.is_dbo(&c, db) || engine.auth.has_server_permission(&c, Permission::ControlServer) {
         return Ok(());
     }
     Err(sql_err(2571, format!("User '{}' does not have permission to run DBCC {}.", c.login, command)))
@@ -1370,46 +1807,37 @@ pub(crate) fn check_dbcc_table(engine: &Engine, session: &SessionState, command:
     ))
 }
 
+/// FROM de UPDATE, DELETE e MERGE, conferido como o SELECT que lê as mesmas colunas: antes bastava SELECT em alguma coluna, e
+/// `UPDATE t SET v = s.segredo FROM t JOIN s ..` copiava a coluna negada (COR-36).
 /// `ctes`: CTEs do statement; um nome de CTE no FROM não é a tabela de mesmo nome (`WITH seg AS (..) UPDATE .. FROM t JOIN seg`).
-fn check_from(engine: &Engine, session: &SessionState, c: &Caller, from: &[TableWithJoins], ctes: &[String]) -> CasResult<()> {
-    let mut tables = Vec::new();
-    let mut on = Vec::new();
-    let mut subs: Vec<&Query> = Vec::new();
-    let mut tvfs: Vec<&ObjectName> = Vec::new();
-    for twj in from {
-        flatten_from(twj, &mut tables, &mut on, &mut subs, &mut tvfs);
+#[allow(clippy::too_many_arguments)]
+fn check_from<'a>(
+    engine: &Engine,
+    session: &SessionState,
+    c: &Caller,
+    from: &[TableWithJoins],
+    exprs: impl IntoIterator<Item = &'a Expr>,
+    output: &Option<OutputClause>,
+    ctes: &[String],
+    outer: &[OuterTable],
+) -> CasResult<()> {
+    if from.is_empty() {
+        return Ok(());
     }
-    for (n, _) in tables {
-        if n.parts.len() == 1 && ctes.contains(&n.name().to_ascii_lowercase()) {
-            continue;
-        }
-        check_obj(engine, session, c, n, Permission::Select, &[String::new()], None)?;
-    }
-    check_user_funcs(engine, session, c, &[], &tvfs)?;
-    for q in subs {
-        check_query(engine, session, c, q, &mut ctes.to_vec(), &[])?;
-    }
-    // subconsultas no ON e nos argumentos de função de tabela do FROM do UPDATE/DELETE/MERGE
-    check_subs(engine, session, c, on, ctes)
-}
-
-/// `UPDATE x SET .. FROM dbo.t x`: `x` e alias; devolve a tabela real.
-fn alias_target(target: &ObjectName, from: &[TableWithJoins]) -> ObjectName {
-    if target.parts.len() == 1 {
-        let mut tables = Vec::new();
-        let mut on = Vec::new();
-        let mut subs = Vec::new();
-        let mut tvfs = Vec::new();
-        for twj in from {
-            flatten_from(twj, &mut tables, &mut on, &mut subs, &mut tvfs);
-        }
-        for (n, a) in tables {
-            if a.as_deref() == Some(&target.name().to_ascii_lowercase()) {
-                return n.clone();
-            }
-        }
-    }
-    target.clone()
+    let mut projection: Vec<SelectItem> = exprs.into_iter().map(|e| SelectItem::Expr { expr: e.clone(), alias: None }).collect();
+    // `*` sem prefixo é o da tabela alvo, conferido em `check_output`
+    projection.extend(output.iter().flat_map(|o| &o.items).filter(|i| !matches!(i, SelectItem::Wildcard)).cloned());
+    let select = Select {
+        distinct: false,
+        top: None,
+        projection,
+        into: None,
+        from: from.to_vec(),
+        where_clause: None,
+        group_by: Vec::new(),
+        having: None,
+    };
+    check_set_expr(engine, session, c, &SetExpr::Select(Box::new(select)), &mut ctes.to_vec(), &[], outer)
 }
 
 fn create_check(engine: &Engine, session: &SessionState, c: &Caller, name: &ObjectName, perm: Permission) -> CasResult<()> {
@@ -1419,6 +1847,42 @@ fn create_check(engine: &Engine, session: &SessionState, c: &Caller, name: &Obje
     let (db, schema) = db_schema_of(session, name);
     engine.auth.authorize_database(c, &db, perm)?;
     engine.auth.authorize_schema_alter(c, &db, &schema)
+}
+
+/// Sequência, sinônimo e tipo: ALTER no schema (o motor não tem CREATE SEQUENCE, SYNONYM nem TYPE para conceder).
+fn create_in_schema(engine: &Engine, session: &SessionState, c: &Caller, name: &ObjectName, denied: impl Fn() -> CasError) -> CasResult<()> {
+    let (db, schema) = db_schema_of(session, name);
+    engine.auth.authorize_schema_alter(c, &db, &schema).map_err(|e| match e {
+        CasError::Sql { number: 2760, .. } => denied(),
+        e => e,
+    })
+}
+
+/// ALTER em sequência, sinônimo ou tipo. O que não existe segue: quem executa dá o erro, ou aceita o IF EXISTS.
+fn check_alter_any(engine: &Engine, session: &SessionState, c: &Caller, name: &ObjectName, denied: impl Fn() -> CasError) -> CasResult<()> {
+    let (db, schema) = db_schema_of(session, name);
+    let exists = {
+        let cat = engine.catalog.lock().unwrap();
+        cat.get_sequence_in_db(&db, &schema, name.name()).is_some()
+            || cat.get_synonym_in_db(&db, &schema, name.name()).is_some()
+            || cat.get_user_type_in_db(&db, &schema, name.name()).is_some()
+    };
+    if exists && engine.auth.can(c, &db, Some(&schema), Some(name.name()), Permission::Alter, &[]) != Verdict::Allowed {
+        return Err(denied());
+    }
+    Ok(())
+}
+
+/// ALTER e DROP TRIGGER: ALTER na tabela do gatilho.
+fn check_trigger(engine: &Engine, session: &SessionState, c: &Caller, name: &ObjectName, verb: &str) -> CasResult<()> {
+    let (db, schema) = db_schema_of(session, name);
+    let parent = engine.catalog.lock().unwrap().get_trigger_in_db(&db, &schema, name.name()).map(|t| (t.table_schema.clone(), t.table_name.clone()));
+    match parent {
+        Some((s, t)) if engine.auth.can(c, &db, Some(&s), Some(&t), Permission::Alter, &[]) != Verdict::Allowed => {
+            Err(sql_err(3701, cannot_find("trigger", name.name(), verb)))
+        }
+        _ => Ok(()),
+    }
 }
 
 fn check_routine(
@@ -1450,26 +1914,14 @@ pub(crate) fn check_exec_proc(
     session: &SessionState,
     proc_meta: &cassql_catalog::ProcedureMeta,
 ) -> CasResult<()> {
-    if session.proc_depth > 0 && !engine.auth.is_dynamic(session.session_id) {
-        return Ok(());
-    }
     // `#p` é de quem a criou (no SQL Server só a sessão dele a vê): não há EXECUTE a conceder, e o corpo roda com a permissão de
     // quem chama. Antes o login sem EXECUTE no banco não executava a própria `#p`, nem `AS SELECT 1` (229 falso, NEO4A r18)
     if proc_meta.name.starts_with('#') {
         return Ok(());
     }
-    let c = caller(engine, session);
-    if unchecked(engine, session, &c) {
-        return Ok(());
-    }
-    engine.auth.authorize_object(
-        &c,
-        &proc_meta.database,
-        &proc_meta.schema,
-        &proc_meta.name,
-        Permission::Execute,
-        &[],
-    )
+    caller_to_check(engine, session).map_or(Ok(()), |c| {
+        authorize(engine, session, &c, (&proc_meta.database, &proc_meta.schema, &proc_meta.name), Permission::Execute, &[])
+    })
 }
 
 // ============================================================================
@@ -1549,6 +2001,73 @@ fn perm_spec_object(
     }
 }
 
+/// Quem altera um papel ou os membros dele: ALTER ROLE, `sp_addrolemember`, `sp_droprolemember` e o papel do `sp_adduser`.
+/// Papel fixo, só o db_owner (Learn, ALTER ROLE, Permissions): senão db_securityadmin, ALTER ANY ROLE ou CONTROL chegariam a ele.
+/// `members`: inclui ou retira membro, o que o DENY no papel impede. Como no SQL Server 2025, não impede o db_securityadmin, nem
+/// o rename.
+fn check_alter_role(engine: &Engine, session: &SessionState, c: &Caller, db: &str, role: &str, members: bool) -> CasResult<()> {
+    let denied = || Err(sql_err(15151, cannot_find("role", role, "alter")));
+    if !engine.auth.can_manage_principals(c, db, false) {
+        return denied();
+    }
+    if engine.auth.is_dbo(c, db) || unchecked(engine, session, c) {
+        return Ok(());
+    }
+    if cassql_core::det::is_active() && engine.auth.role_requires_dbo(db, role)? {
+        return Err(no_perm());
+    }
+    let blocked = || members && engine.auth.principal_denied(c, db, PermClass::Role, role, Permission::Alter)
+        && !engine.auth.db_roles_of(c, db).iter().any(|r| r.eq_ignore_ascii_case("db_securityadmin"));
+    if engine.auth.is_fixed_role(db, role) || blocked() { denied() } else { Ok(()) }
+}
+
+/// DROP ROLE e `sp_droprole`: o DENY de CONTROL no papel impede; o de ALTER, não (medido no SQL Server 2025).
+fn check_drop_role(engine: &Engine, session: &SessionState, c: &Caller, db: &str, role: &str) -> CasResult<()> {
+    let free = engine.auth.is_dbo(c, db) || unchecked(engine, session, c);
+    if !engine.auth.can_manage_principals(c, db, false) || (!free && engine.auth.principal_denied(c, db, PermClass::Role, role, Permission::Control)) {
+        return Err(sql_err(15151, cannot_find("role", role, "drop")));
+    }
+    Ok(())
+}
+
+/// ALTER USER e DROP USER, e as procedures antigas. O DENY no usuário só não vale para o dono do banco e o sysadmin: como no SQL
+/// Server 2025, o membro de db_owner é recusado.
+fn check_user(engine: &Engine, session: &SessionState, c: &Caller, db: &str, user: &str, verb: &str, deny: bool) -> CasResult<()> {
+    let owner = || unchecked(engine, session, c)
+        || (engine.auth.is_dbo(c, db) && engine.auth.current_db_user(c, db).is_some_and(|u| u.eq_ignore_ascii_case("dbo")));
+    if !engine.auth.can_manage_principals(c, db, true)
+        || (deny && !owner() && engine.auth.principal_denied(c, db, PermClass::User, user, Permission::Alter))
+    {
+        return Err(sql_err(15151, cannot_find("user", user, verb)));
+    }
+    Ok(())
+}
+
+fn change_database_owner(engine: &Engine, session: &SessionState, c: &Caller, db: &str, owner: &str) -> CasResult<()> {
+    if !engine.catalog.lock().unwrap().database_exists(db) {
+        return Err(sql_err(15151, format!("Cannot find the database '{db}', because it does not exist or you do not have permission.")));
+    }
+    // sem autenticação (`--no-auth`) não há login a conferir
+    let sa = Caller::login("sa");
+    engine.auth.change_database_owner(if session.auth_disabled { &sa } else { c }, db, owner)
+}
+
+/// `owner_sid` de `sys.databases` e `sid` de `sysdatabases`, que o catálogo não conhece: o SID do login dono, o mesmo de
+/// `SUSER_SID`.
+pub(crate) fn fill_database_owner(engine: &Engine, view: &str, cols: &[String], rows: &mut [Vec<SqlValue>]) {
+    let column = match view.to_ascii_lowercase().as_str() {
+        "databases" => "owner_sid",
+        "sysdatabases" => "sid",
+        _ => return,
+    };
+    let pos = |name: &str| cols.iter().position(|c| c == name);
+    let (Some(name), Some(sid)) = (pos("name"), pos(column)) else { return };
+    for row in rows {
+        let owner = engine.auth.database_owner(&row[name].to_string_repr());
+        row[sid] = engine.auth.sid_of_login(&owner).map_or(SqlValue::Null, SqlValue::Bytes);
+    }
+}
+
 /// Executa o DDL de seguranca (CREATE/ALTER/DROP LOGIN|USER|ROLE, GRANT/DENY/REVOKE, EXECUTE AS, REVERT).
 pub fn exec_security(
     engine: &Engine,
@@ -1614,7 +2133,7 @@ pub fn exec_security(
             out.message = format!("Login '{}' created.", name);
         }
         Statement::AlterLogin { name, password, enable, unlock, options } => {
-            let self_login = name.eq_ignore_ascii_case(&c.login);
+            let self_login = is_own_login(&c, name);
             let manage = engine.auth.can_manage_logins(&c);
             if !manage && !self_login {
                 return Err(sql_err(15151, cannot_find("login", name, "alter")));
@@ -1657,9 +2176,8 @@ pub fn exec_security(
             out.message = format!("User '{}' created.", name);
         }
         Statement::AlterUser { name, default_schema, new_name, login } => {
-            if !engine.auth.can_manage_principals(&c, &db, true) {
-                return Err(sql_err(15151, cannot_find("user", name, "alter")));
-            }
+            // trocar só o login não passa pelo DENY: quem tem CONTROL no banco pode
+            check_user(engine, session, &c, &db, name, "alter", new_name.is_some() || default_schema.is_some())?;
             // remapear o login exige CONTROL no banco (Learn, ALTER USER, Permissions)
             if login.is_some() && engine.auth.authorize_database(&c, &db, Permission::Control).is_err() {
                 return Err(no_perm());
@@ -1675,15 +2193,20 @@ pub fn exec_security(
             out.message = format!("User '{}' altered.", name);
         }
         Statement::DropUser { if_exists, name } => {
-            if !engine.auth.can_manage_principals(&c, &db, true) {
-                return Err(sql_err(15151, cannot_find("user", name, "drop")));
-            }
+            check_user(engine, session, &c, &db, name, "drop", true)?;
             if let Err(e) = engine.auth.drop_user_ex(&db, name) {
                 if !*if_exists || (cassql_core::det::is_active() && !matches!(e, CasError::Sql { number: 15151, .. })) {
                     return Err(e);
                 }
             }
             out.message = format!("User '{}' dropped.", name);
+        }
+        Statement::AlterAuthorization { database: Some(name), owner } => {
+            change_database_owner(engine, session, &c, name, owner)?;
+            out.message = format!("Database '{name}' owner changed.");
+        }
+        Statement::AlterAuthorization { database: None, .. } => {
+            out.push_info("ALTER AUTHORIZATION had no effect: casSQL stores an owner only for databases.".into());
         }
         Statement::CreateRole { name, .. } => {
             if !engine.auth.can_manage_principals(&c, &db, false) {
@@ -1693,14 +2216,7 @@ pub fn exec_security(
             out.message = format!("Role '{}' created.", name);
         }
         Statement::AlterRole { name, action } => {
-            if !engine.auth.can_manage_principals(&c, &db, false) {
-                return Err(sql_err(15151, cannot_find("role", name, "alter")));
-            }
-            if cassql_core::det::is_active() && engine.auth.role_requires_dbo(&db, name)?
-                && !engine.auth.is_dbo(&c, &db)
-            {
-                return Err(no_perm());
-            }
+            check_alter_role(engine, session, &c, &db, name, !matches!(action, AlterRoleAction::NewName(_)))?;
             match action {
                 AlterRoleAction::AddMember(m) => engine.auth.add_role_member_ex(&db, name, m)?,
                 AlterRoleAction::DropMember(m) => engine.auth.drop_role_member_ex(&db, name, m)?,
@@ -1741,9 +2257,7 @@ pub fn exec_security(
             out.message = format!("Server role '{}' dropped.", name);
         }
         Statement::DropRole { if_exists, name } => {
-            if !engine.auth.can_manage_principals(&c, &db, false) {
-                return Err(sql_err(15151, cannot_find("role", name, "drop")));
-            }
+            check_drop_role(engine, session, &c, &db, name)?;
             if let Err(e) = engine.auth.drop_role_ex(&db, name) {
                 if !*if_exists || (cassql_core::det::is_active() && !matches!(e, CasError::Sql { number: 15151, .. })) {
                     return Err(e);
@@ -1786,7 +2300,7 @@ pub fn exec_security(
             }
         }
         Statement::Revert => {
-            if let Some((login, _)) = engine.auth.revert(session.session_id) {
+            if let Some(login) = engine.auth.revert(session.session_id) {
                 session.login_name = login;
                 refresh_user_name(engine, session);
             }
@@ -1838,6 +2352,15 @@ fn exec_permission(
                 columns: columns.to_vec(),
                 permission: perm,
             };
+            // Trava o nome do objeto: o ROLLBACK de quem o mudou devolve as permissões dele, e apagaria este GRANT. Só trava quem
+            // pode conceder. ponytail: no schema e no banco não há trava, e o ROLLBACK não desfaz o GRANT.
+            let mut _locks = None;
+            if let (PermClass::Object, Some(object), true) = (spec.class, &spec.object, engine.auth.may_grant(c, db, &spec)) {
+                let (schema, name) = object.split_once('.').unwrap_or(("dbo", object));
+                _locks = Some(crate::lock_objects(engine, session, &[(db.to_string(), schema.to_string(), name.to_string())], |_| Vec::new())?);
+                perm_spec_object(engine, session, class, on_object)?; // pode ter sido apagado durante a espera
+                crate::log_permissions(engine, session.current_txn, db, PermClass::Object, object)?;
+            }
             engine
                 .auth
                 .apply_permission(c, db, &grantee, &spec, verb, as_principal)?;
@@ -1877,6 +2400,9 @@ pub(crate) fn function(
         "IS_SRVROLEMEMBER" => {
             let Some(role) = arg(0) else { return Some(Ok(SqlValue::Null)) };
             let login = arg(1).map(s).unwrap_or_else(|| c.login.clone());
+            if arg(1).is_none() && c.as_user.is_some() && !clean(&s(role)).eq_ignore_ascii_case("public") {
+                return Some(Ok(SqlValue::I32(0)));
+            }
             bool_val(engine.auth.is_server_role_member(&clean(&s(role)), &clean(&login)))
         }
         "IS_MEMBER" => {
@@ -2109,8 +2635,20 @@ pub(crate) fn view(engine: &Engine, session: &SessionState, db: &str, name: &str
                 col("state_desc", nv(60), false),
             ];
             let cat = engine.catalog.lock().unwrap();
+            // Sobra de objeto, coluna ou schema que não existe mais não aparece.
+            let exists = |class: PermClass, object: &str, column: Option<&String>| {
+                let (schema, name) = object.split_once('.').unwrap_or(("dbo", object));
+                match class {
+                    PermClass::Object => cat.get_object_id(db, schema, name).is_some() && column.is_none_or(|column| {
+                        cat.get_table_in_db(db, schema, name).is_none_or(|t| t.columns.iter().any(|c| c.name.eq_ignore_ascii_case(column)))
+                    }),
+                    PermClass::Schema => cat.schema_exists(db, object),
+                    _ => true,
+                }
+            };
             let rows = rows_in
                 .into_iter()
+                .filter(|p| server || exists(p.class, p.object.as_deref().unwrap_or_default(), p.column.as_ref()))
                 .map(|p| {
                     let (class, cdesc, major, minor): (i8, &str, i32, i32) = if server {
                         match &p.object {
@@ -2362,57 +2900,6 @@ pub(crate) fn view(engine: &Engine, session: &SessionState, db: &str, name: &str
                 rows,
             })
         }
-        "dm_database_encryption_keys" => {
-            let cat = engine.catalog.lock().unwrap();
-            let rows = engine
-                .auth
-                .encrypted_databases()
-                .into_iter()
-                .filter_map(|(n, at)| {
-                    let id = cat.get_database(&n)?.database_id;
-                    let ts = SqlValue::datetime_micros(at.timestamp_micros());
-                    Some(vec![
-                        SqlValue::I32(id),
-                        SqlValue::I32(3),
-                        ts.clone(),
-                        ts.clone(),
-                        ts.clone(),
-                        ts.clone(),
-                        ts,
-                        text("AES"),
-                        SqlValue::I32(256),
-                        SqlValue::Null,
-                        text("CERTIFICATE"),
-                        SqlValue::F32(0.0),
-                        text("ENCRYPTED"),
-                        SqlValue::I32(0),
-                        text("IDLE"),
-                        SqlValue::Null,
-                    ])
-                })
-                .collect();
-            Some(ResultSet {
-                columns: vec![
-                    col("database_id", SqlType::Int, false),
-                    col("encryption_state", SqlType::Int, false),
-                    col("create_date", SqlType::DateTime, false),
-                    col("regenerate_date", SqlType::DateTime, false),
-                    col("modify_date", SqlType::DateTime, false),
-                    col("set_date", SqlType::DateTime, false),
-                    col("opened_date", SqlType::DateTime, false),
-                    col("key_algorithm", nv(32), true),
-                    col("key_length", SqlType::Int, true),
-                    col("encryptor_thumbprint", SqlType::VarBinary { max: Some(20) }, true),
-                    col("encryptor_type", nv(32), true),
-                    col("percent_complete", SqlType::Real, false),
-                    col("encryption_state_desc", nv(32), true),
-                    col("encryption_scan_state", SqlType::Int, true),
-                    col("encryption_scan_state_desc", nv(32), true),
-                    col("encryption_scan_modify_date", SqlType::DateTime, true),
-                ],
-                rows,
-            })
-        }
         "login_token" | "user_token" => {
             let c = caller(engine, session);
             let server = name == "login_token";
@@ -2492,9 +2979,33 @@ fn keys(engine: &Engine) -> CasResult<Arc<KeyHierarchy>> {
     if let Some(k) = m.get(&engine.data_dir) {
         return Ok(k.clone());
     }
-    let k = Arc::new(KeyHierarchy::open(&engine.data_dir, None)?);
+    // `sys.certificates` e `sys.symmetric_keys` saem vazias quando as chaves não abrem: o motivo precisa estar no log.
+    let k = Arc::new(KeyHierarchy::open(&engine.data_dir, None)
+        .inspect_err(|error| tracing::error!(%error, "As chaves de criptografia do servidor não abriram"))?);
     m.insert(engine.data_dir.clone(), k.clone());
     Ok(k)
+}
+
+/// Antes de um banco passar a existir em `name`: chaves que sobraram nesse nome são de outro, e o novo não pode herdá-las. Se elas não
+/// abrem para sair do caminho, o comando falha aqui, sem ter mudado nada.
+pub(crate) fn check_new_name(engine: &Engine, cat: &cassql_catalog::CatalogManager, name: &str) -> CasResult<()> {
+    if !cat.database_exists(name) && KeyHierarchy::has_database_keys(&engine.data_dir, &[name])? {
+        keys(engine)?;
+    }
+    Ok(())
+}
+
+/// Banco renomeado (`old`) ou criado (`None`): leva as chaves junto e tira do caminho as que sobraram no nome novo.
+pub(crate) fn move_database_keys(engine: &Engine, old: Option<&str>, new: &str, security: cassql_auth::SecurityRename) -> CasResult<()> {
+    // Banco sem chaves não depende dos arquivos delas; abrir a hierarquia só para isso os criaria.
+    if !KeyHierarchy::has_database_keys(&engine.data_dir, &[old.unwrap_or_default(), new])? {
+        return Ok(());
+    }
+    use cassql_auth::SecurityRename::{Adopted, Original};
+    keys(engine)?.move_database_keys(old.unwrap_or_default(), new, security == Adopted, security == Original)?;
+    let gone = |db: &str| db.eq_ignore_ascii_case(new) || old.is_some_and(|old| db.eq_ignore_ascii_case(old));
+    open_keys().lock().unwrap_or_else(|e| e.into_inner()).retain(|(_, db, _)| !gone(db));
+    Ok(())
 }
 
 /// Chaves simetricas abertas por sessao: `(spid, banco, nome)`.
@@ -2503,16 +3014,15 @@ fn open_keys() -> &'static Mutex<std::collections::HashSet<(u16, String, String)
     O.get_or_init(Default::default)
 }
 
-/// `ALTER DATABASE x SET ENCRYPTION ON|OFF` (acao chega como texto): `Some(true|false)` ou `None`.
+/// `ALTER DATABASE x SET ENCRYPTION ...` (acao chega como texto): `Some(false)` só para `OFF`; `ON`, `SUSPEND`, `RESUME` e o que
+/// não for reconhecido dão `Some(true)`, para nada responder sucesso sem cifrar. `None`: outra opção.
 pub(crate) fn tde_action(action: &str) -> Option<bool> {
     let up = action.to_ascii_uppercase();
-    let w: Vec<&str> = up.split_whitespace().collect();
-    let i = w.iter().position(|t| *t == "ENCRYPTION")?;
-    match w.get(i + 1).copied() {
-        Some("ON") => Some(true),
-        Some("OFF") => Some(false),
-        _ => None,
+    let mut w = up.split_whitespace();
+    if w.next() != Some("SET") || !w.any(|t| t == "ENCRYPTION") {
+        return None;
     }
+    Some(w.find(|t| !matches!(*t, "EQ" | "=")) != Some("OFF"))
 }
 
 /// Fecha as chaves simetricas abertas pela sessao.
@@ -2822,7 +3332,7 @@ pub(crate) fn system_proc(
             | "sp_addrole" | "sp_droprole" | "sp_adduser" | "sp_grantdbaccess" | "sp_revokedbaccess"
             | "sp_dropuser" | "sp_defaultdb" | "sp_addlogin" | "sp_droplogin" | "sp_password"
             | "sp_change_users_login" | "sp_helpuser" | "sp_helprole" | "sp_helpsrvrole"
-            | "sp_helprolemember" | "sp_helpsrvrolemember" | "sp_helplogins" | "sp_configure"
+            | "sp_helprolemember" | "sp_helpsrvrolemember" | "sp_helplogins" | "sp_configure" | "sp_changedbowner"
     );
     if !known {
         return None;
@@ -2835,9 +3345,13 @@ pub(crate) fn system_proc(
         if matches!(short,
             "sp_addsrvrolemember" | "sp_dropsrvrolemember" | "sp_addrolemember" | "sp_droprolemember"
             | "sp_addrole" | "sp_droprole" | "sp_adduser" | "sp_grantdbaccess" | "sp_revokedbaccess"
-            | "sp_dropuser" | "sp_defaultdb" | "sp_addlogin" | "sp_droplogin" | "sp_password"
+            | "sp_dropuser" | "sp_defaultdb" | "sp_addlogin" | "sp_droplogin" | "sp_password" | "sp_changedbowner"
         ) {
             cassql_core::det::ensure_writable()?;
+        }
+        // Usuário e papel ficam no banco atual; login e papel de servidor, não.
+        if matches!(short, "sp_addrolemember" | "sp_droprolemember" | "sp_addrole" | "sp_droprole" | "sp_adduser" | "sp_grantdbaccess" | "sp_revokedbaccess" | "sp_dropuser") {
+            crate::check_writable(engine, session, &db)?;
         }
         match short {
             "sp_configure" => {
@@ -2859,14 +3373,17 @@ pub(crate) fn system_proc(
             "sp_addrolemember" | "sp_droprolemember" => {
                 let role = need(get(0, &["rolename"]), "rolename")?;
                 let member = need(get(1, &["membername"]), "membername")?;
-                if !engine.auth.can_manage_principals(&c, &db, false) {
-                    return Err(sql_err(15151, cannot_find("role", &role, "alter")));
-                }
+                check_alter_role(engine, session, &c, &db, &role, true)?;
                 if short == "sp_addrolemember" {
                     engine.auth.add_role_member_ex(&db, &role, &member)?;
                 } else {
                     engine.auth.drop_role_member_ex(&db, &role, &member)?;
                 }
+                Ok(ok_status())
+            }
+            "sp_changedbowner" => {
+                let login = need(get(0, &["loginame"]), "loginame")?;
+                change_database_owner(engine, session, &c, &db, &login)?;
                 Ok(ok_status())
             }
             "sp_addrole" => {
@@ -2879,9 +3396,7 @@ pub(crate) fn system_proc(
             }
             "sp_droprole" => {
                 let role = need(get(0, &["rolename"]), "rolename")?;
-                if !engine.auth.can_manage_principals(&c, &db, false) {
-                    return Err(sql_err(15151, cannot_find("role", &role, "drop")));
-                }
+                check_drop_role(engine, session, &c, &db, &role)?;
                 engine.auth.drop_role_ex(&db, &role)?;
                 Ok(ok_status())
             }
@@ -2891,19 +3406,19 @@ pub(crate) fn system_proc(
                 if !engine.auth.can_manage_principals(&c, &db, true) {
                     return Err(no_perm());
                 }
+                let role = get(2, &["grpname"]).filter(|_| short == "sp_adduser");
+                if let Some(g) = &role {
+                    check_alter_role(engine, session, &c, &db, g, true).map_err(|_| no_perm())?;
+                }
                 engine.auth.create_user_ex(&db, &user, &login, None)?;
-                if short == "sp_adduser" {
-                    if let Some(g) = get(2, &["grpname"]) {
-                        engine.auth.add_role_member_ex(&db, &g, &user)?;
-                    }
+                if let Some(g) = role {
+                    engine.auth.add_role_member_ex(&db, &g, &user)?;
                 }
                 Ok(ok_status())
             }
             "sp_revokedbaccess" | "sp_dropuser" => {
                 let user = need(get(0, &["name_in_db", "name_in_db "]), "name_in_db")?;
-                if !engine.auth.can_manage_principals(&c, &db, true) {
-                    return Err(sql_err(15151, cannot_find("user", &user, "drop")));
-                }
+                check_user(engine, session, &c, &db, &user, "drop", true)?;
                 engine.auth.drop_user_ex(&db, &user)?;
                 Ok(ok_status())
             }
@@ -2929,7 +3444,7 @@ pub(crate) fn system_proc(
             "sp_defaultdb" => {
                 let login = need(get(0, &["loginame"]), "loginame")?;
                 let defdb = need(get(1, &["defdb"]), "defdb")?;
-                if !engine.auth.can_manage_logins(&c) && !login.eq_ignore_ascii_case(&c.login) {
+                if !engine.auth.can_manage_logins(&c) && !is_own_login(&c, &login) {
                     return Err(sql_err(15151, cannot_find("login", &login, "alter")));
                 }
                 let o = LoginOpts { default_db: Some(defdb), ..Default::default() };
@@ -2941,7 +3456,7 @@ pub(crate) fn system_proc(
                 let new = need(param(params, 1, &["new"]).filter(|v| !v.is_null()).map(s), "new")?;
                 let login = get(2, &["loginame"]).unwrap_or_else(|| c.login.clone());
                 let manage = engine.auth.can_manage_logins(&c);
-                if !manage && !login.eq_ignore_ascii_case(&c.login) {
+                if !manage && !is_own_login(&c, &login) {
                     return Err(sql_err(15151, cannot_find("login", &login, "alter")));
                 }
                 let o = LoginOpts { password: Some(new), old_password: old, ..Default::default() };
@@ -2954,10 +3469,12 @@ pub(crate) fn system_proc(
                 let login = get(2, &["loginname"]);
                 match action.as_str() {
                     "update_one" | "auto_fix" => {
-                        if !engine.auth.can_manage_principals(&c, &db, true) {
+                        // db_owner (Learn, sp_change_users_login, Permissions): db_accessadmin entregaria a outro login um usuário db_owner
+                        if !engine.auth.is_dbo(&c, &db) {
                             return Err(no_perm());
                         }
                         cassql_core::det::ensure_writable()?;
+                        crate::check_writable(engine, session, &db)?;
                         let user = need(user, "UserNamePattern")?;
                         let login = login.unwrap_or_else(|| user.clone());
                         engine.auth.alter_user(&db, &user, None, Some(&login), None)?;
@@ -3151,6 +3668,589 @@ mod tests {
             Err(CasError::Sql { number, message }) => Err((number, message)),
             Err(other) => Err((0, other.to_string())),
         }
+    }
+
+    // COR-36: com uma CTE do mesmo nome, o SELECT na tabela alvo do MERGE deixava de ser conferido. O SQL Server 2025 também recusa todos
+    // os de baixo e não muda a tabela: lá o alvo é a CTE, e o erro é da permissão na tabela de dentro (229) ou da coluna que ela não tem (207).
+    // Sem o esquema, o MERGE nem chega à permissão (40517).
+    #[test]
+    fn sec_merge_com_cte_de_mesmo_nome_confere_a_tabela_alvo() {
+        let e = Engine::open(dir("cor36b")).unwrap();
+        prepara(&e, "master", &["CREATE TABLE dbo.a (id INT, v INT, segredo INT)", "INSERT dbo.a VALUES (1, 10, 9001), (2, 20, 9002)", "CREATE TABLE dbo.b (id INT, v INT)", "INSERT dbo.b VALUES (1, 100), (2, 200)"]);
+        for login in ["nenhuma", "so_id", "leitor"] {
+            prepara(&e, "master", &[&format!("CREATE LOGIN {login} WITH PASSWORD = 'Abc12345', CHECK_POLICY = OFF"), &format!("CREATE USER {login} FOR LOGIN {login}"), &format!("GRANT SELECT ON dbo.b TO {login}"), &format!("GRANT INSERT, UPDATE, DELETE ON dbo.a TO {login}")]);
+        }
+        prepara(&e, "master", &["GRANT SELECT (id) ON dbo.a TO so_id", "GRANT SELECT ON dbo.a TO leitor"]);
+        let linhas = || run(&e, &mut sess(&e, "sa", "master"), "SELECT id, v FROM dbo.a ORDER BY id").unwrap().iter().map(|l| l.join(",")).collect::<Vec<_>>().join(" ");
+        let com_cte = |login: &str, sql: &str| run(&e, &mut sess(&e, login, "master"), &format!("WITH a AS (SELECT id, v FROM dbo.b) {sql}")).err().map_or(0, |x| x.0);
+        for (login, sql, erro) in [
+            ("nenhuma", "MERGE a USING dbo.b AS s ON s.id = a.id WHEN MATCHED THEN UPDATE SET v = 1;", 229), ("nenhuma", "MERGE a AS t USING dbo.b AS s ON s.id = t.id WHEN MATCHED THEN DELETE;", 229),
+            ("nenhuma", "MERGE a USING dbo.b AS s ON 1 = 0 WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, 7);", 229), ("nenhuma", "MERGE a USING dbo.b AS s ON s.id = a.id AND a.segredo = 9001 WHEN MATCHED THEN UPDATE SET v = 1;", 229),
+            ("nenhuma", "MERGE dbo.a AS t USING a AS s ON s.id = t.id WHEN MATCHED THEN UPDATE SET v = s.v;", 229),
+            ("so_id", "MERGE a USING dbo.b AS s ON s.id = a.id AND a.segredo = 9001 WHEN MATCHED THEN UPDATE SET v = 1;", 230), ("so_id", "MERGE a AS t USING dbo.b AS s ON s.id = t.id WHEN MATCHED AND t.segredo = 9001 THEN DELETE;", 230),
+            ("so_id", "MERGE a USING dbo.b AS s ON s.id = a.id WHEN MATCHED THEN UPDATE SET v = a.segredo;", 230), ("so_id", "MERGE a USING dbo.b AS s ON s.id = a.id AND EXISTS (SELECT 1 WHERE a.segredo = 9001) WHEN MATCHED THEN DELETE;", 230),
+        ] {
+            let recusa = if sql.starts_with("MERGE a ") { 40517 } else { erro };
+            assert_eq!((com_cte(login, sql), linhas().as_str()), (recusa, "1,10 2,20"), "{login}: {sql}");
+            let com_esquema = sql.replacen("MERGE a ", "MERGE dbo.a ", 1);
+            assert_eq!((com_cte(login, &com_esquema), linhas().as_str()), (erro, "1,10 2,20"), "{login}: {com_esquema}");
+        }
+        // a CTE na origem continua a ser a CTE
+        assert_eq!(com_cte("leitor", "MERGE dbo.a AS t USING a AS s ON s.id = t.id WHEN MATCHED THEN UPDATE SET v = s.v;"), 0);
+        assert_eq!(linhas(), "1,100 2,200");
+    }
+
+    // `WITH a AS (.. FROM b) MERGE a` gravava em `a`; o SQL Server 2025 grava em `b`. Recusado para todo login, sem gravar em nenhuma.
+    #[test]
+    fn sec_merge_recusa_cte_como_alvo() {
+        let e = Engine::open(dir("cor36c")).unwrap();
+        prepara(&e, "master", &["CREATE TABLE dbo.a (id INT, v INT)", "CREATE TABLE dbo.b (id INT, v INT)", "CREATE LOGIN comum WITH PASSWORD = 'Abc12345', CHECK_POLICY = OFF", "CREATE USER comum FOR LOGIN comum",
+            "CREATE PROCEDURE dbo.recusa AS WITH a AS (SELECT id, v FROM dbo.b) MERGE a AS t USING dbo.b AS s ON s.id = t.id WHEN MATCHED THEN UPDATE SET v = 0;", "CREATE PROCEDURE dbo.aceita AS WITH a AS (SELECT id, v FROM dbo.b) MERGE dbo.a AS t USING a AS s ON s.id = t.id WHEN MATCHED THEN UPDATE SET v = s.v;"]);
+        let mut s = sess(&e, "sa", "master");
+        run(&e, &mut s, "CREATE TABLE #a (id INT, v INT); INSERT #a VALUES (1, 7), (2, 8)").unwrap();
+        const CTE: &str = "WITH a AS (SELECT id, v FROM dbo.b)";
+        const GRAVA: &str = "AS t USING dbo.b AS s ON s.id = t.id WHEN MATCHED THEN UPDATE SET v = 0;";
+        // (comando, erro, depois em dbo.a); dbo.b e #a nunca mudam
+        for (sql, erro, depois) in [
+            (format!("{CTE} MERGE a {GRAVA}"), 40517, "1,10 2,20"), (format!("{CTE} MERGE INTO [A] {GRAVA}"), 40517, "1,10 2,20"), (format!("{CTE} MERGE a USING dbo.b AS s ON s.id = a.id WHEN MATCHED THEN DELETE;"), 40517, "1,10 2,20"),
+            (format!("{CTE} MERGE a USING dbo.b AS s ON 1 = 0 WHEN NOT MATCHED THEN INSERT (id, v) VALUES (9, 9);"), 40517, "1,10 2,20"), (format!("WITH z AS (SELECT 1 AS x), a AS (SELECT id, v FROM dbo.b) MERGE a {GRAVA}"), 40517, "1,10 2,20"),
+            ("EXEC dbo.recusa".into(), 40517, "1,10 2,20"), (format!("EXEC('{CTE} MERGE a {GRAVA}')"), 40517, "1,10 2,20"), (format!("WITH #a AS (SELECT id, v FROM dbo.b) MERGE #a {GRAVA}"), 40517, "1,10 2,20"),
+            (format!("{CTE} MERGE dbo.a {GRAVA}"), 0, "1,0 2,0"), (format!("{CTE} MERGE dbo.a AS t USING a AS s ON s.id = t.id WHEN MATCHED THEN UPDATE SET v = s.v;"), 0, "1,100 2,200"), ("EXEC dbo.aceita".into(), 0, "1,100 2,200"),
+            ("WITH z AS (SELECT id, v FROM dbo.b) MERGE a AS t USING z AS s ON s.id = t.id WHEN MATCHED THEN UPDATE SET v = s.v;".into(), 0, "1,100 2,200"), ("MERGE dbo.a AS t USING #a AS s ON s.id = t.id WHEN MATCHED THEN UPDATE SET v = s.v;".into(), 0, "1,7 2,8"),
+        ] {
+            for x in ["DELETE dbo.a", "DELETE dbo.b", "INSERT dbo.a VALUES (1, 10), (2, 20)", "INSERT dbo.b VALUES (1, 100), (2, 200)"] {
+                run(&e, &mut s, x).unwrap();
+            }
+            let r = run(&e, &mut s, &sql);
+            assert_eq!(r.as_ref().err().map_or(0, |x| x.0), erro, "{sql}: {r:?}");
+            let [a, b, temp] = ["dbo.a", "dbo.b", "#a"].map(|t| run(&e, &mut s, &format!("SELECT id, v FROM {t} ORDER BY id")).unwrap().iter().map(|l| l.join(",")).collect::<Vec<_>>().join(" "));
+            assert_eq!([a.as_str(), b.as_str(), temp.as_str()], [depois, "1,100 2,200", "1,7 2,8"], "{sql}");
+        }
+        // sem permissão nenhuma, a resposta é a mesma para a tabela que existe e para a que não existe
+        let [existe, nao_existe] = ["a", "nada"].map(|n| run(&e, &mut sess(&e, "comum", "master"), &format!("WITH {n} AS (SELECT 1 AS id, 2 AS v) MERGE {n} {GRAVA}")).unwrap_err());
+        assert_eq!(existe.0, 40517);
+        assert_eq!(existe.1.replace("'a'", "'nada'"), nao_existe.1);
+    }
+
+    // COR-33: a permissão era conferida na tabela do alias, e a gravação ia para a tabela que tem o nome dele. Os resultados são os
+    // do SQL Server 2025, menos o 4405, que lá grava na tabela de dentro.
+    #[test]
+    fn sec_alias_igual_a_outra_tabela_grava_onde_a_permissao_foi_conferida() {
+        let e = Engine::open(dir("cor33")).unwrap();
+        let sa = |sql: &str| run(&e, &mut sess(&e, "sa", "master"), sql).unwrap_or_else(|x| panic!("{sql}: {x:?}"));
+        for sql in ["CREATE LOGIN comum WITH PASSWORD = 'Abc12345', CHECK_POLICY = OFF", "CREATE USER comum FOR LOGIN comum", "CREATE SCHEMA rh", "CREATE TABLE dbo.minha (id INT PRIMARY KEY, v INT)",
+            "CREATE TABLE dbo.secreta (id INT PRIMARY KEY, v INT)", "CREATE TABLE rh.secreta (id INT PRIMARY KEY, v INT)", "CREATE TABLE dbo.reg (id INT, v INT)", "CREATE SYNONYM dbo.sin FOR dbo.minha",
+            "CREATE VIEW dbo.vis AS SELECT v AS valor FROM dbo.minha WHERE id > 1", "CREATE VIEW dbo.gat AS SELECT id, v FROM dbo.minha", "CREATE TRIGGER dbo.g1 ON dbo.minha AFTER UPDATE AS INSERT dbo.reg SELECT id, v FROM inserted",
+            "CREATE TRIGGER dbo.g2 ON dbo.secreta AFTER UPDATE AS INSERT dbo.reg VALUES (-1, -1)", "CREATE TRIGGER dbo.g3 ON dbo.gat INSTEAD OF DELETE AS INSERT dbo.reg SELECT id, 0 FROM deleted"] {
+            sa(sql);
+        }
+        for tabela in ["dbo.minha", "rh.secreta", "dbo.vis", "dbo.gat"] {
+            for perm in ["SELECT", "UPDATE", "DELETE"] {
+                sa(&format!("GRANT {perm} ON {tabela} TO comum"));
+            }
+        }
+        let texto = |linhas: Vec<Vec<String>>| linhas.iter().map(|l| l.join(",")).collect::<Vec<_>>().join(" ");
+        const TEMP: &str = "CREATE TABLE #t (id INT, v INT); INSERT #t VALUES (1, 1), (2, 2); ";
+        // (comando, erro, o que ele devolve, minha, rh.secreta, reg)
+        for (sql, erro, saida, minha, rh, reg) in [
+            ("UPDATE secreta SET v = 9 FROM dbo.minha secreta", 0, "", "1,9 2,9", "", "1,9 2,9"),
+            ("UPDATE [SECRETA] SET v = v + 5 OUTPUT deleted.v FROM dbo.minha AS secreta WHERE secreta.id = 2", 0, "2", "1,1 2,7", "", "2,7"),
+            ("DELETE secreta OUTPUT deleted.id FROM dbo.minha SECRETA WHERE id = 1", 0, "1", "2,2", "", ""),
+            ("DELETE TOP (1) secreta FROM dbo.minha secreta", 0, "", "2,2", "", ""),
+            ("UPDATE secreta SET v = 9 FROM rh.secreta x JOIN dbo.minha secreta ON x.id = secreta.id AND x.id = 1", 0, "", "1,9 2,2", "", "1,9"),
+            ("UPDATE secreta SET v = 9 FROM (rh.secreta x JOIN dbo.minha secreta ON x.id = secreta.id AND x.id = 1)", 0, "", "1,9 2,2", "", "1,9"),
+            ("UPDATE secreta SET v = 9 FROM dbo.sin secreta WHERE id = 1", 0, "", "1,9 2,2", "", "1,9"),
+            ("UPDATE secreta SET v = 9 FROM rh.secreta", 0, "", "", "1,9 2,9", ""),
+            ("DELETE secreta FROM rh.secreta WHERE id = 2", 0, "", "", "1,1", ""),
+            // a view não mostra a chave da tabela, e o filtro dela vale
+            ("UPDATE secreta SET valor = 9 FROM dbo.vis secreta", 0, "", "1,1 2,9", "", "2,9"),
+            ("DELETE secreta FROM dbo.vis secreta JOIN rh.secreta x ON x.v = secreta.valor", 0, "", "1,1", "", ""),
+            ("DELETE secreta FROM dbo.gat secreta WHERE secreta.id = 2", 0, "", "", "", "2,0"),
+            ("DELETE secreta FROM dbo.gat secreta JOIN rh.secreta x ON x.id = secreta.id", 415, "", "", "", ""),
+            ("EXEC('UPDATE secreta SET v = 9 FROM dbo.minha secreta WHERE id = 1')", 0, "", "1,9 2,2", "", "1,9"),
+            ("#UPDATE secreta SET v = secreta.v + x.v FROM #t secreta JOIN rh.secreta x ON x.id = secreta.id WHERE x.id = 2; SELECT * FROM #t", 0, "1,1 2,4", "", "", ""),
+            ("#DELETE secreta FROM #t secreta WHERE id = 1; SELECT * FROM #t", 0, "2,2", "", "", ""),
+            ("#DELETE #t FROM #t JOIN rh.secreta x ON x.id = #t.id AND x.id = 1; SELECT * FROM #t", 0, "2,2", "", "", ""),
+            ("#DELETE #t FROM rh.secreta x WHERE x.id = #t.id AND x.id = 1; SELECT * FROM #t", 0, "2,2", "", "", ""),
+            ("#UPDATE #t SET v = 9 FROM dbo.minha #t WHERE id = 1; SELECT * FROM #t", 0, "1,1 2,2", "1,9 2,2", "", "1,9"),
+            ("DECLARE @t TABLE (id INT, v INT); INSERT @t VALUES (1, 1); UPDATE secreta SET v = 9 FROM @t secreta; SELECT * FROM @t", 0, "1,9", "", "", ""),
+            // sem permissão na tabela gravada
+            ("UPDATE minha SET v = 9 FROM dbo.secreta minha", 229, "", "", "", ""),
+            ("DELETE minha FROM dbo.secreta minha", 229, "", "", "", ""),
+            ("UPDATE secreta SET v = 9 FROM dbo.minha x WHERE x.id = 1", 229, "", "", "", ""),
+            ("UPDATE secreta SET v = 9", 229, "", "", "", ""),
+            ("MERGE dbo.secreta AS minha USING dbo.minha AS o ON minha.id = o.id WHEN MATCHED THEN DELETE;", 229, "", "", "", ""),
+            ("MERGE dbo.minha AS secreta USING rh.secreta AS o ON secreta.id = o.id AND o.id = 1 WHEN MATCHED THEN DELETE;", 0, "", "2,2", "", ""),
+            // alvo que não dá para saber, ou que o motor não grava
+            ("UPDATE dbo.secreta SET v = 9 FROM dbo.minha secreta", 1012, "", "", "", ""),
+            ("UPDATE secreta SET v = 9 FROM dbo.minha secreta JOIN rh.secreta secreta ON 1 = 1", 1011, "", "", "", ""),
+            ("UPDATE secreta SET v = 9 FROM rh.secreta CROSS JOIN dbo.secreta", 1013, "", "", "", ""),
+            ("UPDATE minha SET v = 9 FROM dbo.minha x JOIN dbo.minha y ON x.id = y.id", 8154, "", "", "", ""),
+            ("WITH c AS (SELECT id, v FROM dbo.minha) UPDATE secreta SET v = 9 FROM c secreta", 4405, "", "", "", ""),
+            ("DELETE secreta FROM (SELECT id, v FROM dbo.minha) secreta", 4405, "", "", "", ""),
+        ] {
+            for x in ["DISABLE TRIGGER g1 ON dbo.minha", "DELETE dbo.minha", "DELETE dbo.secreta", "DELETE rh.secreta", "DELETE dbo.reg", "INSERT dbo.minha VALUES (1, 1), (2, 2)",
+                "INSERT dbo.secreta VALUES (1, 1), (2, 2)", "INSERT rh.secreta VALUES (1, 1), (2, 2)", "ENABLE TRIGGER g1 ON dbo.minha"] {
+                sa(x);
+            }
+            let lote = sql.strip_prefix('#').map_or(sql.to_string(), |resto| format!("{TEMP}{resto}"));
+            let feito = run(&e, &mut sess(&e, "comum", "master"), &lote);
+            assert_eq!(feito.as_ref().err().map_or(0, |x| x.0), erro, "{sql}: {feito:?}");
+            assert_eq!(texto(feito.unwrap_or_default()), saida, "{sql}");
+            let le = |tabela: &str| texto(sa(&format!("SELECT id, v FROM {tabela} ORDER BY id")));
+            let igual = |x: &str| if x.is_empty() { "1,1 2,2".to_string() } else { x.to_string() };
+            assert_eq!(le("dbo.secreta"), "1,1 2,2", "{sql}: gravou sem permissão");
+            assert_eq!((le("dbo.minha"), le("rh.secreta"), le("dbo.reg")), (igual(minha), igual(rh), reg.to_string()), "{sql}");
+        }
+    }
+
+    // COR-33: a coluna que a view esconde não é citável nem devolvida, e o alias do alvo conta na conferência por coluna.
+    #[test]
+    fn sec_alvo_com_alias_nao_le_coluna_escondida() {
+        let e = Engine::open(dir("cor33b")).unwrap();
+        prepara(&e, "master", &["CREATE LOGIN comum WITH PASSWORD = 'Abc12345', CHECK_POLICY = OFF", "CREATE USER comum FOR LOGIN comum", "CREATE TABLE dbo.emp (id INT PRIMARY KEY, v INT, salario INT)",
+            "CREATE TABLE dbo.t (id INT PRIMARY KEY, v INT, segredo INT)", "CREATE TABLE dbo.b (id INT PRIMARY KEY)", "CREATE VIEW dbo.vis AS SELECT v AS valor FROM dbo.emp", "CREATE VIEW dbo.tudo AS SELECT * FROM dbo.emp",
+            "GRANT SELECT, UPDATE, DELETE ON dbo.vis TO comum", "GRANT SELECT, UPDATE ON dbo.tudo TO comum", "GRANT SELECT ON dbo.b TO comum", "GRANT UPDATE, DELETE ON dbo.t TO comum", "GRANT SELECT (id) ON dbo.t TO comum", "GRANT SELECT (v) ON dbo.t TO comum"]);
+        let renova = || prepara(&e, "master", &["DELETE dbo.emp", "DELETE dbo.t", "DELETE dbo.b", "INSERT dbo.emp VALUES (1, 10, 7001), (2, 10, 7002)", "INSERT dbo.t VALUES (1, 10, 8001), (2, 20, 8002)", "INSERT dbo.b VALUES (1)"]);
+        let tudo = || run(&e, &mut sess(&e, "sa", "master"), "SELECT * FROM dbo.emp ORDER BY id; SELECT * FROM dbo.t ORDER BY id").unwrap();
+        renova();
+        let antes = tudo();
+        for (sql, erros) in [
+            ("UPDATE x SET valor = x.[$base$salario] FROM dbo.vis x", &[207, 4104][..]), ("UPDATE x SET valor = [$base$id] FROM dbo.vis x", &[207]),
+            ("UPDATE x SET valor = 1 FROM dbo.vis x WHERE x.[$base$salario] = 7001", &[207, 4104]), ("UPDATE x SET valor = 1 OUTPUT x.[$base$salario] FROM dbo.vis x", &[207, 4104]),
+            ("UPDATE x SET valor = 1 FROM dbo.vis x JOIN dbo.b ON x.[$base$id] = b.id", &[207, 4104]), ("UPDATE x SET valor = (SELECT x.[$base$salario]) FROM dbo.vis x", &[207, 4104]),
+            ("UPDATE x SET valor = 1 FROM dbo.vis x WHERE EXISTS (SELECT 1 FROM dbo.b WHERE x.[$base$salario] = 7001)", &[207, 4104]), ("UPDATE x SET valor = (SELECT x.*) FROM dbo.vis x", &[4104]),
+            ("DELETE x FROM dbo.vis x WHERE x.salario = 7001", &[207, 4104]), ("UPDATE x SET valor = salario FROM dbo.vis x", &[207]),
+            ("UPDATE x SET salario = 1 FROM dbo.vis x", &[207]), ("UPDATE x SET valor = 1 OUTPUT deleted.salario FROM dbo.vis x", &[207, 4104]), ("DELETE x OUTPUT (SELECT deleted.salario) FROM dbo.vis x", &[207, 4104]),
+            ("UPDATE dbo.t SET v = x.segredo FROM dbo.t x", &[230]), ("UPDATE t SET v = x.segredo FROM dbo.t x", &[230]), ("UPDATE dbo.t SET v = 1 FROM dbo.t x WHERE x.segredo = 8001", &[230]),
+            ("UPDATE dbo.t SET v = (SELECT x.segredo) FROM dbo.t x", &[230]), ("DELETE dbo.t FROM dbo.t x WHERE x.segredo = 8001", &[230]),
+        ] {
+            let r = run(&e, &mut sess(&e, "comum", "master"), sql);
+            assert!(r.as_ref().is_err_and(|x| erros.contains(&x.0)), "{sql}: {r:?}");
+            assert_eq!(tudo(), antes, "{sql}");
+        }
+        // o que a view mostra vale, com o nome dela; as duas linhas são iguais na view e continuam distintas na tabela
+        for (sql, saida, emp) in [
+            ("UPDATE x SET valor = x.valor + 1 OUTPUT inserted.valor, deleted.valor FROM dbo.vis x WHERE x.valor = 10", "11,10 11,10", "1,11,7001 2,11,7002"),
+            ("UPDATE x SET valor = 5 OUTPUT inserted.* FROM dbo.vis x JOIN dbo.b ON b.id = 1", "5 5", "1,5,7001 2,5,7002"), ("DELETE x OUTPUT deleted.* FROM dbo.vis x", "10 10", ""),
+            ("UPDATE x SET salario = x.id OUTPUT deleted.* FROM dbo.tudo x WHERE x.id = 2", "2,10,7002", "1,10,7001 2,10,2"), ("UPDATE vis SET valor = 6 FROM dbo.b WHERE b.id = 1", "", "1,6,7001 2,6,7002"),
+        ] {
+            renova();
+            let texto = |r: Vec<Vec<String>>| r.iter().map(|l| l.join(",")).collect::<Vec<_>>().join(" ");
+            let r = run(&e, &mut sess(&e, "comum", "master"), sql).unwrap_or_else(|x| panic!("{sql}: {x:?}"));
+            assert_eq!((texto(r), texto(run(&e, &mut sess(&e, "sa", "master"), "SELECT * FROM dbo.emp ORDER BY id").unwrap())), (saida.to_string(), emp.to_string()), "{sql}");
+        }
+    }
+
+    // COR-39: pela view sem FROM, o comando citava, gravava e devolvia as colunas que ela esconde. Resultados do SQL Server 2025.
+    #[test]
+    fn sec_view_sem_from_so_da_acesso_ao_que_mostra() {
+        let e = dois_bancos("cor39");
+        prepara(&e, "fb", &["CREATE TABLE dbo.alvo (id INT, v INT)", "INSERT dbo.alvo VALUES (1, 10)", "GRANT INSERT, UPDATE, DELETE ON dbo.alvo TO leitora"]);
+        prepara(&e, "fa", &["CREATE TABLE dbo.emp (id INT IDENTITY(1,1) PRIMARY KEY, v INT, salario INT DEFAULT 5)", "CREATE TABLE dbo.b (id INT)", "INSERT dbo.b VALUES (1)", "CREATE TABLE dbo.reg (id INT, v INT)",
+            "CREATE VIEW dbo.vis AS SELECT v AS valor FROM dbo.emp", "CREATE VIEW dbo.troca AS SELECT id, v AS salario, salario AS v FROM dbo.emp", "CREATE VIEW dbo.filtra AS SELECT e.v AS valor FROM dbo.emp AS e WHERE e.salario = 7001",
+            "CREATE VIEW dbo.vchk AS SELECT v AS valor FROM dbo.emp WHERE v < 50 WITH CHECK OPTION", "CREATE VIEW dbo.vio AS SELECT id, v AS valor FROM dbo.emp", "CREATE TRIGGER dbo.g ON dbo.vio INSTEAD OF INSERT AS INSERT dbo.reg SELECT id, valor FROM inserted",
+            "CREATE VIEW dbo.vv AS SELECT valor AS x FROM dbo.vis", "CREATE VIEW dbo.longe AS SELECT id, v AS x FROM fb.dbo.alvo", "CREATE USER grava WITHOUT LOGIN", "GRANT SELECT ON dbo.b TO leitora", "GRANT SELECT ON dbo.b TO grava"]);
+        for view in ["vis", "troca", "filtra", "vchk", "vio", "vv", "longe"] {
+            prepara(&e, "fa", &[&format!("GRANT SELECT, INSERT, UPDATE, DELETE ON dbo.{view} TO leitora"), &format!("GRANT INSERT, UPDATE, DELETE ON dbo.{view} TO grava")]);
+        }
+        let texto = |r: Vec<Vec<String>>| r.iter().map(|l| l.join(",")).collect::<Vec<_>>().join(" ");
+        const ANTES: &str = "1,10,7001 2,20,7002";
+        // (usuário, comando, erros aceitos, saída, dbo.emp depois; vazio = não mudou)
+        for (quem, sql, erros, saida, emp) in [
+            ("leitora", "UPDATE dbo.vis SET valor = salario", &[207][..], "", ""), ("leitora", "UPDATE dbo.vis SET valor = emp.salario", &[4104], "", ""), ("leitora", "UPDATE dbo.vis SET valor = vis.salario", &[207, 4104], "", ""),
+            ("leitora", "UPDATE dbo.vis SET valor = 1 WHERE salario = 7001", &[207], "", ""), ("leitora", "UPDATE dbo.vis SET salario = 1", &[207], "", ""), ("leitora", "UPDATE dbo.vis SET valor = (SELECT salario)", &[207], "", ""),
+            ("leitora", "UPDATE dbo.vis SET valor = 1 WHERE EXISTS (SELECT 1 FROM dbo.b WHERE b.id = emp.id)", &[4104], "", ""), ("leitora", "UPDATE dbo.vis SET valor = 1 OUTPUT deleted.salario", &[207, 4104], "", ""),
+            ("leitora", "DELETE dbo.vis WHERE id = 1", &[207], "", ""), ("leitora", "DELETE dbo.vis OUTPUT deleted.salario", &[207, 4104], "", ""), ("leitora", "INSERT dbo.vis (salario) VALUES (1)", &[207], "", ""),
+            ("leitora", "INSERT dbo.vis (valor) OUTPUT inserted.salario VALUES (8)", &[207, 4104], "", ""), ("leitora", "INSERT dbo.vio (id, salario) VALUES (3, 3)", &[207], "", ""), ("leitora", "UPDATE dbo.vv SET x = 1", &[208], "", ""),
+            ("leitora", "UPDATE dbo.vis SET valor = valor + 1 OUTPUT deleted.valor, inserted.valor WHERE vis.valor = 10", &[0], "10,11", "1,11,7001 2,20,7002"), ("leitora", "UPDATE dbo.vis SET valor = 5 OUTPUT inserted.*", &[0], "5 5", "1,5,7001 2,5,7002"),
+            ("leitora", "DELETE dbo.vis OUTPUT deleted.* WHERE valor = 20", &[0], "20", "1,10,7001"), ("leitora", "DELETE TOP (1) dbo.vis; SELECT @@ROWCOUNT", &[0], "1", "2,20,7002"),
+            ("leitora", "UPDATE dbo.troca SET v = salario OUTPUT deleted.v, inserted.v WHERE salario = 10", &[0], "7001,10", "1,10,10 2,20,7002"), ("leitora", "UPDATE dbo.troca SET salario = v", &[0], "", "1,7001,7001 2,7002,7002"),
+            ("leitora", "UPDATE dbo.filtra SET valor += 1 OUTPUT deleted.valor; SELECT @@ROWCOUNT", &[0], "10 1", "1,11,7001 2,20,7002"), ("leitora", "DELETE dbo.filtra WHERE valor = 20; SELECT @@ROWCOUNT", &[0], "0", ""),
+            ("leitora", "UPDATE dbo.vchk SET valor = 40 WHERE valor = 10", &[0], "", "1,40,7001 2,20,7002"), ("leitora", "UPDATE dbo.vchk SET valor = 60 WHERE valor = 10", &[550], "", ""),
+            ("leitora", "UPDATE dbo.vis SET valor = (SELECT MAX(b.id) FROM dbo.b WHERE b.id < valor)", &[0], "", "1,1,7001 2,1,7002"), ("leitora", "INSERT dbo.vis OUTPUT inserted.* VALUES (8); SELECT @@ROWCOUNT, SCOPE_IDENTITY()", &[0], "8 1,3", "1,10,7001 2,20,7002 3,8,5"),
+            // quem só grava: livre enquanto não lê coluna
+            ("grava", "UPDATE dbo.vis SET valor = 1", &[0], "", "1,1,7001 2,1,7002"), ("grava", "UPDATE dbo.vis SET valor = 1 WHERE 1 = 1", &[0], "", "1,1,7001 2,1,7002"), ("grava", "DELETE dbo.filtra", &[0], "", "2,20,7002"),
+            ("grava", "INSERT dbo.vis VALUES (8)", &[0], "", "1,10,7001 2,20,7002 3,8,5"), ("grava", "UPDATE dbo.vis SET valor = valor + 1", &[229, 230], "", ""), ("grava", "UPDATE dbo.vis SET valor += 1", &[229, 230], "", ""),
+            ("grava", "UPDATE dbo.vis SET valor = 1 WHERE valor = 10", &[229, 230], "", ""), ("grava", "UPDATE dbo.vis SET valor = 1 OUTPUT inserted.valor", &[229, 230], "", ""), ("grava", "DELETE dbo.vis WHERE valor = 10", &[229, 230], "", ""),
+            ("grava", "DELETE dbo.vis OUTPUT deleted.*", &[229, 230], "", ""), ("grava", "INSERT dbo.vis OUTPUT inserted.valor VALUES (8)", &[229, 230], "", ""), ("grava", "UPDATE dbo.vis SET valor = (SELECT MAX(b.id) FROM dbo.b WHERE b.id < valor)", &[229, 230], "", ""),
+        ] {
+            prepara(&e, "fa", &["TRUNCATE TABLE dbo.emp", "INSERT dbo.emp (v, salario) VALUES (10, 7001), (20, 7002)"]);
+            let mut s = sess(&e, if quem == "grava" { "sa" } else { quem }, "fa");
+            if quem == "grava" {
+                run(&e, &mut s, "EXECUTE AS USER = 'grava'").unwrap();
+            }
+            let r = run(&e, &mut s, sql);
+            assert!(erros.contains(&r.as_ref().err().map_or(0, |x| x.0)), "{quem}: {sql}: {r:?}");
+            assert_eq!(texto(r.unwrap_or_default()), saida, "{sql}");
+            assert_eq!(texto(run(&e, &mut sess(&e, "sa", "fa"), "SELECT * FROM dbo.emp ORDER BY id").unwrap()), if emp.is_empty() { ANTES } else { emp }, "{sql}");
+        }
+        assert_eq!(run(&e, &mut sess(&e, "sa", "fa"), "SELECT COUNT(*) FROM dbo.reg").unwrap(), vec![vec!["0"]]);
+        // a tabela de outro banco exige SELECT só nas colunas lidas, com o nome que elas têm lá
+        casos(&e, &[
+            ("leitora", "fa", "UPDATE dbo.longe SET x = 1", 0), ("leitora", "fa", "INSERT dbo.longe VALUES (2, 2)", 0), ("leitora", "fa", "UPDATE dbo.longe SET x = x + 1", 229), ("leitora", "fa", "UPDATE dbo.longe SET x += 1", 229),
+            ("leitora", "fa", "DELETE dbo.longe WHERE x = 1", 229), ("leitora", "fa", "DELETE dbo.longe OUTPUT deleted.x", 229), ("leitora", "fa", "INSERT dbo.longe OUTPUT inserted.x VALUES (3, 3)", 229),
+            ("leitora", "fa", "UPDATE dbo.longe SET x = 1 WHERE EXISTS (SELECT 1 FROM dbo.b WHERE b.id = x)", 229), ("leitora", "fa", "UPDATE dbo.longe SET x = 1 WHERE EXISTS (SELECT 1 FROM dbo.b)", 0),
+        ]);
+        prepara(&e, "fb", &["GRANT SELECT (v) ON dbo.alvo TO leitora"]);
+        casos(&e, &[("leitora", "fa", "UPDATE dbo.longe SET x = x + 1", 0), ("leitora", "fa", "DELETE dbo.longe WHERE id = 99", 230), ("leitora", "fa", "DELETE dbo.longe", 0)]);
+    }
+
+    // COR-40: com o alvo fora do FROM, só mudavam as linhas dele iguais às do FROM. Resultados do SQL Server 2025.
+    #[test]
+    fn sec_alvo_fora_do_from_e_produto_cartesiano() {
+        let e = Engine::open(dir("cor40")).unwrap();
+        prepara(&e, "master", &["CREATE TABLE dbo.a (id INT PRIMARY KEY, v INT)", "CREATE TABLE dbo.b (id INT PRIMARY KEY, v INT)", "INSERT dbo.b VALUES (1, 10), (2, 99)", "CREATE TABLE dbo.b2 (k INT PRIMARY KEY, x INT)", "INSERT dbo.b2 VALUES (1, 1), (2, 2)",
+            "CREATE TABLE dbo.dec (k DECIMAL(5,1), x INT)", "INSERT dbo.dec VALUES (2.0, 7), (NULL, 8)", "CREATE VIEW dbo.vis AS SELECT v AS valor FROM dbo.a WHERE id > 1"]);
+        let sa = |sql: &str| run(&e, &mut sess(&e, "sa", "master"), sql);
+        for (sql, erro, depois) in [
+            ("UPDATE a SET v = 9 FROM dbo.b WHERE b.id = 1", 0, "1,9 2,9"), ("UPDATE dbo.a SET v = 9 FROM dbo.b WHERE b.id = 1", 0, "1,9 2,9"), ("UPDATE a SET v = 9 FROM dbo.b2 WHERE b2.k = 1", 0, "1,9 2,9"),
+            ("UPDATE a SET v = b.v FROM dbo.b WHERE b.id = 2", 0, "1,99 2,99"), ("UPDATE a SET v = b.v FROM dbo.b WHERE b.id = a.id", 0, "1,10 2,99"), ("UPDATE a SET v = b2.x FROM dbo.b2 WHERE b2.k = a.id", 0, "1,1 2,2"),
+            ("UPDATE a SET v = a.v + b.v FROM dbo.b WHERE b.id = a.id AND a.id = 1", 0, "1,20 2,20"), ("UPDATE a SET v = 9 FROM dbo.b WHERE b.id = 77", 0, "1,10 2,20"), ("DELETE a FROM dbo.b WHERE b.id = 1", 0, ""),
+            ("DELETE a FROM dbo.b2 WHERE b2.k = a.id AND b2.x = 2", 0, "1,10"), ("DELETE FROM a FROM dbo.b WHERE b.id = a.id AND b.v = 99", 0, "1,10"), ("UPDATE a SET v = 9 FROM dbo.b JOIN dbo.b2 ON b2.k = b.id WHERE b.id = a.id AND b2.x = 1", 0, "1,9 2,20"),
+            ("UPDATE TOP (1) a SET v = 9 FROM dbo.b WHERE b.id = 1 AND a.id = 2", 0, "1,10 2,9"), ("UPDATE a SET v = 9 FROM dbo.b WHERE a.v < b.v AND b.id = 2 AND a.id > 1", 0, "1,10 2,9"), ("UPDATE a SET v = 9 FROM dbo.b WHERE id = 1", 209, "1,10 2,20"),
+            // chaves de tipos diferentes e NULL
+            ("UPDATE a SET v = dec.x FROM dbo.dec WHERE dec.k = a.id", 0, "1,10 2,7"),
+            // o alvo presente no FROM continua como antes, e a view segue a mesma regra
+            ("UPDATE a SET v = 9 FROM dbo.a JOIN dbo.b ON b.id = a.id WHERE b.v = 99", 0, "1,10 2,9"), ("UPDATE a SET v = 9 FROM dbo.a x WHERE x.id = 1", 0, "1,9 2,20"),
+            ("UPDATE vis SET valor = b.v FROM dbo.b WHERE b.id = 2", 0, "1,10 2,99"), ("DELETE vis FROM dbo.b WHERE b.id = 1 AND vis.valor = 20", 0, "1,10"),
+        ] {
+            sa("DELETE dbo.a").unwrap();
+            sa("INSERT dbo.a VALUES (1, 10), (2, 20)").unwrap();
+            let r = sa(sql);
+            assert_eq!(r.as_ref().err().map_or(0, |x| x.0), erro, "{sql}: {r:?}");
+            assert_eq!(sa("SELECT id, v FROM dbo.a ORDER BY id").unwrap().iter().map(|l| l.join(",")).collect::<Vec<_>>().join(" "), depois, "{sql}");
+        }
+    }
+
+    // COR-40: a busca por chave tem de achar os mesmos pares que o `=`; `NOT (x <> y)` compara par a par.
+    #[test]
+    fn sec_alvo_fora_do_from_acha_os_mesmos_pares_sem_a_chave() {
+        let e = Engine::open(dir("cor40b")).unwrap();
+        let sa = |sql: &str| run(&e, &mut sess(&e, "sa", "master"), sql).unwrap_or_else(|x| panic!("{sql}: {x:?}"));
+        let mut erradas = Vec::new();
+        // (tipo do alvo, tipo no FROM, valores do alvo, valores no FROM, linhas do alvo; `?` = só exige que as duas formas concordem)
+        for (alvo, origem, p, f, esperado) in [
+            ("VARCHAR(10)", "VARCHAR(10)", &["'a'", "'b  '", "'C'", "'d'"][..], &["'a  '", "'b'", "'c'"][..], "1 2 3"), ("CHAR(6)", "VARCHAR(6)", &["'ab'", "'cd'"], &["'ab'", "'CD '"], "1 2"),
+            ("NVARCHAR(10)", "NVARCHAR(10)", &["N'AÇÃO'", "N'Açao'", "N'ΟΔΟΣ'", "N'İ'"], &["N'ação'", "N'οδοσ'", "N'i'"], "1 3"), ("VARCHAR(10)", "NVARCHAR(10)", &["'ação '"], &["N'AÇÃO'"], "1"),
+            ("VARCHAR(10) COLLATE Latin1_General_CS_AS", "VARCHAR(10)", &["'a'", "'B'"], &["'A'", "'B'"], "?"), ("VARCHAR(10) COLLATE Latin1_General_BIN2", "VARCHAR(10) COLLATE Latin1_General_BIN2", &["'a'", "'b '"], &["'A'", "'b'"], "?"),
+            ("DECIMAL(9,2)", "DECIMAL(9,4)", &["1.50", "-2.00", "0.00", "3.25"], &["1.5000", "-2.0000", "0.0000", "3.2501"], "1 2 3"), ("MONEY", "DECIMAL(9,2)", &["1.50"], &["1.50"], "1"), ("INT", "DECIMAL(9,2)", &["1", "2"], &["1.00", "2.50"], "1"),
+            ("FLOAT", "FLOAT", &["-0e0", "1.5e0"], &["0e0", "1.5e0"], "1 2"), ("REAL", "FLOAT", &["0.5", "0.1"], &["0.5", "0.1"], "?"), ("INT", "FLOAT", &["1", "2"], &["1e0", "2.5e0"], "1"), ("INT", "BIGINT", &["1", "-1"], &["1", "-1"], "1 2"), ("BIT", "INT", &["1", "0"], &["1"], "1"),
+            ("DATE", "DATETIME", &["'2026-01-02'", "'2026-01-03'"], &["'2026-01-02'", "'2026-01-03 10:00'"], "1"), ("DATETIME2", "DATETIME", &["'2026-01-02 10:00'"], &["'2026-01-02 10:00'"], "1"),
+            ("DATETIMEOFFSET", "DATETIMEOFFSET", &["'2026-01-02T10:00:00+00:00'"], &["'2026-01-02T12:00:00+02:00'"], "1"), ("UNIQUEIDENTIFIER", "UNIQUEIDENTIFIER", &["'6f9619ff-8b86-d011-b42d-00c04fc964ff'"], &["'6F9619FF-8B86-D011-B42D-00C04FC964FF'"], "1"),
+            ("VARBINARY(4)", "VARBINARY(4)", &["0x01", "0x0100"], &["0x0100"], "?"), ("INT", "VARCHAR(5)", &["1", "2", "3"], &["'1'", "'02'", "'7'"], "1 2"), ("VARCHAR(5)", "INT", &["'1'", "'02'", "'7'"], &["1", "2", "3"], "1 2"), ("INT", "INT", &["NULL", "1"], &["NULL", "1"], "2"),
+        ] {
+            for x in ["DROP TABLE IF EXISTS dbo.p", "DROP TABLE IF EXISTS dbo.f"] {
+                sa(x);
+            }
+            sa(&format!("CREATE TABLE dbo.p (id INT, x {alvo}, ok INT)"));
+            sa(&format!("CREATE TABLE dbo.f (x {origem})"));
+            for (i, v) in p.iter().enumerate() {
+                sa(&format!("INSERT dbo.p VALUES ({}, {v}, 0)", i + 1));
+            }
+            for v in f {
+                sa(&format!("INSERT dbo.f VALUES ({v})"));
+            }
+            let achadas = |filtro: &str| {
+                sa("UPDATE dbo.p SET ok = 0");
+                sa(&format!("UPDATE p SET ok = 1 FROM dbo.f WHERE {filtro}"));
+                sa("SELECT id FROM dbo.p WHERE ok = 1 ORDER BY id").iter().map(|l| l.join(",")).collect::<Vec<_>>().join(" ")
+            };
+            let (com, sem) = (achadas("f.x = p.x"), achadas("NOT (f.x <> p.x)"));
+            if com != sem || (esperado != "?" && com != esperado) {
+                erradas.push(format!("{alvo} e {origem}: com a chave [{com}], par a par [{sem}], esperado [{esperado}]"));
+            }
+        }
+        assert!(erradas.is_empty(), "\n{}", erradas.join("\n"));
+
+        prepara(&e, "master", &["CREATE TABLE dbo.a (id INT, v INT)", "CREATE TABLE dbo.b (id INT, v INT)", "INSERT dbo.b VALUES (1, 10), (2, 99)", "CREATE TABLE dbo.vz (id INT, v INT)"]);
+        for (sql, depois) in [
+            ("UPDATE a SET v = 9 FROM dbo.b WHERE b.id = 1 AND EXISTS (SELECT 1 FROM dbo.b z WHERE z.id = a.id AND z.v = 99)", "1,10 2,9"), ("UPDATE a SET v = 9 FROM dbo.b WHERE b.id = 2 AND b.v > (SELECT MAX(z.v) FROM dbo.a z WHERE z.id = a.id) + 80", "1,9 2,20"),
+            ("UPDATE a SET v = 9 FROM dbo.b WHERE (a.id = 1 AND b.id = 2) OR a.v = b.v + 500", "1,9 2,20"), ("UPDATE a SET v = 9 FROM dbo.b WHERE a.v = b.v OR a.id = b.id - 1", "1,9 2,20"),
+            ("WITH c AS (SELECT id, v FROM dbo.b WHERE v = 99) UPDATE a SET v = c.v FROM c WHERE c.id = a.id", "1,10 2,99"), ("WITH c AS (SELECT id FROM dbo.b WHERE v = 99) DELETE a FROM c WHERE c.id = a.id", "1,10"),
+            ("UPDATE a SET v = 1 FROM dbo.b", "1,1 2,1"), ("DELETE a FROM dbo.b", ""), ("UPDATE a SET v = 1 FROM dbo.vz", "1,10 2,20"), ("DELETE a FROM dbo.vz", "1,10 2,20"), ("UPDATE vz SET v = 1 FROM dbo.a", "1,10 2,20"),
+        ] {
+            sa("DELETE dbo.a");
+            sa("INSERT dbo.a VALUES (1, 10), (2, 20)");
+            sa(sql);
+            assert_eq!(sa("SELECT id, v FROM dbo.a ORDER BY id").iter().map(|l| l.join(",")).collect::<Vec<_>>().join(" "), depois, "{sql}");
+        }
+    }
+
+    // COR-40: o FROM tem menos de 1.024 linhas, e o cancelamento só é visto se a conta dos pares seguir de uma linha do alvo para a outra.
+    #[test]
+    fn sec_alvo_fora_do_from_para_no_cancelamento_menos_no_raft() {
+        use cassql_core::det;
+        let e = Engine::open(dir("cor40c")).unwrap();
+        let mut s = sess(&e, "sa", "master");
+        s.session_id = 32001; // o cancelamento é global no processo, e os outros testes usam os números baixos
+        for sql in ["CREATE TABLE dbo.p (id INT, v INT)", "CREATE TABLE dbo.f (id INT)", "INSERT dbo.p SELECT value, 0 FROM GENERATE_SERIES(1, 100)", "INSERT dbo.f SELECT value FROM GENERATE_SERIES(1, 100)"] {
+            run(&e, &mut s, sql).unwrap();
+        }
+        let feitas = |e: &Engine| run(e, &mut sess(e, "sa", "master"), "SELECT COUNT(*) FROM dbo.p WHERE v = 1").unwrap()[0][0].clone();
+        const SQL: &str = "UPDATE p SET v = 1 FROM dbo.f WHERE f.id - p.id = 0";
+        cassql_types::cancel::request(s.session_id);
+        let fora = run(&e, &mut s, SQL);
+        let nada = feitas(&e);
+        let raft = det::scope(det::DetSeed::fresh(), || run(&e, &mut s, SQL));
+        cassql_types::cancel::clear(s.session_id);
+        assert_eq!(fora.unwrap_err().0, 3617);
+        assert_eq!(nada, "0");
+        raft.unwrap();
+        assert_eq!(feitas(&e), "100");
+    }
+
+    // COR-44: o JOIN entre tipos diferentes não achava par nenhum, e o `LEFT JOIN ... IS NULL` devolvia (ou apagava) a tabela inteira.
+    // Os resultados são os do SQL Server 2025.
+    #[test]
+    fn sec_join_entre_tipos_diferentes_acha_os_pares() {
+        let e = Engine::open(dir("cor44")).unwrap();
+        let tenta = |sql: &str| run(&e, &mut sess(&e, "sa", "master"), sql).map(|r| r.iter().map(|l| l.join(",")).collect::<Vec<_>>().join(" "));
+        let sa = |sql: &str| tenta(sql).unwrap_or_else(|x| panic!("{sql}: {x:?}"));
+        let mut erradas = Vec::new();
+        // (tipo de p, tipo de f, valores de p, valores de f): só o primeiro de cada lado forma par
+        for (tp, tf, p, f) in [
+            ("INT", "BIGINT", ["1", "2"], ["1", "3"]), ("INT", "SMALLINT", ["1", "2"], ["1", "3"]), ("INT", "TINYINT", ["200", "2"], ["200", "3"]), ("INT", "BIT", ["1", "2"], ["1", "0"]), ("INT", "INT", ["1", "NULL"], ["1", "NULL"]),
+            ("CHAR(6)", "VARCHAR(6)", ["'ab'", "'x'"], ["'AB'", "'y'"]), ("CHAR(6)", "NVARCHAR(6)", ["'ab'", "'x'"], ["N'AB'", "N'y'"]), ("INT", "VARCHAR(10)", ["1", "2"], ["'01'", "'3'"]), ("INT", "NVARCHAR(10)", ["1", "2"], ["N'1'", "N'3'"]),
+            ("INT", "VARCHAR(10)", ["1", "NULL"], ["'1'", "NULL"]), ("INT", "DECIMAL(9,2)", ["1", "2"], ["1.00", "2.50"]), ("INT", "FLOAT", ["1", "2"], ["1e0", "2.5e0"]), ("MONEY", "INT", ["3", "2.5"], ["3", "2"]), ("DECIMAL(9,2)", "FLOAT", ["1.5", "2"], ["1.5e0", "3e0"]),
+            ("DECIMAL(9,2)", "VARCHAR(10)", ["1.5", "2"], ["'1.5'", "'3'"]), ("DATE", "DATETIME", ["'20260102'", "'20260103'"], ["'20260102'", "'2026-01-03T10:00:00'"]), ("DATE", "DATETIME2", ["'20260102'", "'20260103'"], ["'20260102'", "'20260109'"]),
+            ("DATE", "VARCHAR(20)", ["'20260102'", "'20260103'"], ["'2026-01-02'", "'2026-01-09'"]), ("DATETIMEOFFSET", "DATETIMEOFFSET", ["'2026-01-02T10:00:00+00:00'", "'2026-01-02T10:00:00+01:00'"], ["'2026-01-02T12:00:00+02:00'", "'2026-01-02T10:00:00+03:00'"]),
+            ("UNIQUEIDENTIFIER", "VARCHAR(40)", ["'6f9619ff-8b86-d011-b42d-00c04fc964ff'", "NULL"], ["'6F9619FF-8B86-D011-B42D-00C04FC964FF'", "NULL"]), ("NVARCHAR(10)", "NVARCHAR(10)", ["N'ΟΔΟΣ'", "N'a'"], ["N'οδοσ'", "N'b'"]),
+        ] {
+            sa(&format!("DROP TABLE IF EXISTS dbo.p; DROP TABLE IF EXISTS dbo.f; CREATE TABLE dbo.p (id INT, x {tp}); CREATE TABLE dbo.f (id INT, x {tf}); INSERT dbo.p VALUES (1, {}), (2, {})", p[0], p[1]));
+            sa(&format!("INSERT dbo.f VALUES (1, {}); INSERT dbo.f VALUES (2, {})", f[0], f[1]));
+            for (juncao, esperado) in [("INNER JOIN dbo.f b", "1,1,1"), ("LEFT JOIN dbo.f b", "2,1,2"), ("RIGHT JOIN dbo.f b", "1,2,2"), ("FULL JOIN dbo.f b", "2,2,3")] {
+                let veio = sa(&format!("SELECT COUNT(a.id), COUNT(b.id), COUNT(*) FROM dbo.p a {juncao} ON a.x = b.x"));
+                if veio != esperado {
+                    erradas.push(format!("{tp} e {tf}, {juncao}: {veio}, esperado {esperado}"));
+                }
+            }
+            for (sql, esperado) in [
+                ("UPDATE a SET id = a.id + 100 FROM dbo.p a JOIN dbo.f b ON b.x = a.x", "2 101"), ("DELETE a FROM dbo.p a LEFT JOIN dbo.f b ON a.x = b.x WHERE b.id IS NULL", "101"),
+                ("MERGE dbo.p AS a USING (SELECT z.id FROM dbo.p z JOIN dbo.f b ON z.x = b.x) AS s ON a.id = s.id WHEN MATCHED THEN UPDATE SET id = 7;", "7"), ("DELETE a FROM dbo.p a JOIN dbo.f b ON a.x = b.x", ""),
+            ] {
+                sa(sql);
+                let veio = sa("SELECT id FROM dbo.p ORDER BY id");
+                if veio != esperado {
+                    erradas.push(format!("{tp} e {tf}, {sql}: [{veio}], esperado [{esperado}]"));
+                }
+            }
+        }
+        assert!(erradas.is_empty(), "\n{}", erradas.join("\n"));
+
+        sa("DROP TABLE dbo.p; DROP TABLE dbo.f; CREATE TABLE dbo.p (id INT, x INT, n VARCHAR(10)); CREATE TABLE dbo.f (id INT, x VARCHAR(10), n VARCHAR(10)); INSERT dbo.p VALUES (1, 1, 'a'), (2, 2, 'b'), (3, 3, 'c')");
+        sa("INSERT dbo.f VALUES (1, '1', 'A'), (2, '2', 'z'), (3, '03', 'c ')");
+        for (sql, esperado) in [
+            ("SELECT a.id, b.id FROM dbo.p a JOIN dbo.f b ON a.x = b.x AND a.n = b.n ORDER BY a.id", "1,1 3,3"), ("SELECT a.id, b.id FROM dbo.p a JOIN dbo.f b ON a.n = b.n AND a.x = b.x ORDER BY a.id", "1,1 3,3"),
+            ("SELECT a.id, b.id FROM dbo.p a JOIN dbo.f b ON a.x = b.x AND b.id > 1 ORDER BY a.id", "2,2 3,3"), ("SELECT a.id, b.id, c.id FROM dbo.p a JOIN dbo.f b ON a.x = b.x JOIN dbo.p c ON c.x = b.x ORDER BY a.id", "1,1,1 2,2,2 3,3,3"),
+            ("SELECT a.id FROM dbo.p a JOIN (SELECT 1 AS x UNION ALL SELECT CAST(2 AS DECIMAL(5,1)) UNION ALL SELECT CAST(3 AS BIGINT)) u ON a.x = u.x ORDER BY a.id", "1 2 3"),
+            ("SELECT a.id FROM (SELECT 1 AS x UNION ALL SELECT CAST(2 AS DECIMAL(5,1))) u JOIN dbo.p a ON a.x = u.x ORDER BY a.id", "1 2"), ("WITH c AS (SELECT x, id FROM dbo.f WHERE id < 3) SELECT a.id, c.id FROM dbo.p a JOIN c ON a.x = c.x ORDER BY a.id", "1,1 2,2"),
+            ("WITH c AS (SELECT 1 AS x UNION SELECT 2.0) SELECT a.id FROM dbo.p a LEFT JOIN c ON a.x = c.x WHERE c.x IS NULL", "3"), ("SELECT a.id, s.m FROM dbo.p a JOIN (SELECT x, MAX(id) AS m FROM dbo.f GROUP BY x) s ON s.x = a.x ORDER BY a.id", "1,1 2,2 3,3"),
+            ("SELECT a.id FROM dbo.p a WHERE EXISTS (SELECT 1 FROM dbo.f b JOIN dbo.p c ON c.x = b.x WHERE c.id = a.id AND b.id <> 2) ORDER BY a.id", "1 3"),
+        ] {
+            assert_eq!(sa(sql), esperado, "{sql}");
+        }
+        sa("UPDATE dbo.f SET x = 'zz' WHERE id = 2");
+        assert_eq!(sa("SELECT a.id, b.id FROM dbo.p a JOIN dbo.f b ON b.id <> 2 AND a.x = b.x ORDER BY a.id"), "1,1 3,3");
+        for on in ["a.x = b.x AND b.id <> 2", "b.id <> 2 AND a.x = b.x"] {
+            for (juncao, esperado) in [("INNER", "2,2,2"), ("LEFT", "3,2,3"), ("RIGHT", "2,3,3"), ("FULL", "3,3,4")] {
+                let sql = format!("SELECT COUNT(a.id), COUNT(b.id), COUNT(*) FROM dbo.p a {juncao} JOIN dbo.f b ON {on}");
+                assert_eq!(tenta(&sql).as_deref(), Ok(esperado), "{sql}");
+            }
+        }
+        // o texto que não converte está em b.id = 2; só outra parte do ON, falsa ou NULL para o par, dispensa a conversão
+        for (on, esperado) in [
+            ("a.x = b.x AND b.id = NULLIF(b.id, 2)", Ok("2")), ("b.id = NULLIF(b.id, 2) AND a.x = b.x", Ok("2")), ("a.x = b.x AND NULL = 1", Ok("0")), ("a.x = b.x AND b.id <> 1", Err(245)), ("b.id <> 1 AND a.x = b.x", Err(245)),
+            ("a.x = b.x OR b.id <> 2", Err(245)), ("b.id <> 2 OR a.x = b.x", Err(245)), ("a.x = b.x AND (b.id <> 2 OR a.id = 1)", Err(245)), ("(b.id <> 2 OR a.id = 1) AND a.x = b.x", Err(245)), ("NOT (a.x <> b.x OR b.id = 2)", Err(245)),
+            // os outros erros aparecem, a não ser que uma parte escrita antes já tenha descartado o par
+            ("10 / (b.id - 2) <> 0 AND b.id <> 2", Err(8134)), ("b.id <> 2 AND 10 / (b.id - 2) <> 0", Ok("6")), ("a.x = b.x AND 10 / (b.id - 2) <> 0 AND b.id <> 2", Err(8134)),
+            ("b.id * 2147483647 > 0 AND b.id = 1", Err(8115)), ("b.id = 1 AND b.id * 2147483647 > 0", Ok("3")), ("a.x = b.x AND b.id * 2147483647 > 0 AND b.id = 1", Err(8115)),
+        ] {
+            let sql = format!("SELECT COUNT(*) FROM dbo.p a JOIN dbo.f b ON {on}");
+            assert_eq!(tenta(&sql).map_err(|x| x.0), esperado.map(str::to_string), "{sql}");
+        }
+        assert_eq!(tenta("SELECT a.id FROM dbo.p a JOIN dbo.f b ON a.x = b.x").unwrap_err().0, 245);
+        assert_eq!(tenta("DELETE a FROM dbo.p a LEFT JOIN dbo.f b ON a.x = b.x WHERE b.id IS NULL").unwrap_err().0, 245);
+        assert_eq!(sa("SELECT COUNT(*) FROM dbo.p"), "3");
+        assert_eq!(sa("SELECT a.id, b.id FROM dbo.p a JOIN dbo.f b ON a.x = TRY_CAST(b.x AS INT) ORDER BY a.id"), "1,1 3,3");
+
+        // a cadeia: `a` e `b` do mesmo tipo, `b` e `c` de tipos diferentes; direto, em view e em subconsulta
+        for sql in ["CREATE TABLE dbo.a (id INT, k INT)", "CREATE TABLE dbo.b (id INT, k INT, c VARCHAR(10))", "CREATE TABLE dbo.c (id INT, k INT, d DECIMAL(9,2))", "INSERT dbo.a VALUES (1, 1), (2, 2), (3, 3)",
+            "INSERT dbo.b VALUES (1, 1, '10'), (2, 2, '020'), (3, 9, '30')", "INSERT dbo.c VALUES (1, 10, 1.00), (2, 20, 2.00), (3, 40, 3.50)",
+            "CREATE VIEW dbo.v AS SELECT a.id, b.c, c.id AS cid FROM dbo.a a JOIN dbo.b b ON a.k = b.k JOIN dbo.c c ON b.c = c.k", "CREATE VIEW dbo.vl AS SELECT a.id, b.id AS bid FROM dbo.a a LEFT JOIN dbo.c b ON a.k = b.d"] {
+            sa(sql);
+        }
+        for (sql, esperado) in [
+            ("SELECT a.id, b.id, c.id FROM dbo.a a JOIN dbo.b b ON a.k = b.k JOIN dbo.c c ON b.c = c.k ORDER BY a.id", "1,1,1 2,2,2"), ("SELECT c.id, b.id, a.id FROM dbo.c c JOIN dbo.b b ON b.c = c.k JOIN dbo.a a ON a.k = b.k ORDER BY c.id", "1,1,1 2,2,2"),
+            ("SELECT COUNT(a.id), COUNT(b.id), COUNT(c.id), COUNT(*) FROM dbo.a a FULL JOIN dbo.b b ON a.k = b.k FULL JOIN dbo.c c ON b.c = c.k", "3,3,3,5"), ("SELECT a.id FROM dbo.a a LEFT JOIN (dbo.b b JOIN dbo.c c ON b.c = c.k) ON a.k = b.k WHERE c.id IS NULL", "3"),
+            ("SELECT a.id, z.id FROM dbo.a a JOIN dbo.b b ON a.k = b.k JOIN dbo.c c ON b.c = c.k JOIN dbo.a z ON z.k = c.d ORDER BY a.id", "1,1 2,2"), ("SELECT * FROM dbo.v ORDER BY id", "1,10,1 2,020,2"), ("SELECT id FROM dbo.vl WHERE bid IS NULL", "3"),
+            ("SELECT v.id, c.id FROM dbo.v v JOIN dbo.c c ON v.c = c.k ORDER BY v.id", "1,1 2,2"), ("SELECT s.id, c.id FROM (SELECT a.id, b.c FROM dbo.a a JOIN dbo.b b ON a.k = b.k) s JOIN dbo.c c ON s.c = c.k ORDER BY s.id", "1,1 2,2"),
+            ("SELECT id FROM dbo.a WHERE k IN (SELECT b.k FROM dbo.b b JOIN dbo.c c ON b.c = c.k) ORDER BY id", "1 2"), ("SELECT a.id FROM dbo.a a WHERE NOT EXISTS (SELECT 1 FROM dbo.b b JOIN dbo.c c ON b.c = c.k WHERE b.k = a.k)", "3"),
+            ("SELECT a.id, s.id FROM dbo.a a CROSS APPLY (SELECT c.id FROM dbo.b b JOIN dbo.c c ON b.c = c.k WHERE b.k = a.k) s ORDER BY a.id", "1,1 2,2"),
+        ] {
+            assert_eq!(sa(sql), esperado, "{sql}");
+        }
+        sa("DELETE a FROM dbo.a a LEFT JOIN dbo.b b ON a.k = b.k LEFT JOIN dbo.c c ON b.c = c.k WHERE c.id IS NULL");
+        assert_eq!(sa("SELECT id FROM dbo.a ORDER BY id"), "1 2");
+    }
+
+    // COR-44: o par a par do JOIN para no cancelamento do cliente, menos na aplicação do log do Raft.
+    #[test]
+    fn sec_join_entre_tipos_diferentes_para_no_cancelamento_menos_no_raft() {
+        use cassql_core::det;
+        let e = Engine::open(dir("cor44b")).unwrap();
+        let mut s = sess(&e, "sa", "master");
+        s.session_id = 32002;
+        for sql in ["CREATE TABLE dbo.p (x INT, v INT)", "CREATE TABLE dbo.f (x VARCHAR(10))", "INSERT dbo.p SELECT value, 0 FROM GENERATE_SERIES(1, 300)", "INSERT dbo.f SELECT CAST(value AS VARCHAR(10)) FROM GENERATE_SERIES(1, 300)"] {
+            run(&e, &mut s, sql).unwrap();
+        }
+        const CONTA: &str = "SELECT COUNT(*) FROM dbo.p a JOIN dbo.f b ON a.x = b.x";
+        const PARES: &str = "SELECT COUNT(*) FROM dbo.p a JOIN dbo.f b ON NOT (a.x <> b.x)";
+        const GRAVA: &str = "UPDATE a SET v = 1 FROM dbo.p a JOIN dbo.f b ON a.x = b.x";
+        cassql_types::cancel::request(s.session_id);
+        let fora = [CONTA, PARES, GRAVA].map(|sql| run(&e, &mut s, sql));
+        let nada = run(&e, &mut sess(&e, "sa", "master"), "SELECT SUM(v) FROM dbo.p").unwrap();
+        let raft = det::scope(det::DetSeed::fresh(), || [CONTA, PARES, GRAVA].map(|sql| run(&e, &mut s, sql)));
+        cassql_types::cancel::clear(s.session_id);
+        for r in fora {
+            assert_eq!(r.unwrap_err().0, 3617);
+        }
+        assert_eq!(nada[0][0], "0");
+        let [conta, pares, grava] = raft;
+        assert_eq!(conta.unwrap()[0][0], "300");
+        assert_eq!(pares.unwrap()[0][0], "300");
+        grava.unwrap();
+        assert_eq!(run(&e, &mut s, "SELECT SUM(v) FROM dbo.p").unwrap()[0][0], "300");
+    }
+
+    // COR-36: SELECT em `id` bastava para ler `segredo` pelo FROM. Resultados do SQL Server 2025.
+    #[test]
+    fn sec_from_de_dml_confere_as_colunas_lidas() {
+        let e = Engine::open(dir("cor36")).unwrap();
+        prepara(&e, "master", &["CREATE LOGIN comum WITH PASSWORD = 'Abc12345', CHECK_POLICY = OFF", "CREATE USER comum FOR LOGIN comum", "CREATE TABLE dbo.a (id INT PRIMARY KEY, v INT)", "CREATE TABLE dbo.t (id INT PRIMARY KEY, v INT, segredo INT)",
+            "CREATE TABLE dbo.s (id INT PRIMARY KEY, segredo INT)", "INSERT dbo.s VALUES (1, 9001), (2, 9002)", "GRANT SELECT, INSERT, UPDATE, DELETE ON dbo.a TO comum", "GRANT SELECT (id) ON dbo.s TO comum",
+            "GRANT UPDATE, DELETE ON dbo.t TO comum", "GRANT SELECT (id) ON dbo.t TO comum"]);
+        let sa = |sql: &str| run(&e, &mut sess(&e, "sa", "master"), sql).unwrap();
+        for (sql, erro, depois) in [
+            ("UPDATE a SET v = s.segredo FROM dbo.a JOIN dbo.s ON s.id = a.id", 230, ""), ("UPDATE a SET v = segredo FROM dbo.a JOIN dbo.s ON s.id = a.id", 230, ""), ("UPDATE t SET v = s.segredo FROM dbo.t JOIN dbo.s ON s.id = t.id", 230, ""),
+            ("UPDATE x SET v = 1 FROM dbo.a x JOIN dbo.s y ON y.id = x.id WHERE y.segredo = 9001", 230, ""), ("UPDATE x SET v = 1 FROM dbo.a x JOIN dbo.s y ON y.id = x.id AND y.segredo = 9001", 230, ""),
+            ("UPDATE x SET v = (SELECT y.segredo) FROM dbo.a x JOIN dbo.s y ON y.id = x.id", 230, ""), ("UPDATE x SET v = 1 OUTPUT y.segredo FROM dbo.a x JOIN dbo.s y ON y.id = x.id", 230, ""), ("UPDATE x SET v = 1 OUTPUT y.* FROM dbo.a x JOIN dbo.s y ON y.id = x.id", 230, ""),
+            ("UPDATE x SET v = 1 FROM dbo.a x JOIN (dbo.a z JOIN dbo.s y ON y.id = z.id AND y.segredo = 9001) ON z.id = x.id", 230, ""), ("UPDATE a SET v = s.segredo FROM dbo.s WHERE s.id = 1", 230, ""), ("DELETE x FROM dbo.a x JOIN dbo.s y ON y.id = x.id WHERE y.segredo = 9001", 230, ""),
+            ("MERGE dbo.a AS x USING dbo.s AS y ON y.id = x.id WHEN MATCHED THEN UPDATE SET v = y.segredo;", 230, ""), ("MERGE dbo.a AS x USING dbo.s AS y ON y.id = x.id AND y.segredo = 9001 WHEN MATCHED THEN DELETE;", 230, ""),
+            ("MERGE dbo.a AS x USING dbo.s AS y ON y.id = x.id + 10 WHEN NOT MATCHED THEN INSERT (id, v) VALUES (y.id + 10, y.segredo);", 230, ""), ("MERGE dbo.a AS x USING dbo.s AS y ON y.id = x.id WHEN MATCHED THEN UPDATE SET v = 1 OUTPUT y.segredo;", 230, ""),
+            ("MERGE dbo.t AS x USING dbo.s AS y ON y.id = x.id WHEN MATCHED AND x.segredo = 1 THEN DELETE;", 230, ""), ("CREATE TABLE #q (id INT, v INT); INSERT #q VALUES (1, 0); UPDATE #q SET v = y.segredo FROM #q JOIN dbo.s y ON y.id = #q.id", 230, ""),
+            // só as colunas liberadas
+            ("UPDATE x SET v = y.id FROM dbo.a x JOIN dbo.s y ON y.id = x.id AND y.id = 2", 0, "1,10 2,2"), ("DELETE x FROM dbo.a x JOIN dbo.s y ON y.id = x.id WHERE y.id = 1", 0, "2,20"), ("MERGE dbo.a AS x USING dbo.s AS y ON y.id = x.id WHEN MATCHED THEN UPDATE SET v = y.id;", 0, "1,1 2,2"),
+            ("UPDATE x SET v = z.c FROM dbo.a x JOIN (SELECT id AS i, id AS c FROM dbo.s) z ON z.i = x.id", 0, "1,1 2,2"), ("WITH s AS (SELECT id, 5 AS segredo FROM dbo.s) UPDATE x SET v = s.segredo FROM dbo.a x JOIN s ON s.id = x.id", 0, "1,5 2,5"),
+        ] {
+            for x in ["DELETE dbo.a", "DELETE dbo.t", "INSERT dbo.a VALUES (1, 10), (2, 20)", "INSERT dbo.t VALUES (1, 10, 1), (2, 20, 2)"] {
+                sa(x);
+            }
+            let r = run(&e, &mut sess(&e, "comum", "master"), sql);
+            assert_eq!(r.as_ref().err().map_or(0, |x| x.0), erro, "{sql}: {r:?}");
+            let a = sa("SELECT id, v FROM dbo.a ORDER BY id").iter().map(|l| l.join(",")).collect::<Vec<_>>().join(" ");
+            assert_eq!(a, if depois.is_empty() { "1,10 2,20" } else { depois }, "{sql}");
+            assert_eq!(sa("SELECT id, v FROM dbo.t ORDER BY id"), vec![vec!["1", "10"], vec!["2", "20"]], "{sql}");
+        }
+    }
+
+    // O `=`, a chave do JOIN e o JOIN com CAST têm de concordar em toda letra que tem maiúscula e minúscula.
+    #[test]
+    fn sec_join_e_igual_concordam_em_todas_as_letras() {
+        use cassql_types::Collation;
+        let e = Engine::open(dir("letras")).unwrap();
+        let mut s = sess(&e, "sa", "master");
+        let mut pares = vec![('İ', 'i'), ('İ', 'I'), ('ı', 'i'), ('ς', 'σ'), ('ẞ', 'ß')];
+        for c in '\u{80}'..=char::MAX {
+            pares.extend(c.to_lowercase().chain(c.to_uppercase()).filter(|o| *o != c).map(|o| (c, o)));
+        }
+        pares.extend(('a'..='z').map(|c| (c, c.to_ascii_uppercase())));
+        assert!(pares.len() > 2000, "{}", pares.len());
+        run(&e, &mut s, "CREATE TABLE dbo.p (id INT, x NVARCHAR(10)); CREATE TABLE dbo.f (id INT, x NVARCHAR(10))").unwrap();
+        for (n, grupo) in pares.chunks(500).enumerate() {
+            let linhas = |lado: fn(&(char, char)) -> char| {
+                grupo.iter().enumerate().map(|(i, par)| format!("({}, N'{}')", n * 500 + i, lado(par))).collect::<Vec<_>>().join(", ")
+            };
+            run(&e, &mut s, &format!("INSERT dbo.p VALUES {}", linhas(|par| par.0))).unwrap();
+            run(&e, &mut s, &format!("INSERT dbo.f VALUES {}", linhas(|par| par.1))).unwrap();
+        }
+        for (collation, com_ponto) in [(Collation::SqlLatin1GeneralCp1CiAs, false), (Collation::Utf8CiAs, false), (Collation::SqlLatin1GeneralCp1CiAi, true), (Collation::SqlLatin1GeneralCp1CsAs, false), (Collation::Latin1GeneralBin2, false)] {
+            s.collation = collation;
+            // no primeiro, a chave é o id, e só o `=` compara as letras
+            let [igual, juncao, com_cast] = ["a.id = b.id WHERE a.x = b.x", "a.x = b.x WHERE a.id = b.id", "a.x = CAST(b.x AS NVARCHAR(10)) WHERE a.id = b.id"]
+                .map(|on| run(&e, &mut s, &format!("SELECT a.id FROM dbo.p a JOIN dbo.f b ON {on} ORDER BY a.id")).unwrap());
+            let falta = |x: &Vec<Vec<String>>| igual.iter().filter(|l| !x.contains(l)).map(|l| pares[l[0].parse::<usize>().unwrap()]).collect::<Vec<_>>();
+            assert_eq!(igual, juncao, "{collation:?}: o JOIN perde {:?}", falta(&juncao));
+            assert_eq!(igual, com_cast, "{collation:?}: o JOIN com CAST perde {:?}", falta(&com_cast));
+            assert_eq!([0, 1].map(|id: usize| igual.contains(&vec![id.to_string()])), [com_ponto; 2], "{collation:?}: İ contra i e I");
+        }
+    }
+
+    // COR-44: com a chave convertida, o JOIN não compara todos os pares, e a divisão por zero de um par que não casa não aparece.
+    #[test]
+    fn sec_join_entre_tipos_diferentes_usa_a_chave_convertida() {
+        let e = Engine::open(dir("cor44c")).unwrap();
+        let mut s = sess(&e, "sa", "master");
+        run(&e, &mut s, "CREATE TABLE dbo.p (id INT, x INT); CREATE TABLE dbo.f (id INT, x VARCHAR(10)); INSERT dbo.p VALUES (1, 1), (2, 2); INSERT dbo.f VALUES (1, '1'), (2, '02')").unwrap();
+        const SQL: &str = "SELECT COUNT(*) FROM dbo.p a JOIN dbo.f b ON 10 / (a.id - b.id + 1) > 0 AND a.x = b.x";
+        assert_eq!(run(&e, &mut s, SQL).unwrap()[0][0], "2");
+        // um texto que não converte leva a tabela inteira de volta ao par a par
+        run(&e, &mut s, "INSERT dbo.f VALUES (9, 'x')").unwrap();
+        assert_eq!(run(&e, &mut s, SQL).unwrap_err().0, 8134);
+        assert_eq!(run(&e, &mut s, "SELECT COUNT(*) FROM dbo.p a JOIN dbo.f b ON a.x = b.x").unwrap_err().0, 245);
+    }
+
+    // COR-44: em cada par de tipos, a igualdade (com chave) e `NOT (<>)` (par a par) dão as mesmas linhas e apagam as mesmas.
+    #[test]
+    fn sec_join_entre_tipos_diferentes_apaga_so_as_sem_par() {
+        let e = Engine::open(dir("cor44d")).unwrap();
+        let sa = |sql: &str| run(&e, &mut sess(&e, "sa", "master"), sql).unwrap_or_else(|x| panic!("{sql}: {x:?}")).iter().map(|l| l.join(",")).collect::<Vec<_>>().join(" ");
+        let int = ["1", "2", "0", "NULL", "100", "2147483647", "-5"];
+        let dec = ["1.00", "2.50", "0.00", "NULL", "100.00", "-5.00", "7.25"];
+        let texto = ["'1'", "' 02 '", "''", "NULL", "'1e2'", "'2147483647'", "'-5.0'"];
+        let datas = ["'20260102'", "'20260103'", "NULL", "'19000101'"];
+        let horas = ["'2026-01-02T00:00:00'", "'2026-01-03T10:00:00.003'", "NULL", "'1900-01-01T00:00:00'"];
+        let guid = ["'6f9619ff-8b86-d011-b42d-00c04fc964ff'", "'00000000-0000-0000-0000-000000000000'", "NULL"];
+        let guid2 = ["'6F9619FF-8B86-D011-B42D-00C04FC964FF'", "'6f9619ff-8b86-d011-b42d-00c04fc964fe'", "NULL"];
+        let bit = ["1", "0", "NULL"];
+        let mut apagadas = Vec::new();
+        for (ta, tb, a, b) in [
+            ("INT", "VARCHAR(20)", &int[..], &texto[..]), ("BIGINT", "NVARCHAR(20)", &int, &texto), ("DECIMAL(12,2)", "VARCHAR(20)", &dec, &texto), ("FLOAT", "VARCHAR(20)", &dec, &texto), ("MONEY", "VARCHAR(20)", &dec, &texto), ("BIT", "VARCHAR(20)", &bit, &["'1'", "'0'", "NULL"]),
+            ("INT", "DECIMAL(12,2)", &int, &dec), ("INT", "FLOAT", &int, &dec), ("BIGINT", "REAL", &int, &dec), ("DECIMAL(12,2)", "FLOAT", &dec, &dec), ("MONEY", "INT", &dec, &int), ("BIT", "DECIMAL(12,2)", &bit, &dec),
+            ("DATE", "DATETIME", &datas, &horas), ("DATE", "DATETIME2", &datas, &horas), ("DATE", "VARCHAR(30)", &datas, &datas), ("DATETIME2", "VARCHAR(30)", &horas, &horas), ("DATETIMEOFFSET", "VARCHAR(40)", &["'2026-01-02T10:00:00+00:00'", "'2026-01-02T10:00:00+01:00'", "NULL"], &["'2026-01-02T12:00:00+02:00'", "NULL"]),
+            ("TIME", "VARCHAR(20)", &["'10:00:00'", "'10:00:01'", "NULL"], &["'10:00'", "NULL"]), ("UNIQUEIDENTIFIER", "VARCHAR(40)", &guid, &guid2),
+        ] {
+            for (tp, tf, p, f) in [(ta, tb, a, b), (tb, ta, b, a)] {
+                sa(&format!("DROP TABLE IF EXISTS dbo.p; DROP TABLE IF EXISTS dbo.f; CREATE TABLE dbo.p (id INT, x {tp}); CREATE TABLE dbo.f (id INT, x {tf})"));
+                let enche = |t: &str, valores: &[&str]| {
+                    sa(&format!("DELETE dbo.{t}"));
+                    for (i, v) in valores.iter().enumerate() {
+                        sa(&format!("INSERT dbo.{t} VALUES ({}, {v})", i + 1));
+                    }
+                };
+                enche("f", f);
+                enche("p", p);
+                let formas = ["a.x = b.x", "NOT (a.x <> b.x)"];
+                for juncao in ["INNER", "LEFT", "RIGHT", "FULL"] {
+                    let [com, sem] = formas.map(|on| sa(&format!("SELECT a.id, b.id FROM dbo.p a {juncao} JOIN dbo.f b ON {on} ORDER BY a.id, b.id")));
+                    assert_eq!(com, sem, "{tp} e {tf}, {juncao}");
+                }
+                for (com_par, where_) in [(false, "WHERE b.id IS NULL"), (true, "WHERE b.id IS NOT NULL")] {
+                    let [com, sem] = formas.map(|on| {
+                        enche("p", p);
+                        let n = sa(&format!("DELETE a FROM dbo.p a LEFT JOIN dbo.f b ON {on} {where_}; SELECT @@ROWCOUNT"));
+                        (n, sa("SELECT id FROM dbo.p ORDER BY id"))
+                    });
+                    assert_eq!(com, sem, "{tp} e {tf}, DELETE {where_}");
+                    assert_ne!(com.0, "0", "{tp} e {tf}, DELETE {where_}: nada apagado, o caso não prova nada");
+                    assert_ne!(com.1, "", "{tp} e {tf}, DELETE {where_}: tudo apagado, o caso não prova nada");
+                    if !com_par {
+                        apagadas.push(format!("{tp} e {tf}: {} de {}", com.0, p.len()));
+                    }
+                }
+            }
+        }
+        println!("APAGADAS sem par\n{}", apagadas.join("\n"));
     }
 
     #[test]
@@ -3574,6 +4674,69 @@ mod tests {
         let r = run(&e, &mut sa, "OPEN SYMMETRIC KEY k1 DECRYPTION BY PASSWORD = 'Mk!Senha12345'; SELECT CAST(DECRYPTBYKEY(ENCRYPTBYKEY(KEY_GUID('k1'), 'segredo')) AS varchar(20)); CLOSE SYMMETRIC KEY k1").unwrap();
         assert_eq!(r[0][0], "segredo");
         e.close_session(&mut a);
+        e.close_session(&mut sa);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Só dois casos: o ALTER TABLE esperado foi desfeito, ou veio outro na mesma transação. Neles a definição lida deixou de existir, o
+    /// SELECT recomeça e confere a permissão de novo (229 se foi retirada na espera); a view na frente da tabela continua bastando. Os
+    /// outros comandos não recomeçam: 1222.
+    /// NÃO COBERTO: DENY com o COMMIT simples de um ALTER TABLE. Aí nada recomeça, e a leitura que já esperava ainda devolve os dados; o
+    /// SQL Server dá 229.
+    #[test]
+    fn sec_select_que_recomeca_por_alter_desfeito_ou_repetido_confere_a_permissao() {
+        let d = dir("espera");
+        let e = Engine::open(d.clone()).unwrap();
+        let mut sa = sess(&e, "sa", "master");
+        for sql in ["CREATE DATABASE t_esp", "CREATE LOGIN esp_a WITH PASSWORD='Abc12345', CHECK_POLICY=OFF"] {
+            run(&e, &mut sa, sql).unwrap();
+        }
+        let mut sa = sess(&e, "sa", "t_esp");
+        // A permissão é a do schema: o ROLLBACK do ALTER TABLE devolve a da tabela como era.
+        for sql in ["CREATE SCHEMA s", "CREATE TABLE s.u(id int NOT NULL PRIMARY KEY, v int)", "INSERT s.u VALUES (1, 7)",
+            "CREATE USER esp_a FOR LOGIN esp_a", "CREATE VIEW dbo.vis AS SELECT id, v FROM s.u", "GRANT SELECT ON dbo.vis TO esp_a"] {
+            run(&e, &mut sa, sql).unwrap();
+        }
+        let mut other = sess(&e, "sa", "t_esp");
+        let mut wrong = Vec::new();
+        let seven = || Ok(vec![vec!["7".to_string()]]);
+        for (sql, granted, denied) in [
+            ("SELECT MAX(v) FROM s.u", seven(), Err(229)),
+            ("SELECT v FROM s.u WHERE id = 1", seven(), Err(229)),
+            ("SELECT (SELECT MAX(v) FROM s.u)", seven(), Err(229)),
+            ("SELECT MAX(v) FROM dbo.vis", seven(), seven()),
+            ("IF EXISTS (SELECT 1 FROM s.u) SELECT 7", Err(1222), Err(1222)),
+            ("DECLARE @i int = 0; WHILE @i < (SELECT MAX(v) FROM s.u) SET @i = 7", Err(1222), Err(1222)),
+            ("DECLARE @v int = (SELECT MAX(v) FROM s.u)", Err(1222), Err(1222)),
+            ("DECLARE @v int; SET @v = (SELECT MAX(v) FROM s.u)", Err(1222), Err(1222)),
+        ] {
+            for (deny, end) in [(false, "ROLLBACK"), (true, "ROLLBACK"), (false, "ALTER TABLE s.u DROP COLUMN n; COMMIT"),
+                (true, "ALTER TABLE s.u DROP COLUMN n; COMMIT")]
+            {
+                for begin in ["", "BEGIN TRANSACTION; "] {
+                    run(&e, &mut other, "GRANT SELECT ON SCHEMA::s TO esp_a").unwrap();
+                    run(&e, &mut sa, "BEGIN TRANSACTION; ALTER TABLE s.u ADD n int NOT NULL DEFAULT 3").unwrap();
+                    let (waited, got) = std::thread::scope(|scope| {
+                        let reader = scope.spawn(|| {
+                            let mut a = sess(&e, "esp_a", "t_esp");
+                            let got = run(&e, &mut a, &format!("SET LOCK_TIMEOUT 60000; {begin}{sql}")).map_err(|x| x.0);
+                            e.close_session(&mut a);
+                            got
+                        });
+                        let waited = crate::tests::entrou_na_fila(&e, || reader.is_finished());
+                        if deny {
+                            run(&e, &mut other, "DENY SELECT ON SCHEMA::s TO esp_a").unwrap();
+                        }
+                        run(&e, &mut sa, end).unwrap();
+                        (waited, reader.join().unwrap())
+                    });
+                    if !waited || got != if deny { denied.clone() } else { granted.clone() } {
+                        wrong.push(format!("{begin}{sql} | {end}, negada {deny}: esperou {waited}, deu {got:?}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} casos errados:\n{}", wrong.len(), wrong.join("\n"));
         e.close_session(&mut sa);
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -4047,14 +5210,899 @@ mod tests {
         assert_eq!(tde_action("SET ENCRYPTION ON"), Some(true));
         assert_eq!(tde_action("SET ENCRYPTION OFF"), Some(false));
         assert_eq!(tde_action("SET RECOVERY FULL"), None);
+        assert_eq!(tde_action("MODIFY NAME EQ ENCRYPTION"), None);
         let d = dir("lock");
         let e = Engine::open(d.clone()).unwrap();
         let mut sa = sess(&e, "sa", "master");
+        // Sem cifra real, o servidor não pode se declarar cifrado, nem com a marca gravada por versão anterior.
+        run(&e, &mut sa, "CREATE DATABASE tde_x").unwrap();
+        assert_eq!(run(&e, &mut sa, "ALTER DATABASE tde_x SET ENCRYPTION ON").map_err(|x| x.0), Err(33106));
+        for option in ["= ON", "SUSPEND", "RESUME"] {
+            assert_eq!(run(&e, &mut sa, &format!("ALTER DATABASE tde_x SET ENCRYPTION {option}")).map_err(|x| x.0), Err(33106), "{option}");
+        }
+        assert!(e.auth.encrypted_databases().is_empty());
+        e.auth.set_database_encryption("tde_x", true).unwrap();
+        let keys = e.execute_in_session(&mut sa, "SELECT * FROM sys.dm_database_encryption_keys").unwrap();
+        assert!(keys.rows.is_empty());
+        run(&e, &mut sa, "ALTER DATABASE tde_x SET ENCRYPTION OFF").unwrap();
+        assert!(e.auth.encrypted_databases().is_empty());
         run(&e, &mut sa, "CREATE LOGIN tsec_off WITH PASSWORD='Abc12345', CHECK_POLICY=OFF").unwrap();
         for _ in 0..8 {
             assert!(e.auth.authenticate("tsec_off", "x").unwrap_err().to_string().contains("18456"));
         }
         assert!(e.auth.authenticate("tsec_off", "Abc12345").is_ok());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Confere cada `(login, banco, comando, erro)`; erro 0 = funciona. Sessão nova por caso, todos avaliados antes de falhar.
+    fn casos(e: &Engine, lista: &[(&str, &str, &str, i32)]) {
+        let erradas: Vec<String> = lista
+            .iter()
+            .filter_map(|(login, db, sql, esperado)| {
+                let r = run(e, &mut sess(e, login, db), sql);
+                let n = r.as_ref().map_or_else(|x| x.0, |_| 0);
+                (n != *esperado).then(|| format!("{login}@{db}: {sql}\n   esperado {esperado}, veio {r:?}"))
+            })
+            .collect();
+        assert!(erradas.is_empty(), "\n{}", erradas.join("\n"));
+    }
+
+    fn prepara(e: &Engine, db: &str, comandos: &[&str]) {
+        for sql in comandos {
+            run(e, &mut sess(e, "sa", db), sql).unwrap_or_else(|x| panic!("{sql}: {x:?}"));
+        }
+    }
+
+    /// `fa` e `fb` do mesmo dono: `dona` é db_owner de `fa` e não entra em `fb`; `leitora` só tem EXECUTE em `fa` e o que se
+    /// concede a ela em `fb`. Resultados medidos no SQL Server 2025 com TRUSTWORTHY e DB_CHAINING desligados.
+    fn dois_bancos(tag: &str) -> Engine {
+        let e = Engine::open(dir(tag)).unwrap();
+        prepara(&e, "master", &[
+            "CREATE DATABASE fa", "CREATE DATABASE fb",
+            "CREATE LOGIN dona WITH PASSWORD='Abc12345', CHECK_POLICY=OFF",
+            "CREATE LOGIN leitora WITH PASSWORD='Abc12345', CHECK_POLICY=OFF",
+            "CREATE LOGIN ddl WITH PASSWORD='Abc12345', CHECK_POLICY=OFF",
+        ]);
+        prepara(&e, "fa", &[
+            "CREATE USER dona FOR LOGIN dona", "ALTER ROLE db_owner ADD MEMBER dona", "CREATE USER leitora FOR LOGIN leitora",
+            "CREATE USER ddl FOR LOGIN ddl", "ALTER ROLE db_ddladmin ADD MEMBER ddl",
+            "CREATE TABLE dbo.t (id int, v int)", "INSERT dbo.t VALUES (1, 7)",
+            "GRANT EXECUTE ON SCHEMA::dbo TO leitora",
+        ]);
+        prepara(&e, "fb", &[
+            "CREATE USER leitora FOR LOGIN leitora", "CREATE TABLE dbo.t (id int, v int)", "INSERT dbo.t VALUES (1, 20)",
+            "CREATE TABLE dbo.priv (id int, v int)", "INSERT dbo.priv VALUES (1, 99)", "CREATE PROCEDURE dbo.p AS SELECT 1",
+        ]);
+        prepara(&e, "msdb", &["CREATE TABLE dbo.xq (id int, v int)", "INSERT dbo.xq VALUES (1, 10)", "CREATE PROCEDURE dbo.pxq AS SELECT 1"]);
+        e
+    }
+
+    // Defeito A: o db_owner de um banco lia e alterava os outros por EXECUTE AS, procedure, gatilho, view, função e sinônimo.
+    #[test]
+    fn sec_contexto_nao_sai_do_banco() {
+        let e = dois_bancos("ctx_db");
+        for (alvo, tab, proc_) in [("fb", "fb.dbo.t", "fb.dbo.p"), ("msdb", "msdb.dbo.xq", "msdb.dbo.pxq")] {
+            let lote = |sql: String| run(&e, &mut sess(&e, "dona", "fa"), &sql).unwrap();
+            for (n, corpo) in [("sel", format!("SELECT v FROM {tab}")), ("upd", format!("UPDATE {tab} SET v = v")), ("exe", format!("EXEC {proc_}"))] {
+                lote(format!("CREATE PROCEDURE dbo.p_{n}_{alvo} AS {corpo}"));
+                lote(format!("CREATE PROCEDURE dbo.po_{n}_{alvo} WITH EXECUTE AS OWNER AS {corpo}"));
+                lote(format!("CREATE PROCEDURE dbo.pd_{n}_{alvo} WITH EXECUTE AS 'dbo' AS EXEC('{corpo}')"));
+                lote(format!("CREATE TABLE dbo.h_{n}_{alvo} (id int)"));
+                lote(format!("CREATE TRIGGER dbo.g_{n}_{alvo} ON dbo.h_{n}_{alvo} AFTER INSERT AS {corpo}"));
+            }
+            lote(format!("CREATE VIEW dbo.v_{alvo} AS SELECT id, v FROM {tab}"));
+            lote(format!("CREATE FUNCTION dbo.f_{alvo}() RETURNS int AS BEGIN RETURN (SELECT MAX(v) FROM {tab}) END"));
+            lote(format!("CREATE FUNCTION dbo.fi_{alvo}() RETURNS TABLE AS RETURN (SELECT v FROM {tab})"));
+            lote(format!("CREATE SYNONYM dbo.s_{alvo} FOR {tab}"));
+        }
+        let mut lista: Vec<(&str, &str, String, i32)> = Vec::new();
+        for (alvo, tab, proc_, erro) in [("fb", "fb.dbo.t", "fb.dbo.p", 916), ("msdb", "msdb.dbo.xq", "msdb.dbo.pxq", 229)] {
+            for sql in [format!("SELECT v FROM {tab}"), format!("UPDATE {tab} SET v = v"), format!("DELETE {tab}"), format!("EXEC {proc_}")] {
+                lista.push(("dona", "fa", format!("EXECUTE AS USER = 'dbo'; {sql}"), erro));
+                // sysadmin que se personifica também perde os outros bancos
+                lista.push(("sa", "fa", format!("EXECUTE AS USER = 'dbo'; {sql}"), erro));
+            }
+            for n in ["sel", "upd", "exe"] {
+                for p in ["p", "po", "pd"] {
+                    lista.push(("dona", "fa", format!("EXEC dbo.{p}_{n}_{alvo}"), erro));
+                }
+                lista.push(("dona", "fa", format!("INSERT dbo.h_{n}_{alvo} VALUES (1)"), erro));
+                lista.push(("sa", "fa", format!("EXEC dbo.p_{n}_{alvo}"), 0));
+                lista.push(("sa", "fa", format!("EXEC dbo.po_{n}_{alvo}"), erro));
+                lista.push(("sa", "fa", format!("INSERT dbo.h_{n}_{alvo} VALUES (1)"), 0));
+            }
+            for sql in [
+                format!("SELECT v FROM dbo.v_{alvo}"), format!("UPDATE dbo.v_{alvo} SET v = v"), format!("DELETE dbo.v_{alvo}"),
+                format!("INSERT dbo.v_{alvo} VALUES (9, 9)"), format!("SELECT dbo.f_{alvo}()"), format!("SELECT v FROM dbo.fi_{alvo}()"),
+                format!("SELECT v FROM dbo.s_{alvo}"),
+            ] {
+                lista.push(("dona", "fa", sql.clone(), erro));
+                lista.push(("sa", "fa", format!("BEGIN TRAN; {sql}; ROLLBACK"), 0));
+            }
+        }
+        for sql in [
+            "SELECT COUNT(*) FROM fb.sys.objects", "SELECT COUNT(*) FROM fb.INFORMATION_SCHEMA.TABLES", "SELECT OBJECT_ID('fb.dbo.t')",
+            "EXEC fb.dbo.sp_help", "USE fb",
+        ] {
+            lista.push(("dona", "fa", sql.into(), 916));
+            lista.push(("dona", "fa", format!("EXECUTE AS USER = 'dbo'; {sql}"), 916));
+            lista.push(("sa", "fa", sql.into(), 0));
+        }
+        // o próprio banco, tabelas temporárias e o que o guest pode seguem livres
+        for sql in [
+            "SELECT v FROM dbo.t", "UPDATE fa.dbo.t SET v = v", "CREATE TABLE #t (a int); INSERT #t VALUES (7); SELECT a FROM #t",
+            "DECLARE @t TABLE (a int); INSERT @t VALUES (7); SELECT a FROM @t", "USE master; SELECT DB_NAME()", "EXEC master.dbo.sp_who",
+            "SELECT COUNT(*) FROM msdb.sys.objects", "EXEC sp_executesql N'SELECT v FROM dbo.t'",
+        ] {
+            lista.push(("dona", "fa", format!("EXECUTE AS USER = 'dbo'; {sql}"), 0));
+        }
+        lista.push(("dona", "fa", "EXECUTE AS USER = 'dbo'; USE master; EXECUTE AS USER = 'dbo'".into(), 15517));
+        lista.push(("dona", "fa", "EXECUTE AS USER = 'dbo'; EXECUTE AS LOGIN = 'sa'".into(), 15406));
+        lista.push(("dona", "fa", "EXECUTE AS USER = 'dbo'; ALTER LOGIN sa WITH DEFAULT_DATABASE = master".into(), 15151));
+        let lista: Vec<_> = lista.iter().map(|(a, b, c, n)| (*a, *b, c.as_str(), *n)).collect();
+        casos(&e, &lista);
+
+        // o 916 cita o login efetivo: o dono do banco
+        let m = run(&e, &mut sess(&e, "dona", "fa"), "EXECUTE AS USER = 'dbo'; SELECT v FROM fb.dbo.t").unwrap_err().1;
+        assert!(m.contains("\"sa\"") && m.contains("\"fb\""), "{m}");
+        let mut d = sess(&e, "dona", "fa");
+        assert_eq!(run(&e, &mut d, "SELECT CONCAT(HAS_DBACCESS('fb'), HAS_DBACCESS('fa'), HAS_DBACCESS('msdb'))").unwrap(), vec![vec!["011"]]);
+        let nomes = "SELECT name FROM sys.databases WHERE name IN ('fa', 'fb', 'master') ORDER BY name";
+        assert_eq!(run(&e, &mut d, nomes).unwrap().len(), 3);
+        assert_eq!(run(&e, &mut d, &format!("EXECUTE AS USER = 'dbo'; {nomes}")).unwrap(), vec![vec!["fa"], vec!["master"]]);
+    }
+
+    // A cadeia de propriedade vale no banco do módulo em execução, não no da sessão, e o módulo roda no banco dele.
+    #[test]
+    fn sec_cadeia_segue_o_banco_do_modulo() {
+        let e = dois_bancos("cadeia_db");
+        prepara(&e, "fb", &[
+            "CREATE PROCEDURE dbo.p_db AS SELECT DB_NAME(), (SELECT v FROM dbo.t)",
+            "CREATE PROCEDURE dbo.p_priv AS SELECT v FROM dbo.priv",
+            "CREATE PROCEDURE dbo.p_volta AS SELECT v FROM fa.dbo.t",
+            "CREATE VIEW dbo.v_db AS SELECT DB_NAME() AS b, v FROM dbo.t",
+            "CREATE FUNCTION dbo.f_db() RETURNS nvarchar(100) AS BEGIN RETURN CONCAT(DB_NAME(), (SELECT v FROM dbo.t)) END",
+            "CREATE TABLE dbo.soins (id int, v int)", "CREATE TABLE dbo.sodel (id int, v int)",
+            "CREATE TABLE dbo.aud (v int)", "CREATE TABLE dbo.comgat (id int)",
+            "CREATE TRIGGER dbo.tr ON dbo.comgat AFTER INSERT AS INSERT dbo.aud SELECT id FROM inserted",
+            "CREATE VIEW dbo.v_soins AS SELECT id, v FROM dbo.soins",
+            "GRANT EXECUTE ON dbo.p_db TO leitora", "GRANT EXECUTE ON dbo.p_priv TO leitora", "GRANT EXECUTE ON dbo.p_volta TO leitora",
+            "GRANT SELECT ON dbo.v_db TO leitora", "GRANT EXECUTE ON dbo.f_db TO leitora", "GRANT INSERT ON dbo.comgat TO leitora",
+            "GRANT INSERT ON dbo.soins TO leitora", "GRANT DELETE ON dbo.sodel TO leitora", "GRANT INSERT ON dbo.v_soins TO leitora",
+        ]);
+        prepara(&e, "fa", &[
+            "CREATE TABLE dbo.soins (id int, v int)",
+            "CREATE PROCEDURE dbo.p_priv AS EXEC fb.dbo.p_priv", "CREATE PROCEDURE dbo.p_volta AS EXEC fb.dbo.p_volta",
+            "CREATE PROCEDURE dbo.p_sem AS EXEC fb.dbo.p",
+            "CREATE PROCEDURE dbo.p_use AS BEGIN EXEC('USE fb; SELECT DB_NAME()'); SELECT DB_NAME(), v FROM dbo.t END",
+            "CREATE PROCEDURE dbo.p_le AS SELECT v FROM dbo.t", "CREATE PROCEDURE dbo.p_din AS EXEC('SELECT v FROM dbo.t')",
+            "CREATE TABLE dbo.gat (id int)", "CREATE TRIGGER dbo.tr_gat ON dbo.gat AFTER INSERT AS EXEC dbo.p_le",
+            "CREATE VIEW dbo.v_ins AS SELECT id, v FROM fb.dbo.soins", "CREATE VIEW dbo.v_del AS SELECT id, v FROM fb.dbo.sodel",
+            "CREATE VIEW dbo.v_io AS SELECT id, v FROM fb.dbo.priv",
+            "CREATE TRIGGER dbo.tr_io ON dbo.v_io INSTEAD OF INSERT, UPDATE, DELETE AS SELECT 5",
+            "CREATE VIEW dbo.v_conv AS SELECT id, CAST(CONCAT('x', v) AS int) AS v FROM fb.dbo.priv",
+            "GRANT INSERT ON dbo.gat TO leitora", "GRANT SELECT, INSERT, UPDATE, DELETE ON dbo.v_ins TO leitora",
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON dbo.v_del TO leitora", "GRANT SELECT, INSERT, UPDATE, DELETE ON dbo.v_io TO leitora",
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON dbo.v_conv TO leitora",
+        ]);
+        let ok = |sql: &str| run(&e, &mut sess(&e, "leitora", "fa"), sql).unwrap_or_else(|x| panic!("{sql}: {x:?}"));
+        assert_eq!(ok("EXEC fb.dbo.p_db; SELECT DB_NAME()"), vec![vec!["fb", "20"], vec!["fa"]]);
+        assert_eq!(ok("SELECT b, v FROM fb.dbo.v_db"), vec![vec!["fb", "20"]]);
+        assert_eq!(ok("SELECT fb.dbo.f_db()"), vec![vec!["fb20"]]);
+        assert_eq!(ok("EXEC dbo.p_use; SELECT DB_NAME()"), vec![vec!["fb"], vec!["fa", "7"], vec!["fa"]]);
+        ok("INSERT fb.dbo.comgat VALUES (3)");
+        ok("INSERT fb.dbo.v_soins VALUES (4, 4)");
+        let conta = |sql: &str| run(&e, &mut sess(&e, "sa", "fa"), sql).unwrap();
+        assert_eq!(conta("SELECT v FROM fb.dbo.aud"), vec![vec!["3"]]);
+        assert_eq!(conta("SELECT COUNT(*) FROM dbo.soins"), vec![vec!["0"]]);
+        assert_eq!(conta("SELECT COUNT(*) FROM fb.dbo.soins"), vec![vec!["1"]]);
+        conta("UPDATE soins SET v = soins.v + 40 FROM fb.dbo.v_soins soins WHERE soins.id = 4");
+        assert_eq!(conta("SELECT v FROM fb.dbo.soins"), vec![vec!["44"]]);
+        casos(&e, &[
+            ("leitora", "fa", "EXEC dbo.p_priv", 0),
+            ("leitora", "fa", "EXEC dbo.p_volta", 229),
+            ("leitora", "fa", "EXEC dbo.p_sem", 229),
+            ("leitora", "fa", "SELECT v FROM fb.dbo.priv", 229),
+            ("leitora", "fa", "EXEC dbo.p_le", 0),
+            ("leitora", "fa", "EXEC dbo.p_din", 229),
+            ("leitora", "fa", "INSERT dbo.gat VALUES (1)", 0),
+            // view sobre outro banco: a tabela de lá exige só o que o comando usa
+            ("leitora", "fa", "INSERT dbo.v_ins VALUES (1, 1)", 0),
+            ("leitora", "fa", "SELECT v FROM dbo.v_ins", 229),
+            ("leitora", "fa", "DELETE dbo.v_del", 0),
+            ("leitora", "fa", "DELETE dbo.v_del WHERE id = 1", 229),
+            ("leitora", "fa", "DELETE dbo.v_del OUTPUT deleted.v", 229),
+            ("leitora", "fa", "INSERT dbo.v_io VALUES (1, 1)", 0),
+            ("leitora", "fa", "UPDATE dbo.v_io SET v = 1", 229),
+            ("leitora", "fa", "DELETE dbo.v_io", 229),
+            // antes das outras recusas, o erro de conversão citava o valor que ela não pode ler
+            ("leitora", "fa", "DELETE dbo.v_conv", 4405),
+            // as mesmas, com a view no FROM: lê a tabela de lá
+            ("leitora", "fa", "DELETE z FROM dbo.v_del z", 229), ("leitora", "fa", "UPDATE z SET v = 1 FROM dbo.v_ins z", 229),
+            ("leitora", "fa", "UPDATE z SET v = 1 FROM dbo.v_io z", 229), ("leitora", "fa", "DELETE z FROM dbo.v_io z", 229),
+            ("leitora", "fa", "DELETE z FROM dbo.v_conv z", 4405), ("sa", "fa", "DELETE z FROM dbo.v_del z", 0),
+        ]);
+    }
+
+    // `WITH EXECUTE AS` em módulo: roda como o usuário indicado, volta no fim, e criá-lo exige poder personificar esse usuário.
+    #[test]
+    fn sec_modulo_com_execute_as() {
+        let e = dois_bancos("mod_as");
+        prepara(&e, "fa", &[
+            "CREATE PROCEDURE dbo.p_ow WITH EXECUTE AS OWNER AS EXEC('SELECT v, USER_NAME() FROM dbo.t')",
+            "CREATE PROCEDURE dbo.p_u WITH EXECUTE AS 'leitora' AS SELECT USER_NAME(), SUSER_SNAME()",
+            "CREATE PROCEDURE dbo.p_rev AS BEGIN REVERT; SELECT USER_NAME() END",
+            "CREATE PROCEDURE dbo.p_rev_ow WITH EXECUTE AS OWNER AS BEGIN REVERT; SELECT USER_NAME() END",
+            "CREATE PROCEDURE dbo.p_ea AS BEGIN EXECUTE AS USER = 'leitora'; SELECT USER_NAME() END",
+            "CREATE PROCEDURE dbo.p_erro WITH EXECUTE AS OWNER AS THROW 50001, 'x', 1",
+        ]);
+        let ok = |login: &str, sql: &str| run(&e, &mut sess(&e, login, "fa"), sql).unwrap_or_else(|x| panic!("{sql}: {x:?}"));
+        assert_eq!(ok("leitora", "EXEC dbo.p_ow; SELECT USER_NAME()"), vec![vec!["7", "dbo"], vec!["leitora"]]);
+        assert_eq!(ok("dona", "EXEC dbo.p_u; SELECT USER_NAME()"), vec![vec!["leitora", "leitora"], vec!["dona"]]);
+        assert_eq!(ok("sa", "EXECUTE AS USER = 'leitora'; EXEC dbo.p_rev; SELECT USER_NAME()"), vec![vec!["leitora"], vec!["leitora"]]);
+        assert_eq!(ok("leitora", "EXEC dbo.p_rev_ow; SELECT USER_NAME()"), vec![vec!["dbo"], vec!["leitora"]]);
+        assert_eq!(ok("sa", "EXEC dbo.p_ea; SELECT USER_NAME()"), vec![vec!["leitora"], vec!["dbo"]]);
+        assert_eq!(ok("sa", "EXECUTE AS USER = 'leitora'; SELECT USER_NAME(); REVERT; SELECT USER_NAME()"), vec![vec!["leitora"], vec!["dbo"]]);
+        // o contexto volta também quando o módulo falha
+        let mut l = sess(&e, "leitora", "fa");
+        assert_eq!(run(&e, &mut l, "EXEC dbo.p_erro").unwrap_err().0, 50001);
+        assert_eq!(run(&e, &mut l, "SELECT USER_NAME()").unwrap(), vec![vec!["leitora"]]);
+        assert_eq!(run(&e, &mut l, "SELECT v FROM dbo.t").unwrap_err().0, 229);
+        casos(&e, &[
+            ("ddl", "fa", "CREATE PROCEDURE dbo.x1 WITH EXECUTE AS OWNER AS SELECT 1", 15151),
+            ("ddl", "fa", "CREATE PROCEDURE dbo.x2 WITH EXECUTE AS 'leitora' AS SELECT 1", 15151),
+            ("ddl", "fa", "CREATE FUNCTION dbo.x3() RETURNS int WITH EXECUTE AS OWNER AS BEGIN RETURN 1 END", 15151),
+            ("ddl", "fa", "CREATE TRIGGER dbo.x4 ON dbo.t WITH EXECUTE AS OWNER AFTER INSERT AS SELECT 1", 15151),
+            ("ddl", "fa", "CREATE PROCEDURE dbo.x5 WITH EXECUTE AS SELF AS SELECT 1", 0),
+            ("ddl", "fa", "CREATE PROCEDURE dbo.x6 WITH EXECUTE AS 'ddl' AS SELECT 1", 0),
+            ("ddl", "fa", "ALTER PROCEDURE dbo.x6 WITH EXECUTE AS 'dbo' AS SELECT 1", 15151),
+            ("dona", "fa", "CREATE PROCEDURE dbo.x7 WITH EXECUTE AS 'dbo' AS SELECT 1", 0),
+            ("sa", "fa", "CREATE PROCEDURE dbo.x8 WITH EXECUTE AS 'naoha' AS SELECT 1", 15151),
+        ]);
+    }
+
+    // Defeito B e os demais comandos que não eram conferidos, também dentro de procedure (DDL não encadeia propriedade).
+    #[test]
+    fn sec_gatilho_e_ddl_sem_permissao() {
+        let e = dois_bancos("ddl_perm");
+        prepara(&e, "fa", &[
+            "CREATE TABLE dbo.g (id int IDENTITY(1,1), v int)", "CREATE TRIGGER dbo.tg ON dbo.g AFTER INSERT AS SELECT 1",
+            "CREATE SEQUENCE dbo.sq START WITH 1", "CREATE SYNONYM dbo.sin FOR dbo.g", "CREATE TYPE dbo.tipo FROM int", "CREATE SCHEMA esq",
+            "CREATE TABLE dbo.comseq (id int DEFAULT (NEXT VALUE FOR dbo.sq), v int)", "GRANT INSERT ON dbo.comseq TO leitora",
+            "CREATE PROCEDURE dbo.p_dis AS DISABLE TRIGGER dbo.tg ON dbo.g",
+            "CREATE PROCEDURE dbo.p_dis_ow WITH EXECUTE AS OWNER AS DISABLE TRIGGER dbo.tg ON dbo.g",
+            "CREATE PROCEDURE dbo.p_seq AS SELECT NEXT VALUE FOR dbo.sq", "CREATE PROCEDURE dbo.p_trunc AS TRUNCATE TABLE dbo.g",
+            "CREATE PROCEDURE dbo.p_temp AS BEGIN CREATE TABLE #x (a int); INSERT #x VALUES (1); SELECT a FROM #x; DROP TABLE #x END",
+            "CREATE PROCEDURE dbo.p_dropdb AS DROP DATABASE fb", "CREATE PROCEDURE dbo.p_altdb AS ALTER DATABASE fb SET RECOVERY SIMPLE",
+        ]);
+        prepara(&e, "fb", &["CREATE SCHEMA esq", "CREATE PROCEDURE esq.p2 AS SELECT 1", "CREATE SEQUENCE dbo.sq"]);
+        let desligado = || run(&e, &mut sess(&e, "sa", "fa"), "SELECT CAST(is_disabled AS int) FROM sys.triggers WHERE name = 'tg'").unwrap()[0][0].clone();
+        casos(&e, &[
+            ("leitora", "fa", "DISABLE TRIGGER dbo.tg ON dbo.g", 1088), ("leitora", "fa", "DISABLE TRIGGER ALL ON dbo.g", 1088),
+            ("leitora", "fa", "EXEC dbo.p_dis", 1088), ("leitora", "fa", "ALTER TABLE dbo.g DISABLE TRIGGER tg", 1088),
+            ("dona", "fa", "DISABLE TRIGGER dbo.naoha ON dbo.g", 1088), ("dona", "fa", "DISABLE TRIGGER dbo.tg ON dbo.naoha", 1088),
+            ("dona", "fa", "DISABLE TRIGGER dbo.tg ON dbo.t", 1088), ("dona", "fa", "DISABLE TRIGGER dbo.tg, dbo.naoha ON dbo.g", 1088),
+            ("sa", "fa", "DISABLE TRIGGER tg ON DATABASE", 40517), ("sa", "fa", "DISABLE TRIGGER ALL ON DATABASE", 40517),
+            ("sa", "fa", "DISABLE TRIGGER tg ON ALL SERVER", 40517),
+        ]);
+        assert_eq!(desligado(), "0");
+        casos(&e, &[("leitora", "fa", "DISABLE TRIGGER ALL ON dbo.t", 0), ("ddl", "fa", "DISABLE TRIGGER dbo.tg ON dbo.g", 0)]);
+        assert_eq!(desligado(), "1");
+        casos(&e, &[("leitora", "fa", "ENABLE TRIGGER dbo.tg ON dbo.g", 1088), ("leitora", "fa", "ENABLE TRIGGER ALL ON dbo.g", 1088)]);
+        assert_eq!(desligado(), "1");
+        casos(&e, &[("dona", "fa", "ENABLE TRIGGER ALL ON dbo.g", 0)]);
+        assert_eq!(desligado(), "0");
+        casos(&e, &[("leitora", "fa", "EXEC dbo.p_dis_ow", 0)]);
+        assert_eq!(desligado(), "1");
+
+        casos(&e, &[
+            ("leitora", "fa", "UPDATE STATISTICS dbo.g", 1088), ("leitora", "fa", "CREATE STATISTICS s1 ON dbo.g (v)", 1088),
+            ("leitora", "fa", "DROP STATISTICS dbo.g.s1", 1088), ("leitora", "fa", "ALTER INDEX ALL ON dbo.g REBUILD", 1088),
+            ("leitora", "fa", "SET IDENTITY_INSERT dbo.g ON", 1088),
+            ("leitora", "fa", "ALTER TRIGGER dbo.tg ON dbo.g AFTER INSERT AS SELECT 2", 3701), ("leitora", "fa", "DROP TRIGGER dbo.tg", 3701),
+            ("leitora", "fa", "CREATE SEQUENCE dbo.sq2", 15247), ("leitora", "fa", "ALTER SEQUENCE dbo.sq RESTART WITH 1", 15151),
+            ("leitora", "fa", "DROP SEQUENCE dbo.sq", 3701), ("leitora", "fa", "CREATE SYNONYM dbo.sin2 FOR dbo.t", 262),
+            ("leitora", "fa", "DROP SYNONYM dbo.sin", 3701), ("leitora", "fa", "CREATE TYPE dbo.tipo2 FROM int", 262),
+            ("leitora", "fa", "DROP TYPE dbo.tipo", 218), ("leitora", "fa", "DROP SCHEMA esq", 15151),
+            ("leitora", "fa", "DROP SEQUENCE IF EXISTS dbo.naoha", 0), ("leitora", "fa", "DROP TRIGGER IF EXISTS dbo.naoha", 0),
+            ("leitora", "fa", "SELECT NEXT VALUE FOR dbo.sq", 229), ("leitora", "fa", "SELECT NEXT VALUE FOR fb.dbo.sq", 229),
+            ("dona", "fa", "SELECT NEXT VALUE FOR fb.dbo.sq", 916), ("leitora", "fa", "EXEC dbo.p_seq", 0),
+            ("leitora", "fa", "INSERT dbo.comseq (v) VALUES (1)", 0),
+            // o outro banco pelo nome do gatilho ou do objeto transferido
+            ("dona", "fa", "CREATE TRIGGER fb.dbo.tx ON dbo.t AFTER INSERT AS SELECT 1", 1088),
+            ("dona", "fa", "ALTER SCHEMA dbo TRANSFER fb.esq.p2", 15151),
+            // DDL dentro de procedure: conta quem chama; tabela temporária segue livre
+            ("leitora", "fa", "EXEC dbo.p_trunc", 4701), ("leitora", "fa", "EXEC dbo.p_temp", 0),
+            ("dona", "fa", "EXEC dbo.p_altdb", 5011), ("dona", "fa", "EXEC dbo.p_dropdb", 3701),
+        ]);
+        casos(&e, &[
+            ("ddl", "fa", "UPDATE STATISTICS dbo.g; CREATE STATISTICS s1 ON dbo.g (v); DROP STATISTICS dbo.g.s1", 0),
+            ("ddl", "fa", "ALTER INDEX ALL ON dbo.g REBUILD; SET IDENTITY_INSERT dbo.g ON; SET IDENTITY_INSERT dbo.g OFF", 0),
+            ("ddl", "fa", "ALTER TRIGGER dbo.tg ON dbo.g AFTER INSERT AS SELECT 2", 0), ("ddl", "fa", "DROP TRIGGER dbo.tg", 0),
+            ("ddl", "fa", "CREATE SEQUENCE dbo.sq3; ALTER SEQUENCE dbo.sq3 RESTART WITH 5; DROP SEQUENCE dbo.sq3", 0),
+            ("ddl", "fa", "CREATE SYNONYM dbo.sin3 FOR dbo.t; DROP SYNONYM dbo.sin3", 0),
+            ("ddl", "fa", "CREATE TYPE dbo.tipo3 FROM int; DROP TYPE dbo.tipo3; DROP SCHEMA esq", 0),
+            ("dona", "fa", "EXEC dbo.p_trunc", 0), ("sa", "fa", "ALTER SCHEMA dbo TRANSFER fb.esq.p2", 0),
+        ]);
+    }
+
+    // TRUSTWORTHY e DB_CHAINING respondiam sucesso sem gravar nada: ligar é recusado, desligar (o estado real) segue aceito.
+    #[test]
+    fn sec_trustworthy_e_chaining_recusados() {
+        let e = dois_bancos("trust");
+        for op in ["TRUSTWORTHY", "DB_CHAINING"] {
+            casos(&e, &[
+                ("sa", "master", &format!("ALTER DATABASE fa SET {op} ON"), 5058),
+                ("sa", "master", &format!("ALTER DATABASE fa SET RECOVERY SIMPLE, {op} ON WITH ROLLBACK IMMEDIATE"), 5058),
+                ("sa", "master", &format!("ALTER DATABASE fa SET {op} OFF WITH NO_WAIT"), 0),
+            ]);
+        }
+        let r = run(&e, &mut sess(&e, "sa", "master"), "SELECT recovery_model_desc FROM sys.databases WHERE name = 'fa'").unwrap();
+        assert_eq!(r, vec![vec!["FULL"]]);
+        casos(&e, &[("sa", "master", "ALTER DATABASE fb MODIFY NAME = TRUSTWORTHY", 0)]);
+    }
+
+    // O mais grave: o db_owner assumia o dbo e, por `EXECUTE AS LOGIN` do dono do banco, virava sysadmin de verdade.
+    #[test]
+    fn sec_dbo_assumido_nao_vira_login() {
+        let e = dois_bancos("as_login");
+        prepara(&e, "master", &[
+            "CREATE LOGIN dn WITH PASSWORD='Abc12345', CHECK_POLICY=OFF", "ALTER SERVER ROLE dbcreator ADD MEMBER dn",
+            "CREATE LOGIN imp WITH PASSWORD='Abc12345', CHECK_POLICY=OFF", "GRANT IMPERSONATE ON LOGIN::leitora TO imp",
+        ]);
+        run(&e, &mut sess(&e, "dn", "master"), "CREATE DATABASE hb").unwrap();
+        prepara(&e, "hb", &["CREATE USER dona FOR LOGIN dona", "ALTER ROLE db_owner ADD MEMBER dona"]);
+        prepara(&e, "fa", &["CREATE USER imp FOR LOGIN imp", "GRANT EXECUTE ON SCHEMA::dbo TO imp"]);
+        const QUEM: &str = "SELECT SUSER_SNAME(), USER_NAME(), IS_SRVROLEMEMBER('sysadmin')";
+        let linha = |a: &str, b: &str, c: &str| vec![a.to_string(), b.to_string(), c.to_string()];
+        for (db, dono) in [("fa", "sa"), ("hb", "dn")] {
+            assert!(e.auth.database_owner(db).eq_ignore_ascii_case(dono));
+            for login in ["sa", "dn", "leitora"] {
+                let tenta = format!(
+                    "BEGIN TRY EXECUTE AS LOGIN = '{login}'; SELECT 'PASSOU' END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH; {QUEM}"
+                );
+                let mut d = sess(&e, "dona", db);
+                for sql in [
+                    format!("CREATE PROCEDURE dbo.us_{login} AS BEGIN EXECUTE AS USER = 'dbo'; {tenta}; REVERT; {QUEM} END"),
+                    format!("CREATE PROCEDURE dbo.ow_{login} WITH EXECUTE AS OWNER AS BEGIN {tenta}; REVERT; {QUEM} END"),
+                    format!("CREATE PROCEDURE dbo.din_{login} WITH EXECUTE AS 'dbo' AS BEGIN EXEC('{}'); {QUEM} END", tenta.replace('\'', "''")),
+                ] {
+                    run(&e, &mut d, &sql).unwrap();
+                }
+                let (nega, dbo, dona) = (vec!["15406".to_string()], linha(dono, "dbo", "0"), linha("dona", "dona", "0"));
+                for (sql, esperado) in [
+                    (format!("EXECUTE AS USER = 'dbo'; {tenta}; REVERT; {QUEM}"), vec![nega.clone(), dbo.clone(), dona.clone()]),
+                    (format!("EXEC dbo.us_{login}; {QUEM}"), vec![nega.clone(), dbo.clone(), dona.clone(), dona.clone()]),
+                    (format!("EXEC dbo.ow_{login}; {QUEM}"), vec![nega.clone(), dbo.clone(), dbo.clone(), dona.clone()]),
+                    (format!("EXEC dbo.din_{login}; {QUEM}"), vec![nega.clone(), dbo.clone(), dbo.clone(), dona.clone()]),
+                ] {
+                    assert_eq!(run(&e, &mut d, &sql).unwrap(), esperado, "{db}: {sql}");
+                }
+                // o sysadmin que se personificou só volta a ser sysadmin pelo REVERT
+                let r = run(&e, &mut sess(&e, "sa", db), &format!("EXECUTE AS USER = 'dona'; {tenta}; REVERT; {QUEM}")).unwrap();
+                assert_eq!(r, vec![nega, dona, linha("sa", "dbo", "1")], "{db}: {login}");
+            }
+        }
+        // com IMPERSONATE no login, e sem usuário assumido, segue valendo
+        let r = run(&e, &mut sess(&e, "imp", "fa"), &format!("EXECUTE AS LOGIN = 'leitora'; {QUEM}; REVERT; {QUEM}")).unwrap();
+        assert_eq!(r, vec![linha("leitora", "leitora", "0"), linha("imp", "imp", "0")]);
+        let r = run(&e, &mut sess(&e, "sa", "fa"), &format!("EXECUTE AS LOGIN = 'dona'; EXECUTE AS USER = 'dbo'; {QUEM}; REVERT; {QUEM}; REVERT; {QUEM}")).unwrap();
+        assert_eq!(r, vec![linha("sa", "dbo", "0"), linha("dona", "dona", "0"), linha("sa", "dbo", "1")]);
+        casos(&e, &[
+            ("dona", "fa", "EXECUTE AS LOGIN = 'leitora'", 15406), ("dona", "fa", "EXECUTE AS LOGIN = 'dona'", 0),
+            ("sa", "fa", "EXECUTE AS USER = 'imp'; EXECUTE AS LOGIN = 'leitora'", 15406),
+        ]);
+    }
+
+    // Quem só tem EXECUTE lê e grava pela procedure, mas não faz DDL por ela (medido comando a comando no SQL Server 2025).
+    #[test]
+    fn sec_ddl_em_procedure_confere_quem_chama() {
+        let e = dois_bancos("ddl_proc");
+        prepara(&e, "fa", &[
+            "CREATE TABLE dbo.x (id int, v int)", "CREATE INDEX ix ON dbo.x (v)", "CREATE VIEW dbo.vx AS SELECT 1 AS a",
+            "CREATE FUNCTION dbo.fx() RETURNS int AS BEGIN RETURN 1 END", "CREATE PROCEDURE dbo.px AS SELECT 1", "CREATE ROLE papel",
+        ]);
+        for (n, (corpo, erro)) in [
+            ("SELECT v FROM dbo.t", 0), ("BEGIN INSERT dbo.x VALUES (1, 1); UPDATE dbo.x SET v = 2; DELETE dbo.x END", 0),
+            ("BEGIN SELECT v INTO #b FROM dbo.t; DROP TABLE #b END", 0),
+            ("BEGIN CREATE TABLE #a (a int); CREATE INDEX i ON #a (a); ALTER TABLE #a ADD b int; TRUNCATE TABLE #a; DROP TABLE #a END", 0),
+            ("TRUNCATE TABLE dbo.x", 4701), ("CREATE TABLE dbo.n (a int)", 262), ("SELECT v INTO dbo.n2 FROM dbo.t", 262),
+            ("ALTER TABLE dbo.x ADD c int", 4902), ("DROP TABLE dbo.x", 3701), ("CREATE INDEX i2 ON dbo.x (id)", 1088),
+            ("DROP INDEX ix ON dbo.x", 1088), ("DROP VIEW dbo.vx", 3701), ("DROP PROCEDURE dbo.px", 3701), ("DROP FUNCTION dbo.fx", 3701),
+            ("EXEC sp_rename 'dbo.x', 'x9'", 15247), ("CREATE USER zz WITHOUT LOGIN", 15247), ("ALTER ROLE papel ADD MEMBER leitora", 15151),
+            ("GRANT SELECT ON dbo.t TO leitora", 15151), ("CREATE LOGIN zz WITH PASSWORD = 'Abc12345'", 15247),
+            ("ALTER DATABASE fa SET RECOVERY SIMPLE", 5011), ("BACKUP DATABASE fa TO DISK = 'nao.bak'", 262), ("CHECKPOINT", 262),
+            ("CREATE DATABASE hz", 262), ("DROP DATABASE fb", 3701), ("RECONFIGURE", 5812), ("KILL 32000", 6102),
+        ].into_iter().enumerate() {
+            run(&e, &mut sess(&e, "sa", "fa"), &format!("CREATE PROCEDURE dbo.d{n} AS {corpo}")).unwrap();
+            casos(&e, &[("leitora", "fa", &format!("EXEC dbo.d{n}"), erro)]);
+        }
+    }
+
+    // Gravar numa view exigia rodar o corpo dela para saber as colunas, mesmo sem SELECT na tabela de outro banco: o erro de
+    // conversão citava o valor. A leitora entra em `fb`, mas não lê `priv` (o valor é 99).
+    #[test]
+    fn sec_gravar_em_view_nao_le_outro_banco() {
+        let e = dois_bancos("view_oraculo");
+        const X: &str = "CAST(CONCAT('x', v) AS int)";
+        prepara(&e, "fb", &[
+            "CREATE TABLE dbo.soins (id int, v int)", "INSERT dbo.soins VALUES (1, 1)", "GRANT INSERT, UPDATE, DELETE ON dbo.soins TO leitora",
+            &format!("CREATE VIEW dbo.vx AS SELECT id, {X} AS v FROM dbo.priv"),
+            &format!("CREATE FUNCTION dbo.fx() RETURNS TABLE AS RETURN (SELECT id, {X} AS v FROM dbo.priv)"),
+            &format!("CREATE FUNCTION dbo.fd() RETURNS int AS BEGIN RETURN (SELECT MAX({X}) FROM dbo.priv) END"),
+            "CREATE TABLE dbo.calc (id int, v int, c AS CONCAT('x', v))", "INSERT dbo.calc (id, v) VALUES (1, 99)",
+            "CREATE TABLE dbo.comdef (id int, v int DEFAULT (dbo.fd()))", "GRANT INSERT ON dbo.calc TO leitora", "GRANT INSERT ON dbo.comdef TO leitora",
+            "CREATE TABLE dbo.seg (v int)",
+            &format!("CREATE VIEW dbo.vseg AS SELECT id, v FROM dbo.soins WHERE id > (SELECT COUNT({X}) FROM dbo.seg)"),
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON dbo.vseg TO leitora",
+            "CREATE VIEW dbo.vproj AS SELECT id, (SELECT MAX(v) FROM dbo.seg) AS v FROM dbo.soins", "GRANT SELECT, UPDATE, DELETE ON dbo.vproj TO leitora",
+        ]);
+        prepara(&e, "fa", &[
+            "CREATE TABLE dbo.seg (v int)", "INSERT dbo.seg VALUES (99)", "CREATE SYNONYM dbo.sx FOR fb.dbo.vx",
+            &format!("CREATE FUNCTION dbo.fc() RETURNS int AS BEGIN RETURN (SELECT MAX({X}) FROM fb.dbo.priv) END"),
+        ]);
+        let sub = format!("(SELECT MAX({X}) FROM fb.dbo.priv)");
+        let formas = [
+            ("derivada", format!("SELECT d.id, d.v FROM (SELECT id, {X} AS v FROM fb.dbo.priv) d")),
+            ("juncao", "SELECT a.id, a.v FROM fb.dbo.priv a JOIN fb.dbo.priv b ON a.id = CAST(CONCAT('x', b.v) AS int)".to_string()),
+            ("aplica", format!("SELECT a.id, d.v FROM fb.dbo.soins a CROSS APPLY (SELECT {X} AS v FROM fb.dbo.priv) d")),
+            ("argumento", format!("SELECT 1 AS id, s.value AS v FROM STRING_SPLIT(CONCAT('a,', {sub}), ',') s")),
+            ("funcao", "SELECT id, v FROM fb.dbo.fx()".to_string()),
+            ("cte", format!("WITH c AS (SELECT id, {X} AS v FROM fb.dbo.priv) SELECT id, v FROM c")),
+            ("agregada", format!("SELECT MAX(id) AS id, {sub} AS v FROM fb.dbo.priv")),
+            ("tem_having", format!("SELECT COUNT(*) AS id, 1 AS v FROM fb.dbo.priv HAVING COUNT(*) < {sub}")),
+            ("topo", format!("SELECT TOP ({sub}) id, v FROM fb.dbo.priv")),
+            ("pula", format!("SELECT id, v FROM fb.dbo.priv ORDER BY id OFFSET {sub} ROWS")),
+            ("ordena", format!("SELECT TOP 5 id, v FROM fb.dbo.priv ORDER BY {sub}")),
+            ("visao", "SELECT id, v FROM fb.dbo.vx".to_string()),
+            ("sinonimo", "SELECT id, v FROM dbo.sx".to_string()),
+            ("uniao", format!("SELECT id, v FROM fb.dbo.soins UNION ALL SELECT id, {X} FROM fb.dbo.priv")),
+            ("confere", format!("SELECT id, v FROM fb.dbo.soins WHERE id < {sub} WITH CHECK OPTION")),
+            ("confere_f", "SELECT id, v FROM fb.dbo.soins WHERE id < fa.dbo.fc() WITH CHECK OPTION".to_string()),
+        ];
+        let mut erradas = Vec::new();
+        let mut nega = |db: &str, sql: String| {
+            let r = run(&e, &mut sess(&e, "leitora", db), &sql);
+            if !matches!(&r, Err((229 | 230, m)) if !m.contains("99")) {
+                erradas.push(format!("{sql}\n   {r:?}"));
+            }
+        };
+        for (nome, corpo) in &formas {
+            for (sufixo, gatilho) in [("", false), ("_g", true)] {
+                prepara(&e, "fa", &[
+                    &format!("CREATE VIEW dbo.o_{nome}{sufixo} AS {corpo}"), &format!("GRANT SELECT, INSERT, UPDATE, DELETE ON dbo.o_{nome}{sufixo} TO leitora"),
+                ]);
+                if gatilho {
+                    if nome.starts_with("confere") {
+                        continue; // com INSTEAD OF o CHECK OPTION não vale
+                    }
+                    prepara(&e, "fa", &[&format!("CREATE TRIGGER dbo.t_{nome} ON dbo.o_{nome}_g INSTEAD OF INSERT, UPDATE, DELETE AS SELECT 5")]);
+                }
+                nega("fa", format!("INSERT dbo.o_{nome}{sufixo} (id, v) VALUES (1, 1)"));
+                nega("fa", format!("UPDATE dbo.o_{nome}{sufixo} SET id = 1"));
+                nega("fa", format!("DELETE dbo.o_{nome}{sufixo}"));
+                nega("fa", format!("UPDATE z SET id = 1 FROM dbo.o_{nome}{sufixo} z"));
+                nega("fa", format!("DELETE z FROM dbo.o_{nome}{sufixo} z"));
+            }
+        }
+        // a view de `fb` lê `seg` de `fb`, não a tabela de mesmo nome do banco da sessão, que a leitora não pode ler
+        casos(&e, &[
+            ("leitora", "fa", "DELETE fb.dbo.vseg", 40517), ("leitora", "fa", "UPDATE fb.dbo.vseg SET v = 1", 40517),
+            ("leitora", "fa", "INSERT fb.dbo.vseg VALUES (9, 9)", 0),
+            ("leitora", "fa", "DELETE z FROM fb.dbo.vseg z", 40517), ("leitora", "fa", "UPDATE z SET v = 1 FROM fb.dbo.vseg z", 40517),
+            // subconsulta na projeção: a view não é gravável, com ou sem alias, e nada dela é lido
+            ("leitora", "fa", "UPDATE fb.dbo.vproj SET id = 1", 4405), ("leitora", "fa", "UPDATE z SET id = z.v FROM fb.dbo.vproj z", 4405),
+            ("leitora", "fa", "DELETE z FROM fb.dbo.vproj z WHERE z.v = 99", 4405), ("sa", "fa", "UPDATE z SET id = z.v FROM fb.dbo.vproj z", 4405),
+        ]);
+        assert!(erradas.is_empty(), "\n{}", erradas.join("\n"));
+
+        // quem só grava continua gravando, sem que nada seja lido
+        prepara(&e, "fa", &[
+            "CREATE VIEW dbo.l_ins AS SELECT p.id, p.v FROM fb.dbo.soins AS p", "CREATE VIEW dbo.l_chk AS SELECT id, v FROM fb.dbo.soins WHERE id < 100 WITH CHECK OPTION",
+            "CREATE VIEW dbo.l_calc AS SELECT id, v, c FROM fb.dbo.calc", "CREATE VIEW dbo.l_def AS SELECT * FROM fb.dbo.comdef",
+            "CREATE VIEW dbo.l_sub AS SELECT id, (SELECT MAX(v) FROM fb.dbo.priv) AS v FROM fb.dbo.soins",
+            "CREATE TRIGGER dbo.l_tr ON dbo.l_sub INSTEAD OF INSERT AS SELECT id, v FROM inserted",
+            "GRANT INSERT ON dbo.l_ins TO leitora", "GRANT INSERT ON dbo.l_chk TO leitora", "GRANT INSERT ON dbo.l_calc TO leitora",
+            "GRANT INSERT ON dbo.l_def TO leitora", "GRANT INSERT ON dbo.l_sub TO leitora",
+        ]);
+        casos(&e, &[
+            ("leitora", "fa", "INSERT dbo.l_ins VALUES (2, 2)", 0), ("leitora", "fa", "INSERT dbo.l_ins (v) SELECT 3", 0),
+            ("leitora", "fa", "INSERT dbo.l_chk VALUES (4, 4)", 0), ("leitora", "fa", "INSERT dbo.l_chk VALUES (400, 4)", 550),
+            ("leitora", "fa", "INSERT dbo.l_calc (id, v) VALUES (5, 5)", 0), ("leitora", "fa", "INSERT dbo.l_def VALUES (6, 6)", 0),
+            ("leitora", "fb", "DELETE dbo.vseg WHERE id = 1", 0), ("sa", "fa", "DELETE fb.dbo.soins WHERE id = 2", 0),
+        ]);
+        assert_eq!(run(&e, &mut sess(&e, "leitora", "fa"), "INSERT dbo.l_sub (id, v) VALUES (7, 8)").unwrap(), vec![vec!["7", "8"]]);
+    }
+
+    // DEFAULT, CHECK e coluna calculada de uma tabela de outro banco usavam a função e a sequência do banco da sessão. Valores medidos
+    // no SQL Server 2025: `DB_NAME()`, `USER_NAME()` e `OBJECT_ID()` respondem pela sessão só no DEFAULT de uma linha.
+    #[test]
+    fn sec_expressoes_da_tabela_no_banco_dela() {
+        let e = dois_bancos("expr_tabela");
+        for (db, n) in [("fa", 11), ("fb", 22)] {
+            prepara(&e, db, &[
+                &format!("CREATE FUNCTION dbo.fn() RETURNS int AS BEGIN RETURN {n} END"), &format!("CREATE FUNCTION dbo.lim(@v int) RETURNS int AS BEGIN RETURN {n} END"),
+                "CREATE FUNCTION dbo.eco(@s nvarchar(50)) RETURNS nvarchar(50) AS BEGIN RETURN @s + '/' + DB_NAME() END",
+                &format!("CREATE SEQUENCE dbo.sq START WITH {n}00"),
+            ]);
+        }
+        prepara(&e, "fa", &["CREATE FUNCTION dbo.dobra(@v int) RETURNS int AS BEGIN RETURN 666 END"]);
+        prepara(&e, "fb", &[
+            "CREATE FUNCTION dbo.dobra(@v int) RETURNS int AS BEGIN RETURN @v * 2 END",
+            "CREATE TABLE dbo.d (id int, v int DEFAULT (dbo.fn()), b nvarchar(50) DEFAULT (dbo.eco(DB_NAME())), o int DEFAULT (OBJECT_ID('dbo.priv')), s int DEFAULT (NEXT VALUE FOR dbo.sq), c AS dbo.dobra(id), cb AS DB_NAME())",
+            "CREATE TABLE dbo.k (id int, v int CHECK (v = dbo.lim(v)))", "CREATE TABLE dbo.kb (id int, CHECK (DB_NAME() = 'fb'))",
+            "CREATE TABLE dbo.pai (id int PRIMARY KEY)", "INSERT dbo.pai VALUES (1), (11), (22)",
+            "CREATE TABLE dbo.filho (id int, p int DEFAULT (dbo.fn()) REFERENCES dbo.pai(id) ON DELETE SET DEFAULT)", "INSERT dbo.filho VALUES (1, 1)",
+            "CREATE TABLE dbo.alt (id int)", "INSERT dbo.alt VALUES (1)",
+            "CREATE TABLE dbo.gv (id int, v int DEFAULT (dbo.fn()))", "CREATE TABLE dbo.gs (id int, v int DEFAULT (NEXT VALUE FOR dbo.sq))",
+            "CREATE TABLE dbo.gc (id int, v AS dbo.fn(), u AS USER_NAME(), CHECK (dbo.fn() = 22))",
+            "GRANT INSERT, SELECT ON dbo.gv TO leitora", "GRANT INSERT, SELECT ON dbo.gs TO leitora", "GRANT INSERT, SELECT ON dbo.gc TO leitora",
+        ]);
+        prepara(&e, "fa", &["CREATE VIEW dbo.vd AS SELECT id, v FROM fb.dbo.d", "CREATE PROCEDURE dbo.pd AS INSERT fb.dbo.d (id) VALUES (9)"]);
+        let mut erradas = Vec::new();
+        let mut confere = |login: &str, db: &str, sql: &str, esperado: &str| {
+            let r = run(&e, &mut sess(&e, login, db), sql);
+            let veio = match &r {
+                Ok(linhas) => linhas.iter().map(|l| l.join(",")).collect::<Vec<_>>().join(";"),
+                Err((n, _)) => format!("erro {n}"),
+            };
+            if veio != esperado {
+                erradas.push(format!("{login}@{db}: {sql}\n   esperado {esperado}, veio {veio} {:?}", r.err()));
+            }
+        };
+        let de = |db: &str, id: i32, n: i32| format!("{id},22,{db}/fb,{},22,{n},fb", if db == "fb" { "obj" } else { "nulo" });
+        let le = |id: i32| format!("SELECT id, v, b, CASE WHEN o IS NULL THEN 'nulo' ELSE 'obj' END, s / 100, c, cb FROM fb.dbo.d WHERE id = {id}");
+        for (id, db, sql) in [
+            (1, "fb", "INSERT dbo.d (id) VALUES (1)"), (2, "fa", "INSERT fb.dbo.d (id) VALUES (2)"), (3, "fa", "INSERT fb.dbo.d (id, v) VALUES (3, DEFAULT)"),
+            (4, "fa", "INSERT fb.dbo.d (id) SELECT 4"), (6, "fa", "INSERT fb.dbo.alt OUTPUT inserted.id + 5 INTO fb.dbo.d (id) VALUES (1)"),
+            (7, "fa", "INSERT dbo.vd (id) VALUES (7)"), (9, "fa", "EXEC dbo.pd"),
+            (20, "fa", "UPDATE fb.dbo.d SET v = DEFAULT, b = DEFAULT, id = 20 WHERE id = 2"),
+            (30, "fa", "MERGE fb.dbo.d AS t USING (SELECT 30 AS id UNION ALL SELECT 3) AS u ON t.id = u.id WHEN MATCHED THEN UPDATE SET v = DEFAULT WHEN NOT MATCHED THEN INSERT (id) VALUES (u.id);"),
+        ] {
+            confere("sa", db, sql, "");
+            // a calculada da linha da OUTPUT INTO só sai na leitura
+            confere("sa", "fa", &le(id), &de(db, id, id * 2));
+        }
+        confere("sa", "fa", &le(3), &de("fa", 3, 6));
+        for (sql, esperado) in [
+            ("INSERT fb.dbo.d (id) OUTPUT inserted.v, inserted.c, inserted.cb, DB_NAME(), dbo.fn() VALUES (5)", "22,10,fb,fa,11"),
+            ("INSERT fb.dbo.k VALUES (1, 22)", ""), ("INSERT fb.dbo.k VALUES (1, 11)", "erro 547"), ("UPDATE fb.dbo.k SET v = 11", "erro 547"),
+            ("INSERT fb.dbo.kb VALUES (1)", ""), ("DELETE fb.dbo.pai WHERE id = 1", ""), ("SELECT p FROM fb.dbo.filho", "22"),
+            ("ALTER TABLE fb.dbo.alt ADD v int NOT NULL DEFAULT (dbo.fn())", ""), ("ALTER TABLE fb.dbo.alt ADD b nvarchar(50) NOT NULL DEFAULT (DB_NAME())", ""),
+            ("ALTER TABLE fb.dbo.alt ADD c AS dbo.dobra(id)", ""), ("SELECT DISTINCT v, b, c FROM fb.dbo.alt", "22,fb,2"),
+            ("CREATE TABLE #t (id int, v int DEFAULT (dbo.fn()), b nvarchar(50) DEFAULT (DB_NAME()), c AS dbo.dobra(id), CHECK (dbo.fn() = 11)); INSERT #t (id) VALUES (1); SELECT v, b, c FROM #t", "11,fa,666"),
+            ("INSERT fb.dbo.d (id) VALUES (40); SELECT DB_NAME(), dbo.fn()", "fa,11"),
+        ] {
+            confere("sa", "fa", sql, esperado);
+        }
+        // a função do DEFAULT exige EXECUTE de quem insere; a sequência, o CHECK e a calculada, não
+        confere("leitora", "fa", "INSERT fb.dbo.gv (id) VALUES (1)", "erro 229");
+        confere("leitora", "fa", "INSERT fb.dbo.gs (id) VALUES (1)", "");
+        confere("leitora", "fa", "INSERT fb.dbo.gc (id) VALUES (1)", "");
+        confere("leitora", "fa", "SELECT v, u FROM fb.dbo.gc", "22,leitora");
+        prepara(&e, "fb", &["GRANT EXECUTE ON dbo.fn TO leitora"]);
+        confere("leitora", "fa", "INSERT fb.dbo.gv (id) VALUES (1)", "");
+        confere("leitora", "fa", "SELECT v FROM fb.dbo.gv", "22");
+        assert!(erradas.is_empty(), "\n{}", erradas.join("\n"));
+    }
+
+    // CONTROL SERVER vale em todos os bancos, com ou sem usuário neles, mas não faz de ninguém dbo, e o DENY continua valendo.
+    #[test]
+    fn sec_control_server_em_todos_os_bancos() {
+        let e = dois_bancos("control_server");
+        prepara(&e, "master", &[
+            "CREATE LOGIN ctl WITH PASSWORD='Abc12345', CHECK_POLICY=OFF", "CREATE LOGIN ctlu WITH PASSWORD='Abc12345', CHECK_POLICY=OFF",
+            "GRANT CONTROL SERVER TO ctl", "GRANT CONTROL SERVER TO ctlu",
+        ]);
+        prepara(&e, "fb", &[
+            "CREATE USER ctlu FOR LOGIN ctlu", "CREATE ROLE livre", "CREATE USER sozinho WITHOUT LOGIN",
+            "CREATE TABLE dbo.neg (id int)", "DENY SELECT ON dbo.neg TO ctlu", "CREATE TABLE dbo.g (id int)",
+            "CREATE TRIGGER dbo.tg ON dbo.g AFTER INSERT AS RETURN",
+            // usuário com o nome do login ctl, mas de outro login: o que é negado a ele não é de ctl
+            "CREATE USER ctl FOR LOGIN ddl", "DENY SELECT ON dbo.t TO ctl",
+            "CREATE PROCEDURE dbo.pd AS BEGIN DISABLE TRIGGER dbo.tg ON dbo.g; ENABLE TRIGGER dbo.tg ON dbo.g; TRUNCATE TABLE dbo.g; CREATE TABLE dbo.dp (id int); DROP TABLE dbo.dp END",
+            "CREATE PROCEDURE dbo.pt AS DISABLE TRIGGER dbo.tg ON dbo.g", "GRANT EXECUTE ON dbo.pt TO leitora",
+        ]);
+        for q in ["ctl", "ctlu"] {
+            casos(&e, &[
+                (q, "fb", "SELECT v FROM dbo.t", 0), (q, "fb", "INSERT dbo.t VALUES (2, 8); UPDATE dbo.t SET v = 9 WHERE id = 2; DELETE dbo.t WHERE id = 2", 0),
+                (q, "fb", "EXEC dbo.p", 0), (q, "fb", "DISABLE TRIGGER dbo.tg ON dbo.g", 0), (q, "fb", "ENABLE TRIGGER ALL ON dbo.g", 0),
+                (q, "fb", "TRUNCATE TABLE dbo.g", 0), (q, "fb", "CREATE TABLE dbo.n1 (id int)", 0), (q, "fb", "ALTER TABLE dbo.n1 ADD v int", 0),
+                (q, "fb", "DROP TABLE dbo.n1", 0), (q, "fb", "CREATE VIEW dbo.vw AS SELECT 1 AS a", 0), (q, "fb", "DROP VIEW dbo.vw", 0),
+                (q, "fb", "EXEC sp_rename 'dbo.t', 't9'", 0), (q, "fb", "EXEC sp_rename 'dbo.t9', 't'", 0), (q, "fb", "GRANT SELECT ON dbo.g TO leitora", 0),
+                (q, "fb", "CREATE USER uu WITHOUT LOGIN", 0), (q, "fb", "DROP USER uu", 0), (q, "fb", "EXEC dbo.pd", 0),
+                (q, "fb", "ALTER ROLE livre ADD MEMBER leitora", 0),
+                (q, "master", "CREATE DATABASE cd", 0), (q, "master", "DROP DATABASE cd", 0), (q, "master", "KILL 32000", 6106),
+            ]);
+            assert_eq!(run(&e, &mut sess(&e, q, "fb"), "SELECT USER_NAME(), IS_MEMBER('db_owner'), IS_SRVROLEMEMBER('sysadmin'), HAS_PERMS_BY_NAME('dbo.t', 'OBJECT', 'SELECT')").unwrap(),
+                vec![vec![q, "0", "0", "1"]]);
+        }
+        casos(&e, &[
+            ("ctlu", "fb", "SELECT id FROM dbo.neg", 229), ("ctl", "fb", "SELECT id FROM dbo.neg", 0), ("leitora", "fb", "EXEC dbo.pt", 1088),
+        ]);
+        // assumir um usuário deixa o CONTROL SERVER para trás, e o dbo assumido não vira sysadmin
+        prepara(&e, "fb", &["DENY IMPERSONATE ON USER::sozinho TO ctlu"]);
+        casos(&e, &[
+            ("ctl", "fb", "EXECUTE AS USER = 'leitora'; SELECT v FROM dbo.priv", 229), ("ctlu", "fb", "EXECUTE AS USER = 'sozinho'", 15517),
+            ("ctl", "fb", "EXECUTE AS USER = 'dbo'; CREATE LOGIN outro WITH PASSWORD='Abc12345', CHECK_POLICY=OFF", 15247),
+        ]);
+        assert_eq!(run(&e, &mut sess(&e, "ctl", "fb"), "EXECUTE AS USER = 'dbo'; SELECT USER_NAME(), IS_SRVROLEMEMBER('sysadmin')").unwrap(), vec![vec!["dbo", "0"]]);
+    }
+
+    // Membro de papel fixo do banco só o db_owner inclui ou retira (Learn, ALTER ROLE, Permissions). Papel comum segue com
+    // ALTER ANY ROLE. Recusas medidas no SQL Server 2025.
+    #[test]
+    fn sec_membro_de_papel_fixo_exige_db_owner() {
+        let e = dois_bancos("papel_fixo");
+        for q in ["sec", "acc", "anyr", "ctld", "ctls", "own", "alvo", "novo"] {
+            prepara(&e, "master", &[&format!("CREATE LOGIN {q} WITH PASSWORD='Abc12345', CHECK_POLICY=OFF")]);
+            if q != "novo" {
+                prepara(&e, "fb", &[&format!("CREATE USER {q} FOR LOGIN {q}")]);
+            }
+        }
+        prepara(&e, "master", &["GRANT CONTROL SERVER TO ctls"]);
+        prepara(&e, "fb", &[
+            "ALTER ROLE db_securityadmin ADD MEMBER sec", "ALTER ROLE db_accessadmin ADD MEMBER acc", "ALTER ROLE db_owner ADD MEMBER own",
+            "GRANT ALTER ANY ROLE TO anyr", "GRANT CONTROL TO ctld", "CREATE ROLE livre",
+        ]);
+        let papeis = ["db_owner", "db_securityadmin", "db_accessadmin", "db_ddladmin", "db_backupoperator", "db_datareader", "db_datawriter",
+            "db_denydatareader", "db_denydatawriter", "[DB_OWNER]", "livre"];
+        let mut lista: Vec<(&str, String, i32)> = Vec::new();
+        for q in ["sec", "acc", "anyr", "ctld", "ctls", "own", "sa"] {
+            for papel in papeis {
+                let pode = q == "own" || q == "sa" || (papel == "livre" && q != "acc");
+                for sql in [
+                    format!("ALTER ROLE {papel} ADD MEMBER alvo"), format!("ALTER ROLE {papel} DROP MEMBER alvo"),
+                    format!("EXEC sp_addrolemember '{papel}', 'alvo'"), format!("EXEC sp_droprolemember '{papel}', 'alvo'"),
+                ] {
+                    lista.push((q, sql, if pode { 0 } else { 15151 }));
+                }
+                // anyr e sec não criam usuário, com ou sem papel
+                let pode = pode && !matches!(q, "anyr" | "sec");
+                lista.push((q, format!("EXEC sp_adduser 'novo', 'novo', '{papel}'"), if pode { 0 } else { 15247 }));
+                // recusado, o usuário também não fica criado
+                lista.push(("sa", "DROP USER novo".into(), if pode { 0 } else { 15151 }));
+            }
+        }
+        lista.push(("acc", "EXEC sp_adduser 'novo', 'novo'".into(), 0));
+        casos(&e, &lista.iter().map(|(q, sql, n)| (*q, "fb", sql.as_str(), *n)).collect::<Vec<_>>());
+        assert_eq!(run(&e, &mut sess(&e, "sec", "fb"), "SELECT IS_MEMBER('db_owner')").unwrap(), vec![vec!["0"]]);
+    }
+
+    // DENY de ALTER ou CONTROL num papel, medido no SQL Server 2025: impede incluir e retirar membro, menos para db_owner e
+    // db_securityadmin. O DROP ROLE só é impedido pelo DENY de CONTROL. O rename é aceito, e o DENY acompanha o papel.
+    #[test]
+    fn sec_deny_no_papel_vale_para_os_membros() {
+        let e = dois_bancos("papel_deny");
+        for q in ["sec", "anyr", "ctld", "ctls", "own", "alvo", "novo"] {
+            prepara(&e, "master", &[&format!("CREATE LOGIN {q} WITH PASSWORD='Abc12345', CHECK_POLICY=OFF")]);
+            if q != "novo" {
+                prepara(&e, "fb", &[&format!("CREATE USER {q} FOR LOGIN {q}")]);
+            }
+        }
+        prepara(&e, "master", &["GRANT CONTROL SERVER TO ctls"]);
+        prepara(&e, "fb", &[
+            "ALTER ROLE db_securityadmin ADD MEMBER sec", "ALTER ROLE db_owner ADD MEMBER own", "GRANT ALTER ANY ROLE TO anyr",
+            "GRANT ALTER ANY USER TO anyr", "GRANT CONTROL TO ctld", "CREATE ROLE grupo",
+        ]);
+        let mut lista: Vec<(&str, String, i32)> = Vec::new();
+        for q in ["sec", "anyr", "ctld", "ctls", "own", "sa"] {
+            if q != "sa" {
+                prepara(&e, "fb", &[&format!("ALTER ROLE grupo ADD MEMBER {q}")]);
+            }
+            for (i, (perm, a_quem)) in [("", ""), ("ALTER", q), ("CONTROL", q), ("ALTER", "grupo"), ("CONTROL", "public")].into_iter().enumerate() {
+                if q == "sa" && a_quem == "sa" {
+                    continue;
+                }
+                let papel = format!("p_{q}_{i}");
+                // o papel está dentro de db_owner: entrar nele é virar db_owner
+                prepara(&e, "fb", &[&format!("CREATE ROLE {papel}"), &format!("ALTER ROLE db_owner ADD MEMBER {papel}")]);
+                if !perm.is_empty() {
+                    prepara(&e, "fb", &[&format!("DENY {perm} ON ROLE::{papel} TO {a_quem}")]);
+                }
+                let livre = perm.is_empty() || matches!(q, "sec" | "own" | "sa");
+                let n = |erro: i32| if livre { 0 } else { erro };
+                for sql in [
+                    format!("ALTER ROLE {papel} ADD MEMBER alvo"), format!("ALTER ROLE {papel} DROP MEMBER alvo"),
+                    format!("EXEC sp_addrolemember '{papel}', 'alvo'"), format!("EXEC sp_droprolemember '{papel}', 'alvo'"),
+                ] {
+                    lista.push((q, sql, n(15151)));
+                }
+                if q != "sec" {
+                    lista.push((q, format!("EXEC sp_adduser 'novo', 'novo', '{papel}'"), n(15247)));
+                    lista.push(("sa", "DROP USER novo".into(), n(15151)));
+                }
+                // renomear não tira o DENY
+                lista.push((q, format!("ALTER ROLE {papel} WITH NAME = x_{papel}"), 0));
+                lista.push((q, format!("ALTER ROLE x_{papel} ADD MEMBER alvo"), n(15151)));
+                lista.push(("sa", format!("ALTER ROLE x_{papel} DROP MEMBER alvo"), 0));
+                let apaga = if perm == "CONTROL" && !matches!(q, "own" | "sa") { 15151 } else { 0 };
+                lista.push((q, format!("EXEC sp_droprole 'x_{papel}'"), apaga));
+                if apaga != 0 {
+                    lista.push((q, format!("DROP ROLE x_{papel}"), apaga));
+                }
+            }
+        }
+        // papel novo com o nome do apagado não herda o DENY
+        for sql in ["CREATE ROLE refeito", "DENY ALTER ON ROLE::refeito TO anyr", "DROP ROLE refeito", "CREATE ROLE refeito"] {
+            lista.push(("sa", sql.into(), 0));
+        }
+        lista.push(("anyr", "ALTER ROLE refeito ADD MEMBER alvo".into(), 0));
+        casos(&e, &lista.iter().map(|(q, sql, n)| (*q, "fb", sql.as_str(), *n)).collect::<Vec<_>>());
+        assert_eq!(run(&e, &mut sess(&e, "alvo", "fb"), "SELECT IS_MEMBER('db_owner')").unwrap(), vec![vec!["0"]]);
+    }
+
+    // Quem cria, altera, apaga e remapeia usuário, medido no SQL Server 2025. O db_securityadmin não faz nada disso; trocar o login
+    // exige CONTROL no banco, e no `sp_change_users_login`, db_owner; o DENY no usuário só não vale para o dono do banco e sysadmin.
+    #[test]
+    fn sec_quem_altera_usuario() {
+        let e = dois_bancos("usuario");
+        for q in ["sec", "acc", "anyu", "ctld", "ctls", "own", "dono", "novo", "livre"] {
+            prepara(&e, "master", &[&format!("CREATE LOGIN {q} WITH PASSWORD='Abc12345', CHECK_POLICY=OFF")]);
+            if !matches!(q, "dono" | "novo" | "livre") {
+                prepara(&e, "fb", &[&format!("CREATE USER {q} FOR LOGIN {q}")]);
+            }
+        }
+        e.auth.set_database_owner("fb", "dono").unwrap();
+        prepara(&e, "master", &["GRANT CONTROL SERVER TO ctls"]);
+        prepara(&e, "fb", &[
+            "ALTER ROLE db_securityadmin ADD MEMBER sec", "ALTER ROLE db_accessadmin ADD MEMBER acc", "GRANT ALTER ANY USER TO anyu",
+            "GRANT CONTROL TO ctld", "ALTER ROLE db_owner ADD MEMBER own", "CREATE ROLE turma",
+        ]);
+        let mut lista: Vec<(&str, String, i32)> = Vec::new();
+        for q in ["sec", "acc", "anyu", "ctld", "ctls", "own", "dono", "sa"] {
+            let dono = matches!(q, "dono" | "sa");
+            for sql in ["CREATE USER novo WITHOUT LOGIN", "CREATE USER novo FOR LOGIN novo", "EXEC sp_adduser 'novo', 'novo'", "EXEC sp_grantdbaccess 'novo', 'novo'"] {
+                lista.push((q, sql.into(), if q == "sec" { 15247 } else { 0 }));
+                lista.push(("sa", "DROP USER novo".into(), if q == "sec" { 15151 } else { 0 }));
+            }
+            if !dono {
+                prepara(&e, "fb", &[&format!("ALTER ROLE turma ADD MEMBER {q}")]);
+            }
+            for (i, deny) in ["", "ALTER {q}", "CONTROL {q}", "ALTER turma", "ALTER public"].into_iter().enumerate() {
+                if dono && deny.contains('{') {
+                    continue;
+                }
+                let u = format!("u_{q}_{i}");
+                let n = if q == "sec" || (!deny.is_empty() && !dono) { 15151 } else { 0 };
+                for apaga in [format!("DROP USER {u}"), format!("EXEC sp_dropuser '{u}'"), format!("EXEC sp_revokedbaccess '{u}'")] {
+                    lista.push(("sa", format!("CREATE USER {u} WITHOUT LOGIN"), 0));
+                    if let Some((perm, a_quem)) = deny.split_once(' ') {
+                        lista.push(("sa", format!("DENY {perm} ON USER::{u} TO {}", a_quem.replace("{q}", q)), 0));
+                    }
+                    lista.push((q, format!("ALTER USER {u} WITH DEFAULT_SCHEMA = dbo"), n));
+                    lista.push((q, format!("ALTER USER {u} WITH NAME = x_{u}"), n));
+                    if n == 0 {
+                        lista.push((q, format!("ALTER USER x_{u} WITH NAME = {u}"), 0));
+                    }
+                    lista.push((q, apaga, n));
+                    if n != 0 {
+                        lista.push(("sa", format!("DROP USER {u}"), 0));
+                    }
+                }
+            }
+            // o alvo é db_owner: trocar o login dele entregaria o banco
+            let alvo = format!("alvo_{q}");
+            prepara(&e, "master", &[&format!("CREATE LOGIN {alvo} WITH PASSWORD='Abc12345', CHECK_POLICY=OFF")]);
+            prepara(&e, "fb", &[&format!("CREATE USER {alvo} FOR LOGIN {alvo}"), &format!("ALTER ROLE db_owner ADD MEMBER {alvo}")]);
+            let db_owner = dono || q == "own";
+            for (sql, n) in [
+                (format!("EXEC sp_change_users_login 'update_one', '{alvo}', 'livre'"), if db_owner { 0 } else { 15247 }),
+                (format!("EXEC sp_change_users_login 'auto_fix', '{alvo}', 'livre'"), if db_owner { 0 } else { 15247 }),
+                (format!("ALTER USER {alvo} WITH LOGIN = livre"), match q { "sec" => 15151, "acc" | "anyu" => 15247, _ => 0 }),
+            ] {
+                lista.push((q, sql, n));
+                lista.push(("livre", "SELECT v FROM dbo.priv".into(), if n == 0 { 0 } else { 916 }));
+                lista.push(("sa", format!("ALTER USER {alvo} WITH LOGIN = {alvo}"), 0));
+            }
+        }
+        for (q, sql, n) in [
+            // o DENY acompanha o rename e some com o usuário
+            ("sa", "CREATE USER m1 WITHOUT LOGIN", 0), ("sa", "DENY ALTER ON USER::m1 TO anyu", 0), ("sa", "ALTER USER m1 WITH NAME = m2", 0),
+            ("anyu", "DROP USER m2", 15151), ("sa", "DROP USER m2", 0), ("sa", "CREATE USER m2 WITHOUT LOGIN", 0), ("anyu", "DROP USER m2", 0),
+            // trocar só o login não passa pelo DENY; junto de outra opção, passa
+            ("sa", "CREATE USER m3 FOR LOGIN novo", 0), ("sa", "DENY CONTROL ON USER::m3 TO public", 0), ("ctld", "ALTER USER m3 WITH LOGIN = livre", 0),
+            ("own", "ALTER USER m3 WITH LOGIN = novo", 0), ("own", "ALTER USER m3 WITH DEFAULT_SCHEMA = dbo, LOGIN = livre", 15151),
+            ("dono", "ALTER USER m3 WITH DEFAULT_SCHEMA = dbo, LOGIN = livre", 0),
+            // o db_securityadmin continua com os papéis e o GRANT
+            ("sec", "CREATE ROLE comum", 0), ("sec", "ALTER ROLE comum ADD MEMBER acc", 0), ("sec", "ALTER ROLE comum WITH NAME = comum2", 0),
+            ("sec", "GRANT VIEW DEFINITION TO comum2", 0), ("sec", "ALTER ROLE comum2 DROP MEMBER acc", 0), ("sec", "DROP ROLE comum2", 0),
+        ] {
+            lista.push((q, sql.into(), n));
+        }
+        casos(&e, &lista.iter().map(|(q, sql, n)| (*q, "fb", sql.as_str(), *n)).collect::<Vec<_>>());
+    }
+
+    // ALTER AUTHORIZATION ON DATABASE era aceito sem efeito, e o dono mostrado era sempre o sa. Permissões e erros medidos no SQL
+    // Server 2025.
+    #[test]
+    fn sec_dono_do_banco() {
+        let e = dois_bancos("dono");
+        for q in ["don1", "don2", "usu", "memb", "imp", "ctl", "anyd", "toma"] {
+            prepara(&e, "master", &[&format!("CREATE LOGIN {q} WITH PASSWORD='Abc12345', CHECK_POLICY=OFF")]);
+        }
+        for q in ["usu", "memb", "imp", "anyd", "toma"] {
+            prepara(&e, "fb", &[&format!("CREATE USER {q} FOR LOGIN {q}")]);
+        }
+        prepara(&e, "master", &["GRANT CONTROL SERVER TO ctl", "GRANT ALTER ANY DATABASE TO anyd", "CREATE SERVER ROLE papel", "GRANT IMPERSONATE ON LOGIN::don2 TO imp"]);
+        prepara(&e, "fb", &["ALTER ROLE db_owner ADD MEMBER memb", "ALTER ROLE db_owner ADD MEMBER imp", "GRANT TAKE OWNERSHIP TO toma"]);
+        let dono = |e: &Engine, esperado: &str| {
+            for sql in [
+                "SELECT SUSER_SNAME(owner_sid) FROM sys.databases WHERE name = 'fb'", "SELECT SUSER_SNAME(sid) FROM master.dbo.sysdatabases WHERE name = 'fb'",
+                "SELECT p.name FROM sys.databases d, sys.server_principals p WHERE d.name = 'fb' AND p.sid = d.owner_sid",
+                "SELECT SUSER_SNAME(sid) FROM fb.sys.database_principals WHERE name = 'dbo'",
+            ] {
+                assert_eq!(run(e, &mut sess(e, "sa", "master"), sql).unwrap(), vec![vec![esperado]], "{sql}");
+            }
+            assert_eq!(run(e, &mut sess(e, "sa", "master"), "EXEC sp_helpdb 'fb'").unwrap()[0][2], esperado);
+        };
+        let para = |quem: &str| format!("ALTER AUTHORIZATION ON DATABASE::fb TO {quem}");
+        dono(&e, "sa");
+
+        // vale na próxima instrução de quem já está conectado
+        let mut viva = sess(&e, "don1", "fb");
+        assert_eq!(run(&e, &mut viva, "SELECT v FROM dbo.priv").unwrap_err().0, 916);
+        prepara(&e, "master", &["ALTER AUTHORIZATION ON DATABASE::[fb] TO [don1]"]);
+        dono(&e, "don1");
+        assert_eq!(run(&e, &mut viva, "SELECT USER_NAME(), IS_MEMBER('db_owner'), v FROM dbo.priv").unwrap(), vec![vec!["dbo", "1", "99"]]);
+        casos(&e, &[("sa", "master", "DROP LOGIN don1", 15174)]);
+
+        const QUEM: &str = "SELECT SUSER_SNAME(), USER_NAME(), IS_SRVROLEMEMBER('sysadmin')";
+        let assumido = run(&e, &mut sess(&e, "memb", "fb"), &format!("EXECUTE AS USER = 'dbo'; {QUEM}")).unwrap();
+        assert_eq!(assumido, vec![vec!["don1", "dbo", "0"]]);
+        // os dois bancos com o mesmo dono: sem DB_CHAINING nem TRUSTWORTHY, nada passa de um para o outro
+        prepara(&e, "master", &["ALTER AUTHORIZATION ON DATABASE::fa TO don1"]);
+        prepara(&e, "fa", &["CREATE PROCEDURE dbo.cadeia AS SELECT v FROM fb.dbo.priv", "CREATE PROCEDURE dbo.dono WITH EXECUTE AS OWNER AS SELECT v FROM fb.dbo.priv"]);
+        prepara(&e, "fb", &["DENY ALTER ON USER::usu TO public"]);
+        casos(&e, &[
+            ("memb", "fb", "EXECUTE AS USER = 'dbo'; EXECUTE AS LOGIN = 'don1'", 15406), ("memb", "fb", "EXECUTE AS USER = 'dbo'; EXECUTE AS LOGIN = 'sa'", 15406),
+            ("memb", "fb", "EXECUTE AS USER = 'dbo'; CREATE LOGIN outro WITH PASSWORD='Abc12345', CHECK_POLICY=OFF", 15247),
+            ("memb", "fb", "EXECUTE AS USER = 'dbo'; ALTER SERVER ROLE sysadmin ADD MEMBER memb", 15247),
+            ("leitora", "fa", "EXEC dbo.cadeia", 229), ("leitora", "fa", "EXEC dbo.dono", 916),
+            ("memb", "fb", "ALTER USER usu WITH DEFAULT_SCHEMA = dbo", 15151), ("don1", "fb", "ALTER USER usu WITH DEFAULT_SCHEMA = dbo", 0),
+        ]);
+        // RESTORE por cima não troca o dono; num nome novo, o dono é quem restaura
+        let bak = e.data_dir.join("dono.bak").display().to_string();
+        prepara(&e, "master", &[
+            &format!("BACKUP DATABASE fb TO DISK = '{bak}' WITH INIT"), &format!("RESTORE DATABASE fb FROM DISK = '{bak}' WITH REPLACE"),
+            &format!("RESTORE DATABASE fnova FROM DISK = '{bak}'"),
+        ]);
+        dono(&e, "don1");
+        assert_eq!(e.auth.database_owner("fnova"), "sa");
+
+        let lista: Vec<(&str, &str, String, i32)> = vec![
+            ("don1", "fb", para("don2"), 15151), ("don1", "fb", para("sa"), 15151), ("don1", "fb", para("don1"), 0),
+            ("memb", "fb", para("memb"), 15110), ("memb", "fb", para("don2"), 15151), ("toma", "fb", para("toma"), 15110), ("toma", "fb", para("don2"), 15151),
+            ("anyd", "fb", para("don2"), 15151), ("don2", "master", para("don2"), 15151),
+            // o dbo assumido não leva os direitos do login
+            ("memb", "fb", format!("EXECUTE AS USER = 'dbo'; {}", para("don2")), 15151),
+            ("sa", "master", para("naoexiste"), 15151), ("sa", "master", para("usu"), 15110), ("sa", "master", para("papel"), 15353),
+            ("sa", "master", para("sysadmin"), 15353), ("sa", "master", para("SCHEMA OWNER"), 15151),
+            ("sa", "master", "ALTER AUTHORIZATION ON DATABASE::nao TO don1".into(), 15151), ("sa", "master", "ALTER AUTHORIZATION ON DATABASE::master TO don1".into(), 15109),
+            ("sa", "master", "ALTER AUTHORIZATION ON DATABASE::model TO don1".into(), 15109), ("sa", "master", "ALTER AUTHORIZATION ON DATABASE::tempdb TO don1".into(), 15109),
+            ("sa", "fb", "EXEC sp_changedbowner 'usu'".into(), 15110), ("sa", "fb", "EXEC sp_changedbowner 'naoexiste'".into(), 15151),
+            ("sa", "master", "EXEC sp_changedbowner 'don1'".into(), 15109), ("usu", "fb", "EXEC sp_changedbowner 'usu'".into(), 15151),
+        ];
+        casos(&e, &lista.iter().map(|(q, db, sql, n)| (*q, *db, sql.as_str(), *n)).collect::<Vec<_>>());
+        dono(&e, "don1");
+        for (q, db, sql, novo) in [
+            ("imp", "fb", para("don2"), "don2"), ("ctl", "master", para("don1"), "don1"), ("ctl", "master", para("sa"), "sa"), ("ctl", "master", para("ctl"), "ctl"),
+            ("sa", "fb", "EXEC sp_changedbowner 'don1', 'false'".into(), "don1"), ("sa", "master", "EXEC fb.dbo.sp_changedbowner @loginame = 'don2'".into(), "don2"),
+        ] {
+            casos(&e, &[(q, db, &sql, 0)]);
+            dono(&e, novo);
+        }
+        // quem deixou de ser dono perde o acesso
+        assert_eq!(run(&e, &mut viva, "SELECT v FROM dbo.priv").unwrap_err().0, 916);
+        casos(&e, &[("don1", "fb", "ALTER USER usu WITH DEFAULT_SCHEMA = dbo", 15151), ("don2", "fb", "ALTER USER usu WITH DEFAULT_SCHEMA = dbo", 0)]);
+
+        // nas outras classes o comando segue aceito, e avisa que não teve efeito
+        for sql in ["ALTER AUTHORIZATION ON SCHEMA::dbo TO usu", "ALTER AUTHORIZATION ON OBJECT::dbo.t TO usu", "ALTER AUTHORIZATION ON dbo.t TO SCHEMA OWNER"] {
+            let r = e.execute_in_session(&mut sess(&e, "sa", "fb"), sql).unwrap();
+            assert!(r.info_messages.iter().any(|m| m.contains("no effect")), "{sql}: {:?}", r.info_messages);
+        }
+        let d = e.data_dir.clone();
+        drop(e);
+        dono(&Engine::open(d).unwrap(), "don2");
     }
 }

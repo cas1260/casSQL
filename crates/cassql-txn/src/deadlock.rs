@@ -242,6 +242,11 @@ impl DeadlockDetector {
         self.graph.remove_waiter(waiter);
     }
 
+    /// Removes the edges from and to `txn_id`, which stays registered.
+    pub fn remove_edges(&mut self, txn_id: TxnId) {
+        self.graph.remove_txn(txn_id);
+    }
+
     pub fn graph(&self) -> &WaitForGraph {
         &self.graph
     }

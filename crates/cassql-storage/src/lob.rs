@@ -188,11 +188,13 @@ impl LobManager {
             if !visited.insert(current) {
                 break;
             }
-            let page = bp.get(current)?;
-            let next_pid = match Self::verify_lob_page(&page) {
-                Ok((next, _, _)) => next,
-                Err(_) => NO_NEXT_PAGE,
+            let page = match bp.get(current) {
+                // Página perdida na queda: não há o que liberar nela, nem como achar as seguintes.
+                Err(CasError::Storage(_)) => break,
+                page => page?,
             };
+            // Depois de uma queda o ponteiro pode citar uma página que já é de outra tabela.
+            let Ok((next_pid, _, _)) = Self::verify_lob_page(&page) else { break };
             let clean = Page::new(current);
             bp.put(clean, true)?;
             freed.push(current);

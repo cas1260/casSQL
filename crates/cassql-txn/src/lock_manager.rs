@@ -20,8 +20,13 @@ pub enum LockResource {
     Table(String),
     Page(String, u64),
     Row(String, u64, u16),
+    /// Valor de uma chave (PRIMARY KEY, UNIQUE ou referenciada por FK), pelo hash das colunas e dos valores. Dois valores
+    /// com o mesmo hash só esperam um pelo outro.
+    Key(String, u64),
     KeyRange(String, String, String),
     AppLock(String),
+    /// Nome de objeto (`banco.schema.nome`) em uso por um DDL, exista o objeto ou não.
+    Object(String),
 }
 
 impl LockResource {
@@ -29,10 +34,10 @@ impl LockResource {
     pub fn resource_type(&self) -> &'static str {
         match self {
             LockResource::Database(_) => "DATABASE",
-            LockResource::Table(_) => "OBJECT",
+            LockResource::Table(_) | LockResource::Object(_) => "OBJECT",
             LockResource::Page(_, _) => "PAGE",
             LockResource::Row(_, _, _) => "RID",
-            LockResource::KeyRange(_, _, _) => "KEY",
+            LockResource::Key(_, _) | LockResource::KeyRange(_, _, _) => "KEY",
             LockResource::AppLock(_) => "APPLICATION",
         }
     }
@@ -43,13 +48,19 @@ impl LockResource {
             LockResource::Table(t)
             | LockResource::Page(t, _)
             | LockResource::Row(t, _, _)
+            | LockResource::Key(t, _)
             | LockResource::KeyRange(t, _, _) => Some(t.as_str()),
-            LockResource::Database(_) | LockResource::AppLock(_) => None,
+            LockResource::Database(_) | LockResource::AppLock(_) | LockResource::Object(_) => None,
         }
     }
 
     fn is_fine_grained(&self) -> bool {
-        matches!(self, LockResource::Row(_, _, _) | LockResource::Page(_, _))
+        matches!(self, LockResource::Row(_, _, _) | LockResource::Page(_, _) | LockResource::Key(_, _))
+    }
+
+    /// Chaves são liberadas na escalação, mas não a provocam: o limiar segue contando só linhas e páginas.
+    fn counts_for_escalation(&self) -> bool {
+        self.is_fine_grained() && !matches!(self, LockResource::Key(_, _))
     }
 }
 
@@ -57,9 +68,10 @@ impl fmt::Display for LockResource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             LockResource::Database(db) => write!(f, "DATABASE:{}", db),
-            LockResource::Table(t) => write!(f, "OBJECT:{}", t),
+            LockResource::Table(t) | LockResource::Object(t) => write!(f, "OBJECT:{}", t),
             LockResource::Page(t, p) => write!(f, "PAGE:{}:{}", t, p),
             LockResource::Row(t, p, s) => write!(f, "RID:{}:{}:{}", t, p, s),
+            LockResource::Key(t, hash) => write!(f, "KEY:{}:({:016x})", t, hash),
             LockResource::KeyRange(t, lo, hi) => write!(f, "KEY:{}:[{}..{}]", t, lo, hi),
             LockResource::AppLock(name) => write!(f, "APPLICATION:{}", name),
         }
@@ -484,6 +496,23 @@ impl DeadlockState {
 struct TxnHeldLocks {
     /// Held resource -> current lock mode.
     locks: HashMap<LockResource, LockMode>,
+    /// Quantas delas contam para a escalação.
+    escalatable: usize,
+}
+
+impl TxnHeldLocks {
+    fn insert(&mut self, resource: LockResource, mode: LockMode) {
+        let counts = resource.counts_for_escalation();
+        if self.locks.insert(resource, mode).is_none() && counts {
+            self.escalatable += 1;
+        }
+    }
+
+    fn remove(&mut self, resource: &LockResource) {
+        if self.locks.remove(resource).is_some() && resource.counts_for_escalation() {
+            self.escalatable -= 1;
+        }
+    }
 }
 
 /// Granular, sharded SQL Server Lock Manager with lock upgrades, re-entrancy,
@@ -567,6 +596,19 @@ impl LockManager {
         mode: LockMode,
         timeout_ms: u64,
     ) -> CasResult<LockGrant> {
+        self.acquire_checked(txn_id, resource, mode, timeout_ms, &|| Ok(()))
+    }
+
+    /// `acquire` cuja espera termina com o erro de `check`, consultado a cada volta (KILL, cancelamento do cliente).
+    /// ponytail: a espera por KeyRange não consulta `check`; estender se o executor passar a usá-la.
+    pub fn acquire_checked(
+        &self,
+        txn_id: TxnId,
+        resource: LockResource,
+        mode: LockMode,
+        timeout_ms: u64,
+        check: &dyn Fn() -> CasResult<()>,
+    ) -> CasResult<LockGrant> {
         // Check if this txn already holds an escalated table lock covering this fine-grained resource.
         if resource.is_fine_grained() {
             if let Some(table) = resource.table_name() {
@@ -592,10 +634,10 @@ impl LockManager {
             return self.acquire_key_range(txn_id, table, low, high, mode, timeout_ms);
         }
 
-        let grant = self.acquire_standard(txn_id, resource.clone(), mode, timeout_ms)?;
+        let grant = self.acquire_standard(txn_id, resource.clone(), mode, timeout_ms, check)?;
 
         // Check automatic lock escalation if this was a fine-grained Row/Page lock.
-        if resource.is_fine_grained() {
+        if resource.counts_for_escalation() {
             if let Some(table) = resource.table_name() {
                 if let Some(escalated_grant) = self.maybe_escalate(txn_id, table) {
                     return Ok(escalated_grant);
@@ -612,6 +654,7 @@ impl LockManager {
         resource: LockResource,
         mode: LockMode,
         timeout_ms: u64,
+        check: &dyn Fn() -> CasResult<()>,
     ) -> CasResult<LockGrant> {
         let entry = self.get_or_create_entry(&resource);
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
@@ -654,7 +697,10 @@ impl LockManager {
             });
         }
 
-        // Non-blocking (timeout_ms == 0) fails immediately with 1222 unless deadlocked.
+        // Non-blocking (timeout_ms == 0) never enters the queue, so it cannot be part of a deadlock.
+        if timeout_ms == 0 {
+            return Err(lock_timeout_error(&resource));
+        }
         let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
         if is_upgrade {
             // Insert upgrades ahead of non-upgrade waiters (SQL Server conversion queue priority).
@@ -693,6 +739,7 @@ impl LockManager {
                 Ok(wakeup) => wakeup,
                 Err(err) => {
                     remove_waiter_by_id(&mut state.wait_queue, req_id);
+                    self.clear_wait_state(txn_id);
                     entry.cvar.notify_all();
                     drop(state);
                     return Err(err);
@@ -737,12 +784,17 @@ impl LockManager {
             state = guard;
 
             // Check if we were chosen as a deadlock victim while waiting.
-            if self.take_victim_report(txn_id).is_some() {
+            let stop = if self.take_victim_report(txn_id).is_some() {
+                Err(deadlock_error(txn_id, &resource))
+            } else {
+                check()
+            };
+            if let Err(error) = stop {
                 remove_waiter_by_id(&mut state.wait_queue, req_id);
                 self.clear_wait_state(txn_id);
                 entry.cvar.notify_all();
                 drop(state);
-                return Err(deadlock_error(txn_id, &resource));
+                return Err(error);
             }
         }
     }
@@ -895,7 +947,7 @@ impl LockManager {
             let held = txn_arc.lock().unwrap();
             // PERF: sem locks suficientes no total nao ha o que escalar; evita varrer todos os locks a cada aquisicao
             // (antes: O(locks) por linha => quadratico ate o limiar).
-            if held.locks.len() < threshold {
+            if held.escalatable < threshold {
                 return None;
             }
             let mut fine = Vec::new();
@@ -908,7 +960,7 @@ impl LockManager {
                     }
                 }
             }
-            if fine.len() < threshold {
+            if fine.iter().filter(|res| res.counts_for_escalation()).count() < threshold {
                 return None;
             }
             (fine, write)
@@ -1006,6 +1058,9 @@ impl LockManager {
                                 false
                             } else {
                                 state.grants.remove(&txn_id);
+                                if !state.wait_queue.is_empty() {
+                                    self.clear_wait_state(txn_id);
+                                }
                                 entry.cvar.notify_all();
                                 true
                             }
@@ -1021,7 +1076,7 @@ impl LockManager {
 
         if fully_released {
             if let Some(txn_arc) = self.get_txn_held(txn_id) {
-                txn_arc.lock().unwrap().locks.remove(resource);
+                txn_arc.lock().unwrap().remove(resource);
             }
         }
         true
@@ -1045,10 +1100,11 @@ impl LockManager {
                     state.grants.remove(&txn_id);
                     entry.cvar.notify_all();
                 }
+                self.forget_unused(resource);
             }
         }
         if let Some(txn_arc) = self.get_txn_held(txn_id) {
-            txn_arc.lock().unwrap().locks.remove(resource);
+            txn_arc.lock().unwrap().remove(resource);
         }
     }
 
@@ -1082,6 +1138,7 @@ impl LockManager {
                         state.wait_queue.retain(|w| w.txn_id != txn_id);
                         entry.cvar.notify_all();
                     }
+                    self.forget_unused(res);
                 }
             }
         }
@@ -1201,6 +1258,21 @@ impl LockManager {
         self.shards[idx].read().unwrap().get(resource).cloned()
     }
 
+    /// Tira do diretório o recurso sem dono, espera nem referência: um por chave gravada cresceria sem fim.
+    fn forget_unused(&self, resource: &LockResource) {
+        let mut shard = self.shards[Self::shard_index(resource)].write().unwrap();
+        // Com o diretório preso ninguém obtém referência nova; contagem 1 é só a do próprio diretório.
+        let unused = shard.get(resource).is_some_and(|entry| {
+            Arc::strong_count(entry) == 1 && {
+                let state = entry.state.lock().unwrap();
+                state.grants.is_empty() && state.wait_queue.is_empty()
+            }
+        });
+        if unused {
+            shard.remove(resource);
+        }
+    }
+
     fn get_or_create_entry(&self, resource: &LockResource) -> Arc<ResourceEntry> {
         let idx = Self::shard_index(resource);
         if let Some(e) = self.shards[idx].read().unwrap().get(resource) {
@@ -1248,7 +1320,7 @@ impl LockManager {
 
     fn record_txn_lock(&self, txn_id: TxnId, resource: LockResource, mode: LockMode) {
         let txn_arc = self.get_or_create_txn_held(txn_id);
-        txn_arc.lock().unwrap().locks.insert(resource, mode);
+        txn_arc.lock().unwrap().insert(resource, mode);
     }
 
     fn held_mode(&self, txn_id: TxnId, resource: &LockResource) -> Option<LockMode> {
@@ -1299,9 +1371,12 @@ impl LockManager {
         self.deadlock.lock().unwrap().victims.remove(&txn_id)
     }
 
+    /// `txn_id` left a queue or released a lock. Edges pointing to it go too: a waiter only rewrites its own every 5 ms, and until
+    /// then a new request from `txn_id` would close a false cycle. Edges still valid come back in the waiter's next round.
+    /// Call with the resource state locked.
     fn clear_wait_state(&self, txn_id: TxnId) {
         let mut dl = self.deadlock.lock().unwrap();
-        dl.detector.remove_waiter(txn_id);
+        dl.detector.remove_edges(txn_id);
         dl.waiting_on.remove(&txn_id);
     }
 }

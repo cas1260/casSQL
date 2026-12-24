@@ -18,7 +18,8 @@ pub struct BufferPoolStats {
 }
 
 pub struct BufferPool {
-    path: PathBuf,
+    // PERF: fica aberto; abrir e fechar a cada pagina custava mais que a propria leitura ou gravacao.
+    file: File,
     capacity: usize,
     cache: HashMap<u64, Page>,
     order: VecDeque<u64>,
@@ -36,13 +37,13 @@ pub struct BufferPool {
 
 impl BufferPool {
     pub fn open(path: PathBuf, capacity: usize) -> CasResult<Self> {
-        if !path.exists() {
+        if !path.try_exists()? {
             File::create(&path)?;
         }
         let meta = std::fs::metadata(&path)?;
         let file_len_pages = meta.len() / PAGE_SIZE as u64;
         Ok(Self {
-            path,
+            file: OpenOptions::new().read(true).write(true).open(&path)?,
             capacity: capacity.max(1),
             cache: HashMap::new(),
             order: VecDeque::new(),
@@ -100,7 +101,7 @@ impl BufferPool {
     }
 
     fn read_page_from_disk(&self, page_id: u64) -> CasResult<Page> {
-        let mut f = File::open(&self.path)?;
+        let mut f = &self.file;
         let file_len = f.metadata()?.len();
         let offset = page_id.saturating_mul(PAGE_SIZE as u64);
         if offset >= file_len {
@@ -132,7 +133,7 @@ impl BufferPool {
                 return Ok(p.clone());
             }
         }
-        let mut f = File::open(&self.path)?;
+        let mut f = &self.file;
         let offset = page_id.saturating_mul(PAGE_SIZE as u64);
         f.seek(SeekFrom::Start(offset))?;
         let mut buf = vec![0u8; PAGE_SIZE];
@@ -223,12 +224,7 @@ impl BufferPool {
     }
 
     fn write_page_to_disk(&self, page_id: u64, page: &Page) -> CasResult<()> {
-        let mut f = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&self.path)?;
+        let mut f = &self.file;
         f.seek(SeekFrom::Start(page_id.saturating_mul(PAGE_SIZE as u64)))?;
         f.write_all(&page.data)?;
         f.flush()?;
@@ -247,12 +243,7 @@ impl BufferPool {
         }
         let mut ids: Vec<u64> = self.dirty.iter().copied().collect();
         ids.sort_unstable();
-        let mut f = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&self.path)?;
+        let mut f = &self.file;
         for &id in &ids {
             if let Some(p) = self.cache.get(&id) {
                 f.seek(SeekFrom::Start(id.saturating_mul(PAGE_SIZE as u64)))?;
@@ -269,17 +260,24 @@ impl BufferPool {
     pub fn allocate_page(&mut self) -> CasResult<u64> {
         let id = self.file_len_pages;
         let empty = Page::new(id);
-        let mut f = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&self.path)?;
+        let mut f = &self.file;
         f.seek(SeekFrom::Start(id.saturating_mul(PAGE_SIZE as u64)))?;
         f.write_all(&empty.data)?;
         f.flush()?;
         self.file_len_pages += 1;
         Ok(id)
+    }
+
+    /// Garante `pages` páginas no arquivo. As que faltavam ficam zeradas, que é ilegível, e não vazias.
+    pub fn extend(&mut self, pages: u64) -> CasResult<()> {
+        let missing = self.file_len_pages;
+        if pages > missing {
+            self.file.set_len(pages.saturating_mul(PAGE_SIZE as u64))?;
+            self.file_len_pages = pages;
+            self.cache.retain(|id, _| *id < missing);
+            self.order.retain(|id| *id < missing);
+        }
+        Ok(())
     }
 
     pub fn num_pages(&self) -> u64 {
@@ -431,9 +429,8 @@ mod tests {
         assert_eq!(bp.stats().dirty_pages, 2);
         assert_eq!(bp.stats().cached_pages, 2);
 
-        // Induce deterministic I/O write failure by replacing db file with a directory
-        std::fs::remove_file(&path).unwrap();
-        std::fs::create_dir(&path).unwrap();
+        // Induce deterministic I/O write failure with a read-only handle
+        let writable = std::mem::replace(&mut bp.file, File::open(&path).unwrap());
 
         // 1. flush() fails and preserves dirty flags
         assert!(bp.flush().is_err());
@@ -452,8 +449,8 @@ mod tests {
         let cached0 = bp.get(p0).unwrap();
         assert_eq!(cached0.read_record(0).unwrap(), b"important-page-0");
 
-        // Restore writable path and verify subsequent flush persists both dirty pages cleanly
-        std::fs::remove_dir(&path).unwrap();
+        // Restore the writable handle and verify subsequent flush persists both dirty pages cleanly
+        bp.file = writable;
         bp.flush().unwrap();
         assert_eq!(bp.stats().dirty_pages, 0);
 

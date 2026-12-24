@@ -39,7 +39,12 @@ fn strip_accent(c: char) -> char {
 }
 
 /// (primary base letter, accent weight) of a character, case-folded.
-fn fold_char(c: char) -> (char, u32) {
+/// É a regra do `=`: toda chave ou hash que tenha de concordar com ele chama esta função.
+pub fn fold_char(c: char) -> (char, u32) {
+    // A única letra cuja minúscula são duas (`i` e o ponto): sem isto, virava um `i` comum.
+    if c == 'İ' {
+        return ('i', c as u32);
+    }
     let l = c.to_lowercase().next().unwrap_or(c);
     let b = strip_accent(l);
     (b, if b == l { 0 } else { l as u32 })
@@ -491,6 +496,32 @@ pub fn sql_cmp(a: &SqlValue, b: &SqlValue, collation: Collation) -> CasResult<Op
         }
     };
     Ok(Some(ord))
+}
+
+/// `v` na forma em que `sql_cmp` o compara com um valor do tipo de `other`: dois valores são iguais quando as duas formas são. `None` se
+/// não há essa forma. Cada caso chama a mesma conversão que `sql_cmp`; o que mudar lá muda aqui.
+pub fn comparable(v: &SqlValue, other: &SqlValue) -> CasResult<Option<SqlValue>> {
+    let float = |x: &SqlValue| matches!(x, SqlValue::F32(_) | SqlValue::F64(_));
+    Ok(match (v, other) {
+        (x, y) if is_numeric_or_bit(x) && is_numeric_or_bit(y) => {
+            if float(x) || float(y) {
+                // NaN é igual a tudo em `sql_cmp`, e nenhuma forma representa isso.
+                Some(x.to_f64()?).filter(|f| !f.is_nan()).map(SqlValue::F64)
+            } else {
+                Some(to_decimal_fast(x)?.to_sql_value())
+            }
+        }
+        (SqlValue::String(_), y) if is_numeric_or_bit(y) => Some(str_to_decimal_245(v, y)?.to_sql_value()),
+        (x, SqlValue::String(_)) if is_numeric_or_bit(x) => Some(to_decimal_fast(x)?.to_sql_value()),
+        (SqlValue::Date(d), SqlValue::DateTime(_)) => Some(SqlValue::DateTime((*d as i64) * crate::datetime::TICKS_PER_DAY)),
+        (SqlValue::DateTime(_), SqlValue::Date(_)) => Some(v.clone()),
+        (SqlValue::String(_), y) => match temporal_target(y) {
+            Some(target) => Some(crate::convert::convert(v, &target, None)?),
+            None => None,
+        },
+        (x, SqlValue::String(_)) if temporal_target(x).is_some() => Some(v.clone()),
+        _ => None,
+    })
 }
 
 /// Implicit string -> number conversion in a comparison; failure is error 245 naming the other operand's type.

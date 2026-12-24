@@ -1,10 +1,13 @@
 use crate::page::RowId;
 use cassql_core::{CasError, CasResult};
-use cassql_types::SqlValue;
+use cassql_types::{collation::fold_char, SqlValue};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 pub const DEFAULT_BTREE_ORDER: usize = 16;
 
@@ -57,6 +60,11 @@ impl IndexMeta {
 
     pub fn is_unique(&self) -> bool {
         self.unique || matches!(self.kind, IndexKind::Unique)
+    }
+
+    /// Mesma tabela, mesmas colunas e mesma unicidade. O nome da coluna não conta: renomeá-la não muda o conteúdo do índice.
+    pub fn same_definition(&self, other: &Self) -> bool {
+        self.table == other.table && self.column_indices == other.column_indices && self.is_unique() == other.is_unique()
     }
 }
 
@@ -254,6 +262,20 @@ impl BTreeNode {
         }
     }
 
+    fn for_each(&self, f: &mut dyn FnMut(&[u8], RowId)) {
+        match self {
+            BTreeNode::Leaf { keys, values } => keys.iter().zip(values).for_each(|(key, rows)| rows.iter().for_each(|rid| f(key, *rid))),
+            BTreeNode::Internal { children, .. } => children.iter().for_each(|child| child.for_each(f)),
+        }
+    }
+
+    fn repeated_keys(&self) -> usize {
+        match self {
+            BTreeNode::Leaf { values, .. } => values.iter().filter(|rows| rows.len() > 1).count(),
+            BTreeNode::Internal { children, .. } => children.iter().map(Self::repeated_keys).sum(),
+        }
+    }
+
     fn seek_eq(&self, target: &[u8]) -> Vec<RowId> {
         match self {
             BTreeNode::Leaf { keys, values } => match keys.binary_search_by(|k| k.as_slice().cmp(target)) {
@@ -435,12 +457,64 @@ impl BTreeNode {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct BTreeIndex {
     pub meta: IndexMeta,
     order: usize,
     root: BTreeNode,
     entry_count: usize,
+    #[serde(skip)]
+    pub(crate) text_rows: Option<TextRows>,
+    /// Linhas que não couberam em `text_rows`, quando o índice tinha entradas a menos.
+    #[serde(skip)]
+    pub(crate) text_need: usize,
+}
+
+/// Entradas de todos os `TextRows` do processo, e o teto delas: uns 200 MB.
+pub(crate) static TEXT_ROWS: AtomicUsize = AtomicUsize::new(0);
+const TEXT_ROWS_LIMIT: usize = if cfg!(test) { 1_000 } else { 5_000_000 };
+
+/// As linhas de um índice de uma coluna de texto pelo hash do texto, igual para tudo o que o `=` considera igual. Só na memória, e
+/// montado na primeira busca. O hash apenas escolhe candidatas: quem busca aplica o `=` a cada uma.
+/// ponytail: no teto, fica sem ele quem o pediu ou cresceu por último, até haver espaço; tirar o menos usado se isso pesar.
+#[derive(Debug, Default)]
+pub(crate) struct TextRows(BTreeSet<(u64, RowId)>);
+
+impl TextRows {
+    /// Com folga: no limite exato, incluir e excluir uma linha faria montar tudo de novo a cada busca.
+    pub(crate) fn fits(rows: usize) -> bool {
+        TEXT_ROWS.load(Relaxed) + rows + rows / 10 <= TEXT_ROWS_LIMIT
+    }
+
+    /// 0 é o valor que não é texto, candidato em toda busca. NULL não é igual a nada.
+    fn hash(value: &SqlValue) -> Option<u64> {
+        let SqlValue::String(text) = value else { return (!value.is_null()).then_some(0) };
+        let mut hasher = DefaultHasher::new();
+        text.trim_end_matches(' ').chars().for_each(|c| fold_char(c).hash(&mut hasher));
+        Some(hasher.finish() | 1)
+    }
+
+    /// `false`: passou do teto.
+    pub(crate) fn insert(&mut self, value: &SqlValue, rid: RowId) -> bool {
+        !Self::hash(value).is_some_and(|hash| self.0.insert((hash, rid))) || TEXT_ROWS.fetch_add(1, Relaxed) < TEXT_ROWS_LIMIT
+    }
+
+    fn remove(&mut self, value: &SqlValue, rid: RowId) {
+        if Self::hash(value).is_some_and(|hash| self.0.remove(&(hash, rid))) {
+            TEXT_ROWS.fetch_sub(1, Relaxed);
+        }
+    }
+
+    pub(crate) fn candidates(&self, value: &SqlValue) -> Vec<RowId> {
+        let with = |hash| self.0.range((hash, RowId::new(0, 0))..=(hash, RowId::new(u64::MAX, u16::MAX))).map(|(_, rid)| *rid);
+        Self::hash(value).into_iter().chain([0]).flat_map(with).collect()
+    }
+}
+
+impl Drop for TextRows {
+    fn drop(&mut self) {
+        TEXT_ROWS.fetch_sub(self.0.len(), Relaxed);
+    }
 }
 
 impl BTreeIndex {
@@ -454,6 +528,8 @@ impl BTreeIndex {
             order: order.max(2),
             root: BTreeNode::new_leaf(),
             entry_count: 0,
+            text_rows: None,
+            text_need: 0,
         }
     }
 
@@ -473,9 +549,21 @@ impl BTreeIndex {
         self.root.height()
     }
 
+    /// Cada entrada, com a chave codificada, na ordem do índice.
+    pub fn for_each(&self, f: &mut dyn FnMut(&[u8], RowId)) {
+        self.root.for_each(f);
+    }
+
+    /// Chaves com mais de uma linha.
+    pub fn repeated_keys(&self) -> usize {
+        self.root.repeated_keys()
+    }
+
     pub fn clear(&mut self) {
         self.root = BTreeNode::new_leaf();
         self.entry_count = 0;
+        self.text_rows = None;
+        self.text_need = 0;
     }
 
     pub fn check_unique_violation(&self, key: &[SqlValue], row_id: RowId) -> CasResult<()> {
@@ -483,7 +571,8 @@ impl BTreeIndex {
             return Ok(());
         }
         let existing = self.seek_eq(key);
-        if existing.iter().any(|&r| r != row_id) {
+        // Linha que já está no índice com esta chave não é repetição nova, mesmo que ele tenha outras com ela.
+        if !existing.is_empty() && !existing.contains(&row_id) {
             return Err(CasError::Sql {
                 number: 2601,
                 message: format!(
@@ -548,12 +637,19 @@ impl BTreeIndex {
                 };
             }
         }
+        if self.text_rows.as_mut().is_some_and(|rows| !rows.insert(&key[0], row_id)) {
+            self.text_rows = None;
+        }
         Ok(())
     }
 
     pub fn delete(&mut self, key: &[SqlValue], row_id: RowId) -> bool {
         let encoded = encode_key(key);
         let removed = self.root.delete(&encoded, row_id);
+        self.text_need = self.text_need.saturating_sub(1);
+        if let Some(rows) = &mut self.text_rows {
+            rows.remove(&key[0], row_id);
+        }
         if removed {
             self.entry_count = self.entry_count.saturating_sub(1);
         }
