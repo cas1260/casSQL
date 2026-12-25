@@ -326,13 +326,13 @@ Packages for **`0.2.1`** (release page: [`v0.2.1`](https://github.com/cas1260/ca
 | :--- | :--- | :--- |
 | Windows x64 | [`casSQL-0.2.1-x86_64-setup.exe`](https://github.com/cas1260/casSQL/releases/download/v0.2.1/casSQL-0.2.1-x86_64-setup.exe) | Graphical installer (server, service, casStudio and tools) |
 | Windows x64 | [`casSQL-0.2.1-x86_64.zip`](https://github.com/cas1260/casSQL/releases/download/v0.2.1/casSQL-0.2.1-x86_64.zip) | Portable package, no installation (executables in `bin\`) |
-| macOS (Intel + Apple Silicon) | [`casSQL-0.2.0-universal.dmg`](https://github.com/cas1260/casSQL/releases/download/v0.2.0/casSQL-0.2.0-universal.dmg) | `casSQL Setup.app`, `cas Management Studio.app` and the binaries |
-| macOS (Intel + Apple Silicon) | [`casSQL-0.2.0-universal.pkg`](https://github.com/cas1260/casSQL/releases/download/v0.2.0/casSQL-0.2.0-universal.pkg) | Native Apple installer (installs to `/usr/local/bin`) |
+| macOS (Intel + Apple Silicon) | [`casSQL-0.2.1-universal.dmg`](https://github.com/cas1260/casSQL/releases/download/v0.2.1/casSQL-0.2.1-universal.dmg) | `casSQL Setup.app`, `cas Management Studio.app` and the binaries |
+| macOS (Intel + Apple Silicon) | [`casSQL-0.2.1-universal.pkg`](https://github.com/cas1260/casSQL/releases/download/v0.2.1/casSQL-0.2.1-universal.pkg) | Native Apple installer (installs to `/usr/local/bin`) |
 | Debian / Ubuntu | [`cassql_0.2.1_amd64.deb`](https://github.com/cas1260/casSQL/releases/download/v0.2.1/cassql_0.2.1_amd64.deb) | `.deb` package with a systemd unit and the `cassql` user |
 | Fedora / RHEL / openSUSE | [`cassql-0.2.1-1.x86_64.rpm`](https://github.com/cas1260/casSQL/releases/download/v0.2.1/cassql-0.2.1-1.x86_64.rpm) | `.rpm` package with a systemd unit and the `cassql` user |
 | Linux x86-64 (glibc 2.39 or newer) | [`cassql-0.2.1-amd64-linux.tar.gz`](https://github.com/cas1260/casSQL/releases/download/v0.2.1/cassql-0.2.1-amd64-linux.tar.gz) | Portable package (folder `cassql-0.2.1-amd64`) |
 
-The `0.2.1` Linux binaries (`.deb`, `.rpm` and `.tar.gz`) require glibc 2.39 or newer, as in Ubuntu 24.04. **The macOS packages for `0.2.1` are not out yet; the ones in the table are from `0.2.0`.** They are neither signed nor notarized (see [macOS](#macos)). The Microsoft Entra helper is not included in the packages (see [Microsoft Entra (experimental)](#microsoft-entra-experimental)).
+The `0.2.1` Linux binaries (`.deb`, `.rpm` and `.tar.gz`) require glibc 2.39 or newer, as in Ubuntu 24.04. The macOS packages are neither signed nor notarized (see [macOS](#macos)), and the `0.2.1` ones have not been tested on a real Mac yet. The Microsoft Entra helper is not included in the packages (see [Microsoft Entra (experimental)](#microsoft-entra-experimental)).
 
 Packages of earlier versions: [Releases](https://github.com/cas1260/casSQL/releases).
 
@@ -342,7 +342,7 @@ The portable packages contain `cassql`, `cassql-cli`, `cassql-installer`, `casst
 
 ```bash
 sha256sum -c SHA256SUMS.txt --ignore-missing                # Linux
-shasum -a 256 -c casSQL-0.2.0-universal.dmg.sha256          # macOS
+shasum -a 256 -c casSQL-0.2.1-universal.dmg.sha256          # macOS
 ```
 
 ```powershell
@@ -392,7 +392,7 @@ With `/GENERATEPASSWORD` in silent mode, the generated password is stored in `<d
 **Option B, `.pkg`:**
 
 ```bash
-sudo installer -pkg casSQL-0.2.0-universal.pkg -target /
+sudo installer -pkg casSQL-0.2.1-universal.pkg -target /
 sudo cassql-installer install --generate-password --system-wide
 ```
 
