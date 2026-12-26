@@ -2427,6 +2427,7 @@ fn eval_function_expr(
                 }
                 crate::check_writable(engine, session, &db)?;
                 let mut cat = engine.catalog.lock().unwrap();
+                crate::settle_aborts(engine, &mut cat)?;
                 let next_val = cat.next_sequence_value_in_db(&db, &schema, &seq_name)?;
                 session.effects += 1;
                 return Ok(SqlValue::I64(next_val));

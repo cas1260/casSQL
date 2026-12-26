@@ -108,8 +108,7 @@ fn atomic_write_secret_file(path: &Path, data: &[u8]) -> CasResult<()> {
         f.write_all(data)?;
         f.sync_all()?;
     }
-
-    fs::rename(&tmp_path, path)?;
+    cassql_core::replace::replace_file(&tmp_path, path).inspect_err(|_| { let _ = fs::remove_file(&tmp_path); })?;
     Ok(())
 }
 
@@ -332,6 +331,8 @@ pub struct KeyHierarchy {
     keystore_path: PathBuf,
     smk: SecretKeyBytes,
     store: RwLock<KeyStoreFile>,
+    /// Último `keystore.json` gravado. Chave que não chegou ao disco não pode valer.
+    saved: RwLock<KeyStoreFile>,
     open_dmks: RwLock<BTreeMap<String, SecretKeyBytes>>,
 }
 
@@ -463,7 +464,8 @@ impl KeyHierarchy {
             data_dir,
             keystore_path,
             smk,
-            store: RwLock::new(store),
+            store: RwLock::new(store.clone()),
+            saved: RwLock::new(store),
             open_dmks: RwLock::new(BTreeMap::new()),
         })
     }
@@ -538,7 +540,9 @@ impl KeyHierarchy {
             modified_at_unix: now,
         });
 
-        self.persist_store_locked(&store_guard)?;
+        self.persist_store_locked(&store_guard).inspect_err(|_| {
+            *store_guard = self.saved.read().unwrap_or_else(|e| e.into_inner()).clone();
+        })?;
         drop(store_guard);
 
         let mut open_guard = self
@@ -584,7 +588,9 @@ impl KeyHierarchy {
             .ok_or_else(|| CasError::NotFound(format!("DMK for database '{}'", db)))?;
         entry.encrypted_by_smk_b64 = Some(BASE64_STD.encode(enc_by_smk));
         entry.modified_at_unix = unix_now_secs();
-        self.persist_store_locked(&store_guard)
+        self.persist_store_locked(&store_guard).inspect_err(|_| {
+            *store_guard = self.saved.read().unwrap_or_else(|e| e.into_inner()).clone();
+        })
     }
 
     /// Open a Database Master Key into memory by decrypting it with `password`.
@@ -744,7 +750,9 @@ impl KeyHierarchy {
         }
 
         db_store.dmk = None;
-        self.persist_store_locked(&store_guard)?;
+        self.persist_store_locked(&store_guard).inspect_err(|_| {
+            *store_guard = self.saved.read().unwrap_or_else(|e| e.into_inner()).clone();
+        })?;
         drop(store_guard);
 
         let mut open_guard = self
@@ -795,7 +803,9 @@ impl KeyHierarchy {
                 created_at_unix: unix_now_secs(),
             },
         );
-        self.persist_store_locked(&store_guard)
+        self.persist_store_locked(&store_guard).inspect_err(|_| {
+            *store_guard = self.saved.read().unwrap_or_else(|e| e.into_inner()).clone();
+        })
     }
 
     /// List symmetric key names defined in `db`.
@@ -826,7 +836,9 @@ impl KeyHierarchy {
         db_store.symmetric_keys.remove(&sym_key_id).ok_or_else(|| {
             CasError::NotFound(format!("symmetric key '{}' in database '{}'", key_name, db))
         })?;
-        self.persist_store_locked(&store_guard)
+        self.persist_store_locked(&store_guard).inspect_err(|_| {
+            *store_guard = self.saved.read().unwrap_or_else(|e| e.into_inner()).clone();
+        })
     }
 
     /// Encrypt payload bytes using a database symmetric key (requires DMK to be open).
@@ -938,7 +950,9 @@ impl KeyHierarchy {
                 encrypted_private_key_b64: BASE64_STD.encode(enc_priv),
             },
         );
-        self.persist_store_locked(&store_guard)?;
+        self.persist_store_locked(&store_guard).inspect_err(|_| {
+            *store_guard = self.saved.read().unwrap_or_else(|e| e.into_inner()).clone();
+        })?;
         Ok(metadata)
     }
 
@@ -1030,7 +1044,9 @@ impl KeyHierarchy {
         db_store.certificates.remove(&cert_key).ok_or_else(|| {
             CasError::NotFound(format!("certificate '{}' in database '{}'", name, db))
         })?;
-        self.persist_store_locked(&store_guard)
+        self.persist_store_locked(&store_guard).inspect_err(|_| {
+            *store_guard = self.saved.read().unwrap_or_else(|e| e.into_inner()).clone();
+        })
     }
 
     /// Nome de banco autenticado junto com as chaves cifradas de `db_key`.
@@ -1135,7 +1151,9 @@ impl KeyHierarchy {
 
     fn persist_store_locked(&self, store: &KeyStoreFile) -> CasResult<()> {
         let json = serde_json::to_vec_pretty(store)?;
-        atomic_write_secret_file(&self.keystore_path, &json)
+        atomic_write_secret_file(&self.keystore_path, &json)?;
+        *self.saved.write().unwrap_or_else(|e| e.into_inner()) = store.clone();
+        Ok(())
     }
 }
 
@@ -1586,6 +1604,24 @@ mod tests {
 
     fn opens_certificate(dir: &Path) -> bool {
         KeyHierarchy::open(dir, None).unwrap().decrypt_certificate_private_key("master", "c").is_ok_and(|key| key == b"priv")
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn keystore_preso_nao_publica_chave_na_memoria() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = TempGuard(temp_dir("keystore_preso"));
+        let keys = KeyHierarchy::open(&dir.0, None).unwrap();
+        keys.create_database_master_key("gravado", "Mestra!2026").unwrap();
+        let held = fs::OpenOptions::new().read(true).share_mode(1).open(keys.keystore_path()).unwrap();
+        assert!(keys.create_database_master_key("fantasma", "Mestra!2026").is_err());
+        assert!(!keys.has_database_master_key("fantasma"));
+        assert!(keys.create_symmetric_key("gravado", "fantasma").is_err());
+        assert!(keys.list_symmetric_keys("gravado").is_empty());
+        drop(held);
+        assert!(fs::read_dir(&dir.0).unwrap().all(|file| !file.unwrap().file_name().to_string_lossy().contains(".tmp.")), "sobrou temporário");
+
     }
 
     #[test]

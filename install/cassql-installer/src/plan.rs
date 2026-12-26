@@ -189,7 +189,9 @@ pub fn run(req: &InstallRequest) -> Result<InstallPlan> {
                 generate_windows_service_spec(&req.binary, &req.data_dir, &req.log_dir, req.port);
             if req.apply {
                 let dest = req.output_dir.join("cassql-service.xml");
-                write_file(&dest, &spec.xml_config)?;
+                // reconfigurar não desliga a opção que o serviço já tinha
+                let local_ips = std::fs::read_to_string(&dest).is_ok_and(|old| old.contains(" --listen-local-ips"));
+                write_file(&dest, &spec.xml_config.replace("</arguments>", if local_ips { " --listen-local-ips</arguments>" } else { "</arguments>" }))?;
                 written_files.push(dest);
             }
             notes.push(spec.notes.clone());
@@ -400,6 +402,27 @@ mod tests {
 
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn reconfigurar_mantem_listen_local_ips() {
+        let dir = std::env::temp_dir().join(format!("cassql_installer_local_ips_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cassql"), b"fake binary").unwrap();
+        let mut r = req(&dir, TargetOs::Windows);
+        let xml = r.output_dir.join("cassql-service.xml");
+        run(&r).unwrap();
+        let old = std::fs::read_to_string(&xml).unwrap();
+        assert!(!old.contains("--listen-local-ips"));
+        std::fs::write(&xml, old.replace("</arguments>", " --listen-local-ips</arguments>")).unwrap();
+        r.port = 1444;
+        for _ in 0..2 {
+            run(&r).unwrap();
+            let new = std::fs::read_to_string(&xml).unwrap();
+            assert!(new.contains(" --port 1444 --listen-local-ips</arguments>"), "{new}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Pasta marcada por versão mais nova: recusa antes de gravar a senha, a configuração ou os arquivos do serviço.

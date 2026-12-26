@@ -1,5 +1,5 @@
 use crate::btree::{encode_key, BTreeIndex, IndexMeta, TextRows};
-use crate::buffer_pool::{BufferPool, BufferPoolStats};
+use crate::buffer_pool::{BufferPool, BufferPoolStats, PreWriteHook};
 use crate::lob::{LobManager, LobPointer, MAX_INLINE_RECORD_SIZE};
 use crate::page::{Page, RowId, PAGE_FLAG_LOB, PAGE_HEADER_SIZE, PAGE_SIZE, SLOT_FLAG_LOB_PTR, SLOT_SIZE};
 use crate::{ColumnDef, StorageEngine, TableDef};
@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,12 +111,13 @@ fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> CasResult<()> {
         f.flush()?;
         f.sync_all()?;
     }
-    std::fs::rename(&tmp_path, path)?;
+    cassql_core::replace::replace_file(&tmp_path, path)?;
     Ok(())
 }
 
 pub struct StorageManager {
     recovery_required: bool,
+    log_failed: Arc<AtomicBool>,
     data_dir: PathBuf,
     bp: Arc<Mutex<BufferPool>>,
     catalog: Catalog,
@@ -171,6 +173,7 @@ impl StorageManager {
         let dirty = data_dir.join("indexes.dirty").try_exists()?;
         let mut sm = Self {
             recovery_required: false,
+            log_failed: Arc::default(),
             data_dir,
             bp: Arc::new(Mutex::new(bp)),
             catalog,
@@ -197,9 +200,13 @@ impl StorageManager {
         self.recovery_required = true;
     }
 
+    fn suspended(&self) -> bool {
+        self.recovery_required || self.log_failed.load(Ordering::SeqCst)
+    }
+
     pub fn ensure_writable(&self) -> CasResult<()> {
         cassql_core::det::ensure_writable()?;
-        if self.recovery_required {
+        if self.suspended() {
             return Err(CasError::Storage("Gravação suspensa até a recuperação do motor".into()));
         }
         Ok(())
@@ -273,24 +280,34 @@ impl StorageManager {
         Ok((expected.len(), extra))
     }
 
-    fn save_catalog(&self) -> CasResult<()> {
-        atomic_write_json(&self.data_dir.join("catalog.json"), &self.catalog)
+    /// Se falhar, fica pendente: o próximo COMMIT grava. Sem isso, as páginas novas de outra transação não chegariam ao arquivo.
+    fn save_catalog(&mut self) -> CasResult<()> {
+        self.catalog_dirty = true;
+        atomic_write_json(&self.data_dir.join("catalog.json"), &self.catalog)?;
+        self.catalog_dirty = false;
+        Ok(())
     }
 
-    fn save_indexes(&self) -> CasResult<()> {
+    fn save_indexes(&mut self) -> CasResult<()> {
         let store = IndexStoreRef {
             format: INDEX_KEY_FORMAT,
             indexes: &self.indexes,
         };
-        atomic_write_json(&self.data_dir.join("indexes.json"), &store)
+        let saved = atomic_write_json(&self.data_dir.join("indexes.json"), &store);
+        if saved.is_err() {
+            // O arquivo ficou atrás da memória: uma queda antes do próximo checkpoint refaz os índices.
+            let _ = self.mark_indexes_dirty();
+        }
+        saved
     }
 
     /// PERF: indices em memoria passaram a ficar a frente do arquivo; grava o marcador (com fsync) uma vez por periodo.
     fn mark_indexes_dirty(&mut self) -> CasResult<()> {
-        self.ensure_writable()?;
+        // Marcador já gravado não é recusado: um DELETE interrompido precisa devolver a linha ao índice.
         if self.indexes_dirty {
             return Ok(());
         }
+        self.ensure_writable()?;
         let f = std::fs::File::create(self.data_dir.join("indexes.dirty"))?;
         f.sync_all()?;
         self.indexes_dirty = true;
@@ -298,8 +315,10 @@ impl StorageManager {
     }
 
     /// PERF: o motor registra aqui a entrega do buffer do WAL (protocolo WAL: log antes de pagina de dados).
-    pub fn set_pre_write_hook(&mut self, hook: Arc<dyn Fn() + Send + Sync>) {
-        self.bp.lock().unwrap().set_pre_write_hook(hook);
+    /// `log_failed` é o aviso de falha do log, que o gancho e o WAL ligam: a partir dele nada mais é gravado.
+    pub fn set_pre_write_hook(&mut self, hook: PreWriteHook, log_failed: Arc<AtomicBool>) {
+        self.log_failed = log_failed.clone();
+        self.bp.lock().unwrap().set_pre_write_hook(hook, log_failed);
     }
 
     /// PERF: incrementa a versao da tabela (qualquer mutacao de linhas, criacao ou remocao).
@@ -366,6 +385,22 @@ impl StorageManager {
     }
 
     pub fn create_table(&mut self, def: TableDef) -> CasResult<()> {
+        let name = def.name.clone();
+        self.add_table(def)?;
+        // Recusada, ela não fica: o catálogo não a conhece, e a página vazia não é de ninguém.
+        self.save_catalog().inspect_err(|_| { self.catalog.tables.remove(&name); })
+    }
+
+    /// Para desfazer um DROP: sem poder gravar, a tabela fica na memória e o catálogo, pendente.
+    pub fn restore_table(&mut self, def: TableDef) -> CasResult<()> {
+        self.add_table(def)?;
+        if let Err(error) = self.save_catalog() {
+            tracing::warn!(%error, "Catálogo pendente depois de desfazer um DROP TABLE");
+        }
+        Ok(())
+    }
+
+    fn add_table(&mut self, def: TableDef) -> CasResult<()> {
         self.ensure_writable()?;
         if self.catalog.tables.contains_key(&def.name) {
             return Err(CasError::Invalid("table exists".into()));
@@ -386,8 +421,7 @@ impl StorageManager {
             },
         );
         self.bump(&def.name);
-        self.catalog_dirty = false;
-        self.save_catalog()
+        Ok(())
     }
 
     pub fn drop_table(&mut self, name: &str) -> CasResult<()> {
@@ -395,6 +429,7 @@ impl StorageManager {
         let Some(meta) = self.catalog.tables.remove(name) else {
             return Err(CasError::NotFound(name.into()));
         };
+        self.catalog_dirty = true;
         self.bump(name);
         self.unreadable.remove(name);
         let cleared = (|| {
@@ -413,6 +448,10 @@ impl StorageManager {
             }
             bp.flush()
         })();
+        // O log falhou no meio: índices e catálogo ficam como estão no disco.
+        if self.suspended() {
+            return cleared;
+        }
         let to_remove: Vec<String> = self
             .indexes
             .iter()
@@ -656,8 +695,9 @@ impl StorageManager {
         self.bp.lock().unwrap().put(Page::new(pid), true)
     }
 
-    /// Destino das páginas que ficaram ilegíveis depois da recuperação: a que nenhuma linha usa vira vazia; as demais ficam como
-    /// estão, para a leitura dar erro, e voltam com a tabela de cada uma.
+    /// Destino das páginas que ficaram ilegíveis depois da recuperação: a que uma linha usa fica como está, para a leitura dar erro,
+    /// e volta com a tabela dela. As demais viram vazias, menos se alguma tabela ficou ilegível: podem ser o resto de uma linha dela,
+    /// que a página perdida não deixa alcançar.
     pub fn settle_unreadable_pages(&mut self, mut pages: BTreeSet<u64>) -> CasResult<Vec<(String, u64)>> {
         let mut out = Vec::new();
         if pages.is_empty() {
@@ -689,8 +729,10 @@ impl StorageManager {
                 }
             }
         }
-        for pid in pages {
-            bp.put(Page::new(pid), true)?;
+        if out.is_empty() {
+            for pid in pages {
+                bp.put(Page::new(pid), true)?;
+            }
         }
         Ok(out)
     }
@@ -1006,7 +1048,7 @@ impl StorageManager {
         };
 
         self.bump(table); // PERF
-        self.catalog_dirty = false;
+        self.catalog_dirty = true;
         if let Some(meta) = self.catalog.tables.get_mut(table) {
             meta.pages = vec![first_pid];
         }
@@ -1047,6 +1089,15 @@ impl StorageManager {
             return Err(CasError::NotFound(name.into()));
         }
         self.save_indexes()
+    }
+
+    /// Como `drop_index`, mas sem poder gravar o índice continua valendo.
+    pub fn drop_index_or_keep(&mut self, name: &str) -> CasResult<()> {
+        self.ensure_writable()?;
+        let Some(index) = self.indexes.remove(name) else {
+            return Err(CasError::NotFound(name.into()));
+        };
+        self.save_indexes().inspect_err(|_| { self.indexes.insert(name.to_string(), index); })
     }
 
     pub fn get_index(&self, name: &str) -> Option<&BTreeIndex> {
@@ -1280,7 +1331,7 @@ impl StorageManager {
 
 impl Drop for StorageManager {
     fn drop(&mut self) {
-        if self.recovery_required {
+        if self.suspended() {
             return;
         }
         // PERF: encerramento normal grava o que ficou adiado (queda abrupta e coberta por indexes.dirty + WAL).

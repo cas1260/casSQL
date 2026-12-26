@@ -1,8 +1,8 @@
 # Guia de Operação, Segurança, Monitoramento e Backup/Restore — casSQL
 
-Este manual reúne os procedimentos operacionais reais do **casSQL** (`0.2.1`), cobrindo compilação multiplataforma (**Windows x64 MSVC**, **macOS** e **Linux**), execução via **Docker / Docker Compose**, configuração segura do servidor `cassql`, uso completo do `cassql-cli` (incluindo TLS 8.0, `--file` e `CASSQL_PASSWORD`), instalação como serviço nativo (**macOS `launchd`**, **Linux `systemd`** e **Windows via WinSW/NSSM**), operações de Backup e Restore (`.bak` / MTF 1.0), segurança, monitoramento via DMVs/`DBCC CHECKDB` e resolução de problemas.
+Este manual reúne os procedimentos operacionais reais do **casSQL** (`0.2.2`), cobrindo compilação multiplataforma (**Windows x64 MSVC**, **macOS** e **Linux**), execução via **Docker / Docker Compose**, configuração segura do servidor `cassql`, uso completo do `cassql-cli` (incluindo TLS 8.0, `--file` e `CASSQL_PASSWORD`), instalação como serviço nativo (**macOS `launchd`**, **Linux `systemd`** e **Windows via WinSW/NSSM**), operações de Backup e Restore (`.bak` / MTF 1.0), segurança, monitoramento via DMVs/`DBCC CHECKDB` e resolução de problemas.
 
-Todos os comandos, flags, arquivos e comportamentos documentados aqui foram verificados diretamente no código-fonte e em testes ao vivo em **2026-11-30**.
+A última verificação completa dos comandos, flags, arquivos e comportamentos deste manual, no código-fonte e em testes ao vivo, foi em **2026-11-30**, na `v0.1.0`.
 
 ---
 
@@ -106,6 +106,7 @@ cassql [OPÇÕES]
 | `--data-dir <PATH>` | Caminho | Diretório de dados (`casdata.db`, `caswal.log`, `catalog_meta.json`, `security.json`, etc.). |
 | `--log-dir <PATH>` | Caminho | Diretório de logs onde o servidor grava `<log_dir>/cassql.log`. |
 | `--listen <ADDR>` | String | Endereço de interface TCP (padrão seguro: **`127.0.0.1`**). |
+| `--listen-local-ips` | Booleano | Abre a porta também nos IPv4 privados da máquina, para `localhost` nos drivers do Windows, e recusa os outros computadores (padrão: desligado; no JSON de `--config`: `listen_local_ips`). |
 | `--port <U16>` | Inteiro | Porta TCP MS-TDS (padrão: `1433`). |
 | `--max-connections <USIZE>` | Inteiro | Limite máximo de conexões simultâneas controladas por semáforo (padrão: `100`). |
 | `--tls-cert <PATH>` | Caminho | Cadeia de certificados TLS em PEM. |
@@ -430,6 +431,7 @@ RESTORE DATABASE Vendas FROM DISK = 'C:\bak\Vendas.bak' WITH FILE = 2, REPLACE;
 
 | Sintoma / Código de Erro | Causa Provável | Ação Corretiva |
 | :--- | :--- | :--- |
+| `localhost` esgota o prazo no Windows, mas `127.0.0.1` conecta | Os drivers nativos procuram `localhost` nos IPs de rede da máquina, e o servidor só escuta em `127.0.0.1`. | Use `127.0.0.1,<porta>` ou ligue `--listen-local-ips`. Com a opção ligada, o `cassql.log` diz em que IP a porta abriu ou por que não abriu. |
 | Servidor recusa iniciar em `0.0.0.0` (ou interface não-loopback) | Tentativa de expor rede utilizando a senha padrão de bootstrap do login `sa`. | Defina uma senha forte em `CASSQL_SA_PASSWORD`, altere a senha via `ALTER LOGIN sa WITH PASSWORD = '...'` ou mantenha `--listen 127.0.0.1`. |
 | Erro `CasError::Invalid` ao usar `--config` | Arquivo JSON de configuração malformado ou com campos inválidos. | Valide a sintaxe JSON comparando com `config.example.json`. |
 | Erro `1053` ao iniciar serviço Windows via `sc.exe start` | Binário anterior ao suporte nativo a SCM, ou o servidor falhou antes de abrir a porta (senha padrão do `sa` em interface externa, diretório de dados sem permissão). | Atualize o `cassql.exe` e consulte `<log_dir>\cassql.log`. |

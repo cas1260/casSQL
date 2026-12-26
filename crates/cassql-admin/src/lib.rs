@@ -302,7 +302,7 @@ impl AdminManager {
             f.write_all(json.as_bytes())?;
             f.sync_all()?;
         }
-        std::fs::rename(tmp, target)?;
+        cassql_core::replace::replace_file(&tmp, &target)?;
         Ok(())
     }
 

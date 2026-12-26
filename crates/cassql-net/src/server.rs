@@ -39,11 +39,13 @@ use cassql_types::{SqlType, SqlValue};
 use cassql_tds::encode_prelogin_response_full;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{watch, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, Semaphore};
+use tokio::sync::{mpsc, watch, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, Semaphore};
 use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
+
+use crate::local_ips;
 
 const SERVER_NAME: &str = "casSQL";
 const SERVER_MAJOR: u8 = cassql_core::version::PRODUCT_MAJOR;
@@ -67,6 +69,7 @@ const CLUSTER_MAX_MESSAGE: usize = 2 * CLUSTER_MAX_SQL_BYTES + CLUSTER_MAX_ALL_H
 #[derive(Debug, Clone)]
 pub struct TdsServerConfig {
     pub listen_addr: String,
+    pub listen_local_ips: bool,
     pub port: u16,
     pub max_connections: usize,
     pub tls_cert_path: Option<PathBuf>,
@@ -81,6 +84,7 @@ impl Default for TdsServerConfig {
     fn default() -> Self {
         Self {
             listen_addr: "127.0.0.1".to_string(),
+            listen_local_ips: false,
             port: 1433,
             max_connections: 100,
             tls_cert_path: None,
@@ -98,6 +102,7 @@ impl TdsServerConfig {
     pub fn from_server_config(cfg: &ServerConfig) -> Self {
         Self {
             listen_addr: cfg.listen_addr.clone(),
+            listen_local_ips: cfg.listen_local_ips,
             port: cfg.port,
             max_connections: cfg.max_connections,
             tls_cert_path: None,
@@ -174,6 +179,7 @@ pub struct TdsServer {
     engine: Option<Arc<Engine>>,
     config: TdsServerConfig,
     listener: TcpListener,
+    local_ips: Option<local_ips::Source>,
     local_addr: SocketAddr,
     tls_acceptor: Option<TlsAcceptors>,
     conn_semaphore: Arc<Semaphore>,
@@ -321,7 +327,17 @@ pub struct ClusterTds {
 impl TdsServer {
     /// Binds a new `TdsServer` to `config.listen_addr:config.port` (supports port `0` for ephemeral test binding).
     pub async fn bind(engine: Arc<Engine>, config: TdsServerConfig) -> CasResult<(Self, SocketAddr)> {
-        Ok(PreparedTdsListener::bind(config).await?.activate(Some(engine), None))
+        let (mut server, addr) = PreparedTdsListener::bind(config).await?.activate(Some(engine), None);
+        if server.config.listen_local_ips {
+            let default_sa = server.engine().auth.is_using_default_sa_password();
+            match local_ips::refusal(addr.ip(), server.config.require_auth, default_sa) {
+                None => server.local_ips = Some(local_ips::Source::machine()),
+                Some(reason) => warn!(%addr, reason, "listen_local_ips ignorado"),
+            }
+        } else if cfg!(windows) && addr.ip().is_loopback() {
+            info!("Escuta só em {addr}. Nos drivers do Windows, use 127.0.0.1,{} em vez de localhost", addr.port());
+        }
+        Ok((server, addr))
     }
 
     pub async fn bind_cluster(
@@ -412,6 +428,7 @@ impl PreparedTdsListener {
                 engine,
                 config,
                 listener,
+                local_ips: None,
                 local_addr,
                 tls_acceptor,
                 conn_semaphore,
@@ -459,11 +476,14 @@ impl TdsServer {
     }
 
     async fn run_listener(
-        self, mut shutdown_rx: watch::Receiver<bool>,
+        mut self, mut shutdown_rx: watch::Receiver<bool>,
         managed: Option<ManagedEngine<'_>>,
     ) -> CasResult<()> {
         let mut internal_rx = self.shutdown_tx.subscribe();
         let mut tasks = JoinSet::new();
+        let (local_tx, mut local_rx) = mpsc::channel(1);
+        let local_ips = self.local_ips.take()
+            .map(|source| tokio::spawn(local_ips::serve(source, self.local_addr.port(), local_tx, self.shutdown_tx.subscribe())));
 
         loop {
             while tasks.try_join_next().is_some() {}
@@ -481,7 +501,12 @@ impl TdsServer {
                     info!(addr = %self.local_addr, "TDS server received internal shutdown signal");
                     break;
                 }
-                accept_res = self.listener.accept() => {
+                accept_res = async {
+                    tokio::select! {
+                        accepted = self.listener.accept() => accepted,
+                        Some(approved) = local_rx.recv() => Ok(approved),
+                    }
+                } => {
                     match accept_res {
                         Ok((stream, peer_addr)) => {
                             let permit = match self.conn_semaphore.clone().try_acquire_owned() {
@@ -556,6 +581,8 @@ impl TdsServer {
         // Notify all live connections to terminate cleanly.
         let _ = self.shutdown_tx.send(true);
         if let Some((connections, _)) = managed { connections.close_current(); }
+        drop(local_rx);
+        if let Some(task) = local_ips { let _ = task.await; }
 
         if !tasks.is_empty() {
             let drain = async {
@@ -1096,23 +1123,20 @@ where
             engine.diag.record_connection_io(sid, 1, 0);
         }
 
-        if PacketType::is_transaction_manager(pkt.ptype) {
-            if !ensure_authenticated(stream, engine, ctx, state).await? {
-                return Ok(());
-            }
-            if state.cluster.is_none() {
-                handle_transaction_manager_packet(stream, engine, state, &pkt).await?;
-                continue;
-            }
+        if PacketType::is_transaction_manager(pkt.ptype) && !ensure_authenticated(stream, engine, ctx, state).await? {
+            return Ok(());
         }
 
-        if (pkt.reset_connection() || pkt.reset_connection_skip_tran()) && state.cluster.is_some() {
-            let rpc = pkt.ptype == PacketType::Rpc as u8;
-            if !(rpc || pkt.ptype == PacketType::SqlBatch as u8 || PacketType::is_transaction_manager(pkt.ptype))
-                || (pkt.reset_connection() && pkt.reset_connection_skip_tran())
-                || pkt.status & cassql_tds::STATUS_IGNORE != 0
+        // Reset do pool: um lugar só para lote, RPC e Transaction Manager, antes de o pedido rodar.
+        let rpc = pkt.ptype == PacketType::Rpc as u8;
+        let request = rpc || pkt.ptype == PacketType::SqlBatch as u8 || PacketType::is_transaction_manager(pkt.ptype);
+        if (pkt.reset_connection() || pkt.reset_connection_skip_tran()) && (request || state.cluster.is_some()) {
+            if !request
+                || (pkt.reset_connection() && pkt.reset_connection_skip_tran()) // o MS-TDS proíbe os dois juntos
+                || (state.cluster.is_some() && pkt.status & cassql_tds::STATUS_IGNORE != 0)
             {
-                reject_cluster_packet(stream, engine, state, "Flags de reset incompatíveis no modo Raft.", rpc).await?;
+                let message = if state.cluster.is_some() { "Flags de reset incompatíveis no modo Raft." } else { "Flags de reset incompatíveis." };
+                reject_cluster_packet(stream, engine, state, message, rpc).await?;
                 return Ok(());
             }
             if !ensure_authenticated(stream, engine, ctx, state).await? {
@@ -1123,7 +1147,18 @@ where
             } else {
                 ClusterResetMode::Rollback
             };
-            if let Err(error) = reset_cluster_session(state, mode).await {
+            let result = if state.cluster.is_some() {
+                reset_cluster_session(state, mode).await
+            } else {
+                let session = state.session.as_mut().expect("session checked");
+                reset_session_for_pool(engine, session, pkt.reset_connection_skip_tran()).map(|()| {
+                    if session.current_txn.is_none() && state.txn_descriptor != [0; 8] {
+                        state.reset_tokens.extend_from_slice(&encode_envchange_rollback_tran(std::mem::take(&mut state.txn_descriptor)));
+                    }
+                    state.reset_tokens.extend_from_slice(&ENVCHANGE_RESET_ACK);
+                })
+            };
+            if let Err(error) = result {
                 let (number, error_state, severity, message) = map_cas_error_to_sql(&error);
                 let mut tokens = encode_error_full(number, error_state, severity, &message, SERVER_NAME, "", 1);
                 if rpc {
@@ -1137,6 +1172,9 @@ where
         }
 
         match pkt.ptype {
+            x if PacketType::is_transaction_manager(x) && state.cluster.is_none() => {
+                handle_transaction_manager_packet(stream, engine, state, &pkt).await?;
+            }
             x if PacketType::is_transaction_manager(x) => {
                 handle_cluster_tm(stream, engine, state, &pkt).await?;
             }
@@ -1898,10 +1936,7 @@ where
         state.cluster_indeterminate = closes_cluster_connection(&res);
         (sess.current_db.clone(), prev_txn, res, false)
     } else {
-        let mut sess = state.session.take().expect("session checked");
-        if pkt.reset_connection() {
-            reset_session_for_pool(engine, &mut sess, pkt.reset_connection_skip_tran());
-        }
+        let sess = state.session.take().expect("session checked");
         let prev_db = sess.current_db.clone();
         let prev_txn = sess.current_txn;
         let (sess, res, attn) =
@@ -2516,10 +2551,7 @@ where
     );
 
     let (prev_db, prev_txn, exec_res, attn) = {
-        let mut sess = state.session.take().expect("session checked");
-        if pkt.reset_connection() {
-            reset_session_for_pool(engine, &mut sess, pkt.reset_connection_skip_tran());
-        }
+        let sess = state.session.take().expect("session checked");
         let prev_db = sess.current_db.clone();
         let prev_txn = sess.current_txn;
         let pn = proc_name.clone();
@@ -2866,10 +2898,13 @@ fn allocate_txn_descriptor(txn_id: Option<cassql_core::TxnId>, next_seq: &mut u6
     val.to_le_bytes()
 }
 
-fn reset_session_for_pool(engine: &Engine, sess: &mut SessionState, skip_tran: bool) {
+/// Com erro no ROLLBACK a transação continua aberta: quem chama tem de fechar a conexão.
+fn reset_session_for_pool(engine: &Engine, sess: &mut SessionState, skip_tran: bool) -> CasResult<()> {
     if !skip_tran && sess.current_txn.is_some() {
-        let _ = engine.execute_in_session_strict(sess, "ROLLBACK TRANSACTION");
+        engine.execute_in_session_strict(sess, "ROLLBACK TRANSACTION")?;
     }
+    // sp_reset_connection solta a trava de sessão com os dois bits; a de transação só sem o skip.
+    engine.txn.lock().unwrap().lock_manager().release_all(cassql_exec::procedural::session_applock_owner(sess.session_id));
     sess.variables.clear();
     sess.temp_tables.clear();
     sess.identity_insert_table = None;
@@ -2877,6 +2912,7 @@ fn reset_session_for_pool(engine: &Engine, sess: &mut SessionState, skip_tran: b
     sess.last_rowcount = 0;
     sess.last_error = 0;
     sess.catch_error = None;
+    Ok(())
 }
 
 async fn reset_cluster_session(state: &mut ConnState, mode: ClusterResetMode) -> CasResult<()> {
@@ -2907,10 +2943,12 @@ async fn reset_cluster_session(state: &mut ConnState, mode: ClusterResetMode) ->
         }
     }
     *session = reset;
-    // MS-TDS ENVCHANGE 18: conclusão do reset, sem valores novo e anterior.
-    state.reset_tokens.extend_from_slice(&[cassql_tds::TOKEN_ENVCHANGE, 3, 0, 18, 0, 0]);
+    state.reset_tokens.extend_from_slice(&ENVCHANGE_RESET_ACK);
     Ok(())
 }
+
+/// MS-TDS ENVCHANGE 18: conclusão do reset, sem valores novo e anterior.
+const ENVCHANGE_RESET_ACK: [u8; 6] = [cassql_tds::TOKEN_ENVCHANGE, 3, 0, 18, 0, 0];
 
 fn escape_bracket_ident(ident: &str) -> String {
     ident.replace(']', "]]")
@@ -3395,9 +3433,252 @@ mod tests {
             let mut session = engine.new_session();
             let mut shown = |sql: &str| engine.execute_in_session_strict(&mut session, sql).unwrap().rows;
             assert_eq!(shown("SET LOCK_TIMEOUT 0; SELECT @@LOCK_TIMEOUT"), [["0"]]);
-            reset_session_for_pool(&engine, &mut session, skip_tran);
+            reset_session_for_pool(&engine, &mut session, skip_tran).unwrap();
             assert_eq!(session.lock_timeout, -1, "skip_tran {skip_tran}");
         }
+    }
+
+    /// O reset do pool solta a trava de sessão e acorda quem espera. A de transação só sai sem o bit de pular a transação.
+    #[test]
+    fn reset_do_pool_solta_applock_de_sessao() {
+        let dir = TempDataDir::new("reset-applock");
+        let engine = Arc::new(Engine::open(dir.0.clone()).unwrap());
+        // O cancelamento é por spid no processo inteiro: longe dos spids que os testes em paralelo usam.
+        let _ocupados: Vec<_> = (0..2000).map(|_| engine.new_session()).collect();
+        let codigo = |engine: &Engine, recurso: &str| {
+            let sql = format!("DECLARE @r int; EXEC @r = sp_getapplock '{recurso}', 'Exclusive', 'Session', 0; SELECT @r");
+            let mut s = engine.new_session();
+            let n = engine.execute_in_session_strict(&mut s, &sql).unwrap().typed_rows[0][0].to_i64().unwrap();
+            engine.close_session(&mut s);
+            n
+        };
+        for skip_tran in [false, true] {
+            let mut session = engine.new_session();
+            engine.execute_in_session_strict(&mut session, "EXEC sp_getapplock 'pool', 'Exclusive', 'Session'").unwrap();
+            reset_session_for_pool(&engine, &mut session, skip_tran).unwrap();
+            assert_eq!(codigo(&engine, "pool"), 0, "skip_tran {skip_tran}: a trava de sessão sobreviveu ao reset");
+            engine.close_session(&mut session);
+        }
+
+        let mut session = engine.new_session();
+        engine.execute_in_session_strict(&mut session, "EXEC sp_getapplock 'espera', 'Exclusive', 'Session'").unwrap();
+        let espera = {
+            let engine = engine.clone();
+            std::thread::spawn(move || {
+                let mut s = engine.new_session();
+                let inicio = std::time::Instant::now();
+                let codigo = engine.execute_in_session_strict(&mut s,
+                    "DECLARE @r int; EXEC @r = sp_getapplock 'espera', 'Exclusive', 'Session', 30000; SELECT @r")
+                    .unwrap().typed_rows[0][0].to_i64().unwrap();
+                engine.close_session(&mut s);
+                (codigo, inicio.elapsed())
+            })
+        };
+        let na_fila = || engine.execute_in_session_strict(&mut SessionState::default(),
+            "SELECT request_status FROM sys.dm_tran_locks WHERE request_status <> 'GRANT'").unwrap().typed_rows.len();
+        let limite = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while na_fila() == 0 {
+            assert!(!espera.is_finished() && std::time::Instant::now() < limite, "ninguém entrou na fila");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        reset_session_for_pool(&engine, &mut session, true).unwrap();
+        let (devolvido, durou) = espera.join().unwrap();
+        assert_eq!(devolvido, 0);
+        assert!(durou.as_secs() < 3, "o reset não acordou quem esperava: {durou:?}");
+
+        let mut session = engine.new_session();
+        engine.execute_in_session_strict(&mut session,
+            "EXEC sp_getapplock 'junto', 'Exclusive', 'Session'; BEGIN TRAN; EXEC sp_getapplock 'tran', 'Exclusive', 'Transaction'").unwrap();
+        reset_session_for_pool(&engine, &mut session, true).unwrap();
+        assert_eq!(codigo(&engine, "junto"), 0, "com transação mantida, a trava de sessão tem de sair");
+        let sql = "DECLARE @r int; EXEC @r = sp_getapplock 'tran', 'Exclusive', 'Transaction', 0; SELECT @r";
+        let mut outra = engine.new_session();
+        let bloqueada = engine.execute_in_session_strict(&mut outra, sql).unwrap().typed_rows[0][0].to_i64().unwrap();
+        engine.close_session(&mut outra);
+        assert_eq!(bloqueada, -1, "skip_tran soltou a trava da transação");
+        reset_session_for_pool(&engine, &mut session, false).unwrap();
+        let mut outra = engine.new_session();
+        let livre = engine.execute_in_session_strict(&mut outra, sql).unwrap().typed_rows[0][0].to_i64().unwrap();
+        engine.close_session(&mut outra);
+        assert_eq!(livre, 0, "sem skip_tran a trava da transação tinha de sair no ROLLBACK");
+    }
+
+    /// Pedido de uma mensagem só, com os bits de status dados além do EOM.
+    async fn pedir(stream: &mut TcpStream, ptype: PacketType, status: u8, data: &[u8]) -> Vec<DecodedToken> {
+        use tokio::io::AsyncWriteExt;
+        let mut wire = vec![ptype as u8, STATUS_EOM | status];
+        wire.extend_from_slice(&((data.len() + 8) as u16).to_be_bytes());
+        wire.extend_from_slice(&[0, 0, 1, 0]);
+        wire.extend_from_slice(data);
+        stream.write_all(&wire).await.unwrap();
+        scan_tokens(&read_packet_async(stream).await.unwrap().data)
+    }
+
+    fn lote(sql: &str) -> Vec<u8> {
+        let mut data = encode_all_headers([0u8; 8], 1);
+        data.extend(sql.encode_utf16().flat_map(u16::to_le_bytes));
+        data
+    }
+
+    fn pedido_tm(request_type: TmRequestType) -> Vec<u8> {
+        encode_transaction_manager(&TransactionManagerRequest {
+            headers: AllHeaders { transaction_descriptor: [0u8; 8], outstanding_request_count: 1, total_length: 22 },
+            request_type,
+            isolation_level: None,
+            name: None,
+            flags: 0,
+            chained_begin_isolation: None,
+            chained_begin_name: None,
+            payload: Vec::new(),
+        })
+    }
+
+    fn avisos(tokens: &[DecodedToken]) -> Vec<u8> {
+        tokens.iter().filter_map(|t| match t { DecodedToken::EnvChange { env_type, .. } => Some(*env_type), _ => None }).collect()
+    }
+
+    fn sem_erro(tokens: &[DecodedToken]) -> bool {
+        !tokens.iter().any(|t| matches!(t, DecodedToken::Error { .. }))
+    }
+
+    /// Conexão com transação aberta (linha 1), trava de sessão e tabela temporária.
+    async fn conexao_usada(addr: SocketAddr) -> TcpStream {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let _ = do_prelogin(&mut stream).await;
+        let _ = do_login7(&mut stream, "sa", "PoolPass!123", "master").await;
+        for sql in ["CREATE TABLE r (id INT PRIMARY KEY)", "CREATE TABLE #t (id INT)",
+            "EXEC sp_getapplock 'pool', 'Exclusive', 'Session'", "BEGIN TRANSACTION; INSERT INTO r VALUES (1)"] {
+            assert!(sem_erro(&scan_tokens(&send_sql_batch(&mut stream, sql).await.data)), "{sql}");
+        }
+        stream
+    }
+
+    fn trava_livre(engine: &Engine) -> bool {
+        let mut s = engine.new_session();
+        let codigo = engine.execute_in_session_strict(&mut s,
+            "DECLARE @r int; EXEC @r = sp_getapplock 'pool', 'Exclusive', 'Session', 0; SELECT @r").unwrap().typed_rows[0][0].to_i64().unwrap();
+        engine.close_session(&mut s);
+        codigo == 0
+    }
+
+    fn linhas(engine: &Engine) -> Vec<SqlValue> {
+        let mut s = engine.new_session();
+        let res = engine.execute_in_session(&mut s, "SELECT id FROM r ORDER BY id").unwrap();
+        engine.close_session(&mut s);
+        res.result_sets[0].rows.iter().map(|r| r[0].clone()).collect()
+    }
+
+    async fn temporaria_sumiu(stream: &mut TcpStream) -> bool {
+        !sem_erro(&scan_tokens(&send_sql_batch(stream, "SELECT * FROM #t").await.data))
+    }
+
+    #[tokio::test]
+    async fn reset_do_pool_pelo_tds_skip_tran_em_lote_e_rpc() {
+        let texto = |sql: &str| RpcParam {
+            name: String::new(), status_flags: 0, sql_type: SqlType::NVarChar { max: Some(4000) }, value: SqlValue::String(sql.into()),
+        };
+        let rpc = encode_rpc_request(&RpcRequest {
+            headers: AllHeaders { transaction_descriptor: [0u8; 8], outstanding_request_count: 1, total_length: 22 },
+            proc: RpcProc::Special(SpecialProcId::SpExecuteSql),
+            option_flags: 0,
+            params: vec![texto("SELECT 1")],
+        });
+        for (ptype, data) in [(PacketType::SqlBatch, lote("SELECT 1")), (PacketType::Rpc, rpc)] {
+            let (_dir, engine, addr, shutdown_tx, handle) = spawn_test_server("pool-skip", "PoolPass!123").await;
+            let mut stream = conexao_usada(addr).await;
+            let tokens = pedir(&mut stream, ptype, cassql_tds::STATUS_RESET_CONNECTION_SKIP_TRAN, &data).await;
+            assert!(sem_erro(&tokens), "{tokens:?}");
+            assert!(trava_livre(&engine), "a trava de sessão sobreviveu: {tokens:?}");
+            assert!(temporaria_sumiu(&mut stream).await, "a tabela temporária sobreviveu");
+            assert_eq!(avisos(&tokens), [18], "só o aviso de reset");
+            let fim = scan_tokens(&send_sql_batch(&mut stream, "INSERT INTO r VALUES (2); COMMIT").await.data);
+            assert!(sem_erro(&fim) && avisos(&fim) == [ENVCHANGE_COMMIT_TRAN], "{fim:?}");
+            assert_eq!(linhas(&engine), [SqlValue::I32(1), SqlValue::I32(2)]);
+            let _ = shutdown_tx.send(true);
+            handle.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn reset_do_pool_pelo_tds_no_begin_transaction() {
+        let (_dir, engine, addr, shutdown_tx, handle) = spawn_test_server("pool-begin", "PoolPass!123").await;
+        let mut stream = conexao_usada(addr).await;
+        let tokens = pedir(&mut stream, PacketType::TransactionManager, cassql_tds::STATUS_RESET_CONNECTION,
+            &pedido_tm(TmRequestType::BeginXact)).await;
+        assert!(sem_erro(&tokens), "{tokens:?}");
+        assert!(trava_livre(&engine), "a trava de sessão sobreviveu: {tokens:?}");
+        assert!(temporaria_sumiu(&mut stream).await, "a tabela temporária sobreviveu");
+        assert_eq!(avisos(&tokens), [ENVCHANGE_ROLLBACK_TRAN, 18, ENVCHANGE_BEGIN_TRAN]);
+        assert!(sem_erro(&scan_tokens(&send_sql_batch(&mut stream, "INSERT INTO r VALUES (2)").await.data)));
+        let fim = pedir(&mut stream, PacketType::TransactionManager, 0, &pedido_tm(TmRequestType::CommitXact)).await;
+        assert!(sem_erro(&fim) && avisos(&fim) == [ENVCHANGE_COMMIT_TRAN], "{fim:?}");
+        assert_eq!(linhas(&engine), [SqlValue::I32(2)], "a transação anterior tinha de ser desfeita e a nova valer");
+        let _ = shutdown_tx.send(true);
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn reset_do_pool_pelo_tds_skip_tran_no_transaction_manager() {
+        let (_dir, engine, addr, shutdown_tx, handle) = spawn_test_server("pool-tm-skip", "PoolPass!123").await;
+        let mut stream = conexao_usada(addr).await;
+        let tokens = pedir(&mut stream, PacketType::TransactionManager, cassql_tds::STATUS_RESET_CONNECTION_SKIP_TRAN,
+            &pedido_tm(TmRequestType::CommitXact)).await;
+        assert!(sem_erro(&tokens), "{tokens:?}");
+        assert!(trava_livre(&engine), "a trava de sessão sobreviveu: {tokens:?}");
+        assert!(temporaria_sumiu(&mut stream).await, "a tabela temporária sobreviveu");
+        assert_eq!(avisos(&tokens), [18, ENVCHANGE_COMMIT_TRAN]);
+        assert_eq!(linhas(&engine), [SqlValue::I32(1)], "a transação tinha de ser preservada até o COMMIT");
+        let _ = shutdown_tx.send(true);
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn reset_do_pool_pelo_tds_sem_bit_nada_muda() {
+        let (_dir, engine, addr, shutdown_tx, handle) = spawn_test_server("pool-sem-bit", "PoolPass!123").await;
+        let mut stream = conexao_usada(addr).await;
+        for (ptype, data) in [(PacketType::SqlBatch, lote("SELECT 1")), (PacketType::TransactionManager, pedido_tm(TmRequestType::BeginXact))] {
+            let tokens = pedir(&mut stream, ptype, 0, &data).await;
+            assert!(sem_erro(&tokens) && avisos(&tokens).is_empty(), "{tokens:?}");
+        }
+        assert!(!trava_livre(&engine));
+        assert!(!temporaria_sumiu(&mut stream).await);
+        let _ = shutdown_tx.send(true);
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn reset_do_pool_pelo_tds_recusa_os_dois_bits() {
+        let (_dir, engine, addr, shutdown_tx, handle) = spawn_test_server("pool-dois", "PoolPass!123").await;
+        let mut stream = conexao_usada(addr).await;
+        let status = cassql_tds::STATUS_RESET_CONNECTION | cassql_tds::STATUS_RESET_CONNECTION_SKIP_TRAN;
+        let tokens = pedir(&mut stream, PacketType::SqlBatch, status, &lote("INSERT INTO r VALUES (2); COMMIT")).await;
+        assert!(tokens.iter().any(|t| matches!(t, DecodedToken::Error { number: 40510, .. })), "{tokens:?}");
+        assert!(read_packet_async(&mut stream).await.is_err(), "a conexão tinha de fechar");
+        let _ = shutdown_tx.send(true);
+        handle.await.unwrap().unwrap();
+        assert!(linhas(&engine).is_empty(), "o pedido recusado não pode rodar");
+    }
+
+    /// Com o log de transações suspenso não há como desfazer: a conexão fecha, e ninguém herda a transação.
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn reset_do_pool_pelo_tds_com_log_suspenso_fecha_a_conexao() {
+        let (dir, engine, addr, shutdown_tx, handle) = spawn_test_server("pool-log", "PoolPass!123").await;
+        let mut stream = conexao_usada(addr).await;
+        let mut outra = engine.new_session();
+        engine.execute_in_session_strict(&mut outra, "CREATE TABLE y (id INT)").unwrap();
+        let preso = std::fs::OpenOptions::new().write(true).open(dir.0.join("caswal.log")).unwrap();
+        preso.try_lock().unwrap();
+        assert!(engine.execute_in_session_strict(&mut outra, "INSERT INTO y VALUES (1)").is_err());
+        drop(preso);
+        engine.close_session(&mut outra);
+
+        let tokens = pedir(&mut stream, PacketType::SqlBatch, cassql_tds::STATUS_RESET_CONNECTION, &lote("SELECT id FROM r")).await;
+        assert!(!sem_erro(&tokens) && avisos(&tokens).is_empty(), "o reset que falhou não pode ser confirmado: {tokens:?}");
+        assert!(read_packet_async(&mut stream).await.is_err(), "a conexão tinha de fechar");
+        assert!(linhas(&engine).is_empty(), "linha não confirmada ficou visível");
+        let _ = shutdown_tx.send(true);
+        handle.await.unwrap().unwrap();
     }
 
     async fn spawn_test_server(
@@ -4945,7 +5226,7 @@ mod tests {
             require_auth: true,
             handshake_timeout: Duration::from_millis(150),
             idle_timeout: Some(Duration::from_millis(200)),
-            entra: None,
+            ..TdsServerConfig::default()
         };
         let (server, addr) = TdsServer::bind(engine.clone(), cfg).await.unwrap();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -4998,5 +5279,199 @@ mod tests {
 
         let _ = shutdown_tx.send(true);
         handle.await.unwrap().unwrap();
+    }
+
+    /// Servidor em 127.0.0.1 com a escuta extra em 127.0.0.2, na mesma porta. Nenhum IP da rede.
+    #[cfg(windows)]
+    async fn spawn_with_local_ip(engine: &Arc<Engine>, max_connections: usize) -> (SocketAddr, SocketAddr, watch::Sender<bool>, tokio::task::JoinHandle<CasResult<()>>) {
+        let config = TdsServerConfig { port: 0, max_connections, ..TdsServerConfig::default() };
+        let (mut server, addr) = TdsServer::bind(engine.clone(), config).await.unwrap();
+        server.local_ips = Some(local_ips::Source::Fixed(vec![std::net::Ipv4Addr::new(127, 0, 0, 2)]));
+        let (stop, rx) = watch::channel(false);
+        let task = tokio::spawn(server.run_until_shutdown(rx));
+        (addr, SocketAddr::from(([127, 0, 0, 2], addr.port())), stop, task)
+    }
+
+    /// Conecta com origem igual ao destino, como o Windows faz nos IPs da máquina. Espera a escuta extra abrir.
+    #[cfg(windows)]
+    async fn connect_as_self(to: SocketAddr) -> TcpStream {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind(SocketAddr::new(to.ip(), 0)).unwrap();
+            match socket.connect(to).await {
+                Ok(stream) => return stream,
+                Err(error) => assert!(tokio::time::Instant::now() < deadline, "{to}: {error}"),
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    async fn logs_in(stream: &mut TcpStream, user: &str, password: &str) -> bool {
+        do_prelogin(stream).await;
+        scan_tokens(&do_login7(stream, user, password, "master").await.data).iter().any(|t| matches!(t, DecodedToken::LoginAck))
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn local_ips_somam_limite_bloqueio_e_parada() {
+        let dir = TempDataDir::new("local_ips");
+        let engine = Arc::new(Engine::open(dir.0.clone()).unwrap());
+        engine.auth.alter_login_password("sa", "LocalIp!123").unwrap();
+
+        // o limite de uma conexão soma os dois endereços
+        let (main, extra, stop, task) = spawn_with_local_ip(&engine, 1).await;
+        for (first, second) in [(main, extra), (extra, main)] {
+            let mut one = connect_as_self(first).await;
+            assert!(logs_in(&mut one, "sa", "LocalIp!123").await, "{first}");
+            let mut two = connect_as_self(second).await;
+            let hello = encode_prelogin_response_full(PreLoginVersion::SQL_SERVER_2025, EncryptionMode::NotSup, "", 0, false);
+            let _ = write_packet_async(&mut two, PacketType::PreLogin as u8, &hello).await;
+            assert!(read_packet_async(&mut two).await.is_err(), "{second} passou do limite");
+            drop(one);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // a parada derruba a sessão que entrou pelo endereço extra e solta as duas portas
+        let mut open = connect_as_self(extra).await;
+        assert!(logs_in(&mut open, "sa", "LocalIp!123").await);
+        stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), task).await.expect("o servidor não parou").unwrap().unwrap();
+        assert!(read_packet_async(&mut open).await.is_err());
+        drop(open);
+        for address in [main, extra] {
+            std::net::TcpListener::bind(address).unwrap_or_else(|e| panic!("{address} continua preso: {e}"));
+        }
+
+        // o bloqueio por tentativas soma os dois endereços
+        let (main, extra, stop, task) = spawn_with_local_ip(&engine, 16).await;
+        let mut sa = connect_as_self(extra).await;
+        assert!(logs_in(&mut sa, "sa", "LocalIp!123").await);
+        send_sql_batch(&mut sa, "CREATE LOGIN bia WITH PASSWORD = 'Certa!12345', CHECK_POLICY = ON").await;
+        assert!(logs_in(&mut connect_as_self(extra).await, "bia", "Certa!12345").await);
+        for to in [main, extra, main, extra, main] {
+            assert!(!logs_in(&mut connect_as_self(to).await, "bia", "errada").await);
+        }
+        for to in [main, extra] {
+            assert!(!logs_in(&mut connect_as_self(to).await, "bia", "Certa!12345").await, "{to}: devia estar bloqueada");
+        }
+        stop.send(true).unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn enxurrada_recusada_nao_atrasa_o_loopback_nem_gasta_vaga() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let dir = TempDataDir::new("local_ips_flood");
+        let engine = Arc::new(Engine::open(dir.0.clone()).unwrap());
+        engine.auth.alter_login_password("sa", "LocalIp!123").unwrap();
+        let (main, extra, stop, task) = spawn_with_local_ip(&engine, 1).await;
+        drop(connect_as_self(extra).await);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let slowest_login = || async {
+            let mut slowest = Duration::ZERO;
+            for _ in 0..5 {
+                let start = std::time::Instant::now();
+                let mut client = connect_as_self(main).await;
+                assert!(logs_in(&mut client, "sa", "LocalIp!123").await, "a enxurrada gastou a única vaga");
+                slowest = slowest.max(start.elapsed());
+                drop(client);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            slowest
+        };
+        let calm = slowest_login().await;
+
+        let (attacking, sent) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicUsize::new(0)));
+        let mut strangers = JoinSet::new();
+        for _ in 0..8 {
+            let (attacking, sent) = (attacking.clone(), sent.clone());
+            strangers.spawn(async move {
+                while attacking.load(Ordering::Relaxed) {
+                    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+                    if socket.bind(SocketAddr::from(([127, 0, 0, 1], 0))).is_err() { continue; }
+                    // RST também do lado de cá: o teste não deixa portas em TIME_WAIT na máquina
+                    if let Ok(stream) = socket.connect(extra).await { let _ = stream.set_zero_linger(); }
+                    sent.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let before = sent.load(Ordering::Relaxed);
+        let flooded = slowest_login().await;
+        let during = sent.load(Ordering::Relaxed) - before;
+        attacking.store(false, Ordering::Relaxed);
+        while let Some(done) = strangers.join_next().await { done.unwrap(); }
+        println!("logon mais lento em {main}: {calm:?} sem enxurrada, {flooded:?} com {during} conexões recusadas em {extra}");
+        assert!(during > 100, "a enxurrada não aconteceu: {during}");
+        assert!(flooded < Duration::from_secs(5), "{flooded:?}");
+        assert!(logs_in(&mut connect_as_self(extra).await, "sa", "LocalIp!123").await);
+        stop.send(true).unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn parada_fecha_as_escutas_sem_esperar_por_elas() {
+        let dir = TempDataDir::new("local_ips_stop");
+        let engine = Arc::new(Engine::open(dir.0.clone()).unwrap());
+        engine.auth.alter_login_password("sa", "LocalIp!123").unwrap();
+
+        // uma sessão ocupada segura a parada; nesse intervalo ninguém novo é atendido
+        let (main, extra, stop, task) = spawn_with_local_ip(&engine, 16).await;
+        let mut busy = connect_as_self(extra).await;
+        assert!(logs_in(&mut busy, "sa", "LocalIp!123").await);
+        let mut batch = encode_all_headers([0u8; 8], 1);
+        batch.extend("WAITFOR DELAY '00:00:04'".encode_utf16().flat_map(u16::to_le_bytes));
+        write_packet_async(&mut busy, PacketType::SqlBatch as u8, &batch).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        stop.send(true).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!task.is_finished(), "a sessão ocupada não segurou a parada");
+        let attempt = |to: SocketAddr| async move {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind(SocketAddr::new(to.ip(), 0)).unwrap();
+            let mut stream = socket.connect(to).await.ok()?;
+            let hello = encode_prelogin_response_full(PreLoginVersion::SQL_SERVER_2025, EncryptionMode::NotSup, "", 0, false);
+            write_packet_async(&mut stream, PacketType::PreLogin as u8, &hello).await.ok()?;
+            Some(tokio::time::timeout(Duration::from_millis(700), read_packet_async(&mut stream)).await.is_ok_and(|reply| reply.is_ok()))
+        };
+        let (on_main, on_extra) = tokio::join!(attempt(main), attempt(extra));
+        assert_ne!(on_main, Some(true), "{main} atendeu depois do aviso de parada");
+        assert_eq!(on_extra, None, "{extra} continuou aberto depois do aviso de parada");
+        tokio::time::timeout(Duration::from_secs(10), task).await.expect("o servidor não parou").unwrap().unwrap();
+        drop(busy);
+
+        // sem sessões, nem a escuta aberta nem uma consulta de rede travada atrasam o fim
+        for source in [local_ips::Source::Fixed(vec![std::net::Ipv4Addr::new(127, 0, 0, 2)]), local_ips::Source::Stuck] {
+            let config = TdsServerConfig { port: 0, ..TdsServerConfig::default() };
+            let (mut server, _) = TdsServer::bind(engine.clone(), config).await.unwrap();
+            server.local_ips = Some(source);
+            let (stop, rx) = watch::channel(false);
+            let task = tokio::spawn(server.run_until_shutdown(rx));
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            stop.send(true).unwrap();
+            tokio::time::timeout(Duration::from_secs(1), task).await.expect("a parada esperou pelas escutas").unwrap().unwrap();
+        }
+    }
+
+    /// Só confere a decisão: o servidor não roda, então nenhum IP da rede é aberto.
+    #[tokio::test]
+    async fn listen_local_ips_respeita_as_travas() {
+        let dir = TempDataDir::new("local_ips_gate");
+        let engine = Arc::new(Engine::open(dir.0.clone()).unwrap());
+        let armed = |listen_local_ips, require_auth| {
+            let config = TdsServerConfig { port: 0, listen_local_ips, require_auth, ..TdsServerConfig::default() };
+            let engine = engine.clone();
+            async move { TdsServer::bind(engine, config).await.unwrap().0.local_ips.is_some() }
+        };
+        engine.auth.alter_login_password("sa", "CasSQL!Admin2025").unwrap();
+        assert!(engine.auth.is_using_default_sa_password());
+        assert!(!armed(true, true).await, "senha padrão do sa");
+        engine.auth.alter_login_password("sa", "LocalIp!123").unwrap();
+        assert!(!armed(false, true).await, "opção desligada");
+        assert!(!armed(true, false).await, "--no-auth");
+        assert_eq!(armed(true, true).await, cfg!(windows));
     }
 }

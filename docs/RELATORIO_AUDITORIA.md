@@ -10,7 +10,7 @@
 
 ## 1. Sumário Executivo — Evolução do Projeto
 
-Todos os números abaixo foram medidos diretamente no repositório por auditoria independente (`qa-auditor`):
+Todos os números abaixo foram medidos diretamente no repositório por auditoria independente:
 
 | Métrica | Estado Inicial (`v0`) | Marco Anterior (2026-11-24) | Entrega Auditada (2026-11-30) |
 | :--- | :---: | :---: | :---: |

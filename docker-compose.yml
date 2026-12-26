@@ -1,6 +1,6 @@
 services:
   cassql:
-    image: webfinan/cassql:0.2.1
+    image: webfinan/cassql:0.2.2
     container_name: cassql
     restart: unless-stopped
     ports:

@@ -123,6 +123,7 @@ Name: "service"; Description: "Registrar e iniciar como serviço do Windows"; Ty
 [Tasks]
 Name: "addtopath"; Description: "Adicionar a pasta bin ao PATH do sistema"; GroupDescription: "Integração:"
 Name: "firewall"; Description: "Liberar a porta do casSQL no Firewall do Windows"; GroupDescription: "Integração:"; Components: service; Flags: unchecked
+Name: "localips"; Description: "Aceitar ""localhost"" nos drivers do Windows (abre a porta nos IPs desta máquina e recusa os outros computadores)"; GroupDescription: "Integração:"; Components: service; Flags: unchecked
 Name: "studioicon"; Description: "Atalho do cas Management Studio na área de trabalho"; GroupDescription: "Integração:"; Components: studio
 Name: "sqlassoc"; Description: "Abrir arquivos .sql com o cas Management Studio"; GroupDescription: "Integração:"; Components: studio; Flags: unchecked
 
@@ -896,6 +897,18 @@ begin
     nunca retorna e pendura o instalador. }
   if WizardSilent() then exit;
 
+  if (CurPageID = wpSelectTasks) and WizardIsTaskSelected('localips') then
+  begin
+    Result := MsgBox('Aceitar "localhost" abre a porta do casSQL nos IPs desta máquina, só em redes que o Windows '
+      + 'classifica como Privada ou de Domínio.' + #13#10#13#10
+      + 'Outros computadores dessas redes veem a porta aberta, mas são recusados antes do logon. Ao trocar de rede, '
+      + 'a porta pode levar cerca de 1 minuto para fechar. Se um Wi-Fi público estiver marcado como Privado no '
+      + 'Windows, a porta também abre nele.' + #13#10#13#10
+      + 'Sem esta opção, use 127.0.0.1 no lugar de localhost.' + #13#10#13#10
+      + 'Manter a opção marcada?', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
+    exit;
+  end;
+
   if CurPageID = SaPage.ID then
   begin
     if GenerateCheck.Checked then exit;
@@ -958,6 +971,11 @@ end;
 function GetListen(Param: String): String;
 begin
   if WizardSilent() then Result := Trim(CmdListen) else Result := Trim(NetPage.Values[1]);
+end;
+
+function LocalIpsArgument(): String;
+begin
+  if WizardIsTaskSelected('localips') then Result := ' --listen-local-ips' else Result := '';
 end;
 
 function UseGeneratedPassword(): Boolean;
@@ -1113,7 +1131,7 @@ begin
     xml.Add('    <description>Motor de banco de dados casSQL, compativel com Microsoft SQL Server (MS-TDS 7.4/8.0).</description>');
     xml.Add('    <executable>' + appDir + '\bin\cassql.exe</executable>');
     xml.Add('    <arguments>--data-dir "' + GetDataDir('') + '" --log-dir "' + GetLogDir('')
-            + '" --listen ' + GetListen('') + ' --port ' + GetPort('') + '</arguments>');
+            + '" --listen ' + GetListen('') + ' --port ' + GetPort('') + LocalIpsArgument() + '</arguments>');
     xml.Add('    <workingdirectory>' + appDir + '\bin</workingdirectory>');
     xml.Add('    <startmode>Automatic</startmode>');
     xml.Add('    <logpath>' + GetLogDir('') + '</logpath>');

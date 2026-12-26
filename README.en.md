@@ -17,6 +17,7 @@ The linked documents (changelog, compatibility matrix, operations guide) are in 
 ## Table of contents
 
 - [Current status](#current-status)
+- [What changed from 0.2.1 to 0.2.2](#what-changed-from-021-to-022)
 - [What changed from 0.2.0 to 0.2.1](#what-changed-from-020-to-021)
 - [What changed from 0.1.1 to 0.2.0](#what-changed-from-011-to-020)
 - [Audit fixes](#audit-fixes)
@@ -44,7 +45,11 @@ The linked documents (changelog, compatibility matrix, operations guide) are in 
 
 | | |
 | :--- | :--- |
-| **Published version** | [`v0.2.1`](https://github.com/cas1260/casSQL/releases/tag/v0.2.1), 2026-12-24. Previous: [`v0.2.0`](https://github.com/cas1260/casSQL/releases/tag/v0.2.0), 2026-12-21 |
+| **Published version** | [`v0.2.2`](https://github.com/cas1260/casSQL/releases/tag/v0.2.2), 2026-12-25. Previous: [`v0.2.1`](https://github.com/cas1260/casSQL/releases/tag/v0.2.1), 2026-12-24 |
+| **New in `0.2.2`** | Bug-fix release: log write failure, files held by another program, `ROLLBACK`, `sp_getapplock`, pool reset, `RESTORE`, cluster and permissions. It adds the `--listen-local-ips` option for `localhost` on Windows. See [what changed and the limits](#what-changed-from-021-to-022). |
+| **`0.2.2` tests** | 996 Rust tests passed, 0 failures and 14 ignored; 313 interface tests; the three cluster tests that require OpenSSL passed separately; Clippy with no errors on Windows. Measured on 2026-12-25. Docker image tested on 2026-12-25, with Docker Desktop on Windows: 24 checks, 0 failures (start from scratch, keep data when recreated, crash with an open transaction, backup and `RESTORE`, `CHECKDB`, TLS and a `0.2.0` data folder). |
+| **External drivers in `0.2.2`** | SqlClient, ODBC 17 and 18, JDBC and the SSMS SMO libraries were tested on Windows. |
+| **Not tested in `0.2.2`** | Linux, macOS, the Docker image on a real Linux server or accessed from another computer, the SSMS graphical interface and physical power cut. |
 | **New in `0.2.1`** | Bug-fix release: concurrent writes, deadlock, cancellation, crash recovery, `RESTORE`, indexed text search, `JOIN` between different types, and permissions. It also brings the [Docker](#docker) image `webfinan/cassql`. See [what changed](#what-changed-from-020-to-021). |
 | **`0.2.1` tests** | 931 Rust tests passed, 0 failures and 13 ignored; the three cluster tests (sharding, node replacement and mTLS) were run separately and passed. All 13 interface test files passed. Clippy with no errors on Windows and Linux. With the executables from the Windows package: SqlClient, ODBC 17 and 18, JDBC and the SMO libraries; 8 sessions writing to the same row without losing a change; 12 process-crash scenarios without losing a committed row. Measured on 2026-12-24. |
 | **Not tested in `0.2.1`** | Physical power cut, the SSMS graphical interface, and the Docker image on a real Linux server or accessed from another computer. |
@@ -56,6 +61,45 @@ The linked documents (changelog, compatibility matrix, operations guide) are in 
 | **T-SQL audit** | 462 commands: 247 `PASS`, 76 `PARTIAL`, 0 `FAIL`, 131 `UNSUPPORTED`, 8 `DEPRECATED`. Done on 2026-11-30, on `v0.1.0`, and **not repeated** on `v0.1.1` or `0.2.0`. Full scoreboard in the [Compatibility Matrix](docs/MATRIZ_COMPATIBILIDADE.md). |
 
 > **Do not go back from `v0.1.1` to `v0.1.0` with the same data.** The on-disk format of dates and `vector` changed, and `v0.1.0` does not reject the new format: it opens the data folder without an error and returns `NULL` in place of the rows, and it restores a new `.bak` without a warning. The other direction works: `v0.1.1` reads `v0.1.0` data folders and `.bak` files (the values it wrote keep 6 decimal places). Take a backup before upgrading.
+
+---
+
+## What changed from 0.2.1 to 0.2.2
+
+A release with fixes only. Details in [`CHANGELOG.md`](CHANGELOG.md) (in Portuguese).
+
+- **Failure writing the transaction log:** the change no longer reaches the data file. Writes stay suspended until the server is restarted. Outside a cluster, reading continues, except after an interrupted `ROLLBACK` or a `COMMIT` with an undetermined result. In a cluster, the node shuts down and recovers when restarted, with the exceptions in the Cluster item below.
+- **Data folder file held by another program:** on Windows, replacing the file is retried for a moment, except when the cluster applies the Raft log: in that case there is no retry, and the node shuts down. Outside a cluster, if it is still held, the command fails, and what it changed is either undone in memory or left for the next `COMMIT` (see the limits below). A refused `DROP INDEX` has no effect: the index remains valid.
+- **`ROLLBACK` with a data folder file held, outside a cluster:** undoing a transaction could lose data: an undone `DROP TABLE` came back empty, and a change committed afterwards could disappear in a crash. `DROP INDEX` could report success without having taken effect. Now the undo is complete, or the server asks for a restart and finishes undoing when it opens. What changes for users:
+  - if the undo stops halfway, the whole server stays suspended, with all databases, including for reads, until it is restarted;
+  - a `ROLLBACK` undone in memory but not yet written reports success. It is written before the next `COMMIT` or before commands such as `DENY`, `DROP TABLE`, `DROP DATABASE` and `NEXT VALUE FOR`. When what is being undone is `CREATE`, `ALTER` or `DROP` and the file is held, a `ROLLBACK` to a savepoint fails and can be repeated once the file is released;
+  - with a `ROLLBACK` still to be written and the file still held, `DENY`, `DROP TABLE`, `DROP DATABASE`, `NEXT VALUE FOR` and similar commands are refused, with no effect. `INSERT`, `UPDATE`, `DELETE` and `COMMIT` also fail until the file is released; with an explicit `COMMIT`, the transaction stays open.
+- **`sp_getapplock`:** the session lock is released when the connection closes and on a pool reset. Outside a cluster, the reset now also applies when it keeps the transaction (`RESETCONNECTIONSKIPTRAN`) and when it arrives with `BeginTransaction`. If the previous transaction cannot be rolled back, the client gets an error and the connection is closed.
+- **`RESTORE`:** a page that was already unreadable, and that the restored database does not use, no longer blocks the restore.
+- **Permissions:** a command that was waiting for a table checks the permission again after the wait.
+- **`localhost` on Windows:** new `--listen-local-ips` option, off by default. See [localhost on Windows](#localhost-on-windows).
+- **Cluster:** a node that crashed while installing a snapshot or writing the log starts again, with three exceptions: a group member that does not have its own snapshot yet; a folder that already has three `engine-<uuid>` generations, when recovery needs to create another; and a learner (a new node replacing another) that crashes while installing its first snapshot, after switching the engine and before writing the new state. See [Experimental Raft cluster](#experimental-raft-cluster). A lagging node no longer stops before catching up with the leader because of a short write deadline.
+
+**Known limits of `0.2.2`** (the `0.2.1` ones not fixed above still apply):
+
+- **`sp_getapplock @LockOwner = 'Session'` inside a transaction** becomes a transaction lock.
+- **After a failure writing the log,** writes only resume when the server is restarted. If the error says the `COMMIT` result is undetermined, the transaction may have been committed: check the data after restarting, before repeating it.
+- **`CREATE PROCEDURE`, `CREATE DATABASE` and similar commands** refused because of a held file may still take effect, and are written on the next `COMMIT`.
+- **Data folder file held, or failure writing the log, followed by a server crash.** On reopening:
+  - a `CREATE TABLE` refused inside a transaction, because of a log failure, may exist. An interrupted or undone `CREATE INDEX` may come back;
+  - a procedure, view, function or index dropped and undone may be lost. A `DROP TABLE` run by a trigger that fails, inside a transaction, may lose the table;
+  - an interrupted `DROP DATABASE` may leave the database listed, with tables that do not open.
+
+  Workaround: keep antivirus, backup and sync tools out of the `data` folder while the server is running.
+- **A user dropped and recreated with the same name** before another session undoes a `REVOKE` on that user may inherit the old permission.
+- **After a crash,** an `IDENTITY` number used only in an undone transaction may be reused.
+- **A damaged page with no owner** still shows up in `DBCC CHECKDB` after `RESTORE`.
+- **`localhost`:** refusal of another computer has not yet been observed from a second real device.
+- **Connection pool reset, outside a cluster:** it does not restore the current database (after `USE`) or `SET` options such as `DATEFORMAT`, `DATEFIRST`, `NOCOUNT`, `XACT_ABORT`, `ROWCOUNT` and the isolation level. It also does not undo `EXECUTE AS` without `REVERT`, close symmetric keys and cursors, or drop `#temporary` procedures. Workaround: undo everything before closing the connection, or use `Pooling=false`.
+- **Batch canceled while being sent:** if the client cancels while the batch is still being sent in several packets, the server may execute it incomplete.
+- **`CREATE TABLE ... WITH (LEDGER = ON)`** is accepted, but the option is ignored: the table is an ordinary one, with no tamper protection.
+- **Permission revoked while a query or row write waits for a table:** if it was revoked in a third database, neither the current one nor the one of the awaited table, it only takes effect on the next command.
+- **Cluster, replica gone from the network:** with a log send pending to it, stopping the node may take about 2 s, or up to 34 s if the send is very large. A send close to 64 MiB on a slow network may be repeated without completing.
 
 ---
 
@@ -250,14 +294,14 @@ Changes made on 2026-12-13 to the `0.2.0` code, plus the authentication and logi
 **1. Start the server** with Docker:
 
 ```bash
-docker run -d --name cassql --restart unless-stopped -p 127.0.0.1:1433:1433 -e CASSQL_SA_PASSWORD='MyStrongPassword!2026' -v cassql_data:/var/lib/cassql webfinan/cassql:0.2.1
+docker run -d --name cassql --restart unless-stopped -p 127.0.0.1:1433:1433 -e CASSQL_SA_PASSWORD='MyStrongPassword!2026' -v cassql_data:/var/lib/cassql webfinan/cassql:0.2.2
 ```
 
 Or with the [portable package](#downloads):
 
 ```bash
 # Linux
-tar -xzf cassql-0.2.1-amd64-linux.tar.gz && cd cassql-0.2.1-amd64
+tar -xzf cassql-0.2.2-amd64-linux.tar.gz && cd cassql-0.2.2-amd64
 export CASSQL_SA_PASSWORD='MyStrongPassword!2026'
 ./cassql --data-dir ./data --log-dir ./logs
 ```
@@ -320,35 +364,35 @@ The other 21 crates in `crates/` are the engine libraries. See the [Repository l
 
 ## Downloads
 
-Packages for **`0.2.1`** (release page: [`v0.2.1`](https://github.com/cas1260/casSQL/releases/tag/v0.2.1)):
+Packages for **`0.2.2`** (release page: [`v0.2.2`](https://github.com/cas1260/casSQL/releases/tag/v0.2.2)):
 
 | System | File | Contents |
 | :--- | :--- | :--- |
-| Windows x64 | [`casSQL-0.2.1-x86_64-setup.exe`](https://github.com/cas1260/casSQL/releases/download/v0.2.1/casSQL-0.2.1-x86_64-setup.exe) | Graphical installer (server, service, casStudio and tools) |
-| Windows x64 | [`casSQL-0.2.1-x86_64.zip`](https://github.com/cas1260/casSQL/releases/download/v0.2.1/casSQL-0.2.1-x86_64.zip) | Portable package, no installation (executables in `bin\`) |
-| macOS (Intel + Apple Silicon) | [`casSQL-0.2.1-universal.dmg`](https://github.com/cas1260/casSQL/releases/download/v0.2.1/casSQL-0.2.1-universal.dmg) | `casSQL Setup.app`, `cas Management Studio.app` and the binaries |
-| macOS (Intel + Apple Silicon) | [`casSQL-0.2.1-universal.pkg`](https://github.com/cas1260/casSQL/releases/download/v0.2.1/casSQL-0.2.1-universal.pkg) | Native Apple installer (installs to `/usr/local/bin`) |
-| Debian / Ubuntu | [`cassql_0.2.1_amd64.deb`](https://github.com/cas1260/casSQL/releases/download/v0.2.1/cassql_0.2.1_amd64.deb) | `.deb` package with a systemd unit and the `cassql` user |
-| Fedora / RHEL / openSUSE | [`cassql-0.2.1-1.x86_64.rpm`](https://github.com/cas1260/casSQL/releases/download/v0.2.1/cassql-0.2.1-1.x86_64.rpm) | `.rpm` package with a systemd unit and the `cassql` user |
-| Linux x86-64 (glibc 2.39 or newer) | [`cassql-0.2.1-amd64-linux.tar.gz`](https://github.com/cas1260/casSQL/releases/download/v0.2.1/cassql-0.2.1-amd64-linux.tar.gz) | Portable package (folder `cassql-0.2.1-amd64`) |
+| Windows x64 | [`casSQL-0.2.2-x86_64-setup.exe`](https://github.com/cas1260/casSQL/releases/download/v0.2.2/casSQL-0.2.2-x86_64-setup.exe) | Graphical installer (server, service, casStudio and tools) |
+| Windows x64 | [`casSQL-0.2.2-x86_64.zip`](https://github.com/cas1260/casSQL/releases/download/v0.2.2/casSQL-0.2.2-x86_64.zip) | Portable package, no installation (executables in `bin\`) |
+| macOS (Intel + Apple Silicon) | [`casSQL-0.2.2-universal.dmg`](https://github.com/cas1260/casSQL/releases/download/v0.2.2/casSQL-0.2.2-universal.dmg) | `casSQL Setup.app`, `cas Management Studio.app` and the binaries |
+| macOS (Intel + Apple Silicon) | [`casSQL-0.2.2-universal.pkg`](https://github.com/cas1260/casSQL/releases/download/v0.2.2/casSQL-0.2.2-universal.pkg) | Native Apple installer (installs to `/usr/local/bin`) |
+| Debian / Ubuntu | [`cassql_0.2.2_amd64.deb`](https://github.com/cas1260/casSQL/releases/download/v0.2.2/cassql_0.2.2_amd64.deb) | `.deb` package with a systemd unit and the `cassql` user |
+| Fedora / RHEL / openSUSE | [`cassql-0.2.2-1.x86_64.rpm`](https://github.com/cas1260/casSQL/releases/download/v0.2.2/cassql-0.2.2-1.x86_64.rpm) | `.rpm` package with a systemd unit and the `cassql` user |
+| Linux x86-64 (glibc 2.39 or newer) | [`cassql-0.2.2-amd64-linux.tar.gz`](https://github.com/cas1260/casSQL/releases/download/v0.2.2/cassql-0.2.2-amd64-linux.tar.gz) | Portable package (folder `cassql-0.2.2-amd64`) |
 
-The `0.2.1` Linux binaries (`.deb`, `.rpm` and `.tar.gz`) require glibc 2.39 or newer, as in Ubuntu 24.04. The macOS packages are neither signed nor notarized (see [macOS](#macos)), and the `0.2.1` ones have not been tested on a real Mac yet. The Microsoft Entra helper is not included in the packages (see [Microsoft Entra (experimental)](#microsoft-entra-experimental)).
+The `0.2.2` Linux binaries (`.deb`, `.rpm` and `.tar.gz`) require glibc 2.39 or newer, as in Ubuntu 24.04. The macOS packages are neither signed nor notarized (see [macOS](#macos)), and the `0.2.2` ones have not been tested on a real Mac yet. The Microsoft Entra helper is not included in the packages (see [Microsoft Entra (experimental)](#microsoft-entra-experimental)).
 
 Packages of earlier versions: [Releases](https://github.com/cas1260/casSQL/releases).
 
 The portable packages contain `cassql`, `cassql-cli`, `cassql-installer`, `casstudio`, `LICENSE`, `config.example.json` and the Portuguese README (as `README-casSQL.md`).
 
-**Checking integrity.** Every release has one `.sha256` per file and the combined [`SHA256SUMS.txt`](https://github.com/cas1260/casSQL/releases/download/v0.2.1/SHA256SUMS.txt):
+**Checking integrity.** Every release has one `.sha256` per file and the combined [`SHA256SUMS.txt`](https://github.com/cas1260/casSQL/releases/download/v0.2.2/SHA256SUMS.txt):
 
 ```bash
 sha256sum -c SHA256SUMS.txt --ignore-missing                # Linux
-shasum -a 256 -c casSQL-0.2.1-universal.dmg.sha256          # macOS
+shasum -a 256 -c casSQL-0.2.2-universal.dmg.sha256          # macOS
 ```
 
 ```powershell
 # Windows: compare with the contents of the .sha256 file
-(Get-FileHash .\casSQL-0.2.1-x86_64-setup.exe -Algorithm SHA256).Hash
-Get-Content .\casSQL-0.2.1-x86_64-setup.exe.sha256
+(Get-FileHash .\casSQL-0.2.2-x86_64-setup.exe -Algorithm SHA256).Hash
+Get-Content .\casSQL-0.2.2-x86_64-setup.exe.sha256
 ```
 
 ---
@@ -372,13 +416,16 @@ Default folder: `C:\Program Files\casSQL`. Uninstalling stops and removes the se
 Silent installation:
 
 ```bat
-casSQL-0.2.1-x86_64-setup.exe /VERYSILENT /SAPASSWORD="YourStrongPassword!2026"
-casSQL-0.2.1-x86_64-setup.exe /VERYSILENT /GENERATEPASSWORD
-casSQL-0.2.1-x86_64-setup.exe /VERYSILENT /SAPASSWORD="..." /PORT=1433 /LISTEN=127.0.0.1 ^
+casSQL-0.2.2-x86_64-setup.exe /VERYSILENT /SAPASSWORD="YourStrongPassword!2026"
+casSQL-0.2.2-x86_64-setup.exe /VERYSILENT /GENERATEPASSWORD
+casSQL-0.2.2-x86_64-setup.exe /VERYSILENT /SAPASSWORD="..." /PORT=1433 /LISTEN=127.0.0.1 ^
     /DATADIR="D:\casSQL\data" /LOGDIR="D:\casSQL\logs"
 
+rem Also accept "localhost" in the Windows drivers (only from 0.2.2; see "localhost on Windows"):
+casSQL-0.2.2-x86_64-setup.exe /VERYSILENT /SAPASSWORD="..." /MERGETASKS="localips"
+
 rem Only casStudio and tools, without the service:
-casSQL-0.2.1-x86_64-setup.exe /VERYSILENT /TYPE=tools
+casSQL-0.2.2-x86_64-setup.exe /VERYSILENT /TYPE=tools
 ```
 
 With `/GENERATEPASSWORD` in silent mode, the generated password is stored in `<destination>\sa-password.txt`. **Save it and delete the file.**
@@ -392,7 +439,7 @@ With `/GENERATEPASSWORD` in silent mode, the generated password is stored in `<d
 **Option B, `.pkg`:**
 
 ```bash
-sudo installer -pkg casSQL-0.2.1-universal.pkg -target /
+sudo installer -pkg casSQL-0.2.2-universal.pkg -target /
 sudo cassql-installer install --generate-password --system-wide
 ```
 
@@ -404,9 +451,9 @@ The installer writes the launchd `plist` and prints the `launchctl` commands for
 
 ```bash
 # Debian / Ubuntu
-sudo apt install ./cassql_0.2.1_amd64.deb
+sudo apt install ./cassql_0.2.2_amd64.deb
 # Fedora / RHEL / openSUSE
-sudo dnf install ./cassql-0.2.1-1.x86_64.rpm
+sudo dnf install ./cassql-0.2.2-1.x86_64.rpm
 
 sudo cassql-installer install --generate-password   # or --sa-password '<password>'
 sudo systemctl enable --now cassql.service
@@ -441,7 +488,7 @@ docker compose logs -f cassql
 ```bash
 docker run -d --name cassql --restart unless-stopped \
   -p 127.0.0.1:1433:1433 -e CASSQL_SA_PASSWORD='YourOwnStrongPassword' \
-  -v cassql_data:/var/lib/cassql webfinan/cassql:0.2.1
+  -v cassql_data:/var/lib/cassql webfinan/cassql:0.2.2
 ```
 
 Connect to `127.0.0.1,1433` with the `sa` login. Without the password, the container refuses to start. The variable only counts the first time; after that, change it with `ALTER LOGIN sa WITH PASSWORD = '...'`.
@@ -450,7 +497,7 @@ Connect to `127.0.0.1,1433` with the `sa` login. Without the password, the conta
 
 | To | Command |
 | :--- | :--- |
-| Download the image | `docker pull webfinan/cassql:0.2.1` |
+| Download the image | `docker pull webfinan/cassql:0.2.2` |
 | Check that it is up and healthy | `docker ps --filter name=cassql` |
 | See the log | `docker logs --tail 50 cassql` |
 | Stop | `docker stop cassql` |
@@ -473,7 +520,7 @@ services:
 
 Then put `CASSQL_BIND=0.0.0.0` in `.env` and run `docker compose up -d`. Open the port in the firewall only for the addresses that need it: Docker publishes ports without going through the `ufw` rules.
 
-**Building the image from source:** `docker build -t webfinan/cassql:0.2.1 .`
+**Building the image from source:** `docker build -t webfinan/cassql:0.2.2 .`
 
 Installer details: [`install/README.md`](install/README.md). Full operations guide: [`docs/OPERACAO_E_RESTORE.md`](docs/OPERACAO_E_RESTORE.md).
 
@@ -501,6 +548,7 @@ $env:RUST_LOG = "info"
 | `--data-dir <folder>` | `./data` | Catalog, pages, WAL and security files. |
 | `--log-dir <folder>` | `./logs` | Logs; the server writes `<log_dir>/cassql.log`. |
 | `--listen <ip>` | `127.0.0.1` | Network interface. |
+| `--listen-local-ips` | off | Accepts `localhost` in the Windows drivers. Since `0.2.2`. See [localhost on Windows](#localhost-on-windows). |
 | `--port <n>` | `1433` | MS-TDS port. |
 | `--max-connections <n>` | `100` | Simultaneous connections. |
 | `--tls-cert <pem>` / `--tls-key <pem>` | — | Enables TLS (MS-TDS 7.4 and TDS 8.0 Strict). Required for Windows authentication. |
@@ -549,6 +597,27 @@ Use `cassql-cli <subcommand> --help` to see all options.
 ### Other clients
 
 In SSMS, DBeaver or Azure Data Studio, use server `127.0.0.1,1433`, SQL Server authentication and the `sa` login. Windows authentication has only been validated with casStudio: SSMS and drivers with `Integrated Security` have not been tested yet.
+
+### localhost on Windows
+
+With `localhost`, `(local)` or `.`, the native Windows drivers (ODBC, SqlClient, `sqlcmd`, SMO) look for the server on the machine's network IPs, not on `127.0.0.1`. That is why the connection fails on a default installation. **Use `127.0.0.1,1433`**, which opens nothing on the network.
+
+If the application only accepts `localhost`, `0.2.2` (`0.2.1` does not have the option) can handle it: turn on `--listen-local-ips` (or `"listen_local_ips": true` in the file passed to `--config`, or the installer option). The server opens the same port on the machine's IPs and closes, before logon, every connection coming from another computer.
+
+- Only on Windows, in the ordinary server and with `listen_addr` on loopback. It does not apply with `--no-auth` or while `sa` uses the default password.
+- It opens only on private-range IPv4 and on a network that Windows classifies as Private or Domain.
+- **Other computers on those networks see the port open.** When changing networks, it may take about 1 minute to close. A public Wi-Fi marked as Private in Windows also counts.
+- A program on the same machine that forwards outside connections (proxy, tunnel, subnet router) gets past the refusal, because the connection leaves from here. Logon is still required.
+- With only Tailscale connected and no other network, `localhost` still fails: use `127.0.0.1,1433`.
+- There is no need to open the port in Windows Firewall.
+
+**On an existing installation,** the upgrade does not offer the option, and the service does not read `config.json`. As administrator:
+
+1. Open `bin\cassql-service.xml` in the installation folder (by default, `C:\Program Files\casSQL\bin\cassql-service.xml`).
+2. Add ` --listen-local-ips` at the end of the `<arguments>` line, before `</arguments>`.
+3. Restart the service: `Restart-Service casSQL` in PowerShell.
+
+To turn it off, remove the argument and restart. `cassql.log` says on which IP the port opened or why it did not.
 
 ---
 
@@ -720,7 +789,7 @@ Since the authentication change of 2026-12-17, the server refuses a `LOGIN7` who
 
 ## Security notes
 
-- **Safe bind by default:** the server listens only on **`127.0.0.1:1433`**.
+- **Safe bind by default:** the server listens only on **`127.0.0.1:1433`**. `--listen-local-ips` also opens the port on the machine's IPs and refuses other computers: turn it on only if you need `localhost`.
 - **No default password on the network:** while `sa` still has the bootstrap password, the server **refuses to start** on an external interface (for example `0.0.0.0`).
 - **Set the `sa` password before the first start.** `CASSQL_SA_PASSWORD` does not change the password of an existing folder. With authentication enabled, the server checks the persisted password even when the variable is set. To replace the bootstrap password, connect locally and use `ALTER LOGIN` before allowing remote access.
 - **The 12-character policy belongs to the installer.** The server does not enforce that minimum in `--sa-password`: choosing a strong password is up to you.
@@ -778,7 +847,7 @@ Before registering the first Windows login, keep a copy of the data folder. Earl
 
 ### Known issues
 
-The `0.2.1` limits are in [`CHANGELOG.md`](CHANGELOG.md), under "Limites conhecidos" (Known limits).
+The `0.2.1` and `0.2.2` limits are in [`CHANGELOG.md`](CHANGELOG.md), under "Limites conhecidos" (Known limits).
 
 The two items about `SET NOCOUNT` and metadata were reproduced on `v0.1.0` and `v0.1.1`.
 
@@ -792,7 +861,7 @@ Found in the `0.2.0` tests and not fixed yet; almost all predate it (those that 
 - **`RESTORE FILELISTONLY` of a `.bak` written before commit `28816a7`** shows `FileGroupId` 0 for the `PRIMARY` file.
 - **`CHECKSUM(*)` collides** for different rows, and `CHECKSUM_AGG` raises error 195.
 - **`sqlcmd` fails with "Error reading column data"** on one table of a real data folder; `Microsoft.Data.SqlClient` reads the same table without an error.
-- **A malformed `catalog_meta.json` opens an empty catalog**, and the first DDL writes the empty catalog over the file, losing the metadata. Keep a copy of the data folder outside casSQL.
+- **Malformed `catalog_meta.json` (`v0.1.0` and `v0.1.1`):** they open an empty catalog, and the first DDL writes over the file, losing the metadata. Since `0.2.0`, reading the file raises an error instead of opening empty (checked in the code). Keep a copy of the data folder outside casSQL.
 - **`SET FMTONLY ON` is ignored:** a `SELECT` returns the rows and an `INSERT` or `UPDATE` under `FMTONLY` really writes (`SqlClient`'s `CommandBehavior.SchemaOnly` uses this `SET`). Tools that ask only for the schema of a write command (old designers, some ORMs, SSIS) may change data unintentionally. Same on `v0.1.1`.
 - **`AVG(...) OVER (...)`** (window function) returns `float` for any type: `AVG(int) OVER` gives `2.3333333333333335` where SQL Server gives `2`, and `AVG(decimal) OVER` loses `decimal` precision. The plain aggregate is correct. Same on `v0.1.1`.
 - **Announced type of plain `AVG`:** `AVG(money)` is announced as `decimal(38,6)` (SQL Server announces `money`), and `AVG` with no valid row (empty table or only `NULL`) is announced as `nvarchar` (SQL Server announces `decimal(38,6)`); the value, `NULL`, is correct. Typed clients (ORM, `DataTable`, `SchemaOnly`) see the different type. Same on `v0.1.1`, which announced `decimal(p,6)` with `p` from the first row.
@@ -856,7 +925,7 @@ What is `PARTIAL` or `UNSUPPORTED`, command by command, is in the [Compatibility
 
 ### `RESTORE` refused because of a damaged page
 
-This applies to `0.2.1`; on `0.2.0` these steps do not work. A damaged page of a large row (more than 7,000 bytes) prevents `RESTORE` of any database with "Páginas inválidas no staging do RESTORE" ("Invalid pages in the RESTORE staging", error 824), even after the table is dropped. To clear it:
+This applies only up to `0.2.1` (`0.2.2` fixes it); on `0.2.0` these steps do not work. A damaged page of a large row (more than 7,000 bytes) prevents `RESTORE` of any database with "Páginas inválidas no staging do RESTORE" ("Invalid pages in the RESTORE staging", error 824), even after the table is dropped. To clear it:
 
 1. Copy the data folder, with the server stopped.
 2. Start the server and drop the unreadable table with `DROP TABLE`, outside a transaction. The `RESTORE` error does not say which one it is: the name is in `cassql.log` ("Página ilegível depois da queda", "Unreadable page after the crash") and in the 824 error of whoever queries it. Its rows only come back from a backup.
@@ -893,9 +962,9 @@ Each script builds the four binaries, assembles the installation tree and writes
 
 | System | Command | Requirements | Output |
 | :--- | :--- | :--- | :--- |
-| Windows | `.\install\packaging\build-windows.ps1 -Version 0.2.1` | [Inno Setup 6](https://jrsoftware.org/isdl.php) (`winget install -e JRSoftware.InnoSetup`). Without it, it generates a simple self-extractor. | `.exe`, `.zip` |
-| Linux | `install/packaging/build-linux.sh --version 0.2.1 --arch amd64` | `dpkg-deb`; `rpmbuild` optional | `.deb`, `.rpm`, `.tar.gz` |
-| macOS | `install/packaging/build-macos.sh --version 0.2.1 --arch universal` | Xcode Command Line Tools (`hdiutil`, `pkgbuild`, `lipo`) | `.dmg`, `.pkg` |
+| Windows | `.\install\packaging\build-windows.ps1 -Version 0.2.2` | [Inno Setup 6](https://jrsoftware.org/isdl.php) (`winget install -e JRSoftware.InnoSetup`). Without it, it generates a simple self-extractor. | `.exe`, `.zip` |
+| Linux | `install/packaging/build-linux.sh --version 0.2.2 --arch amd64` | `dpkg-deb`; `rpmbuild` optional | `.deb`, `.rpm`, `.tar.gz` |
+| macOS | `install/packaging/build-macos.sh --version 0.2.2 --arch universal` | Xcode Command Line Tools (`hdiutil`, `pkgbuild`, `lipo`) | `.dmg`, `.pkg` |
 | `.dmg` outside macOS | `install/packaging/build-dmg.sh --payload <folder-with-darwin-binaries>` | `xorriso` | `.dmg` (unsigned) |
 
 Details, signing and notarization on macOS: [`install/packaging/README.md`](install/packaging/README.md).

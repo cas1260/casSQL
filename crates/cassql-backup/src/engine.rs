@@ -1783,6 +1783,29 @@ fn copy_engine_files(source_dir: &Path, stage_dir: &Path) -> CasResult<()> {
     Ok(())
 }
 
+fn invalid_pages(catalog: &CatalogManager) -> CasResult<BTreeSet<u64>> {
+    Ok(catalog.storage_ref().verify_all_pages()?.corrupt_pages.into_iter().map(|page| page.page_id).collect())
+}
+
+/// Recusa só o que o RESTORE estragou ou o banco restaurado usa: a página que já era inválida em outro lugar fica como está.
+fn verify_staged_pages(
+    staged: &CatalogManager,
+    db_name: &str,
+    invalid_before: &BTreeSet<u64>,
+    warnings: &mut Vec<String>,
+) -> CasResult<()> {
+    let invalid_after = invalid_pages(staged)?;
+    let restored_unreadable = staged.tables_in_db(db_name)
+        .any(|table| staged.storage_ref().scan_rows(&table.storage_key).is_err());
+    if restored_unreadable || !invalid_after.is_subset(invalid_before) {
+        return Err(CasError::Storage("Páginas inválidas no staging do RESTORE".into()));
+    }
+    if !invalid_after.is_empty() {
+        warnings.push("Há dados ilegíveis fora do banco restaurado.".into());
+    }
+    Ok(())
+}
+
 fn restore_database_full_in_dir(
     backup_path: &Path,
     target_dir: &Path,
@@ -1958,6 +1981,7 @@ fn restore_database_full_in_dir(
         Err(e) => return Err(e.into()),
     };
     let mut catalog = CatalogManager::open_for_restore(effective_dir.clone(), 256)?;
+    let invalid_before = invalid_pages(&catalog)?;
     let existing_db = catalog.get_database(&db_name).cloned();
     // RESTORING (NORECOVERY) or STANDBY (online + read-only, waiting for more logs)
     let is_continuing_chain = existing_db
@@ -2254,9 +2278,7 @@ fn restore_database_full_in_dir(
             }
         }
     }
-    if !staged.storage_ref().verify_all_pages()?.is_ok() {
-        return Err(CasError::Storage("Páginas inválidas no staging do RESTORE".into()));
-    }
+    verify_staged_pages(&staged, &db_name, &invalid_before, &mut warnings)?;
 
     Ok(RestoreReport {
         db_name,
@@ -2773,7 +2795,7 @@ pub(crate) fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> CasResu
         f.write_all(&bytes)?;
         f.sync_all()?;
     }
-    if let Err(e) = std::fs::rename(&tmp_path, path) {
+    if let Err(e) = cassql_core::replace::replace_file(&tmp_path, path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e.into());
     }
@@ -2791,6 +2813,91 @@ fn decompress_gzip(compressed: &[u8]) -> CasResult<Vec<u8>> {
 #[cfg(test)]
 mod restore_tests {
     use super::*;
+
+    fn damage_page(dir: &Path, page: u64) -> CasResult<()> {
+        let mut file = OpenOptions::new().write(true).open(dir.join("casdata.db"))?;
+        file.seek(SeekFrom::Start(page * cassql_storage::PAGE_SIZE as u64))?;
+        file.write_all(&[0; cassql_storage::PAGE_SIZE])?;
+        Ok(())
+    }
+
+    #[test]
+    fn restore_separa_paginas_invalidas_anteriores_das_do_banco_restaurado() -> CasResult<()> {
+        let dir = std::env::temp_dir().join(format!("cassql_restore_invalid_{}", Uuid::new_v4()));
+        let mut catalog = CatalogManager::open(dir.clone())?;
+        for db in ["alvo", "ruim"] {
+            catalog.create_database(db)?;
+            catalog.create_table_in_db(db, "dbo", "t", vec![ColumnMeta::new("id", "int", false, false)])?;
+            let key = catalog.storage_key_for(db, "dbo", "t").unwrap();
+            catalog.storage().insert_row(&key, serde_json::to_vec(&[db])?)?;
+        }
+        let ruim = catalog.storage_key_for("ruim", "dbo", "t").unwrap();
+        let ruim_page = catalog.storage_ref().table_pages(&ruim)?[0];
+        catalog.storage().checkpoint()?;
+        drop(catalog);
+        damage_page(&dir, ruim_page)?;
+
+        let staged = CatalogManager::open_for_restore(dir.clone(), 256)?;
+        let before: BTreeSet<_> = staged.storage_ref().verify_all_pages()?.corrupt_pages
+            .into_iter().map(|page| page.page_id).collect();
+        let mut warnings = Vec::new();
+        verify_staged_pages(&staged, "alvo", &before, &mut warnings)?;
+        assert_eq!(warnings, ["Há dados ilegíveis fora do banco restaurado."]);
+        assert!(verify_staged_pages(&staged, "ruim", &before, &mut Vec::new()).is_err());
+        drop(staged);
+
+        let mut clean = CatalogManager::open_for_restore(dir.clone(), 256)?;
+        clean.drop_database("ruim")?;
+        clean.storage().checkpoint()?;
+        let new_page = clean.storage_ref().verify_all_pages()?.total_pages;
+        drop(clean);
+        damage_page(&dir, new_page)?;
+        let staged = CatalogManager::open_for_restore(dir.clone(), 256)?;
+        assert!(verify_staged_pages(&staged, "alvo", &before, &mut Vec::new()).is_err());
+        drop(staged);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn restore_preserva_dano_externo_e_replace_remove_o_dono_antigo() -> CasResult<()> {
+        let dir = std::env::temp_dir().join(format!("cassql_restore_external_invalid_{}", Uuid::new_v4()));
+        let bak = dir.join("fonte.bak");
+        let mut catalog = CatalogManager::open(dir.clone())?;
+        for db in ["fonte", "destino", "ruim"] {
+            catalog.create_database(db)?;
+            catalog.create_table_in_db(db, "dbo", "t", vec![ColumnMeta::new("v", "varchar(max)", false, false)])?;
+            let key = catalog.storage_key_for(db, "dbo", "t").unwrap();
+            let row = if db == "ruim" { vec![b'x'; 20_000] } else { db.as_bytes().to_vec() };
+            catalog.storage().insert_row(&key, row)?;
+        }
+        catalog.storage().checkpoint()?;
+        backup_database(&catalog, "fonte", &bak, &BackupOptions::default())?;
+        let damaged = catalog.storage_ref().verify_all_pages()?.total_pages - 1;
+        drop(catalog);
+        damage_page(&dir, damaged)?;
+
+        let opts = |name: &str| RestoreOptions { target_db_name: Some(name.into()), replace: true, ..Default::default() };
+        let report = restore_database_full(&bak, &dir, &opts("destino"))?;
+        assert_eq!(report.warnings, ["Há dados ilegíveis fora do banco restaurado."]);
+        let reopened = CatalogManager::open_for_restore(dir.clone(), 256)?;
+        let rows = |cat: &CatalogManager, db: &str| {
+            cat.storage_ref().scan_rows(&cat.storage_key_for(db, "dbo", "t").unwrap())
+        };
+        assert_eq!(rows(&reopened, "destino")?, [b"fonte".to_vec()]);
+        assert!(rows(&reopened, "ruim").is_err());
+        drop(reopened);
+
+        let report = restore_database_full(&bak, &dir, &opts("ruim"))?;
+        assert_eq!(report.warnings, ["Há dados ilegíveis fora do banco restaurado."]);
+        let reopened = CatalogManager::open_for_restore(dir.clone(), 256)?;
+        assert_eq!(rows(&reopened, "destino")?, [b"fonte".to_vec()]);
+        assert_eq!(rows(&reopened, "ruim")?, [b"fonte".to_vec()]);
+        assert_eq!(reopened.storage_ref().verify_all_pages()?.corrupt_pages.iter().map(|page| page.page_id).collect::<Vec<_>>(), [damaged]);
+        drop(reopened);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 
     #[test]
     fn reabre_apos_cada_troca_do_restore() -> CasResult<()> {

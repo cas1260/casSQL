@@ -75,6 +75,10 @@ struct Cli {
     #[arg(long)]
     listen: Option<String>,
 
+    /// Also accept `localhost` from Windows drivers: opens the port on this machine's private IPs and refuses other computers.
+    #[arg(long)]
+    listen_local_ips: bool,
+
     /// TCP port for MS-TDS connections.
     #[arg(long)]
     port: Option<u16>,
@@ -252,6 +256,7 @@ fn resolve_server_config(cli: &Cli) -> CasResult<ServerConfig> {
     if let Some(ref listen) = cli.listen {
         cfg.listen_addr = listen.clone();
     }
+    cfg.listen_local_ips |= cli.listen_local_ips;
     if let Some(port) = cli.port {
         cfg.port = port;
     }
@@ -264,6 +269,7 @@ fn resolve_server_config(cli: &Cli) -> CasResult<ServerConfig> {
 fn build_tds_config(cli: &Cli, server_cfg: &ServerConfig) -> TdsServerConfig {
     TdsServerConfig {
         listen_addr: server_cfg.listen_addr.clone(),
+        listen_local_ips: server_cfg.listen_local_ips,
         port: server_cfg.port,
         max_connections: server_cfg.max_connections,
         tls_cert_path: cli.tls_cert.clone(),
@@ -418,6 +424,7 @@ fn flush_engine_on_shutdown(engine: &Engine) -> CasResult<()> {
     drop(wal);
     cat.flush_pending()?;
     cat.storage().checkpoint()?;
+    engine.wal.lock().map_err(|_| CasError::Storage("WAL lock poisoned".into()))?.resolve_aborts()?;
     if engine.txn.lock().map_err(|_| CasError::Storage("txn lock poisoned".into()))?.active_txns().is_empty() {
         let mut wal = engine.wal.lock().map_err(|_| CasError::Storage("WAL lock poisoned".into()))?;
         wal.append(0, WalRecordType::Checkpoint)?;
@@ -668,6 +675,53 @@ mod tests {
         assert!(!path.exists());
     }
 
+    /// Depois de uma falha no log, a parada devolve o erro e não grava página.
+    #[test]
+    #[cfg(windows)]
+    fn parada_depois_de_falha_no_log_nao_grava() {
+        let dir = std::env::temp_dir().join(format!("cassql_srv_log_{}", Uuid::new_v4()));
+        let engine = Engine::open(dir.clone()).unwrap();
+        let run = |sql: &str| engine.execute_in_session_strict(&mut engine.new_session(), sql);
+        run("CREATE TABLE t(v int); INSERT t VALUES (42); CHECKPOINT").unwrap();
+        let dados = || std::fs::read(dir.join("casdata.db")).unwrap();
+        let antes = dados();
+        let preso = std::fs::OpenOptions::new().write(true).open(dir.join("caswal.log")).unwrap();
+        preso.try_lock().unwrap();
+        assert!(run("INSERT t VALUES (43)").is_err());
+        drop(preso);
+        assert!(flush_engine_on_shutdown(&engine).is_err());
+        drop(engine);
+        assert!(dados() == antes, "a parada gravou página");
+        let mut engine = Engine::open(dir.clone()).unwrap();
+        assert_eq!(engine.execute("SELECT v FROM t").unwrap().typed_rows, vec![vec![cassql_types::SqlValue::I32(42)]]);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// COR-67: a parada grava o Abort do ROLLBACK que ficou pendente, e a reabertura não desfaz nada de novo.
+    #[test]
+    #[cfg(windows)]
+    fn parada_grava_o_abort_pendente() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("cassql_srv_abort_{}", Uuid::new_v4()));
+        let engine = Engine::open(dir.clone()).unwrap();
+        let mut s = engine.new_session();
+        engine.execute_in_session_strict(&mut s, "CREATE TABLE t(v int); INSERT t VALUES (42); CHECKPOINT; BEGIN TRAN; DROP TABLE t").unwrap();
+        let preso = std::fs::OpenOptions::new().read(true).share_mode(1).open(dir.join("catalog_meta.json")).unwrap();
+        engine.execute_in_session_strict(&mut s, "ROLLBACK").unwrap();
+        drop(preso);
+        let abortadas = || engine.wal.lock().unwrap().read_all().unwrap().iter().filter(|r| r.rtype == cassql_wal::WalRecordType::Abort).count();
+        assert_eq!(abortadas(), 0);
+        flush_engine_on_shutdown(&engine).unwrap();
+        assert_eq!(abortadas(), 1);
+        drop(engine);
+        let mut engine = Engine::open(dir.clone()).unwrap();
+        assert_eq!(engine.execute("SELECT v FROM t").unwrap().typed_rows, vec![vec![cassql_types::SqlValue::I32(42)]]);
+        assert_eq!(engine.execute("DBCC CHECKDB").unwrap().rows.last().and_then(|r| r.last()).map(String::as_str), Some("OK"));
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn trava_impede_raft_concorrente_e_preserva_dados_standalone_legados() {
         let dir = std::env::temp_dir().join(format!("cassql_srv_lock_{}", Uuid::new_v4()));
@@ -816,6 +870,7 @@ mod tests {
             "/tmp/cassql-logs",
             "--listen",
             "127.0.0.1",
+            "--listen-local-ips",
             "--port",
             "14330",
             "--max-connections",
@@ -835,6 +890,7 @@ mod tests {
 
         let tds = build_tds_config(&cli, &srv);
         assert_eq!(tds.listen_addr, "127.0.0.1");
+        assert!(tds.listen_local_ips);
         assert_eq!(tds.port, 14330);
         assert_eq!(tds.max_connections, 64);
         assert!(!tds.require_auth);
@@ -849,6 +905,7 @@ mod tests {
         assert_eq!(srv.cluster.mode, cassql_core::ClusterMode::Standalone);
         assert_eq!(srv.listen_addr, "127.0.0.1");
         assert_eq!(tds.listen_addr, "127.0.0.1");
+        assert!(!tds.listen_local_ips);
         assert_eq!(tds.port, 1433);
         assert_eq!(srv.buffer_pool_pages, 1024);
     }

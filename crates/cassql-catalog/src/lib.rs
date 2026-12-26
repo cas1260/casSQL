@@ -1207,13 +1207,16 @@ pub fn sync_restore_dir(_dir: &Path) -> CasResult<()> {
 
 #[cfg(windows)]
 pub fn move_restore_file(src: &Path, dst: &Path, replace: bool) -> CasResult<()> {
+    if replace {
+        cassql_core::replace::replace_file_durable(src, dst)?;
+        return Ok(());
+    }
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
     }
     const MOVEFILE_WRITE_THROUGH: u32 = 8;
-    const MOVEFILE_REPLACE_EXISTING: u32 = 1;
     let wide = |path: &Path| -> CasResult<Vec<u16>> {
         let mut buf: Vec<_> = path.as_os_str().encode_wide().collect();
         if buf.contains(&0) {
@@ -1223,7 +1226,7 @@ pub fn move_restore_file(src: &Path, dst: &Path, replace: bool) -> CasResult<()>
         Ok(buf)
     };
     let (src, dst) = (wide(src)?, wide(dst)?);
-    let flags = MOVEFILE_WRITE_THROUGH | if replace { MOVEFILE_REPLACE_EXISTING } else { 0 };
+    let flags = MOVEFILE_WRITE_THROUGH;
     // SAFETY: os dois buffers UTF-16 terminados em zero continuam vivos durante a chamada síncrona.
     if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), flags) } == 0 {
         return Err(std::io::Error::last_os_error().into());
@@ -1232,8 +1235,12 @@ pub fn move_restore_file(src: &Path, dst: &Path, replace: bool) -> CasResult<()>
 }
 
 #[cfg(not(windows))]
-pub fn move_restore_file(src: &Path, dst: &Path, _replace: bool) -> CasResult<()> {
-    std::fs::rename(src, dst)?;
+pub fn move_restore_file(src: &Path, dst: &Path, replace: bool) -> CasResult<()> {
+    if replace {
+        cassql_core::replace::replace_file_durable(src, dst)?;
+    } else {
+        std::fs::rename(src, dst)?;
+    }
     Ok(())
 }
 
@@ -1381,6 +1388,8 @@ pub struct CatalogManager {
     extended_properties: Vec<ExtendedPropertyMeta>,
     // PERF: contador IDENTITY alterado e ainda nao gravado em catalog_meta.json (gravado no commit/shutdown).
     identity_dirty: bool,
+    /// DDL ou IDENTITY mudou na memória e ainda não chegou ao disco. `planning` não conta: é ensaio ou desfazer.
+    catalog_dirty: bool,
 }
 
 // PERF: encerramento normal grava o contador IDENTITY adiado.
@@ -1393,11 +1402,17 @@ impl Drop for CatalogManager {
 impl CatalogManager {
     /// PERF: grava catalog_meta.json se houver contador IDENTITY adiado (chamado no COMMIT do motor).
     pub fn flush_pending(&mut self) -> CasResult<()> {
-        if self.identity_dirty {
+        if self.identity_dirty || self.catalog_dirty {
             self.persist()?;
             self.identity_dirty = false;
+            self.catalog_dirty = false;
         }
         Ok(())
+    }
+
+    /// Para o ROLLBACK: só o contador IDENTITY adiado não vale uma gravação, e fica para o próximo COMMIT.
+    pub fn flush_ddl(&mut self) -> CasResult<()> {
+        if self.catalog_dirty { self.flush_pending() } else { Ok(()) }
     }
 
     pub fn open(data_dir: PathBuf) -> CasResult<Self> {
@@ -1467,6 +1482,7 @@ impl CatalogManager {
             storage,
             extended_properties: cf.extended_properties.clone(),
             identity_dirty: false, // PERF
+            catalog_dirty: false,
         };
 
         // Re-index databases with lowercase keys
@@ -2431,8 +2447,13 @@ impl CatalogManager {
             partition_map: None,
         };
         let key = Self::obj_key(&db_canon, &schema_canon, name);
-        self.tables.insert(key, meta.clone());
-        self.persist()?;
+        self.tables.insert(key.clone(), meta.clone());
+        if let Err(error) = self.persist() {
+            // Quem chama só cria os índices da chave depois: recusada, a tabela não pode ficar valendo sem eles.
+            self.tables.remove(&key);
+            let _ = self.storage.drop_table(&meta.storage_key);
+            return Err(error);
+        }
         Ok(meta)
     }
 
@@ -2447,6 +2468,7 @@ impl CatalogManager {
             return Err(CasError::Invalid("A tabela particionada não pode ser removida localmente".into()));
         }
         if let Some(removed) = self.tables.remove(&key) {
+            let triggers = self.triggers.clone();
             // Also drop triggers attached to this table
             self.triggers.retain(|_, tr| {
                 !(tr.database.eq_ignore_ascii_case(&removed.database)
@@ -2454,7 +2476,11 @@ impl CatalogManager {
                     && tr.table_name.eq_ignore_ascii_case(&removed.name))
             });
             // Antes de apagar as linhas: uma queda no meio não pode deixar a tabela no catálogo e já vazia.
-            self.persist()?;
+            if let Err(error) = self.persist() {
+                self.triggers = triggers;
+                self.tables.insert(key, removed);
+                return Err(error);
+            }
             let _ = self.storage.drop_table(&removed.storage_key);
         }
         Ok(())
@@ -2508,6 +2534,7 @@ impl CatalogManager {
             return Err(error);
         }
         self.identity_dirty = false;
+        self.catalog_dirty = false;
         Ok(())
     }
 
@@ -3003,9 +3030,11 @@ impl CatalogManager {
         table: &TableMeta,
         change: impl FnOnce(&mut Self) -> CasResult<T>,
     ) -> CasResult<T> {
+        let catalog_dirty = self.catalog_dirty;
         self.planning = true;
         let planned = change(self);
         self.planning = false;
+        self.catalog_dirty = catalog_dirty;
         self.tables.insert(Self::obj_key(&table.database, &table.schema, &table.name), table.clone());
         planned
     }
@@ -4894,7 +4923,7 @@ impl CatalogManager {
                             nullable: c.nullable,
                         })
                         .collect();
-                    self.storage.create_table(TableDef {
+                    self.storage.restore_table(TableDef {
                         name: sk,
                         columns: cols_def,
                         pages: vec![],
@@ -4980,15 +5009,20 @@ impl CatalogManager {
         Ok((tmp_path, final_path))
     }
 
-    fn persist(&self) -> CasResult<()> {
+    fn persist(&mut self) -> CasResult<()> {
         if self.planning {
             return Ok(());
         }
+        // Gravação proibida não fica pendente: só a que era permitida e falhou.
         cassql_core::det::ensure_writable()?;
         self.storage.ensure_writable()?;
-        let (staged, target) = self.stage_catalog(&self.catalog_file())?;
-        std::fs::rename(staged, target)?;
-        Ok(())
+        let saved = (|| {
+            let (staged, target) = self.stage_catalog(&self.catalog_file())?;
+            cassql_core::replace::replace_file(&staged, &target)?;
+            Ok(())
+        })();
+        self.catalog_dirty = saved.is_err();
+        saved
     }
 }
 
@@ -5015,6 +5049,33 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn catalogo_pendente_sobrevive_ao_planejamento_e_grava_depois() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = temp_dir("pendente");
+        let mut catalog = CatalogManager::open(dir.clone()).unwrap();
+        catalog.create_table("dbo", "t", vec![ColumnMeta::new("id", "int", false, false)]).unwrap();
+        let table = catalog.get_table("dbo", "t").unwrap().clone();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1)
+            .open(dir.join("catalog_meta.json")).unwrap();
+        assert!(catalog.create_database("pendente").is_err());
+        assert!(catalog.database_exists("pendente") && catalog.catalog_dirty);
+        catalog.plan_table_change(&table, |cat| {
+            cat.alter_table_add_column("dbo", "t", ColumnMeta::new("ensaio", "int", true, false))
+        }).unwrap();
+        assert!(catalog.catalog_dirty);
+        assert_eq!(catalog.get_table("dbo", "t").unwrap().columns.len(), 1);
+        drop(held);
+        catalog.flush_pending().unwrap();
+        drop(catalog);
+        let reopened = CatalogManager::open(dir.clone()).unwrap();
+        assert!(reopened.database_exists("pendente"));
+        assert_eq!(reopened.get_table("dbo", "t").unwrap().columns.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

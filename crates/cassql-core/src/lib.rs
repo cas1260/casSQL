@@ -3,6 +3,7 @@ pub mod det;
 pub mod error;
 pub mod ids;
 pub mod private_fs;
+pub mod replace;
 pub mod version;
 
 pub use config::{ClusterConfig, ClusterMode, ClusterPeer, ServerConfig};

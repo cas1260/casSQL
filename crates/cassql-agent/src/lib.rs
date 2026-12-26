@@ -603,6 +603,9 @@ pub struct AgentManager {
     store: AgentStore,
     /// W8: text for "The Job was invoked by ..." in the job outcome history row.
     invoker: String,
+    /// Estado em vigor para onde uma gravação recusada volta: o do disco, mais as agendas armadas na abertura
+    /// e as execuções ainda não gravadas. `invoker` fica fora.
+    saved: AgentStore,
 }
 
 impl AgentManager {
@@ -610,6 +613,7 @@ impl AgentManager {
     pub fn open(data_dir: PathBuf) -> CasResult<Self> {
         let mut manager = Self::open_for_raft(data_dir)?;
         manager.arm_startup_schedules();
+        manager.saved = manager.store.clone();
         Ok(manager)
     }
 
@@ -625,8 +629,9 @@ impl AgentManager {
         };
         Ok(Self {
             data_dir: Some(data_dir),
-            store,
+            store: store.clone(),
             invoker: "User sa".to_string(),
+            saved: store,
         })
     }
 
@@ -636,6 +641,7 @@ impl AgentManager {
             data_dir: None,
             store: AgentStore::default(),
             invoker: "User sa".to_string(),
+            saved: AgentStore::default(),
         }
     }
 
@@ -643,17 +649,37 @@ impl AgentManager {
         self.data_dir.as_ref().map(|d| d.join(AGENT_FILE_NAME))
     }
 
-    fn persist(&self) -> CasResult<()> {
-        det::ensure_writable()?;
-        let Some(dir) = &self.data_dir else {
-            return Ok(());
-        };
-        std::fs::create_dir_all(dir)?;
-        let target = dir.join(AGENT_FILE_NAME);
-        let tmp = dir.join(format!("{}.tmp.{}", AGENT_FILE_NAME, det::uuid_v4()));
-        let json = serde_json::to_string_pretty(&self.store)?;
-        write_atomic(&tmp, &target, json.as_bytes())?;
+    fn persist(&mut self) -> CasResult<()> {
+        let result = (|| -> CasResult<()> {
+            det::ensure_writable()?;
+            let Some(dir) = &self.data_dir else {
+                return Ok(());
+            };
+            std::fs::create_dir_all(dir)?;
+            let target = dir.join(AGENT_FILE_NAME);
+            let tmp = dir.join(format!("{}.tmp.{}", AGENT_FILE_NAME, det::uuid_v4()));
+            let json = serde_json::to_string_pretty(&self.store)?;
+            write_atomic(&tmp, &target, json.as_bytes())?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            self.store = self.saved.clone();
+            return Err(error);
+        }
+        self.saved = self.store.clone();
         Ok(())
+    }
+
+    /// Registro de execução que já aconteceu: se a gravação falhar, fica na memória para a próxima, senão o
+    /// trabalho rodaria de novo. No Raft volta atrás, para a reaplicação do log refazer e gravar.
+    fn persist_run(&mut self) -> CasResult<()> {
+        let ran = self.store.clone();
+        let result = self.persist();
+        if result.is_err() && !det::is_active() {
+            self.store = ran.clone();
+            self.saved = ran;
+        }
+        result
     }
 
     /// Creates a new SQL Agent job and persists it.
@@ -663,7 +689,12 @@ impl AgentManager {
         description: impl Into<String>,
         owner: impl Into<String>,
     ) -> CasResult<Job> {
-        let name = name.into();
+        let job = self.create_job_in_memory(name.into(), description.into(), owner.into())?;
+        self.persist()?;
+        Ok(job)
+    }
+
+    fn create_job_in_memory(&mut self, name: String, description: String, owner: String) -> CasResult<Job> {
         if name.trim().is_empty() {
             return Err(CasError::Invalid("job name cannot be empty".into()));
         }
@@ -679,8 +710,8 @@ impl AgentManager {
         let job = Job {
             job_id: det::uuid_v4(),
             name,
-            description: description.into(),
-            owner: owner.into(),
+            description,
+            owner,
             category: "[Uncategorized (Local)]".to_string(),
             enabled: true,
             steps: Vec::new(),
@@ -701,7 +732,6 @@ impl AgentManager {
             version_number: 1,
         };
         self.store.jobs.insert(job.job_id, job.clone());
-        self.persist()?;
         Ok(job)
     }
 
@@ -780,7 +810,7 @@ impl AgentManager {
     /// Records a history entry and persists it.
     pub fn record_history(&mut self, entry: JobHistoryEntry) -> CasResult<()> {
         self.store.history.push(entry);
-        self.persist()
+        self.persist_run()
     }
 
     /// Returns all registered jobs sorted by name.
@@ -806,7 +836,12 @@ impl AgentManager {
         name: impl Into<String>,
         email_address: Option<String>,
     ) -> CasResult<Operator> {
-        let name = name.into();
+        let op = self.create_operator_in_memory(name.into(), email_address)?;
+        self.persist()?;
+        Ok(op)
+    }
+
+    fn create_operator_in_memory(&mut self, name: String, email_address: Option<String>) -> CasResult<Operator> {
         if self
             .store
             .operators
@@ -830,7 +865,6 @@ impl AgentManager {
             ..Default::default()
         };
         self.store.operators.insert(op.operator_id, op.clone());
-        self.persist()?;
         Ok(op)
     }
 
@@ -1019,7 +1053,7 @@ impl AgentManager {
             };
             entries.push(summary);
             self.store.history.extend(entries.clone());
-            self.persist()?;
+            self.persist_run()?;
             return Ok(entries);
         }
 
@@ -1124,7 +1158,7 @@ impl AgentManager {
         });
 
         self.store.history.extend(entries.clone());
-        self.persist()?;
+        self.persist_run()?;
         Ok(entries)
     }
 
@@ -1147,7 +1181,7 @@ impl AgentManager {
 
         let entries = Self::execute_steps(&job, executor).await;
         self.store.history.extend(entries.iter().cloned());
-        self.persist()?;
+        self.persist_run()?;
         Ok(entries)
     }
 
@@ -1301,7 +1335,7 @@ impl AgentManager {
             stored.modified_at = stored.modified_at.max(now);
         }
         self.store.history.extend(entries);
-        self.persist()
+        self.persist_run()
     }
 
     /// Executes all jobs due at `now` using the async `executor(database, command)` callback,
@@ -1384,7 +1418,7 @@ fn write_atomic(tmp: &Path, target: &Path, bytes: &[u8]) -> std::io::Result<()> 
         }
         return Ok(());
     }
-    std::fs::rename(tmp, target)?;
+    cassql_core::replace::replace_file(tmp, target).inspect_err(|_| { let _ = std::fs::remove_file(tmp); })?;
     #[cfg(unix)]
     if det::is_active() { std::fs::File::open(target.parent().unwrap_or(Path::new(".")))?.sync_all()?; }
     Ok(())
@@ -1444,6 +1478,56 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("cassql_agent_{}_{}", tag, Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn msdb_agent_preso_nao_repete_execucao_ja_feita() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = temp_dir("preso_execucao");
+        let mut manager = AgentManager::open(dir.clone()).unwrap();
+        let id = manager.create_job("partida", "", "sa").unwrap().job_id;
+        let spec = ScheduleSpec { freq_type: 64, ..Default::default() };
+        manager.add_schedule(id, JobSchedule::from_spec("ao iniciar", spec, true)).unwrap();
+        drop(manager);
+        let mut manager = AgentManager::open(dir.clone()).unwrap();
+        let now = Utc::now() + chrono::Duration::seconds(1);
+        let job = manager.due_jobs(now).remove(0);
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1)
+            .open(manager.store_path().unwrap()).unwrap();
+        assert!(manager.finish_scheduled_job(&job, now, Vec::new()).is_err());
+        assert!(manager.due_jobs(now).is_empty(), "a execução feita não pode voltar a vencer");
+        assert!(manager.create_job("fantasma", "", "sa").is_err());
+        assert!(manager.due_jobs(now).is_empty(), "comando recusado não pode rearmar nem desfazer a execução");
+        drop(held);
+        manager.create_job("depois", "", "sa").unwrap();
+        drop(manager);
+        let reopened = AgentManager::open_for_raft(dir.clone()).unwrap();
+        assert!(reopened.get_job_by_name("partida").unwrap().schedules[0].last_run_at.is_some());
+        assert!(reopened.get_job_by_name("fantasma").is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn msdb_agent_preso_reverte_job_sem_apagar_invoker() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = temp_dir("preso");
+        let mut manager = AgentManager::open(dir.clone()).unwrap();
+        manager.create_job("gravado", "", "sa").unwrap();
+        let path = manager.store_path().unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+        assert!(manager.call_proc("sp_add_job", &[named("job_name", s("fantasma"))], "operador").is_err());
+        assert!(manager.get_job_by_name("fantasma").is_none());
+        assert_eq!(manager.invoker(), "User operador");
+        drop(held);
+        assert!(std::fs::read_dir(&dir).unwrap().all(|file| !file.unwrap().file_name().to_string_lossy().contains(".tmp.")), "sobrou temporário");
+
+        drop(manager);
+        assert!(AgentManager::open(dir.clone()).unwrap().get_job_by_name("fantasma").is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

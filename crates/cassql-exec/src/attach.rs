@@ -139,7 +139,7 @@ pub(crate) fn exec_restore_ms(
         let mut cat = engine.catalog.lock().unwrap();
         let in_use = || sql_err(3101, format!("Exclusive access could not be obtained because the database '{}' is in use.", old.name));
         let free = if crate::has_open_ddl(engine, &old.name) { Err(in_use()) } else { Ok(()) };
-        if let Err(e) = free.and_then(|()| cat.drop_database(&old.name)) {
+        if let Err(e) = free.and_then(|()| crate::settle_aborts(engine, &mut cat)).and_then(|()| cat.drop_database(&old.name)) {
             let _ = cat.drop_database(&work);
             return Err(e);
         }

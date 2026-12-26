@@ -191,7 +191,12 @@ impl AgentManager {
             params.push((Some("mode".into()), SqlValue::String("FULL".into()), false));
             return self.call_proc(name, &params, login);
         }
-        let mut staged = Self { data_dir: None, store: self.store.clone(), invoker: self.invoker.clone() };
+        let mut staged = Self {
+            data_dir: None,
+            store: self.store.clone(),
+            invoker: self.invoker.clone(),
+            saved: self.saved.clone(),
+        };
         let job = match name {
             "sp_add_job" | "sp_add_schedule" | "sp_update_schedule" => None,
             "sp_update_job" | "sp_add_jobstep" | "sp_update_jobstep" | "sp_add_jobschedule" | "sp_attach_schedule" | "sp_start_job" => {
@@ -258,6 +263,7 @@ impl AgentManager {
         staged.data_dir = self.data_dir.clone();
         staged.persist()?;
         self.store = staged.store;
+        self.saved = staged.saved;
         Ok(out)
     }
 
@@ -658,6 +664,14 @@ impl AgentManager {
     }
 
     pub fn call_proc(&mut self, name: &str, p: &[Param], login: &str) -> CasResult<ProcOut> {
+        let result = self.call_proc_inner(name, p, login);
+        if result.is_err() {
+            self.store = self.saved.clone();
+        }
+        result
+    }
+
+    fn call_proc_inner(&mut self, name: &str, p: &[Param], login: &str) -> CasResult<ProcOut> {
         if name.starts_with("sp_add_") || name.starts_with("sp_update_") || name.starts_with("sp_delete_")
             || matches!(name, "sp_attach_schedule" | "sp_detach_schedule" | "sp_start_job" | "sp_stop_job" | "sp_purge_jobhistory")
         {
@@ -683,7 +697,7 @@ impl AgentManager {
                     None => p.i("category_id", 5).and_then(|i| self.category_name(1, i as i32)).unwrap_or_else(|| "[Uncategorized (Local)]".into()),
                 };
                 let owner = p.s("owner_login_name", 6).unwrap_or_else(|| login.to_string());
-                let id = self.create_job(n, p.s("description", 2).unwrap_or_default(), owner)?.job_id;
+                let id = self.create_job_in_memory(n, p.s("description", 2).unwrap_or_default(), owner)?.job_id;
                 let j = self.store.jobs.get_mut(&id).unwrap();
                 j.enabled = p.i("enabled", 1).unwrap_or(1) != 0;
                 j.category = cat;
@@ -1145,7 +1159,7 @@ impl AgentManager {
                 if self.store.operators.values().any(|x| x.name.eq_ignore_ascii_case(&n)) {
                     return Err(sql_err(14261, format!("The specified @name ('{}') already exists.", n)));
                 }
-                let mut op = self.create_operator(n, p.s("email_address", 2))?;
+                let mut op = self.create_operator_in_memory(n, p.s("email_address", 2))?;
                 let id = op.operator_id;
                 let times = [("weekday_pager_start_time", 4), ("weekday_pager_end_time", 5), ("saturday_pager_start_time", 6), ("saturday_pager_end_time", 7), ("sunday_pager_start_time", 8), ("sunday_pager_end_time", 9)];
                 let set = times.iter().any(|(n, i)| p.get(n, *i).is_some());
@@ -1550,7 +1564,7 @@ impl AgentManager {
         if let Some(j) = self.store.jobs.get_mut(&job_id) {
             j.modified_at = det::now_utc();
         }
-        self.persist()
+        self.persist_run()
     }
 
     /// Arms `freq_type 64` ("start when SQL Server Agent starts") schedules so the first scheduler tick runs them.

@@ -680,6 +680,17 @@ fn caller_to_check(engine: &Engine, session: &SessionState) -> Option<Caller> {
     (!unchecked(engine, session, &c)).then_some(c)
 }
 
+/// Alguma permissão que alcança o comando em execução mudou desde que ele conferiu as dele? Nunca para quem não é conferido.
+pub(crate) fn permissions_changed(engine: &Engine, session: &SessionState, table_db: &str) -> bool {
+    caller_to_check(engine, session).is_some() && engine.auth.permissions_changed(&session.permissions_seen, [&session.current_db, table_db])
+}
+
+/// O DDL esperou uma trava: algo mudou nas permissões desde que ele as conferiu? Sem mudança, não há o que conferir de novo.
+pub(crate) fn permissions_outdated(engine: &Engine, session: &SessionState) -> bool {
+    // No Raft nada espera, e a recusa não pode depender do nó.
+    !cassql_core::det::is_active() && !std::sync::Arc::ptr_eq(&session.permissions_seen, &engine.auth.permission_versions())
+}
+
 /// Executa `run` no banco do módulo, com a cadeia de propriedade dele, ou sem cadeia (`None`: SQL dinâmico e `#p`). O banco
 /// corrente volta no fim, também depois de um `USE`.
 fn scoped<T>(engine: &Engine, session: &mut SessionState, module_db: Option<&str>, run: impl FnOnce(&mut SessionState) -> CasResult<T>) -> CasResult<T> {
@@ -689,7 +700,9 @@ fn scoped<T>(engine: &Engine, session: &mut SessionState, module_db: Option<&str
     }
     let chain = std::mem::replace(&mut session.chain_db, module_db.map(str::to_string));
     let names_db = session.names_db.take();
+    let seen = session.permissions_seen.clone();
     let result = run(session);
+    session.permissions_seen = seen;
     session.names_db = names_db;
     session.chain_db = chain;
     restore_db(engine, session, db);
@@ -2089,6 +2102,12 @@ pub fn exec_security(
         };
         if privileged_target { return Err(no_perm()); }
     }
+    // A imagem das permissões guarda nomes: o usuário recriado receberia as do antigo, e o papel renomeado perderia as dele.
+    if matches!(stmt, Statement::CreateUser { .. } | Statement::AlterUser { .. } | Statement::DropUser { .. } | Statement::CreateRole { .. }
+        | Statement::AlterRole { .. } | Statement::DropRole { .. } | Statement::Permission { .. })
+    {
+        crate::settle_aborts(engine, &mut engine.catalog.lock().unwrap())?;
+    }
     match stmt {
         Statement::CreateLogin { name, password, options } => {
             if !engine.auth.can_manage_logins(&c) {
@@ -3352,6 +3371,7 @@ pub(crate) fn system_proc(
         // Usuário e papel ficam no banco atual; login e papel de servidor, não.
         if matches!(short, "sp_addrolemember" | "sp_droprolemember" | "sp_addrole" | "sp_droprole" | "sp_adduser" | "sp_grantdbaccess" | "sp_revokedbaccess" | "sp_dropuser") {
             crate::check_writable(engine, session, &db)?;
+            crate::settle_aborts(engine, &mut engine.catalog.lock().unwrap())?;
         }
         match short {
             "sp_configure" => {
@@ -4681,8 +4701,6 @@ mod tests {
     /// Só dois casos: o ALTER TABLE esperado foi desfeito, ou veio outro na mesma transação. Neles a definição lida deixou de existir, o
     /// SELECT recomeça e confere a permissão de novo (229 se foi retirada na espera); a view na frente da tabela continua bastando. Os
     /// outros comandos não recomeçam: 1222.
-    /// NÃO COBERTO: DENY com o COMMIT simples de um ALTER TABLE. Aí nada recomeça, e a leitura que já esperava ainda devolve os dados; o
-    /// SQL Server dá 229.
     #[test]
     fn sec_select_que_recomeca_por_alter_desfeito_ou_repetido_confere_a_permissao() {
         let d = dir("espera");
@@ -4738,6 +4756,194 @@ mod tests {
         }
         assert!(wrong.is_empty(), "{} casos errados:\n{}", wrong.len(), wrong.join("\n"));
         e.close_session(&mut sa);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Permissão mudada durante a espera pela tabela (ALTER TABLE aberto em outra sessão) vale para quem esperava, e a gravação recusada
+    /// não deixa nada. Na espera por linha ou chave o comando segue com a permissão que tinha. As duas coisas como no SQL Server 2025.
+    #[test]
+    fn sec_permissao_mudada_durante_a_espera_vale_para_quem_esperava() {
+        const VER: &str = "SELECT id, v FROM s.u ORDER BY id; SELECT id FROM s.u WHERE v = 7; SELECT v FROM s.w; SELECT COUNT(*) FROM dbo.diario";
+        let d = dir("espera_perm");
+        let e = Engine::open(d.clone()).unwrap();
+        let mut sa = sess(&e, "sa", "master");
+        for sql in ["CREATE LOGIN perm_a WITH PASSWORD='Abc12345', CHECK_POLICY=OFF", "CREATE DATABASE t_alheio"] {
+            run(&e, &mut sa, sql).unwrap();
+        }
+        let mut n = 0;
+        let mut wrong = Vec::new();
+        // Cada caso num banco novo. `open` fica aberta em outra sessão enquanto `sql` espera e `change` é feita.
+        let mut case = |open: &str, sql: &str, change: &str, end: &str, expected: Result<(), i32>, left: Option<&str>| {
+            n += 1;
+            let db = format!("t_perm{n}");
+            run(&e, &mut sess(&e, "sa", "master"), &format!("CREATE DATABASE {db}")).unwrap();
+            let (mut sa, mut other) = (sess(&e, "sa", &db), sess(&e, "sa", &db));
+            for sql in ["CREATE SCHEMA s", "CREATE TABLE s.u(id int NOT NULL PRIMARY KEY, v int)", "CREATE INDEX ix ON s.u(v)", "INSERT s.u VALUES (1, 7)",
+                "CREATE TABLE s.w(v int)", "INSERT s.w VALUES (1)", "CREATE TABLE dbo.diario(id int)",
+                "CREATE TRIGGER s.gu ON s.u AFTER INSERT, UPDATE, DELETE AS INSERT dbo.diario VALUES (1)",
+                "CREATE TRIGGER s.gw ON s.w AFTER UPDATE AS INSERT dbo.diario VALUES (1)",
+                "CREATE VIEW dbo.vis AS SELECT id, v FROM s.u", "CREATE PROCEDURE dbo.le AS SELECT MAX(v) FROM s.u",
+                "CREATE PROCEDURE dbo.linhas AS SELECT 5, 99", "CREATE FUNCTION dbo.um() RETURNS int AS BEGIN RETURN 1 END",
+                "CREATE USER perm_a FOR LOGIN perm_a", "CREATE ROLE gente", "ALTER ROLE gente ADD MEMBER perm_a",
+                "GRANT SELECT, INSERT, UPDATE, DELETE ON SCHEMA::s TO gente", "GRANT SELECT ON dbo.vis TO gente",
+                "GRANT EXECUTE ON dbo.le TO gente", "GRANT EXECUTE ON dbo.linhas TO gente", "GRANT EXECUTE ON dbo.um TO gente"]
+            {
+                run(&e, &mut sa, sql).unwrap();
+            }
+            for begin in ["", "BEGIN TRANSACTION; "] {
+                if !begin.is_empty() && (expected.is_ok() || change.starts_with("DROP USER")) { continue; }
+                run(&e, &mut sa, &format!("BEGIN TRANSACTION; {open}")).unwrap();
+                let (waited, got) = std::thread::scope(|scope| {
+                    let waiter = scope.spawn(|| {
+                        let mut a = sess(&e, "perm_a", &db);
+                        let got = run(&e, &mut a, &format!("SET LOCK_TIMEOUT 60000; {begin}{sql}")).map(|_| ()).map_err(|x| x.0);
+                        e.close_session(&mut a);
+                        got
+                    });
+                    let waited = crate::tests::entrou_na_fila(&e, || waiter.is_finished());
+                    for sql in change.split("; ").filter(|sql| !sql.is_empty()) {
+                        run(&e, &mut other, sql).unwrap();
+                    }
+                    run(&e, &mut sa, end).unwrap();
+                    (waited, waiter.join().unwrap())
+                });
+                let mut rows = Vec::new();
+                for sql in VER.split("; ") {
+                    rows.push(run(&e, &mut sa, sql).unwrap().iter().map(|row| row.join(",")).collect::<Vec<_>>().join("|"));
+                }
+                let rows = rows.join("/");
+                if !waited || got != expected || rows != left.unwrap_or("1,7/1/1/0") {
+                    wrong.push(format!("{begin}{sql} | {change}: esperou {waited}, deu {got:?} em vez de {expected:?}, ficou {rows}"));
+                }
+                // De volta, para a rodada dentro de transação.
+                if expected.is_err() && begin.is_empty() && !change.starts_with("DROP USER") {
+                    for sql in ["ALTER TABLE s.u DROP COLUMN n", "REVOKE SELECT, INSERT, UPDATE, DELETE ON SCHEMA::s FROM perm_a", "GRANT SELECT, INSERT, UPDATE, DELETE ON SCHEMA::s TO gente",
+                        "ALTER ROLE gente ADD MEMBER perm_a", "ALTER ROLE db_denydatareader DROP MEMBER perm_a", "ALTER ROLE db_denydatawriter DROP MEMBER perm_a"] {
+                        let _ = run(&e, &mut other, sql);
+                    }
+                }
+            }
+            for s in [&mut sa, &mut other] { e.close_session(s); }
+        };
+
+        const ALTER: &str = "ALTER TABLE s.u ADD n int NULL";
+        const DENY: &str = "DENY SELECT, INSERT, UPDATE, DELETE ON SCHEMA::s TO perm_a";
+        let commands = [
+            ("SELECT MAX(v) FROM s.u", "1,7/1/1/0"),
+            ("SELECT v FROM s.u WHERE id = 1", "1,7/1/1/0"),
+            ("UPDATE s.u SET v = 99 WHERE id = 1", "1,99//1/1"),
+            ("DELETE s.u WHERE id = 1", "//1/1"),
+            ("INSERT s.u(id, v) VALUES (5, 99)", "1,7|5,99/1/1/1"),
+            ("MERGE s.u AS t USING (SELECT 1 AS id) x ON t.id = x.id WHEN MATCHED THEN UPDATE SET v = 99;", "1,99//1/0"),
+            // Espera pela tabela só depois de já ter alterado outra.
+            ("UPDATE s.w SET v = 99 OUTPUT 5, inserted.v INTO s.u(id, v)", "1,7|5,99/1/99/1"),
+        ];
+        for (i, (sql, done)) in commands.into_iter().enumerate() {
+            let changes = [DENY, "REVOKE SELECT, INSERT, UPDATE, DELETE ON SCHEMA::s FROM gente", "ALTER ROLE gente DROP MEMBER perm_a",
+                "ALTER ROLE db_denydatareader ADD MEMBER perm_a; ALTER ROLE db_denydatawriter ADD MEMBER perm_a"];
+            // Todas as mudanças na leitura e no UPDATE; nos demais, o DENY.
+            for change in &changes[..if i % 2 == 0 && i < 4 { 4 } else { 1 }] {
+                case(ALTER, sql, change, "COMMIT", Err(229), None);
+            }
+            for change in ["", "GRANT REFERENCES ON SCHEMA::s TO perm_a"] {
+                case(ALTER, sql, change, "COMMIT", Ok(()), Some(done));
+            }
+        }
+        case(ALTER, "SELECT MAX(v) FROM s.u", "DROP USER perm_a", "COMMIT", Err(916), None);
+        // View e procedure continuam bastando.
+        for sql in ["SELECT MAX(v) FROM dbo.vis", "EXEC dbo.le"] {
+            case(ALTER, sql, DENY, "COMMIT", Ok(()), None);
+        }
+        // O que já causou efeito não recomeça: 1222, e só quando a mudança alcança o banco do comando.
+        for (sql, done) in [("INSERT s.u(id, v) EXEC dbo.linhas", "1,7|5,99/1/1/1"), ("SELECT (SELECT dbo.um()) + (SELECT MAX(v) FROM s.u)", "1,7/1/1/0"),
+            ("IF EXISTS (SELECT 1 FROM s.u) SELECT 7", "1,7/1/1/0"), ("IF EXISTS (SELECT 1 FROM dbo.vis) SELECT 7", "1,7/1/1/0")] {
+            case(ALTER, sql, DENY, "COMMIT", Err(1222), None);
+            case(ALTER, sql, "USE t_alheio; CREATE ROLE outra; GRANT CONNECT TO outra; DROP ROLE outra", "COMMIT", Ok(()), Some(done));
+        }
+        // Espera por linha ou chave.
+        for (open, sql, end, done) in [
+            ("UPDATE s.u SET v = 8 WHERE id = 1", "UPDATE s.u SET v = 99 WHERE id = 1", "COMMIT", "1,99//1/2"),
+            ("UPDATE s.u SET v = 8 WHERE id = 1", "DELETE s.u WHERE id = 1", "COMMIT", "//1/2"),
+            ("INSERT s.u VALUES (5, 0)", "INSERT s.u VALUES (5, 99)", "ROLLBACK", "1,7|5,99/1/1/1"),
+        ] {
+            case(open, sql, DENY, end, Ok(()), Some(done));
+        }
+        assert!(wrong.is_empty(), "{} casos errados:\n{}", wrong.len(), wrong.join("\n"));
+        e.close_session(&mut sa);
+        drop(e);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// O DDL que esperava uma trava (da tabela ou do nome) confere a permissão de novo depois dela, e recusado não muda nada.
+    #[test]
+    fn sec_ddl_confere_a_permissao_de_novo_depois_da_espera() {
+        const UPDATE: &str = "UPDATE s.u SET v = 8";
+        let d = dir("espera_ddl");
+        let e = Engine::open(d.clone()).unwrap();
+        // Longe dos spids dos testes em paralelo.
+        e.next_spid.store(29_000, std::sync::atomic::Ordering::Relaxed);
+        run(&e, &mut sess(&e, "sa", "master"), "CREATE LOGIN rev_a WITH PASSWORD='Abc12345', CHECK_POLICY=OFF").unwrap();
+        let tables = |db: &str| {
+            let cat = e.catalog.lock().unwrap();
+            let mut all: Vec<String> = cat.tables_in_db(db).map(|t| format!("{}.{}:{}:{}", t.schema, t.name, t.columns.len(), t.indexes.len())).collect();
+            all.sort();
+            all.join("|")
+        };
+        // (DDL, erro de quem perdeu a permissão)
+        let commands = [("DROP TABLE s.u", 3701), ("CREATE INDEX ix ON s.u(v)", 1088), ("ALTER TABLE s.u ADD n int NULL", 4902),
+            ("ALTER SCHEMA s2 TRANSFER s.u", 15151), ("EXEC sp_rename 's.u', 'u2'", 15247)];
+        let mut n = 0;
+        let mut wrong = Vec::new();
+        for (sql, denied) in commands {
+            // O UPDATE aberto segura a tabela; o GRANT aberto, só o nome (o ALTER TABLE não trava o nome).
+            let opens: &[&str] = if sql.starts_with("ALTER TABLE") { &[UPDATE] } else { &[UPDATE, "GRANT SELECT ON s.u TO public"] };
+            for open in opens {
+                for (change, ok) in [("REVOKE CONTROL ON SCHEMA::s FROM rev_a", false), ("", true), ("GRANT REFERENCES ON SCHEMA::s TO public", true)] {
+                    for begin in ["", "BEGIN TRANSACTION; "] {
+                        n += 1;
+                        let db = format!("t_ddl{n}");
+                        run(&e, &mut sess(&e, "sa", "master"), &format!("CREATE DATABASE {db}")).unwrap();
+                        let (mut sa, mut other) = (sess(&e, "sa", &db), sess(&e, "sa", &db));
+                        for sql in ["CREATE SCHEMA s", "CREATE SCHEMA s2", "CREATE TABLE s.u(id int NOT NULL PRIMARY KEY, v int)", "INSERT s.u VALUES (1, 7)",
+                            "CREATE USER rev_a FOR LOGIN rev_a", "GRANT CONTROL ON SCHEMA::s TO rev_a", "GRANT ALTER ON SCHEMA::s2 TO rev_a"]
+                        {
+                            run(&e, &mut sa, sql).unwrap();
+                        }
+                        let before = tables(&db);
+                        run(&e, &mut sa, &format!("BEGIN TRANSACTION; {open}")).unwrap();
+                        let (waited, got) = std::thread::scope(|scope| {
+                            let waiter = scope.spawn(|| {
+                                let mut a = sess(&e, "rev_a", &db);
+                                let got = run(&e, &mut a, &format!("SET LOCK_TIMEOUT 60000; {begin}{sql}")).map(|_| ()).map_err(|x| x.0);
+                                if got.is_ok() && !begin.is_empty() {
+                                    run(&e, &mut a, "COMMIT").unwrap();
+                                }
+                                // Recusado fora de transação, o DDL não fica com trava: outra sessão mexe na tabela sem esperar.
+                                if got.is_err() && begin.is_empty() {
+                                    run(&e, &mut sess(&e, "sa", &db), "SET LOCK_TIMEOUT 0; BEGIN TRANSACTION; ALTER TABLE s.u ADD z int NULL; ROLLBACK").unwrap();
+                                }
+                                e.close_session(&mut a);
+                                got
+                            });
+                            let waited = crate::tests::entrou_na_fila(&e, || waiter.is_finished());
+                            if !change.is_empty() {
+                                run(&e, &mut other, change).unwrap();
+                            }
+                            run(&e, &mut sa, "COMMIT").unwrap();
+                            (waited, waiter.join().unwrap())
+                        });
+                        let after = tables(&db);
+                        let expected = if ok { Ok(()) } else { Err(denied) };
+                        if !waited || got != expected || (after != before) != ok {
+                            wrong.push(format!("{begin}{sql} | {open} | {change}: esperou {waited}, deu {got:?} em vez de {expected:?}, ficou {after}"));
+                        }
+                        for s in [&mut sa, &mut other] { e.close_session(s); }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} casos errados:\n{}", wrong.len(), wrong.join("\n"));
+        drop(e);
         let _ = std::fs::remove_dir_all(&d);
     }
 

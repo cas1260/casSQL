@@ -13,7 +13,7 @@ binários já compilados.
 
 ```powershell
 .\install\packaging\build-windows.ps1
-.\install\packaging\build-windows.ps1 -Version 0.2.1 -SkipBuild
+.\install\packaging\build-windows.ps1 -Version 0.2.2 -SkipBuild
 ```
 
 | Artefato | Conteúdo |
@@ -87,6 +87,9 @@ setup.exe /VERYSILENT /GENERATEPASSWORD
 setup.exe /VERYSILENT /SAPASSWORD="..." /PORT=1433 /LISTEN=127.0.0.1 ^
           /DATADIR="E:\dados\casSQL" /LOGDIR="E:\logs\casSQL"
 
+rem Aceitar também "localhost" nos drivers do Windows (desmarcado por padrão):
+setup.exe /VERYSILENT /SAPASSWORD="..." /MERGETASKS="localips"
+
 rem Atualizar uma instalação existente (sem senha; nada muda além dos programas):
 setup.exe /VERYSILENT
 
@@ -123,7 +126,7 @@ casSQL-setup.exe /EXTRACT=C:\x   apenas extrai
 
 ```bash
 install/packaging/build-linux.sh
-install/packaging/build-linux.sh --version 0.2.1 --arch amd64 --skip-build
+install/packaging/build-linux.sh --version 0.2.2 --arch amd64 --skip-build
 ```
 
 | Artefato | Requer |
@@ -213,10 +216,10 @@ Para assinar os artefatos macOS no CI, defina o secret `CASSQL_CODESIGN_ID`.
 ## Verificação
 
 ```bash
-sha256sum -c dist/cassql_0.2.1_amd64.deb.sha256   # Linux / macOS (shasum -a 256 -c)
+sha256sum -c dist/cassql_0.2.2_amd64.deb.sha256   # Linux / macOS (shasum -a 256 -c)
 ```
 
 ```powershell
-(Get-FileHash dist\casSQL-0.2.1-x86_64-setup.exe -Algorithm SHA256).Hash
-Get-Content dist\casSQL-0.2.1-x86_64-setup.exe.sha256
+(Get-FileHash dist\casSQL-0.2.2-x86_64-setup.exe -Algorithm SHA256).Hash
+Get-Content dist\casSQL-0.2.2-x86_64-setup.exe.sha256
 ```

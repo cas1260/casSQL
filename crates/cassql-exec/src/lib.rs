@@ -885,6 +885,8 @@ pub struct SessionState {
     pub lock_timeout: i64,
     /// Cresce a cada efeito que não volta atrás: comando executado (também o de uma função), número de sequência, variável atribuída.
     pub effects: u64,
+    /// As permissões como estavam antes de o comando em execução conferir as dele.
+    pub permissions_seen: cassql_auth::PermissionVersions,
     /// Lotes em execução, um dentro do outro (`EXEC ('..')`, `sp_executesql`).
     pub batch_depth: u32,
     /// Resultados, contagens e mensagens que o lote de fora já acumulou, com os das chamadas dele.
@@ -953,6 +955,7 @@ impl SessionState {
             date_first: 7,
             lock_timeout: -1,
             effects: 0,
+            permissions_seen: Default::default(),
             batch_depth: 0,
             results: 0,
             partial_out: None,
@@ -1135,15 +1138,10 @@ impl Engine {
         // ao SO; assim o undo de uma transacao nao confirmada existe mesmo se o processo morrer em seguida.
         let wal = Arc::new(Mutex::new(wal));
         {
-            let w = wal.clone();
             let mut cat = catalog.lock().unwrap();
             // ponytail: ordem de locks catalogo -> wal (nenhum caminho segura o wal e pede o catalogo). `flush()` so
             // paga fsync se houver bytes novos; no commit o log ja foi sincronizado, entao e barato.
-            cat.storage().set_pre_write_hook(Arc::new(move || {
-                if let Ok(mut g) = w.lock() {
-                    let _ = g.flush();
-                }
-            }));
+            set_wal_hook(cat.storage(), &wal);
         }
 
         let txn = TxnManager::new();
@@ -1339,6 +1337,8 @@ impl Engine {
             let _ = rollback_full_txn(self, tid);
             session.trancount = 0;
         }
+        // Trava de sessão não tem transação para desfazer: sem isto, o próximo dono do spid a herda.
+        self.txn.lock().unwrap().lock_manager().release_all(procedural::session_applock_owner(session.session_id));
         self.auth.end_session(session.session_id); // SEC
         sec::end_session(session.session_id); // SEC: fecha chaves simetricas abertas
         procedural::drop_session_cursors(session.session_id);
@@ -1892,6 +1892,7 @@ pub fn exec_non_procedural_statement(
         if let Some(variables) = &variables {
             session.variables.clone_from(variables);
         }
+        session.permissions_seen = engine.auth.permission_versions();
     }
     Ok(())
 }
@@ -1982,6 +1983,16 @@ impl Drop for ObjectLocks<'_> {
     }
 }
 
+/// Quem muda o catálogo sem passar pelo COMMIT grava antes o ROLLBACK pendente: sem o Abort, uma queda o desfaria por cima.
+pub(crate) fn settle_aborts(engine: &Engine, cat: &mut CatalogManager) -> CasResult<()> {
+    if cassql_core::det::is_active() || !engine.wal.lock().unwrap().has_pending_aborts() {
+        return Ok(());
+    }
+    cat.storage().commit_flush()?;
+    cat.flush_pending()?;
+    engine.wal.lock().unwrap().resolve_aborts()
+}
+
 /// Trava os nomes e as tabelas em que um DDL mexe. O ROLLBACK devolve a imagem do nome: sem a trava, apagaria a tabela que outra
 /// sessão criasse nele ou o que ela mudasse na tabela. Nunca chamar com o catálogo preso.
 pub(crate) fn lock_objects<'a>(
@@ -2012,9 +2023,15 @@ pub(crate) fn lock_objects<'a>(
             .try_for_each(|key| lock_wait(engine, session, tid, LockResource::Table(key), LockMode::Exclusive));
         match locked {
             Err(CasError::Sql { number: STALE_TABLE, .. }) => continue,
-            locked => return locked.map(|()| locks).map_err(|e| with_table_names(engine, e)),
+            locked => {
+                locked.map_err(|e| with_table_names(engine, e))?;
+                break;
+            }
         }
     }
+    // Só depois das travas: o ROLLBACK que as soltou pode ter ficado pendente.
+    settle_aborts(engine, &mut engine.catalog.lock().unwrap())?;
+    Ok(locks)
 }
 
 type DdlPre = (Vec<Vec<u8>>, Vec<(String, Vec<(u64, u16, Vec<u8>)>)>);
@@ -2103,6 +2120,10 @@ fn exec_with_object_locks(
         }
         keys
     })?;
+    // Permissão retirada durante a espera: recusa antes de qualquer efeito.
+    if !names.is_empty() && sec::permissions_outdated(engine, session) {
+        sec::check_stmt(engine, session, stmt)?;
+    }
     if let Some(tid) = session.current_txn {
         record_ddl_undo(engine, &cur, stmt, tid)?;
     }
@@ -2485,6 +2506,7 @@ fn exec_statement(
                 if has_open_ddl(engine, name) {
                     return Err(CasError::Sql { number: 3702, message: format!("Cannot drop database \"{name}\" because it is currently in use.") });
                 }
+                settle_aborts(engine, &mut cat)?;
                 cat.drop_database(name)?;
                 engine.admin.lock().unwrap().drop_db_access(name);
                 let _ = engine.auth.drop_database_security(name); // SEC
@@ -2614,6 +2636,9 @@ fn exec_statement(
                 keys.sort();
                 keys
             })?;
+            if sec::permissions_outdated(engine, session) {
+                sec::check_stmt(engine, session, stmt)?;
+            }
             forget_permissions(engine, session.current_txn, &names)?;
             let mut cat = engine.catalog.lock().unwrap();
             let capture = |cat: &CatalogManager| {
@@ -2869,6 +2894,7 @@ fn exec_statement(
                 engine.wal.lock().unwrap().flush()?;
                 cat.flush_pending()?;
                 cat.storage().checkpoint()?;
+                engine.wal.lock().unwrap().resolve_aborts()?;
                 if engine.txn.lock().unwrap().active_txns().is_empty() {
                     let mut wal = engine.wal.lock().unwrap();
                     wal.append(0, WalRecordType::Checkpoint)?;
@@ -3100,6 +3126,16 @@ fn exec_commit_tran(
     Ok(())
 }
 
+/// Protocolo WAL: a página suja só vai ao disco depois do log; se ele falhar, ela fica no cache.
+fn set_wal_hook(storage: &mut cassql_storage::StorageManager, wal: &Arc<Mutex<WalManager>>) {
+    let failed = wal.lock().unwrap().failure_flag();
+    let wal = wal.clone();
+    storage.set_pre_write_hook(
+        Arc::new(move || wal.lock().map_err(|_| CasError::Storage("WAL lock poisoned".into()))?.flush()),
+        failed,
+    );
+}
+
 const WAL_CHECKPOINT_BYTES: u64 = 32 * 1024 * 1024;
 
 fn commit_durable(engine: &Engine, tid: TxnId) -> CasResult<usize> {
@@ -3212,10 +3248,15 @@ fn exec_rollback_tran(
                 })
                 .unwrap_or_else(|| sp_name.to_string());
             let mut cat = engine.catalog.lock().unwrap();
-            engine.wal.lock().unwrap().ensure_ready()?;
+            engine.wal.lock().unwrap().ensure_writable()?;
             let entries = engine.txn.lock().unwrap().rollback_to(tid, &exact_name).map_err(deterministic_dml_error)?;
             apply_undo_entries(engine, tid, &mut cat, entries)?;
             cat.storage().commit_flush().map_err(deterministic_dml_error)?;
+            // O RollbackTo tira o DDL do plano da recuperação: o catálogo tem de estar gravado antes, mesmo que o DDL tenha
+            // sido desfeito numa tentativa anterior, que falhou ao gravá-lo.
+            if !cassql_core::det::is_active() {
+                cat.flush_ddl()?;
+            }
             engine.wal.lock().unwrap().append(tid.0, WalRecordType::RollbackTo { name: exact_name, since: Some(0) })?;
             engine.wal.lock().unwrap().flush()?;
             out.message = format!("Rolled back to savepoint '{}'.", sp_name);
@@ -3236,13 +3277,27 @@ fn exec_rollback_tran(
 
 fn rollback_full_txn(engine: &Engine, tid: TxnId) -> CasResult<()> {
     let mut cat = engine.catalog.lock().unwrap();
-    engine.wal.lock().unwrap().ensure_ready()?;
+    // Sem como gravar o desfazer, a transação fica aberta, com as travas, até a recuperação.
+    engine.wal.lock().unwrap().ensure_writable()?;
     let entries = engine.txn.lock().unwrap().rollback(tid).map_err(deterministic_dml_error)?;
     apply_undo_entries(engine, tid, &mut cat, entries)?;
     // PERF: o desfazer ja esta em disco antes do registro Abort (sem isso, linhas nao confirmadas ja evictadas para o
     // arquivo de dados ficariam sem undo na recuperacao, pois uma transacao Abort nao e desfeita de novo).
-    cat.storage().commit_flush().map_err(deterministic_dml_error)?;
-    engine.wal.lock().unwrap().abort(tid.0).map_err(deterministic_dml_error)?;
+    if cassql_core::det::is_active() {
+        cat.storage().commit_flush().map_err(deterministic_dml_error)?;
+        engine.wal.lock().unwrap().abort(tid.0).map_err(deterministic_dml_error)?;
+    } else {
+        engine.wal.lock().unwrap().defer_abort(tid.0);
+        let saved = cat.storage().commit_flush()
+            .and_then(|()| cat.flush_ddl())
+            .and_then(|()| engine.wal.lock().unwrap().resolve_aborts());
+        if let Err(error) = saved {
+            engine.wal.lock().unwrap().ensure_writable()?;
+            // Desfeita por inteiro: sem o Abort, uma queda desfaz de novo; o próximo a confirmar o grava antes.
+            tracing::warn!(%error, "ROLLBACK ainda não gravado");
+            return Ok(());
+        }
+    }
     cat.storage().free_replaced_lobs(tid);
     Ok(())
 }
@@ -3282,10 +3337,43 @@ fn wal_update(table: &str, from: RowId, to: RowId, before: Vec<u8>, after: Vec<u
 type RowRemap = (String, (u64, u16), (u64, u16));
 type SavedTableRows = (String, Vec<(u64, u16, Vec<u8>)>);
 
+/// Desfazer isto muda o catálogo?
+fn undoes_ddl(entries: &[UndoEntry]) -> bool {
+    entries.iter().any(|e| matches!(e, UndoEntry::Ddl { .. } | UndoEntry::CreateTable { .. }))
+}
+
+fn apply_undo_entries(engine: &Engine, tid: TxnId, cat: &mut CatalogManager, entries: Vec<UndoEntry>) -> CasResult<()> {
+    let raft = cassql_core::det::is_active();
+    // Desfazer só linhas não muda o catálogo, e soltar a gravação o regravaria.
+    let held = !raft && undoes_ddl(&entries);
+    if held {
+        // O catálogo é gravado depois, por `flush_ddl`: um arquivo preso não interrompe o desfazer.
+        cat.hold_persist(true)?;
+    }
+    let undone = apply_undo_steps(engine, tid, cat, entries);
+    if held {
+        if let Err(error) = cat.hold_persist(false) {
+            tracing::warn!(%error, "Catálogo pendente depois do ROLLBACK");
+        }
+    }
+    if let Err(error) = &undone {
+        let mut wal = engine.wal.lock().unwrap();
+        if !raft || wal.ensure_writable().is_err() {
+            // A transação já não esconde o que falta desfazer: nem a leitura pode seguir.
+            tracing::error!(%error, "ROLLBACK interrompido");
+            wal.require_recovery("ROLLBACK interrompido. Reinicie o motor para recuperar.".into());
+            if !raft {
+                cat.storage().require_recovery();
+            }
+        }
+    }
+    undone
+}
+
 /// Replays `UndoEntry`s (already in reverse chronological order) against `StorageManager`
 /// and maintains B-Tree indexes so rolled-back data is truly reverted on disk!
 /// Cada passo vai ao WAL como qualquer outra mudança: uma queda no meio, ou depois, encontra as linhas onde elas estão.
-fn apply_undo_entries(engine: &Engine, tid: TxnId, cat: &mut CatalogManager, mut entries: Vec<UndoEntry>) -> CasResult<()> {
+fn apply_undo_steps(engine: &Engine, tid: TxnId, cat: &mut CatalogManager, mut entries: Vec<UndoEntry>) -> CasResult<()> {
     let log = |record: WalRecordType| engine.wal.lock().unwrap().append(tid.0, record).map(|_| ());
     let inserted = |table: &str, rid: RowId, data: Vec<u8>| {
         log(WalRecordType::Insert { table: table.to_string(), data, rid: Some((rid.page_id, rid.slot_id)) })
@@ -3300,6 +3388,9 @@ fn apply_undo_entries(engine: &Engine, tid: TxnId, cat: &mut CatalogManager, mut
     entries.reverse();
     while let Some(entry) = entries.pop() {
         match entry {
+            // Tabela que já não existe não tem linha a desfazer.
+            UndoEntry::Insert { ref table, .. } | UndoEntry::Update { ref table, .. } | UndoEntry::Delete { ref table, .. }
+                if !cassql_core::det::is_active() && !cat.storage_ref().has_table(table) => {}
             UndoEntry::Insert { table, page_id, slot_id } if cassql_core::det::is_active() => {
                 let rid = RowId::new(page_id, slot_id);
                 let raw = undo_insert_strict(cat, &table, rid)?;
@@ -3335,11 +3426,11 @@ fn apply_undo_entries(engine: &Engine, tid: TxnId, cat: &mut CatalogManager, mut
                 slot_id,
             } => {
                 let rid = RowId::new(page_id, slot_id);
-                if let Ok(Some(raw)) = cat.storage_ref().get_row(rid) {
+                if let Some(raw) = cat.storage_ref().get_row(rid)? {
                     if let Ok(vals) = serde_json::from_slice::<Vec<SqlValue>>(&raw) {
-                        let _ = cat.storage().maintain_indexes_on_delete(&table, &vals, rid);
+                        cat.storage().maintain_indexes_on_delete(&table, &vals, rid)?;
                     }
-                    if cat.storage().delete_row(&table, rid).unwrap_or(false) {
+                    if cat.storage().delete_row(&table, rid)? {
                         deleted(table, rid, raw)?;
                     }
                 }
@@ -3351,60 +3442,50 @@ fn apply_undo_entries(engine: &Engine, tid: TxnId, cat: &mut CatalogManager, mut
                 old_row,
             } => {
                 let rid = RowId::new(page_id, slot_id);
-                let cur = cat.storage_ref().get_row(rid).ok().flatten().unwrap_or_default();
+                let cur = cat.storage_ref().get_row(rid)?.unwrap_or_default();
                 if let Ok(cur_vals) = serde_json::from_slice::<Vec<SqlValue>>(&cur) {
-                    let _ = cat.storage().maintain_indexes_on_delete(&table, &cur_vals, rid);
+                    cat.storage().maintain_indexes_on_delete(&table, &cur_vals, rid)?;
                 }
-                if let Ok(new_rid) = cat.storage().update_row(&table, rid, old_row.clone()) {
-                    log(wal_update(&table, rid, new_rid, cur, old_row.clone()))?;
-                    if let Ok(old_vals) = serde_json::from_slice::<Vec<SqlValue>>(&old_row) {
-                        let _ = cat
-                            .storage()
-                            .restore_index_row(&table, &old_vals, new_rid);
-                    }
-                    if new_rid != rid {
-                        undo_remap(&mut entries, &table, (page_id, slot_id), (new_rid.page_id, new_rid.slot_id));
-                        remaps.push((table.clone(), (page_id, slot_id), (new_rid.page_id, new_rid.slot_id)));
-                    }
+                let new_rid = cat.storage().update_row(&table, rid, old_row.clone())?;
+                log(wal_update(&table, rid, new_rid, cur, old_row.clone()))?;
+                if let Ok(old_vals) = serde_json::from_slice::<Vec<SqlValue>>(&old_row) {
+                    cat.storage().restore_index_row(&table, &old_vals, new_rid)?;
+                }
+                if new_rid != rid {
+                    undo_remap(&mut entries, &table, (page_id, slot_id), (new_rid.page_id, new_rid.slot_id));
+                    remaps.push((table.clone(), (page_id, slot_id), (new_rid.page_id, new_rid.slot_id)));
                 }
             }
             UndoEntry::Delete { table, page_id, slot_id, old_row } => {
-                if let Ok(new_rid) = cat
-                    .storage()
-                    .insert_row_returning_id(&table, old_row.clone())
-                {
-                    inserted(&table, new_rid, old_row.clone())?;
-                    if let Ok(old_vals) = serde_json::from_slice::<Vec<SqlValue>>(&old_row) {
-                        let _ = cat
-                            .storage()
-                            .restore_index_row(&table, &old_vals, new_rid);
-                    }
-                    if new_rid != RowId::new(page_id, slot_id) {
-                        undo_remap(&mut entries, &table, (page_id, slot_id), (new_rid.page_id, new_rid.slot_id));
-                        remaps.push((table.clone(), (page_id, slot_id), (new_rid.page_id, new_rid.slot_id)));
-                    }
+                let new_rid = cat.storage().insert_row_returning_id(&table, old_row.clone())?;
+                inserted(&table, new_rid, old_row.clone())?;
+                if let Ok(old_vals) = serde_json::from_slice::<Vec<SqlValue>>(&old_row) {
+                    cat.storage().restore_index_row(&table, &old_vals, new_rid)?;
+                }
+                if new_rid != RowId::new(page_id, slot_id) {
+                    undo_remap(&mut entries, &table, (page_id, slot_id), (new_rid.page_id, new_rid.slot_id));
+                    remaps.push((table.clone(), (page_id, slot_id), (new_rid.page_id, new_rid.slot_id)));
                 }
             }
             UndoEntry::CreateTable { schema, table } => {
-                let _ = cat.drop_table(&schema, &table);
+                cat.drop_table(&schema, &table)?;
             }
             UndoEntry::DropTable { .. } => {}
             UndoEntry::Permissions(image) => engine.auth.restore_permissions(&image)?,
             UndoEntry::Ddl { snaps, rows } => {
                 for snap in snaps.iter().rev() {
-                    if let Ok(r) = cat.ddl_restore(snap) {
-                        if let Some(key) = &r.replaced {
-                            let _ = cat.storage().drop_table(key);
-                        }
-                        if let Some(t) = r.table {
-                            for (tb, o, n) in rebuild_after_ddl_restore(cat, &t, &rows, r.recreated) {
-                                let (from, to) = (RowId::new(o.0, o.1), RowId::new(n.0, n.1));
-                                if let Some(raw) = cat.storage_ref().get_row(to)? {
-                                    log(wal_update(&tb, from, to, raw.clone(), raw))?;
-                                }
-                                undo_remap(&mut entries, &tb, o, n);
-                                remaps.push((tb, o, n));
+                    let r = cat.ddl_restore(snap)?;
+                    if let Some(key) = &r.replaced {
+                        let _ = cat.storage().drop_table(key);
+                    }
+                    if let Some(t) = r.table {
+                        for (tb, o, n) in rebuild_after_ddl_restore(cat, &t, &rows, r.recreated)? {
+                            let (from, to) = (RowId::new(o.0, o.1), RowId::new(n.0, n.1));
+                            if let Some(raw) = cat.storage_ref().get_row(to)? {
+                                log(wal_update(&tb, from, to, raw.clone(), raw))?;
                             }
+                            undo_remap(&mut entries, &tb, o, n);
+                            remaps.push((tb, o, n));
                         }
                     }
                 }
@@ -3450,7 +3531,7 @@ fn rebuild_after_ddl_restore(
     t: &TableMeta,
     rows: &[SavedTableRows],
     recreated: bool,
-) -> Vec<RowRemap> {
+) -> CasResult<Vec<RowRemap>> {
     let mut remaps = Vec::new();
     let mut created_any = false;
     let wanted: HashSet<String> =
@@ -3472,32 +3553,36 @@ fn rebuild_after_ddl_restore(
         }
         created_any = true;
         let Some(sm) = t.storage_index(idx) else { continue };
-        let _ = cat.storage().create_index(sm);
+        let name = sm.name.clone();
+        if let Err(error) = cat.storage().create_index(sm) {
+            // Sem gravar o `indexes.json` o índice fica em memória e é preenchido abaixo.
+            if cat.storage_ref().get_index(&name).is_none() {
+                return Err(error);
+            }
+        }
     }
     if recreated {
         if let Some((_, rs)) = rows.iter().find(|(k, _)| *k == t.storage_key) {
             for (op, os, raw) in rs {
-                if let Ok(rid) = cat.storage().insert_row_returning_id(&t.storage_key, raw.clone()) {
-                    if let Ok(vals) = serde_json::from_slice::<Vec<SqlValue>>(raw) {
-                        let _ = cat.storage().restore_index_row(&t.storage_key, &vals, rid);
-                    }
-                    if (rid.page_id, rid.slot_id) != (*op, *os) {
-                        remaps.push((t.storage_key.clone(), (*op, *os), (rid.page_id, rid.slot_id)));
-                    }
+                let rid = cat.storage().insert_row_returning_id(&t.storage_key, raw.clone())?;
+                if let Ok(vals) = serde_json::from_slice::<Vec<SqlValue>>(raw) {
+                    cat.storage().restore_index_row(&t.storage_key, &vals, rid)?;
+                }
+                if (rid.page_id, rid.slot_id) != (*op, *os) {
+                    remaps.push((t.storage_key.clone(), (*op, *os), (rid.page_id, rid.slot_id)));
                 }
             }
         }
-    } else if created_any {
-        if let Ok(existing) = cat.storage_ref().scan_rows_with_ids(&t.storage_key) {
-            for (rid, raw) in existing {
-                if let Ok(vals) = serde_json::from_slice::<Vec<SqlValue>>(&raw) {
-                    let _ = cat.storage().maintain_indexes_on_delete(&t.storage_key, &vals, rid);
-                    let _ = cat.storage().restore_index_row(&t.storage_key, &vals, rid);
-                }
+    // Tabela já ilegível recusa a consulta pelo índice; qualquer outra falha deixaria o índice respondendo sem linhas.
+    } else if created_any && !cat.storage_ref().is_unreadable(&t.storage_key) {
+        for (rid, raw) in cat.storage_ref().scan_rows_with_ids(&t.storage_key)? {
+            if let Ok(vals) = serde_json::from_slice::<Vec<SqlValue>>(&raw) {
+                cat.storage().maintain_indexes_on_delete(&t.storage_key, &vals, rid)?;
+                cat.storage().restore_index_row(&t.storage_key, &vals, rid)?;
             }
         }
     }
-    remaps
+    Ok(remaps)
 }
 
 fn trigger_ended_txn_error() -> CasError {
@@ -3549,7 +3634,7 @@ where
                     return Err(trigger_ended_batch_abort(session, Some(e)));
                 }
                 let mut cat = engine.catalog.lock().unwrap();
-                if let Err(wal_error) = engine.wal.lock().unwrap().ensure_ready() {
+                if let Err(wal_error) = engine.wal.lock().unwrap().ensure_writable() {
                     return Err(if cassql_core::det::is_active() && matches!(e, CasError::Io(_) | CasError::Storage(_)) {
                         e
                     } else {
@@ -3557,9 +3642,12 @@ where
                     });
                 }
                 let entries = engine.txn.lock().unwrap().rollback_since(tid, mark).map_err(deterministic_dml_error)?;
+                let ddl = undoes_ddl(&entries);
                 apply_undo_entries(engine, tid, &mut cat, entries)?;
                 if cassql_core::det::is_active() {
                     cat.storage().commit_flush().map_err(deterministic_dml_error)?;
+                } else if ddl {
+                    cat.flush_pending()?;
                 }
                 engine.wal.lock().unwrap().append(tid.0, WalRecordType::RollbackTo { name: savepoint.into(), since })?;
                 Err(e)
@@ -3592,17 +3680,18 @@ where
                     {
                         return Err(deterministic_dml_error(e));
                     }
-                    engine.wal.lock().unwrap().ensure_ready()?;
+                    // Com o log falho não há como desfazer: vale o erro do COMMIT.
+                    if engine.wal.lock().unwrap().ensure_writable().is_err() {
+                        return Err(deterministic_dml_error(e));
+                    }
                     rollback_full_txn(engine, tid)?;
                     return Err(deterministic_dml_error(e));
                 }
                 Ok(val)
             }
             Err(err) => {
-                // WAL indeterminado: preservar a falha original e não publicar Abort.
-                if cassql_core::det::is_active() && matches!(err, CasError::Io(_) | CasError::Storage(_))
-                    && engine.wal.lock().unwrap().ensure_ready().is_err()
-                {
+                // WAL falho ou indeterminado: preservar a falha original e não publicar Abort.
+                if engine.wal.lock().unwrap().ensure_writable().is_err() {
                     return Err(err);
                 }
                 rollback_full_txn(engine, tid)?;
@@ -5311,13 +5400,18 @@ type HeapRows = Vec<(RowId, Vec<u8>)>;
 
 /// Trava cuja espera segue o SET LOCK_TIMEOUT da sessão, e que o KILL e o cancelamento do cliente interrompem. Nunca chamar com
 /// o catálogo preso. O deadlock condena a transação da sessão, também quando `tid` é outra, só da leitura: as travas saem quando ela
-/// é desfeita. Condenada, não trava mais nada para gravar.
+/// é desfeita. Condenada, não trava mais nada para gravar. Se a permissão mudou enquanto esperava a tabela, o comando recomeça e a
+/// confere de novo; na espera por linha ou chave ele segue, como no SQL Server.
 fn lock_wait(engine: &Engine, session: &SessionState, tid: TxnId, resource: LockResource, mode: LockMode) -> CasResult<()> {
     if !matches!(mode, LockMode::IntentShared | LockMode::Shared) && engine.is_doomed(session) {
         return Err(uncommittable_txn_error());
     }
     let lm = engine.txn.lock().unwrap().lock_manager().clone();
-    lm.acquire_checked(tid, resource.clone(), mode, session.lock_wait_ms(), &|| ensure_not_interrupted(engine, session))
+    let waited = std::cell::Cell::new(false);
+    lm.acquire_checked(tid, resource.clone(), mode, session.lock_wait_ms(), &|| {
+        waited.set(true);
+        ensure_not_interrupted(engine, session)
+    })
     .inspect_err(|e| {
         if let (CasError::Sql { number: 1205, .. }, Some(tid)) = (e, session.current_txn) {
             let _ = engine.txn.lock().unwrap().mark_uncommittable(tid);
@@ -5327,6 +5421,11 @@ fn lock_wait(engine: &Engine, session: &SessionState, tid: TxnId, resource: Lock
         let cat = engine.catalog.lock().unwrap();
         if !cat.storage_ref().has_table(&key) {
             return Err(missing_table(&cat, &key));
+        }
+        let table = if waited.get() { cat.find_table_by_storage_key(&key).cloned() } else { None };
+        drop(cat);
+        if table.is_some_and(|t| sec::permissions_changed(engine, session, &t.database)) {
+            return Err(CasError::Sql { number: STALE_TABLE, message: "As permissões mudaram enquanto o comando esperava a tabela. Repita o comando.".into() });
         }
     }
     Ok(())
@@ -7600,7 +7699,7 @@ fn exec_alter_table(
         return Ok(());
     }
 
-    with_dml_txn(engine, session, |tid, sess| alter_table(engine, sess, tid, (&db, &schema, tbl_name), actions))?;
+    with_dml_txn(engine, session, |tid, sess| alter_table(engine, sess, tid, name, (&db, &schema, tbl_name), actions))?;
     out.message = format!("Table '{}' altered.", name.full_name());
     Ok(())
 }
@@ -7623,6 +7722,7 @@ fn alter_table(
     engine: &Engine,
     session: &mut SessionState,
     tid: TxnId,
+    cited: &ObjectName,
     (db, schema, name): (&str, &str, &str),
     actions: &[AlterTableAction],
 ) -> CasResult<()> {
@@ -7638,6 +7738,10 @@ fn alter_table(
         match lock_wait(engine, session, tid, LockResource::Table(key), LockMode::Exclusive) {
             Err(CasError::Sql { number: STALE_TABLE, .. }) => continue,
             locked => locked?,
+        }
+        // Permissão retirada durante a espera: a volta acima já achou a trava e não passa pela conferência de `lock_wait`.
+        if sec::permissions_outdated(engine, session) {
+            sec::check_stmt(engine, session, &Statement::AlterTable { name: cited.clone(), actions: actions.to_vec() })?;
         }
         let (old, before, stored, planned) = {
             let mut cat = engine.catalog.lock().unwrap();
@@ -8196,39 +8300,52 @@ fn exec_create_index(
         filter_expr: where_clause.map(expr_to_sql),
         is_disabled: false,
     };
-    cat.create_index_in_db(&db, cat_idx)?;
-
     // Build and populate real B-Tree index over all existing rows in StorageManager!
     let storage_idx_name = format!("{}::{}", tbl_meta.storage_key, name);
-    let kind = if unique {
-        IndexKind::Unique
-    } else if clustered.unwrap_or(false) {
-        IndexKind::Clustered
-    } else if where_clause.is_some() {
-        IndexKind::Filtered
-    } else {
-        IndexKind::Nonclustered
-    };
-    let mut smeta = StorageIndexMeta::new(
-        storage_idx_name.clone(),
-        tbl_meta.storage_key.clone(),
-        col_names,
-        col_idxs,
-        kind,
-    );
-    smeta.unique = unique;
-    cat.storage().create_index(smeta)?;
-
-    let existing_rows = cat.storage_ref().scan_rows_with_ids(&tbl_meta.storage_key)?;
-    for (rid, raw) in existing_rows {
-        let vals: Vec<SqlValue> = serde_json::from_slice(&raw).unwrap_or_default();
-        if let Err(e) = ensure_not_killed(engine, session)
-            .and_then(|()| cat.storage().maintain_indexes_on_insert(&tbl_meta.storage_key, &vals, rid))
-        {
-            let _ = cat.storage().drop_index(&storage_idx_name);
+    let catalog_had_index = cat.get_index(&db, &schema, tbl_name, name).is_some();
+    let storage_had_index = cat.storage_ref().get_index(&storage_idx_name).is_some();
+    if let Err(e) = cat.create_index_in_db(&db, cat_idx) {
+        if !catalog_had_index && cat.get_index(&db, &schema, tbl_name, name).is_some() {
             let _ = cat.drop_index_in_db(&db, &schema, tbl_name, name);
-            return if matches!(e, CasError::Sql { number: 2601, .. }) { duplicate_key_error(&tbl_meta, name) } else { Err(e) };
         }
+        return Err(e);
+    }
+    let built = (|| -> CasResult<()> {
+        let kind = if unique {
+            IndexKind::Unique
+        } else if clustered.unwrap_or(false) {
+            IndexKind::Clustered
+        } else if where_clause.is_some() {
+            IndexKind::Filtered
+        } else {
+            IndexKind::Nonclustered
+        };
+        let mut smeta = StorageIndexMeta::new(
+            storage_idx_name.clone(),
+            tbl_meta.storage_key.clone(),
+            col_names,
+            col_idxs,
+            kind,
+        );
+        smeta.unique = unique;
+        cat.storage().create_index(smeta)?;
+        let existing_rows = cat.storage_ref().scan_rows_with_ids(&tbl_meta.storage_key)?;
+        for (rid, raw) in existing_rows {
+            let vals: Vec<SqlValue> = serde_json::from_slice(&raw).map_err(|e| {
+                CasError::Serde(format!("Linha ilegível ao criar o índice '{name}': {e}"))
+            })?;
+            ensure_not_killed(engine, session)?;
+            cat.storage().maintain_indexes_on_insert(&tbl_meta.storage_key, &vals, rid)?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = built {
+        // Índice que já existia no armazenamento não é deste comando.
+        if !storage_had_index {
+            let _ = cat.storage().drop_index(&storage_idx_name);
+        }
+        let _ = cat.drop_index_in_db(&db, &schema, tbl_name, name);
+        return if matches!(e, CasError::Sql { number: 2601, .. }) { duplicate_key_error(&tbl_meta, name) } else { Err(e) };
     }
 
     out.message = format!("Index '{}' created.", name);
@@ -8259,13 +8376,21 @@ fn exec_drop_index(
         // duplicatas. Alcança também a sobra de versões anteriores, que o catálogo já não lista.
         let full = format!("{}::{}", tbl_meta.storage_key, name).to_lowercase();
         let stored: Vec<_> = cat.storage_ref().list_table_indexes(&tbl_meta.storage_key).into_iter().filter(|i| i.name.to_lowercase() == full).collect();
+        // Recusado por um arquivo preso, nada muda: o catálogo volta a listar o índice.
         if let Err(e) = cat.drop_index_in_db(&db, &schema, tbl_name, name) {
+            if !matches!(e, CasError::Sql { number: 3701, .. }) {
+                let _ = cat.replace_table(tbl_meta);
+                return Err(e);
+            }
             if !if_exists && stored.is_empty() {
                 return Err(e);
             }
         }
         for index in stored {
-            cat.storage().drop_index(&index.name)?;
+            if let Err(e) = cat.storage().drop_index_or_keep(&index.name) {
+                let _ = cat.replace_table(tbl_meta);
+                return Err(e);
+            }
         }
     } else if !if_exists {
         return Err(CasError::Sql {
@@ -8902,17 +9027,15 @@ fn exec_restore(
         cat.flush_pending()?;
         cat.storage().checkpoint()?;
         let mut wal = engine.wal.lock().unwrap();
+        wal.resolve_aborts()?;
         wal.append(0, WalRecordType::Checkpoint)?;
         wal.flush()?;
         Ok(cat.storage_ref().buffer_pool_stats().capacity)
     };
     let install = |cat: &mut CatalogManager, mut restored: CatalogManager| {
-        let wal = engine.wal.clone();
-        restored.storage().set_pre_write_hook(Arc::new(move || {
-            if let Ok(mut g) = wal.lock() {
-                let _ = g.flush();
-            }
-        }));
+        set_wal_hook(restored.storage(), &engine.wal);
+        // Com tabela ilegível o marcador de índices continua, e o Drop regravaria o catálogo antigo por cima do restaurado.
+        cat.storage().require_recovery();
         *cat = restored;
     };
     // BAK: `RESTORE DATABASE x [WITH RECOVERY]` without FROM => bring a RESTORING/STANDBY database ONLINE
@@ -10410,6 +10533,66 @@ mod tests {
         assert!(started.elapsed().as_millis() < 100, "{:?}", started.elapsed());
     }
 
+    /// Trava de sessão morre com a sessão: quem fecha, e quem já espera, não deixa nada para o próximo dono do spid.
+    #[test]
+    fn applock_de_sessao_acaba_com_a_sessao() {
+        let engine = Arc::new(Engine::open(temp_engine_dir("applock_sessao")).unwrap());
+        engine.next_spid.store(32_500, Ordering::Relaxed);
+        let pega = |engine: &Engine, session: &mut SessionState, sql: &str| {
+            engine.execute_in_session_strict(session, sql).unwrap().typed_rows[0][0].to_i64().unwrap()
+        };
+        let mut dono = engine.new_session();
+        let spid = dono.session_id;
+        engine.execute_in_session_strict(&mut dono, "EXEC sp_getapplock 'a', 'Exclusive', 'Session'").unwrap();
+        engine.close_session(&mut dono);
+        // O próximo dono deste spid não pode herdar a trava: outra sessão pega na hora.
+        engine.next_spid.store(spid, Ordering::Relaxed);
+        let mut herdeiro = engine.new_session();
+        assert_eq!(herdeiro.session_id, spid, "o mesmo spid tinha de voltar");
+        let mut outra = engine.new_session();
+        let inicio = Instant::now();
+        assert_eq!(pega(&engine, &mut outra, "DECLARE @r int; EXEC @r = sp_getapplock 'a', 'Exclusive', 'Session', 0; SELECT @r"), 0);
+        assert!(inicio.elapsed().as_millis() < 100, "prazo 0 esperou: {:?}", inicio.elapsed());
+        engine.close_session(&mut outra);
+        engine.close_session(&mut herdeiro);
+
+        engine.next_spid.store(spid, Ordering::Relaxed);
+        let mut dono = engine.new_session();
+        assert_eq!(dono.session_id, spid);
+        engine.execute_in_session_strict(&mut dono, "EXEC sp_getapplock 'b', 'Exclusive', 'Session'").unwrap();
+        let espera = {
+            let engine = engine.clone();
+            std::thread::spawn(move || {
+                let mut s = engine.new_session();
+                let spid = s.session_id;
+                let codigo = engine.execute_in_session_strict(&mut s, "DECLARE @r int; EXEC @r = sp_getapplock 'b', 'Exclusive', 'Session', 30000; SELECT @r")
+                    .unwrap().typed_rows[0][0].to_i64().unwrap();
+                engine.close_session(&mut s);
+                (spid, codigo)
+            })
+        };
+        assert!(entrou_na_fila(&engine, || false));
+        let inicio = Instant::now();
+        engine.close_session(&mut dono);
+        let (spid_espera, codigo_espera) = espera.join().unwrap();
+        assert_eq!(codigo_espera, 0);
+        assert_ne!(spid_espera, spid);
+        assert!(inicio.elapsed().as_secs() < 3, "quem esperava não foi acordado: {:?}", inicio.elapsed());
+
+        // A de transação sai no COMMIT e no ROLLBACK; a de sessão atravessa os lotes.
+        let mut dono = engine.new_session();
+        let mut outra = engine.new_session();
+        engine.execute_in_session_strict(&mut dono, "BEGIN TRAN; EXEC sp_getapplock 'c', 'Exclusive', 'Transaction'; COMMIT").unwrap();
+        assert_eq!(pega(&engine, &mut outra, "DECLARE @r int; EXEC @r = sp_getapplock 'c', 'Exclusive', 'Transaction', 0; SELECT @r"), 0);
+        engine.execute_in_session_strict(&mut dono, "BEGIN TRAN; EXEC sp_getapplock 'c', 'Exclusive', 'Transaction'; ROLLBACK").unwrap();
+        assert_eq!(pega(&engine, &mut outra, "DECLARE @r int; EXEC @r = sp_getapplock 'c', 'Exclusive', 'Transaction', 0; SELECT @r"), 0);
+        engine.execute_in_session_strict(&mut dono, "EXEC sp_getapplock 'd', 'Exclusive', 'Session'").unwrap();
+        engine.execute_in_session_strict(&mut dono, "SELECT 1").unwrap();
+        assert_eq!(pega(&engine, &mut outra, "DECLARE @r int; EXEC @r = sp_getapplock 'd', 'Exclusive', 'Session', 0; SELECT @r"), -1);
+        engine.close_session(&mut outra);
+        engine.close_session(&mut dono);
+    }
+
     #[test]
     #[cfg(windows)]
     fn test_cluster_delete_falha_de_flush_preserva_pagina_indice_e_wal() {
@@ -10506,7 +10689,8 @@ mod tests {
             let (de, para, n) = (dir.clone(), fotos.clone(), total.clone());
             catalog.lock().unwrap().storage().set_pre_write_hook(Arc::new(move || {
                 copiar_pasta(&de, &para.join(n.fetch_add(1, Ordering::SeqCst).to_string()));
-            }));
+                Ok(())
+            }), wal.failure_flag());
             Engine::recover_local_wal(&catalog, &mut wal).unwrap();
         }
         let confere = |foto: &std::path::Path, quando: &str| {
@@ -10558,7 +10742,8 @@ mod tests {
                     arquivo.try_lock().unwrap();
                     arquivo
                 });
-            }));
+                Ok(())
+            }), wal.failure_flag());
             assert!(matches!(Engine::recover_local_wal(&catalog, &mut wal), Err(CasError::Io(_))));
         }
         let mut engine = Engine::open_with_buffer_pool(caida.clone(), 16).unwrap();

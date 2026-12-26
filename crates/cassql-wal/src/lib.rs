@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WalRecordType {
@@ -78,6 +80,7 @@ pub struct WalReadResult {
     pub valid_bytes_len: u64,
 }
 
+
 // PERF: buffer de escrita do log (antes 8 KB com flush por registro = 1 syscall por linha).
 const WAL_BUF_BYTES: usize = 64 * 1024;
 
@@ -94,6 +97,10 @@ pub struct WalManager {
     // PERF: ha bytes anexados que ainda nao passaram por fsync (flush() sem novidade nao paga fsync).
     unsynced: bool,
     recovery_required: Option<String>,
+    // Ligado pela primeira falha de gravação; o armazenamento o consulta antes de gravar páginas.
+    write_failed: Arc<AtomicBool>,
+    // Desfeitas na memória, mas ainda sem poder gravar o desfazer: o Abort delas vem antes de qualquer outra confirmação.
+    pending_aborts: Vec<u64>,
 }
 
 impl WalManager {
@@ -125,6 +132,8 @@ impl WalManager {
             approx_len,
             unsynced: false,
             recovery_required: None,
+            write_failed: Arc::default(),
+            pending_aborts: Vec::new(),
         })
     }
 
@@ -209,6 +218,26 @@ impl WalManager {
         Ok(())
     }
 
+    pub fn failure_flag(&self) -> Arc<AtomicBool> {
+        self.write_failed.clone()
+    }
+
+    /// Como `ensure_ready`, e sem falha de gravação anterior. A leitura não depende disto.
+    pub fn ensure_writable(&self) -> CasResult<()> {
+        self.ensure_ready()?;
+        if self.write_failed.load(Ordering::SeqCst) {
+            return Err(CasError::Storage("Falha anterior ao gravar o caswal.log. Gravação suspensa até reiniciar o motor.".into()));
+        }
+        Ok(())
+    }
+
+    fn written<T>(&self, result: std::io::Result<T>) -> CasResult<T> {
+        result.map_err(|e| {
+            self.write_failed.store(true, Ordering::SeqCst);
+            e.into()
+        })
+    }
+
     pub fn require_recovery(&mut self, message: String) {
         self.recovery_required.get_or_insert(message);
     }
@@ -217,6 +246,7 @@ impl WalManager {
     /// entre os dois desfaz a transação, e a queda depois do Commit não refaz o que já está nas páginas (o redo de INSERT
     /// procura a linha pelo conteúdo e duplicaria a que foi alterada depois).
     pub fn commit(&mut self, txn_id: u64) -> CasResult<()> {
+        self.resolve_aborts()?;
         self.flush()?;
         // A partir do envio do marcador, o disco pode contê-lo mesmo se o SO retornar erro.
         if let Err(err) = self.append(0, WalRecordType::Checkpoint)
@@ -238,16 +268,41 @@ impl WalManager {
         self.flush()
     }
 
+    pub fn has_pending_aborts(&self) -> bool {
+        !self.pending_aborts.is_empty()
+    }
+
+    pub fn defer_abort(&mut self, txn_id: u64) {
+        self.pending_aborts.push(txn_id);
+    }
+
+    /// Como no `abort`: só chamar com o desfazer delas já gravado, e antes de cortar o log.
+    pub fn resolve_aborts(&mut self) -> CasResult<()> {
+        if self.pending_aborts.is_empty() {
+            return Ok(());
+        }
+        // Na ordem de chegada: numa queda, quem fica por desfazer é a mais nova, e não uma anterior por cima dela.
+        for i in 0..self.pending_aborts.len() {
+            self.append(0, WalRecordType::Checkpoint)?;
+            self.append(self.pending_aborts[i], WalRecordType::Abort)?;
+        }
+        self.flush()?;
+        self.pending_aborts.clear();
+        Ok(())
+    }
+
     pub fn append(&mut self, txn_id: u64, rtype: WalRecordType) -> CasResult<u64> {
-        self.ensure_ready()?;
+        self.ensure_writable()?;
         let lsn = self.next_lsn;
         self.next_lsn += 1;
         let rec = WalRecord { lsn, txn_id, rtype };
         let bytes = serde_json::to_vec(&rec).map_err(|e| CasError::Serde(e.to_string()))?;
         let crc = crc32fast::hash(&bytes);
-        self.writer.write_all(&(bytes.len() as u32).to_le_bytes())?;
-        self.writer.write_all(&crc.to_le_bytes())?;
-        self.writer.write_all(&bytes)?;
+        let writer = &mut self.writer;
+        let result = writer.write_all(&(bytes.len() as u32).to_le_bytes())
+            .and_then(|()| writer.write_all(&crc.to_le_bytes()))
+            .and_then(|()| writer.write_all(&bytes));
+        self.written(result)?;
         // PERF: sem flush por registro. O buffer vai ao SO em `flush_buffer()` (antes de uma pagina suja ser
         // evictada do buffer pool) e ao disco em `flush()` (commit).
         self.approx_len += 8 + bytes.len() as u64;
@@ -258,9 +313,9 @@ impl WalManager {
     /// PERF: entrega o buffer ao SO (sem fsync). Protocolo WAL: chamado antes de uma pagina suja ir ao arquivo de
     /// dados, para que o undo de transacoes nao confirmadas exista mesmo se o processo morrer.
     pub fn flush_buffer(&mut self) -> CasResult<()> {
-        self.ensure_ready()?;
-        self.writer.flush()?;
-        Ok(())
+        self.ensure_writable()?;
+        let result = self.writer.flush();
+        self.written(result)
     }
 
     /// PERF: tamanho aproximado do arquivo de log em bytes (zera em `truncate`).
@@ -269,11 +324,12 @@ impl WalManager {
     }
 
     pub fn flush(&mut self) -> CasResult<()> {
-        self.ensure_ready()?;
-        self.writer.flush()?;
+        self.ensure_writable()?;
+        let result = self.writer.flush();
+        self.written(result)?;
         // PERF: sem bytes novos desde o ultimo fsync nao ha o que sincronizar.
         if self.unsynced {
-            self.writer.get_ref().sync_all()?;
+            self.written(self.writer.get_ref().sync_all())?;
             self.unsynced = false;
         }
         Ok(())
@@ -304,10 +360,11 @@ impl WalManager {
     }
 
     pub fn truncate(&mut self) -> CasResult<()> {
-        self.ensure_ready()?;
+        self.ensure_writable()?;
+        // Arquivo preso por outro programa: nada mudou, e o log continua valendo como está.
         let f = OpenOptions::new().write(true).truncate(true).open(&self.path)?;
-        f.sync_all()?;
-        let append_file = open_append(&self.path)?;
+        let result = f.sync_all().and_then(|()| open_append(&self.path));
+        let append_file = self.written(result)?;
         self.writer = BufWriter::with_capacity(WAL_BUF_BYTES, append_file);
         self.next_lsn = 1;
         self.approx_len = 0;
@@ -326,7 +383,7 @@ impl WalManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::AtomicU64;
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 

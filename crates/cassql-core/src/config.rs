@@ -9,6 +9,9 @@ pub struct ServerConfig {
     pub data_dir: PathBuf,
     pub log_dir: PathBuf,
     pub listen_addr: String,
+    /// Atende `localhost` nos drivers do Windows: abre a porta nos IPs desta máquina e recusa os outros computadores.
+    #[serde(default)]
+    pub listen_local_ips: bool,
     pub port: u16,
     pub max_connections: usize,
     pub buffer_pool_pages: usize,
@@ -25,6 +28,7 @@ impl Default for ServerConfig {
             data_dir: PathBuf::from("./data"),
             log_dir: PathBuf::from("./logs"),
             listen_addr: "127.0.0.1".to_string(),
+            listen_local_ips: false,
             port: 1433,
             max_connections: 100,
             buffer_pool_pages: 1024,
@@ -343,6 +347,7 @@ mod tests {
         assert_eq!(cfg.data_dir, PathBuf::from("./data"));
         assert_eq!(cfg.log_dir, PathBuf::from("./logs"));
         assert_eq!(cfg.listen_addr, "127.0.0.1");
+        assert!(!cfg.listen_local_ips);
         assert_eq!(cfg.port, 1433);
         assert_eq!(cfg.max_connections, 100);
         assert_eq!(cfg.buffer_pool_pages, 1024);
@@ -356,6 +361,7 @@ mod tests {
             data_dir: PathBuf::from("/var/lib/cassql"),
             log_dir: PathBuf::from("/var/log/cassql"),
             listen_addr: "127.0.0.1".to_string(),
+            listen_local_ips: true,
             port: 14330,
             max_connections: 250,
             buffer_pool_pages: 2048,
@@ -379,6 +385,7 @@ mod tests {
         let expected = ServerConfig::default();
         let mut json = serde_json::to_value(&expected).unwrap();
         json.as_object_mut().unwrap().remove("cluster");
+        json.as_object_mut().unwrap().remove("listen_local_ips");
         let loaded: ServerConfig = serde_json::from_value(json).unwrap();
         assert_eq!(loaded, expected);
         assert_eq!(loaded.cluster.mode, ClusterMode::Standalone);

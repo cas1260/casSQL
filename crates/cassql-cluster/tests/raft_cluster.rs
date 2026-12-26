@@ -289,7 +289,7 @@ async fn reabertura_corta_apenas_cauda_incompleta() {
 }
 
 #[tokio::test]
-async fn reabertura_preserva_frame_completo_com_crc_invalido() {
+async fn reabertura_recusa_crc_invalido_so_na_parte_sincronizada() {
     let dir = TestDir::new();
     let opts = dir.options(17640, 1, 1);
     let applied = Arc::new(Applied::default());
@@ -299,15 +299,23 @@ async fn reabertura_preserva_frame_completo_com_crc_invalido() {
     node.shutdown().await.unwrap();
 
     let path = opts.dir.join("log.raft");
-    let mut bytes = fs::read(&path).unwrap();
-    // Frame completo na cauda, depois do último commit; o CRC zero é inválido.
-    bytes.extend_from_slice(&28u32.to_le_bytes());
-    bytes.extend_from_slice(&[0; 32]);
-    fs::write(&path, &bytes).unwrap();
-    let result = ClusterNode::start(opts, applied.clone()).await;
+    let good = fs::read(&path).unwrap();
+    let mut damaged = good.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    fs::write(&path, &damaged).unwrap();
+    let result = ClusterNode::start(opts.clone(), applied.clone()).await;
     assert!(matches!(result, Err(CasError::Storage(message)) if message.contains("CRC inválido")));
-    assert_eq!(fs::read(path).unwrap(), bytes);
+    assert_eq!(fs::read(&path).unwrap(), damaged);
+
+    // Frame completo depois do último fsync, com CRC zero: nunca foi confirmado, e o nó volta sem ele.
+    let mut tail = good.clone();
+    tail.extend_from_slice(&28u32.to_le_bytes());
+    tail.extend_from_slice(&[0; 32]);
+    fs::write(&path, &tail).unwrap();
+    let node = ClusterNode::start(opts, applied.clone()).await.unwrap();
+    assert!(fs::read(&path).unwrap().starts_with(&good));
     assert_eq!(applied.entries(), vec![(index, vec![7])]);
+    node.shutdown().await.unwrap();
 }
 
 #[tokio::test]

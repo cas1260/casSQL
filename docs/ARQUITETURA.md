@@ -1,6 +1,6 @@
 # Arquitetura do casSQL
 
-Este documento descreve a arquitetura técnica real do **casSQL** (`0.2.0`, SQL Server 2025, Rust Edition 2021, licença MIT), um sistema gerenciador de banco de dados relacional (SGBD) nativo em Rust projetado com compatibilidade de protocolo, sintaxe T-SQL, semântica transacional e formato de contêiner de backup voltados ao ecossistema Microsoft SQL Server, com suporte multiplataforma para **Windows x64 (MSVC)**, **macOS (Apple Silicon e Intel)** e **Linux (Docker / `systemd`)**.
+Este documento descreve a arquitetura técnica real do **casSQL** (última revisão na `0.2.0`; SQL Server 2025, Rust Edition 2021, licença MIT), um sistema gerenciador de banco de dados relacional (SGBD) nativo em Rust projetado com compatibilidade de protocolo, sintaxe T-SQL, semântica transacional e formato de contêiner de backup voltados ao ecossistema Microsoft SQL Server, com suporte multiplataforma para **Windows x64 (MSVC)**, **macOS (Apple Silicon e Intel)** e **Linux (Docker / `systemd`)**.
 
 Todas as afirmações, métricas, estruturas e contratos públicos listados neste documento correspondem diretamente ao código-fonte presente em `crates/` e `tools/`, auditado em **2026-11-30** (**67 arquivos `.rs`**, **107.209 LOC**, **336 testes passando**, **0 warnings de compilação**, **0 warnings de Clippy** e apenas **2 blocos `unsafe`** no workspace inteiro).
 

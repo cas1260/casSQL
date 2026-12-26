@@ -1,4 +1,5 @@
 pub mod gateway;
+mod local_ips;
 pub mod server;
 
 pub use gateway::{Gateway, GatewayKind, GatewayTargets};

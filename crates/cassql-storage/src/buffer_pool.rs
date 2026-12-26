@@ -5,6 +5,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+/// Entrega o log antes de uma página suja ir ao arquivo de dados; com erro, a página não é gravada.
+pub type PreWriteHook = Arc<dyn Fn() -> CasResult<()> + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct BufferPoolStats {
@@ -32,7 +37,9 @@ pub struct BufferPool {
     // PERF: paginas escritas por eviccao sem fsync; o proximo flush() sincroniza o arquivo.
     unsynced: bool,
     // PERF: protocolo WAL — chamado antes de qualquer pagina suja ir ao arquivo de dados (o motor entrega o buffer do log).
-    pre_write_hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    pre_write_hook: Option<PreWriteHook>,
+    // Ligado pela primeira falha do log e nunca desligado: nenhuma página suja vai ao disco até reabrir.
+    log_failed: Arc<AtomicBool>,
 }
 
 impl BufferPool {
@@ -55,11 +62,23 @@ impl BufferPool {
             evictions: 0,
             unsynced: false,
             pre_write_hook: None,
+            log_failed: Arc::default(),
         })
     }
 
-    pub fn set_pre_write_hook(&mut self, hook: std::sync::Arc<dyn Fn() + Send + Sync>) {
+    pub fn set_pre_write_hook(&mut self, hook: PreWriteHook, log_failed: Arc<AtomicBool>) {
         self.pre_write_hook = Some(hook);
+        self.log_failed = log_failed;
+    }
+
+    fn before_write(&self) -> CasResult<()> {
+        if self.log_failed.load(Ordering::SeqCst) {
+            return Err(CasError::Storage("Gravação suspensa: o log de transações falhou. Reinicie o motor para recuperar".into()));
+        }
+        match &self.pre_write_hook {
+            Some(hook) => hook().inspect_err(|_| self.log_failed.store(true, Ordering::SeqCst)),
+            None => Ok(()),
+        }
     }
 
     fn touch_lru(&mut self, page_id: u64) {
@@ -74,20 +93,23 @@ impl BufferPool {
     }
 
     fn evict_one(&mut self) -> CasResult<()> {
-        let victim_pos = self
-            .order
-            .iter()
-            .position(|id| self.pin_counts.get(id).copied().unwrap_or(0) == 0);
+        // Suspenso, só sai página limpa: a leitura continua enquanto houver uma.
+        let failed = self.log_failed.load(Ordering::SeqCst);
+        let victim_pos = self.order.iter().position(|id| {
+            self.pin_counts.get(id).copied().unwrap_or(0) == 0 && !(failed && self.dirty.contains(id))
+        });
         let Some(pos) = victim_pos else {
+            // Suspenso e com o cache todo sujo: a leitura usa uma página além da capacidade, que é a próxima a sair.
+            if failed {
+                return Ok(());
+            }
             return Err(CasError::Storage(
                 "buffer pool exhausted: all cached pages are pinned".into(),
             ));
         };
         let ev = self.order[pos];
         if self.dirty.contains(&ev) {
-            if let Some(h) = &self.pre_write_hook {
-                h();
-            }
+            self.before_write()?;
             if let Some(p) = self.cache.get(&ev) {
                 self.write_page_to_disk(ev, p)?;
                 self.unsynced = true; // PERF: sem fsync por pagina; flush() sincroniza
@@ -237,9 +259,7 @@ impl BufferPool {
             return Ok(());
         }
         if !self.dirty.is_empty() {
-            if let Some(h) = &self.pre_write_hook {
-                h();
-            }
+            self.before_write()?;
         }
         let mut ids: Vec<u64> = self.dirty.iter().copied().collect();
         ids.sort_unstable();
@@ -464,6 +484,37 @@ mod tests {
             b"important-page-1"
         );
 
+        cleanup(&path);
+    }
+
+    #[test]
+    fn falha_do_log_nao_deixa_pagina_suja_ir_ao_disco() {
+        let path = temp_db("log_falho");
+        let mut bp = BufferPool::open(path.clone(), 2).unwrap();
+        let (p0, p1) = (bp.allocate_page().unwrap(), bp.allocate_page().unwrap());
+        let p2 = bp.allocate_page().unwrap();
+        let mut page = Page::new(p0);
+        page.insert_record(b"sem-log").unwrap();
+        bp.put(page, true).unwrap();
+        bp.get(p1).unwrap();
+        let antes = std::fs::read(&path).unwrap();
+        let failed = Arc::new(AtomicBool::new(false));
+        bp.set_pre_write_hook(Arc::new(|| Err(CasError::Storage("log preso".into()))), failed.clone());
+
+        assert!(bp.get(p2).is_err());
+        assert!(failed.load(Ordering::SeqCst));
+        // Depois da falha só a página limpa sai, mesmo que o log volte.
+        bp.set_pre_write_hook(Arc::new(|| Ok(())), failed);
+        bp.get(p2).unwrap();
+        assert!(bp.flush().is_err());
+        assert_eq!(bp.stats().dirty_pages, 1);
+        // Com o cache todo sujo a leitura continua, e o excesso não passa de uma página.
+        bp.put(Page::new(p2), true).unwrap();
+        for _ in 0..3 {
+            for page in [p1, p0, p2] { bp.get(page).unwrap(); }
+        }
+        assert_eq!((bp.stats().cached_pages, bp.stats().dirty_pages), (3, 2));
+        assert_eq!(std::fs::read(&path).unwrap(), antes);
         cleanup(&path);
     }
 }

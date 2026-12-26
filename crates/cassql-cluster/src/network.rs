@@ -35,6 +35,11 @@ const MAX_CONNECTIONS: usize = 256;
 const HANDSHAKE_LIMIT: Duration = Duration::from_secs(5);
 const IDLE_LIMIT: Duration = Duration::from_secs(30);
 const SNAPSHOT_LIMIT: Duration = Duration::from_secs(300);
+/// A réplica só responde a um envio com entradas depois de ler o lote e do fsync do log dela. No prazo do heartbeat, de cerca de
+/// 110 ms, um lote grande ou o disco ocupado estouraria sempre, e as mesmas entradas seriam reenviadas sem fim.
+const APPEND_LIMIT: Duration = Duration::from_secs(2);
+/// Vazão mínima esperada, em bytes por segundo, para o prazo acompanhar o tamanho do envio.
+const APPEND_MIN_RATE: u64 = 2 * 1024 * 1024;
 const SNAPSHOT_MANIFEST_LIMIT: usize = 1024 * 1024;
 const REQUEST: u8 = 0;
 const RESPONSE: u8 = 1;
@@ -756,13 +761,15 @@ impl Client {
         &mut self,
         rpc: Rpc,
         request: impl Serialize + Send,
-        option: RPCOption,
+        limit: Duration,
     ) -> Result<T, RPCError<Types>> {
         // Só devolve a conexão ao pool se a troca terminou; cancelamento descarta o frame parcial.
         let previous = self.session.take().filter(|s| s.rpc == rpc);
-        let budget = option.soft_ttl();
+        let encoded = encode(&request);
+        let size = encoded.as_ref().map_or(0, Vec::len) as f64;
+        let budget = limit + if rpc == Rpc::Append { Duration::from_secs_f64(size / APPEND_MIN_RATE as f64) } else { Duration::ZERO };
         let result = timeout(budget, async {
-            let bytes = encode(&request)?;
+            let bytes = encoded?;
             let mut session = match previous {
                 Some(session) => session,
                 None => Session::connect(&self.addr, &self.network, self.target, rpc).await?,
@@ -799,16 +806,18 @@ impl RaftNetworkV2<Types> for Client {
     type SnapshotData = SnapshotFile;
 
     async fn append_entries(&mut self, rpc: AppendEntriesRequest<Types>, option: RPCOption) -> Result<AppendResult<Types>, RPCError<Types>> {
-        let result: Result<Option<LogId>, AppendRejection> = self.call(Rpc::Append, rpc, option).await?;
+        // Sem entradas é heartbeat: continua curto.
+        let limit = if rpc.entries.is_empty() { option.soft_ttl() } else { option.soft_ttl().max(APPEND_LIMIT) };
+        let result: Result<Option<LogId>, AppendRejection> = self.call(Rpc::Append, rpc, limit).await?;
         Ok(result.map_err(AppendError::from))
     }
 
     async fn vote(&mut self, rpc: VoteRequest<Types>, option: RPCOption) -> Result<VoteResponse<Types>, RPCError<Types>> {
-        self.call(Rpc::Vote, rpc, option).await
+        self.call(Rpc::Vote, rpc, option.soft_ttl()).await
     }
 
     async fn pre_vote(&mut self, rpc: VoteRequest<Types>, option: RPCOption) -> Result<VoteResponse<Types>, RPCError<Types>> {
-        self.call(Rpc::PreVote, rpc, option).await
+        self.call(Rpc::PreVote, rpc, option.soft_ttl()).await
     }
 
     async fn full_snapshot(
@@ -876,6 +885,35 @@ mod tests {
             session.write(&server.cipher, RESPONSE, &reply(Ok::<_, io::Error>(boundary))?).await
         };
         timeout(HANDSHAKE_LIMIT, async { tokio::join!(client.read_index(2, &address), receive) }).await.unwrap()
+    }
+
+    /// Réplica que demora mais que um heartbeat para gravar: o envio com entradas espera por ela, e o heartbeat não.
+    #[tokio::test]
+    async fn envio_com_entradas_espera_o_fsync_lento_da_replica() {
+        let listener = (17600..=17639).find_map(|port| std::net::TcpListener::bind(("127.0.0.1", port)).ok())
+            .expect("porta 176xx disponível");
+        listener.set_nonblocking(true).unwrap();
+        let listener = TcpListener::from_std(listener).unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let peers = BTreeMap::from([(1, BasicNode::default()), (2, BasicNode::default())]);
+        let cipher = Arc::new(Aes256GcmCipher::generate());
+        let node = Network::new(2, cipher.clone());
+        let vote = Vote::new_committed(1, 1);
+        let id = LogId::new(vote.leader_id().to_committed(), 0);
+        for (entries, waits) in [(vec![<crate::Entry as openraft::entry::RaftEntry>::new_blank(id)], true), (Vec::new(), false)] {
+            let mut client = Client { network: Network::new(1, cipher.clone()), target: 2, addr: addr.clone(), session: None };
+            let request = AppendEntriesRequest { vote, prev_log_id: None, entries, leader_commit: None };
+            let replica = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut session = Session::accept(stream, &node, &peers).await.unwrap();
+                session.read(&cipher, REQUEST).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                let reply: Result<Result<Option<LogId>, AppendRejection>, String> = Ok(Ok(Some(id)));
+                let _ = session.write(&cipher, RESPONSE, &encode(&reply).unwrap()).await;
+            };
+            let (sent, ()) = tokio::join!(client.append_entries(request, RPCOption::new(Duration::from_millis(150))), replica);
+            assert_eq!(sent.is_ok(), waits, "{:?}", sent.err());
+        }
     }
 
     #[tokio::test]

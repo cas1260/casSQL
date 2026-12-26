@@ -159,6 +159,7 @@ pub fn exec_single_statement(
 ) -> CasResult<FlowControl> {
     crate::ensure_not_killed(engine, session)?;
     session.effects += 1;
+    session.permissions_seen = engine.auth.permission_versions();
     let empty_row = RowContext::empty();
     let empty_ctes = CteMap::new();
 
@@ -866,6 +867,7 @@ fn exec_alter_database_w3(
     };
     // O estado é lido e gravado com o catálogo preso: um DROP no meio deixaria a sobra para o próximo banco com o nome.
     let mut cat = engine.catalog.lock().unwrap();
+    crate::settle_aborts(engine, &mut cat)?;
     let mut access = engine.admin.lock().unwrap().db_access(&canon);
 
     if toks.first() == Some(&"MODIFY") && toks.get(1) == Some(&"NAME") {
@@ -1475,6 +1477,7 @@ fn exec_dbcc(
                             .into(),
                     })?;
                 let mut cat = engine.catalog.lock().unwrap();
+                crate::settle_aborts(engine, &mut cat)?;
                 cat.reseed_identity(&db, &schema, &tbl, new_val)?;
                 out.message = format!(
                     "Checking identity information: current identity value '{}'.",
@@ -3962,6 +3965,9 @@ fn exec_sp_rename(
     let _locks = crate::lock_objects(engine, session, &names, |cat| {
         cat.storage_key_for(&db, &schema, &name).or_else(|| cat.constraint_table(&db, &schema, &name).map(|t| t.storage_key)).into_iter().collect()
     })?;
+    if crate::sec::permissions_outdated(engine, session) {
+        crate::sec::check_rename(engine, session, (&db, &schema, &name), moved_to)?;
+    }
     check_new_name(&engine.catalog.lock().unwrap(), &names, &kind, (old_name.rsplit('.').next().unwrap_or_default().trim(), new_name.trim()))?;
     let capture = |cat: &cassql_catalog::CatalogManager| {
         if whole {
@@ -4122,10 +4128,8 @@ fn exec_sp_getapplock(
         _ => LockMode::Exclusive,
     };
 
-    // Owner is active txn if present, else synthetic session-scoped TxnId
-    let owner = session
-        .current_txn
-        .unwrap_or(TxnId(0x8000_0000_0000_0000 | (session.session_id as u64)));
+    // Sem transação aberta, o dono é a sessão. Com ela, é a transação, mesmo que @LockOwner diga Session.
+    let owner = session.current_txn.unwrap_or(session_applock_owner(session.session_id));
     let lm = engine.txn.lock().unwrap().lock_manager().clone();
     lm.register_txn(owner, 0);
     // Uma espera só: quem sai da fila e volta perde a vez e forma ciclo falso com quem estava atrás.
@@ -4150,15 +4154,18 @@ fn exec_sp_releaseapplock(
     let resource = find_param_by_name_or_pos(params, "@resource", 0)
         .map(|v| v.to_string_repr())
         .ok_or_else(|| CasError::Invalid("sp_releaseapplock requires @Resource".into()))?;
-    let owner = session
-        .current_txn
-        .unwrap_or(TxnId(0x8000_0000_0000_0000 | (session.session_id as u64)));
+    let owner = session.current_txn.unwrap_or(session_applock_owner(session.session_id));
     let lm = engine.txn.lock().unwrap().lock_manager().clone();
     let released = lm.release(owner, &LockResource::AppLock(resource));
     Ok(ExecResult {
         return_status: Some(if released { 0 } else { -999 }),
         ..Default::default()
     })
+}
+
+/// Dono da trava pedida fora de transação. O bit alto fica fora da faixa dos ids de transação, então o COMMIT não a solta.
+pub fn session_applock_owner(session_id: u16) -> TxnId {
+    TxnId(0x8000_0000_0000_0000 | (session_id as u64))
 }
 
 /// CAT: `sp_addextendedproperty / sp_updateextendedproperty / sp_dropextendedproperty` (designer "Description" de coluna).

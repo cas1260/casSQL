@@ -511,7 +511,11 @@ impl LogStore {
         let name = hard_state.log_name();
         let file = OpenOptions::new().read(true).write(true).open(directory.path.join(name))
             .map_err(|error| missing_file(name, error))?;
-        let file_len = file.metadata()?.len();
+        let mut file_len = file.metadata()?.len();
+        // O que passou do último fsync nunca foi confirmado a ninguém e pode estar pela metade. A leitura para antes dele, e o
+        // corte só vem depois de conferir todo o resto: um log recusado aqui fica como estava.
+        let tail = hard_state.synced_len.filter(|synced| *synced < file_len);
+        if let Some(synced) = tail { file_len = synced; }
         let mut disk = LogDisk {
             file,
             directory,
@@ -555,10 +559,17 @@ impl LogStore {
         }) {
             return Err(invalid("o log Raft perdeu uma entrada confirmada; nó precisa de ressincronização"));
         }
+        // O nó morreu entre publicar o snapshot recebido e trocar o log. A troca só é retomada se imagem, estado, voto e log
+        // conferem, e nada é gravado antes disso; qualquer outra falta da entrada aplicada continua recusada.
         if let Some(applied) = applied.filter(|id| !disk.contains_log_id(*id)) {
-            if strict { return Err(invalid("fronteira aplicada ausente da geração selecionada do log Raft")); }
             disk.resume_snapshot_purge(applied, file_len)?;
             return Ok((Self(Arc::new(Mutex::new(disk))), false));
+        }
+        if let Some(synced) = tail {
+            let bytes = disk.file.metadata()?.len() - synced;
+            disk.file.set_len(synced)?;
+            disk.file.sync_all()?;
+            tracing::warn!(bytes, "cauda do log Raft sem fsync descartada");
         }
         if disk.end != file_len {
             if disk.hard_state.synced_len.is_none() {
@@ -588,7 +599,9 @@ impl LogStore {
             || !covers(Some(applied), snapshot) || !covers(Some(target), committed)
             || committed.committed_leader_id() > target.committed_leader_id()
             || (!vote.is_committed() && target.committed_leader_id() == &vote.leader_id().to_committed())
-            || applying.is_some_and(|index| applied.index.checked_add(1) != Some(index) || index > target.index)
+            // Uma marca além da entrada seguinte é de versão anterior, que marcava a instalação de um snapshot: imagem e log
+            // antigos ainda refazem o motor inteiro.
+            || applying.is_some_and(|index| index <= applied.index || (index == applied.index + 1 && index > target.index))
             || disk.last_log_id().is_none_or(|last| last.committed_leader_id() > &vote.leader_id().to_committed())
         {
             return Err(invalid("snapshot, voto e sufixo confirmado não comprovam a recuperação Raft"));

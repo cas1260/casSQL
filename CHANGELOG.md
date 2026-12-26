@@ -10,6 +10,57 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o 
 
 ---
 
+## [0.2.2] - 2026-12-25
+
+Versão só de correções.
+
+### Corrigido
+
+- **Falha ao gravar o log de transações** (disco com problema ou arquivo preso): a mudança podia chegar ao arquivo de dados sem estar no log. Agora ela não vai para o disco e o servidor suspende as gravações: `COMMIT`, `ROLLBACK`, `CHECKPOINT` e a parada dão erro até o servidor ser reiniciado e se recuperar. Fora do cluster, a leitura continua, menos depois de um `ROLLBACK` interrompido ou de um `COMMIT` com resultado indeterminado. No cluster, o nó encerra e se recupera ao ser reiniciado, com as exceções do item Cluster, abaixo.
+- **Arquivo da pasta de dados preso por outro programa** (antivírus, backup, nuvem): no Windows, a troca do arquivo é repetida por um instante, menos quando o cluster aplica o log Raft: nesse caso não há repetição, e o nó encerra. Fora do cluster, se continuar preso, o comando dá erro e o que ele mudou em tabela, índice, login, permissão, trabalho do Agent ou chave é desfeito na memória, ou fica para ser gravado no próximo `COMMIT`. Um `DROP INDEX` recusado não tem efeito: o índice continua valendo. Antes o `CREATE TABLE` nessa situação podia levar à perda da tabela e das linhas confirmadas numa queda.
+- **`ROLLBACK` com um arquivo da pasta de dados preso, fora do cluster:** desfazer uma transação podia perder dados: um `DROP TABLE` desfeito voltava vazio, e uma alteração confirmada depois podia sumir numa queda. `DROP INDEX` podia responder sucesso sem ter valido. Agora o desfazer é completo, ou o servidor pede para reiniciar e termina de desfazer ao abrir. O que muda para quem usa:
+  - se o desfazer parar no meio, o servidor inteiro fica suspenso, com todos os bancos, inclusive para leitura, até ser reiniciado;
+  - um `ROLLBACK` desfeito na memória, mas ainda não gravado, responde sucesso. Ele é gravado antes do próximo `COMMIT` ou de comandos como `DENY`, `DROP TABLE`, `DROP DATABASE` e `NEXT VALUE FOR`. Quando o que se desfaz é `CREATE`, `ALTER` ou `DROP` e o arquivo está preso, o `ROLLBACK` até um savepoint dá erro e pode ser repetido depois que o arquivo for solto;
+  - com um `ROLLBACK` ainda por gravar e o arquivo ainda preso, `DENY`, `DROP TABLE`, `DROP DATABASE`, `NEXT VALUE FOR` e parecidos são recusados, sem efeito. `INSERT`, `UPDATE`, `DELETE` e `COMMIT` também dão erro até o arquivo ser solto; no `COMMIT` explícito, a transação continua aberta.
+- **Trava de `sp_getapplock` presa depois de a conexão acabar:** a trava da sessão, pedida fora de transação, agora é solta no fechamento da conexão e no reset do pool de conexões.
+- **Reset do pool de conexões ignorado, fora do cluster:** um pedido de reset que preserva a transação, ou que chegava junto com o início de uma transação (`BeginTransaction`), não era atendido, e a conexão reaproveitada continuava com a trava, as variáveis e as tabelas temporárias de quem a usou antes. Se a transação anterior não puder ser desfeita, o cliente recebe erro e a conexão é fechada.
+- **`RESTORE` recusado por página danificada (824):** uma página já ilegível, que o banco restaurado não usa, não impede mais o `RESTORE`; ele segue com um aviso. Página que o próprio `RESTORE` estrague, ou que o banco restaurado use, continua recusada.
+- **`localhost` no Windows:** nova opção, desligada de fábrica, `--listen-local-ips` (no instalador, uma caixa desmarcada). Com ela, os drivers do Windows conectam por `localhost`. Outros computadores veem a porta aberta, e o servidor fecha a conexão deles antes do logon. Veja o [README](README.md#localhost-no-windows).
+- **Cluster:** um nó que caía enquanto instalava um snapshot, ou enquanto gravava o log, podia não voltar a abrir. Agora volta, com três exceções: membro do grupo que ainda não tem snapshot próprio; pasta que já tem três gerações `engine-<uuid>`, quando a recuperação precisa criar outra; e aprendiz (nó novo que substitui outro) que cai instalando o primeiro snapshot, depois de trocar o motor e antes de gravar o novo estado. Veja o [README](README.md#cluster-raft-experimental). Um nó atrasado podia parar antes de alcançar o líder, porque o prazo para a réplica gravar o log era curto.
+
+### Segurança
+
+- **Permissão retirada durante a espera:** o comando que esperava uma tabela, inclusive `CREATE`, `ALTER` e `DROP`, confere a permissão de novo depois da espera, antes de mudar algo.
+
+### Limites conhecidos
+
+Os limites da `0.2.1` que não foram corrigidos acima continuam valendo. Os principais desta versão:
+
+- **`sp_getapplock @LockOwner = 'Session'` dentro de transação** vira trava da transação.
+- **Depois de uma falha ao gravar o log,** as gravações só voltam quando o servidor é reiniciado. Se o erro disser que o `COMMIT` teve resultado indeterminado, a transação pode ter sido confirmada: confira os dados depois de reiniciar, antes de repetir.
+- **`CREATE PROCEDURE`, `CREATE DATABASE` e comandos parecidos** recusados por causa de um arquivo preso ainda podem valer, e são gravados no próximo `COMMIT`.
+- **Arquivo da pasta de dados preso, ou falha ao gravar o log, seguido de queda do servidor.** Ao reabrir:
+  - um `CREATE TABLE` recusado dentro de transação, por falha do log, pode existir. Um `CREATE INDEX` interrompido ou desfeito pode voltar;
+  - uma procedure, view, função ou índice apagado e desfeito pode se perder. Um `DROP TABLE` feito por um gatilho que falha, dentro de transação, pode perder a tabela;
+  - um `DROP DATABASE` interrompido pode deixar o banco listado, com tabelas que não abrem.
+
+  Contorno: mantenha antivírus, backup e sincronização fora da pasta `data` com o servidor ligado.
+- **Usuário apagado e recriado com o mesmo nome** antes de outra sessão desfazer um `REVOKE` dele pode herdar a permissão antiga.
+- **Depois de uma queda,** um número `IDENTITY` usado só em transação desfeita pode ser reutilizado.
+- **Página danificada sem dono** continua aparecendo no `DBCC CHECKDB` depois do `RESTORE`.
+- **`localhost`:** sem a opção `--listen-local-ips`, `localhost,1433` pode esgotar o tempo de conexão; use `127.0.0.1,1433`. A recusa a outro computador ainda não foi vista a partir de um segundo aparelho real.
+- **Reset do pool de conexões, fora do cluster:** não devolve o banco atual (depois de `USE`) nem opções `SET` como `DATEFORMAT`, `DATEFIRST`, `NOCOUNT`, `XACT_ABORT`, `ROWCOUNT` e o nível de isolamento. Também não desfaz `EXECUTE AS` sem `REVERT`, nem fecha chaves simétricas e cursores, nem apaga procedures `#temporárias`. Contorno: desfaça tudo antes de fechar a conexão, ou use `Pooling=false`.
+- **Lote cancelado durante o envio:** se o cliente cancela enquanto o lote ainda está sendo enviado em vários pacotes, o servidor pode executá-lo incompleto.
+- **`CREATE TABLE ... WITH (LEDGER = ON)`** é aceito, mas a opção é ignorada: a tabela é comum, sem proteção contra adulteração.
+- **Permissão retirada enquanto uma consulta ou gravação de linhas espera uma tabela:** se foi retirada em um terceiro banco, que não é o atual nem o da tabela esperada, só vale no comando seguinte.
+- **Cluster, réplica que sumiu da rede:** com um envio do log pendente para ela, a parada do nó pode demorar cerca de 2 s, ou até 34 s se o envio for muito grande. Um envio perto de 64 MiB em rede lenta pode ser repetido sem concluir.
+
+### Testes
+
+Medidos em 2026-12-25, no Windows: 996 testes Rust aprovados, 0 falhas e 14 ignorados; 313 da interface; os três testes de cluster que exigem OpenSSL passaram à parte; Clippy sem erros. Drivers externos (SqlClient, ODBC 17 e 18, JDBC e as bibliotecas SMO do SSMS) foram testados na 0.2.2, no Windows. A imagem Docker foi testada em 2026-12-25, com Docker Desktop no Windows: 24 verificações, 0 falhas (subir do zero, manter dados ao recriar, queda com transação aberta, backup e `RESTORE`, `CHECKDB`, TLS e pasta da 0.2.0). **Seguem sem teste:** Linux, macOS, imagem Docker em servidor Linux real ou acessada de outro computador, a interface gráfica do SSMS e o corte físico de energia.
+
+---
+
 ## [0.2.1] - 2026-12-24
 
 ### Corrigido

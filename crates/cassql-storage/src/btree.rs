@@ -698,7 +698,7 @@ impl BTreeIndex {
             f.flush()?;
             f.sync_all()?;
         }
-        std::fs::rename(&tmp, path)?;
+        cassql_core::replace::replace_file(&tmp, path)?;
         Ok(())
     }
 

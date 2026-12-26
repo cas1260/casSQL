@@ -4,7 +4,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use cassql_core::{CasError, CasResult, ServerConfig, det};
 use cassql_core::config::EntraIdentity;
@@ -1143,6 +1143,9 @@ impl AuthState {
     }
 }
 
+/// Resumo do que decide permissão em cada banco; a chave vazia é o servidor.
+pub type PermissionVersions = Arc<BTreeMap<String, u64>>;
+
 /// Persistent SQL Server-compatible Authentication, Authorization, and Audit Manager.
 pub struct AuthManager {
     data_dir: PathBuf,
@@ -1153,6 +1156,10 @@ pub struct AuthManager {
     sessions: Mutex<HashMap<u16, SessionSec>>,
     /// Falhas do logon Raft por login, só neste nó: o estado replicado não muda.
     cluster_failures: Mutex<HashMap<String, (u32, std::time::Instant)>>,
+    versions: RwLock<PermissionVersions>,
+    /// Estado em vigor para onde uma gravação recusada volta: o do disco, mais as tentativas de senha ainda
+    /// não gravadas, que não podem se perder.
+    saved: Mutex<AuthState>,
 }
 
 /// SEC: um nivel de `EXECUTE AS` (a pilha permite REVERT).
@@ -1278,17 +1285,20 @@ impl AuthManager {
             data_dir,
             security_path,
             audit_path,
-            state: RwLock::new(state),
+            state: RwLock::new(state.clone()),
             sessions: Mutex::new(HashMap::new()),
             cluster_failures: Mutex::default(),
+            versions: RwLock::default(),
+            saved: Mutex::new(state.clone()),
         };
+        mgr.note_permissions(&*mgr.rd()?);
 
         if bootstrapped {
-            let guard = mgr
+            let mut guard = mgr
                 .state
-                .read()
+                .write()
                 .map_err(|_| CasError::Storage("auth lock poisoned".to_string()))?;
-            mgr.persist_state_locked(&guard)?;
+            mgr.persist_state_locked(&mut guard)?;
             drop(guard);
             mgr.append_audit(&AuditEvent::AdminAction {
                 timestamp: det::now_utc(),
@@ -1348,7 +1358,7 @@ impl AuthManager {
             .write()
             .map_err(|_| CasError::Storage("auth lock poisoned".to_string()))?;
         guard.policy = policy;
-        self.persist_state_locked(&guard)?;
+        self.persist_state_locked(&mut guard)?;
         drop(guard);
         self.append_audit(&AuditEvent::AdminAction {
             timestamp: det::now_utc(),
@@ -1383,7 +1393,7 @@ impl AuthManager {
         default_db: Option<&str>,
         check_policy: bool,
     ) -> CasResult<i32> {
-        self.create_login_record(name, Some(password), None, None, default_db, check_policy)
+        self.create_login_record(name, Some(password), None, None, default_db, (check_policy, false, false))
     }
 
     #[cfg(windows)]
@@ -1417,14 +1427,14 @@ impl AuthManager {
             return Err(not_found());
         }
         let sid = unsafe { std::slice::from_raw_parts(sid.as_ptr().cast::<u8>(), sid_len as usize) };
-        self.create_login_record(name, None, Some(sid), None, default_db, false)
+        self.create_login_record(name, None, Some(sid), None, default_db, (false, false, false))
     }
 
     pub fn create_entra_login(&self, name: &str, identity: EntraIdentity, default_db: Option<&str>) -> CasResult<i32> {
         if det::is_active() || identity.tenant_id.is_nil() || identity.object_id.is_nil() {
             return Err(sql_err(40517, "Login Microsoft Entra exige identidade válida em modo standalone."));
         }
-        self.create_login_record(name, None, None, Some(identity), default_db, false)
+        self.create_login_record(name, None, None, Some(identity), default_db, (false, false, false))
     }
 
     fn create_login_record(
@@ -1434,7 +1444,7 @@ impl AuthManager {
         windows_sid: Option<&[u8]>,
         entra: Option<EntraIdentity>,
         default_db: Option<&str>,
-        check_policy: bool,
+        (check_policy, check_expiration, must_change): (bool, bool, bool),
     ) -> CasResult<i32> {
         let trimmed = name.trim();
         let key = normalize_ident(trimmed);
@@ -1497,8 +1507,8 @@ impl AuthManager {
                 server_roles: roles,
                 created_at: now,
                 modified_at: now,
-                check_expiration: false,
-                must_change: false,
+                check_expiration,
+                must_change,
                 sid_hex: if let Some(identity) = entra {
                     hex::encode(identity.object_id.as_bytes())
                 } else {
@@ -1556,7 +1566,7 @@ impl AuthManager {
             login.name.clone()
         };
 
-        self.persist_state_locked(&guard)?;
+        self.persist_state_locked(&mut guard)?;
         drop(guard);
 
         self.append_audit(&AuditEvent::LoginChange {
@@ -1582,7 +1592,7 @@ impl AuthManager {
         login.modified_at = det::now_utc();
         let login_display = login.name.clone();
 
-        self.persist_state_locked(&guard)?;
+        self.persist_state_locked(&mut guard)?;
         drop(guard);
 
         self.append_audit(&AuditEvent::LoginChange {
@@ -1613,7 +1623,7 @@ impl AuthManager {
         login.modified_at = det::now_utc();
         let login_display = login.name.clone();
 
-        self.persist_state_locked(&guard)?;
+        self.persist_state_locked(&mut guard)?;
         drop(guard);
 
         self.append_audit(&AuditEvent::LoginChange {
@@ -1650,7 +1660,7 @@ impl AuthManager {
             .remove(&key)
             .ok_or_else(|| CasError::NotFound(format!("login '{}'", name)))?;
 
-        self.persist_state_locked(&guard)?;
+        self.persist_state_locked(&mut guard)?;
         drop(guard);
 
         self.append_audit(&AuditEvent::LoginChange {
@@ -1720,7 +1730,7 @@ impl AuthManager {
             },
         );
 
-        self.persist_state_locked(&guard)?;
+        self.persist_state_locked(&mut guard)?;
         drop(guard);
 
         self.append_audit(&AuditEvent::AdminAction {
@@ -1779,7 +1789,7 @@ impl AuthManager {
             .server_permissions
             .retain(|e| e.grantee != role_key && e.object.as_deref() != Some(role_key.as_str()));
 
-        self.persist_state_locked(&guard)?;
+        self.persist_state_locked(&mut guard)?;
         drop(guard);
 
         self.append_audit(&AuditEvent::AdminAction {
@@ -1853,7 +1863,7 @@ impl AuthManager {
             }
         }
 
-        self.persist_state_locked(&guard)?;
+        self.persist_state_locked(&mut guard)?;
         drop(guard);
 
         self.append_audit(&AuditEvent::AdminAction {
@@ -1916,7 +1926,7 @@ impl AuthManager {
         login.modified_at = det::now_utc();
         let login_display = login.name.clone();
 
-        self.persist_state_locked(&guard)?;
+        self.persist_state_locked(&mut guard)?;
         drop(guard);
 
         self.append_audit(&AuditEvent::AdminAction {
@@ -2063,7 +2073,11 @@ impl AuthManager {
                     reason = "invalid_credentials_account_locked".to_string();
                 }
                 login.modified_at = now;
-                self.persist_state_locked(&guard)?;
+                let (failed, locked) = (login.failed_attempts, login.locked_until);
+                if let Some(kept) = self.saved.lock().unwrap_or_else(|e| e.into_inner()).logins.get_mut(&key) {
+                    (kept.failed_attempts, kept.locked_until) = (failed, locked);
+                }
+                self.persist_state_locked(&mut guard)?;
             }
             drop(guard);
             let _ = self.append_audit(&AuditEvent::LoginFailure {
@@ -2100,7 +2114,7 @@ impl AuthManager {
         };
 
         if need_persist {
-            self.persist_state_locked(&guard)?;
+            self.persist_state_locked(&mut guard)?;
         }
         drop(guard);
 
@@ -2253,7 +2267,7 @@ impl AuthManager {
             },
         );
 
-        self.persist_state_locked(&guard)?;
+        self.persist_state_locked(&mut guard)?;
         drop(guard);
 
         self.append_audit(&AuditEvent::AdminAction {
@@ -2296,7 +2310,7 @@ impl AuthManager {
         }
         db_sec.permissions.retain(|p| p.grantee != user_key && !(p.class == PermClass::User && p.object.as_deref() == Some(user_key.as_str())));
 
-        self.persist_state_locked(&guard)?;
+        self.persist_state_locked(&mut guard)?;
         drop(guard);
 
         self.append_audit(&AuditEvent::AdminAction {
@@ -2359,7 +2373,7 @@ impl AuthManager {
             },
         );
 
-        self.persist_state_locked(&guard)?;
+        self.persist_state_locked(&mut guard)?;
         drop(guard);
 
         self.append_audit(&AuditEvent::AdminAction {
@@ -2407,7 +2421,7 @@ impl AuthManager {
         }
         db_sec.permissions.retain(|p| p.grantee != role_key && !(p.class == PermClass::Role && p.object.as_deref() == Some(role_key.as_str())));
 
-        self.persist_state_locked(&guard)?;
+        self.persist_state_locked(&mut guard)?;
         drop(guard);
 
         self.append_audit(&AuditEvent::AdminAction {
@@ -2481,7 +2495,7 @@ impl AuthManager {
             role.modified_at = now;
         }
 
-        self.persist_state_locked(&guard)?;
+        self.persist_state_locked(&mut guard)?;
         drop(guard);
 
         self.append_audit(&AuditEvent::AdminAction {
@@ -2521,7 +2535,7 @@ impl AuthManager {
         role.members.remove(&member_key);
         role.modified_at = det::now_utc();
 
-        self.persist_state_locked(&guard)?;
+        self.persist_state_locked(&mut guard)?;
         drop(guard);
 
         self.append_audit(&AuditEvent::AdminAction {
@@ -2613,7 +2627,7 @@ impl AuthManager {
             });
         }
 
-        self.persist_state_locked(&guard)?;
+        self.persist_state_locked(&mut guard)?;
         drop(guard);
 
         let action = match perm_state {
@@ -2659,7 +2673,7 @@ impl AuthManager {
             !(p.grantee == grantee_key && p.object == obj_norm && p.permission == perm)
         });
 
-        self.persist_state_locked(&guard)?;
+        self.persist_state_locked(&mut guard)?;
         drop(guard);
 
         self.append_audit(&AuditEvent::PermissionChange {
@@ -2951,47 +2965,55 @@ impl AuthManager {
         Ok(())
     }
 
-    fn persist_state_locked(&self, state: &AuthState) -> CasResult<()> {
-        det::ensure_writable()?;
-        fs::create_dir_all(&self.data_dir)?;
-        let json = serde_json::to_string_pretty(state)?;
+    pub fn permission_versions(&self) -> PermissionVersions {
+        self.versions.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
 
-        let mut rand_suffix = [0u8; 8];
-        det::fill_bytes(&mut rand_suffix);
-        let tmp_name = format!(
-            "{}.tmp.{}.{}",
-            SECURITY_FILE_NAME,
-            std::process::id(),
-            hex::encode(rand_suffix)
-        );
-        let tmp_path = self.data_dir.join(tmp_name);
+    /// Algo que decide permissão no servidor ou num destes bancos mudou desde `seen`?
+    pub fn permissions_changed(&self, seen: &PermissionVersions, dbs: [&str; 2]) -> bool {
+        let now = self.permission_versions();
+        ["", dbs[0], dbs[1]].map(normalize_ident).iter().any(|db| seen.get(db) != now.get(db))
+    }
 
-        {
-            let mut file = cassql_core::private_fs::create_secret(&tmp_path)?;
-            file.write_all(json.as_bytes())?;
-            file.sync_all()?;
-        }
+    /// Chamar com o estado preso, depois de mudá-lo. Tentativas de logon e senha ficam de fora: não mudam permissão.
+    fn note_permissions(&self, state: &AuthState) {
+        use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+        let sum = |json: serde_json::Result<String>| BuildHasherDefault::<DefaultHasher>::default().hash_one(json.unwrap_or_default());
+        let logins: Vec<_> = state.logins.iter().map(|(key, l)| (key, l.principal_id, l.is_disabled, &l.sid_hex, &l.server_roles)).collect();
+        let mut all: BTreeMap<_, _> = state.databases.iter().map(|(db, sec)| (db.clone(), sum(serde_json::to_string(sec)))).collect();
+        all.insert(String::new(), sum(serde_json::to_string(&(logins, &state.server_roles, &state.server_permissions))));
+        *self.versions.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(all);
+    }
 
-        #[cfg(windows)]
-        if det::is_active() {
-            use std::os::windows::ffi::OsStrExt;
-            #[link(name = "kernel32")]
-            unsafe extern "system" {
-                fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
+    fn persist_state_locked(&self, state: &mut AuthState) -> CasResult<()> {
+        let result = (|| {
+            det::ensure_writable()?;
+            fs::create_dir_all(&self.data_dir)?;
+            let json = serde_json::to_string_pretty(state)?;
+            let mut rand_suffix = [0u8; 8];
+            det::fill_bytes(&mut rand_suffix);
+            let tmp_path = self.data_dir.join(format!(
+                "{}.tmp.{}.{}", SECURITY_FILE_NAME, std::process::id(), hex::encode(rand_suffix)
+            ));
+            {
+                let mut file = cassql_core::private_fs::create_secret(&tmp_path)?;
+                file.write_all(json.as_bytes())?;
+                file.sync_all()?;
             }
-            const REPLACE_EXISTING: u32 = 1;
-            const WRITE_THROUGH: u32 = 8;
-            let src: Vec<_> = tmp_path.as_os_str().encode_wide().chain([0]).collect();
-            let dst: Vec<_> = self.security_path.as_os_str().encode_wide().chain([0]).collect();
-            // SAFETY: vetores terminados em zero permanecem vivos na chamada síncrona.
-            if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), REPLACE_EXISTING | WRITE_THROUGH) } == 0 {
-                return Err(std::io::Error::last_os_error().into());
-            }
-            return Ok(());
+            let replace = if det::is_active() { cassql_core::replace::replace_file_durable } else { cassql_core::replace::replace_file };
+            // Tem os hashes das senhas: recusado, não pode ficar para trás.
+            replace(&tmp_path, &self.security_path).inspect_err(|_| { let _ = fs::remove_file(&tmp_path); })?;
+            #[cfg(unix)]
+            if det::is_active() { fs::File::open(&self.data_dir)?.sync_all()?; }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            *state = self.saved.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            self.note_permissions(state);
+            return Err(error);
         }
-        fs::rename(&tmp_path, &self.security_path)?;
-        #[cfg(unix)]
-        if det::is_active() { fs::File::open(&self.data_dir)?.sync_all()?; }
+        *self.saved.lock().unwrap_or_else(|e| e.into_inner()) = state.clone();
+        self.note_permissions(state);
         Ok(())
     }
 }
@@ -3699,7 +3721,7 @@ impl AuthManager {
             .or_insert_with(|| DatabaseSecurity::new_bootstrapped(now));
         dbs.encrypted = on;
         dbs.encryption_changed = Some(now);
-        self.persist_state_locked(&guard)
+        self.persist_state_locked(&mut guard)
     }
 
     /// Bancos com a marca de TDE, gravada só por versões que a aceitavam sem cifrar: `(nome, ultima_alteracao)`.
@@ -3733,7 +3755,7 @@ impl AuthManager {
         if let Some(u) = dbs.users.get_mut("dbo") {
             u.login_name = normalize_ident(&owner_name);
         }
-        self.persist_state_locked(&guard)
+        self.persist_state_locked(&mut guard)
     }
 
     /// ALTER AUTHORIZATION ON DATABASE e `sp_changedbowner`: exige TAKE OWNERSHIP no banco e poder assumir o login que o recebe.
@@ -3771,7 +3793,7 @@ impl AuthManager {
         if let Some(dbo) = dbs.users.get_mut("dbo") {
             dbo.login_name = login_key;
         }
-        self.persist_state_locked(&guard)?;
+        self.persist_state_locked(&mut guard)?;
         *state = guard;
         drop(state);
         self.append_audit(&AuditEvent::AdminAction {
@@ -3797,7 +3819,7 @@ impl AuthManager {
         }
         let mut guard = self.wr()?;
         if guard.databases.remove(&db_key).is_some() {
-            self.persist_state_locked(&guard)?;
+            self.persist_state_locked(&mut guard)?;
         }
         Ok(())
     }
@@ -3820,13 +3842,8 @@ impl AuthManager {
         // Banco sem segurança própria foi renomeado por versão anterior: se o nome volta, a que ficou nele vale.
         let Some(moved) = guard.databases.remove(&old) else { return Ok(SecurityRename::Adopted) };
         // O que houver no nome novo é sobra de um banco que não existe mais.
-        let stale = guard.databases.insert(new.clone(), moved.clone());
-        let saved = self.persist_state_locked(&guard);
-        if saved.is_err() {
-            guard.databases.remove(&new);
-            guard.databases.extend(stale.map(|d| (new, d)).into_iter().chain([(old, moved)]));
-        }
-        saved.map(|()| SecurityRename::Moved)
+        guard.databases.insert(new.clone(), moved);
+        self.persist_state_locked(&mut guard).map(|()| SecurityRename::Moved)
     }
 
     // ---------------------------------------------------- permissões de um securável
@@ -3837,15 +3854,10 @@ impl AuthManager {
         let db_key = normalize_ident(db);
         let mut guard = self.wr()?;
         let Some(dbs) = guard.databases.get_mut(&db_key) else { return Ok(()) };
-        let before = dbs.permissions.clone();
         if !edit(dbs) {
             return Ok(());
         }
-        let saved = self.persist_state_locked(&guard);
-        if let (Err(_), Some(dbs)) = (&saved, guard.databases.get_mut(&db_key)) {
-            dbs.permissions = before;
-        }
-        saved
+        self.persist_state_locked(&mut guard)
     }
 
     /// Permissões do securável agora, para o ROLLBACK e a recuperação.
@@ -4113,7 +4125,7 @@ impl AuthManager {
         }
         // entradas por coluna que ficaram sem nenhuma coluna somem
         dbs.permissions.retain(|p| !(p.col_scoped && p.columns.is_empty()));
-        self.persist_state_locked(&guard)?;
+        self.persist_state_locked(&mut guard)?;
         drop(guard);
         let audit = self.append_audit(&AuditEvent::PermissionChange {
             timestamp: det::now_utc(),
@@ -4180,7 +4192,7 @@ impl AuthManager {
             }),
             PermVerb::Revoke { .. } => {}
         }
-        self.persist_state_locked(&guard)
+        self.persist_state_locked(&mut guard)
     }
 
     // --------------------------------------------------------------- principals
@@ -4250,7 +4262,7 @@ impl AuthManager {
                 modified_at: now,
             },
         );
-        self.persist_state_locked(&guard)?;
+        self.persist_state_locked(&mut guard)?;
         drop(guard);
         let audit = self.append_audit(&AuditEvent::AdminAction {
             timestamp: det::now_utc(),
@@ -4344,7 +4356,7 @@ impl AuthManager {
                 }
             }
         }
-        self.persist_state_locked(&guard)
+        self.persist_state_locked(&mut guard)
     }
 
     /// DROP USER com erros do SQL Server (15151).
@@ -4423,7 +4435,7 @@ impl AuthManager {
                 p.object = Some(nk.clone());
             }
         }
-        self.persist_state_locked(&guard)
+        self.persist_state_locked(&mut guard)
     }
 
     /// ADD MEMBER com erros do SQL Server (15014 papel; 15410 membro).
@@ -4533,16 +4545,7 @@ impl AuthManager {
         check_expiration: bool,
         must_change: bool,
     ) -> CasResult<i32> {
-        let id = self.create_login_with_options(name, password, default_db, check_policy)?;
-        if check_expiration || must_change {
-            let mut guard = self.wr()?;
-            if let Some(l) = guard.logins.get_mut(&normalize_ident(name)) {
-                l.check_expiration = check_expiration;
-                l.must_change = must_change;
-            }
-            self.persist_state_locked(&guard)?;
-        }
-        Ok(id)
+        self.create_login_record(name, Some(password), None, None, default_db, (check_policy, check_expiration, must_change))
     }
 
     /// ALTER LOGIN (senha, banco default, politica, expiracao, MUST_CHANGE, ENABLE/DISABLE, UNLOCK, NAME).
@@ -4695,7 +4698,7 @@ impl AuthManager {
             }
         }
         guard.server_permissions.retain(|e| e.grantee != key && e.object.as_deref() != Some(key.as_str()));
-        self.persist_state_locked(&guard)?;
+        self.persist_state_locked(&mut guard)?;
         *state = guard;
         drop(state);
         self.append_audit(&AuditEvent::LoginChange {
@@ -5215,6 +5218,46 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn security_preso_reverte_comandos_e_preserva_bloqueio() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = temp_dir("security_preso");
+        let _guard = TempGuard(dir.clone());
+        let password = "Senha!Forte2026";
+        let auth = AuthManager::open_with_sa_password(&dir, Some(password)).unwrap();
+        auth.create_login_with_options("alvo", password, None, false).unwrap();
+        auth.create_login_with_options("leitor", password, None, false).unwrap();
+        auth.create_login_with_options("bloqueado", password, None, true).unwrap();
+        let held = fs::OpenOptions::new().read(true).share_mode(1).open(auth.security_file_path()).unwrap();
+
+        assert!(auth.create_login("fantasma", password, None).is_err());
+        assert!(auth.get_login("fantasma").is_none());
+        assert!(auth.create_server_role("fantasma_role", None).is_err());
+        assert!(!auth.server_role_exists("fantasma_role"));
+
+        let reader = Caller::login("leitor");
+        assert!(auth.has_server_permission(&reader, Permission::ConnectSql));
+        assert!(auth.apply_server_permission(
+            &Caller::login("sa"), "leitor", Permission::ConnectSql, None, PermVerb::Deny,
+        ).is_err());
+        assert!(auth.has_server_permission(&reader, Permission::ConnectSql));
+
+        let change = LoginOpts { password: Some("Outra!Senha2026".into()), ..Default::default() };
+        assert!(auth.alter_login("alvo", &change, false).is_err());
+        assert!(auth.authenticate("alvo", password).is_ok());
+        for _ in 0..5 {
+            assert!(auth.authenticate("bloqueado", "errada").is_err());
+        }
+        let error = auth.authenticate("bloqueado", password).unwrap_err();
+        assert!(matches!(error, CasError::Sql { number: 18486, .. }), "{error:?}");
+        assert_eq!(auth.get_login("bloqueado").unwrap().failed_attempts, 5);
+        drop(held);
+        assert!(fs::read_dir(&dir).unwrap().all(|file| !file.unwrap().file_name().to_string_lossy().contains(".tmp.")), "sobrou temporário");
+
     }
 
     #[test]

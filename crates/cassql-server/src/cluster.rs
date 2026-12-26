@@ -2922,6 +2922,9 @@ async fn run_until_shutdown<F: Future<Output = CasResult<ShutdownSignal>>>(
         ClusterNode::verify_group_reopen(raft_dir.clone(), cluster.node_id, secret.clone(), shard_group).await?;
     }
     super::init_logging(&cfg.log_dir)?;
+    if cfg.listen_local_ips {
+        tracing::warn!("listen_local_ips ignorado: só existe no servidor comum, sem cluster");
+    }
     let raft_listener = tokio::net::TcpListener::bind(listen).await?;
     let shard_listener = if let Some((_, address)) = &sharding {
         Some(tokio::net::TcpListener::bind(address).await?)
@@ -3337,6 +3340,253 @@ mod tests {
             }
             node.propose(command("INSERT t VALUES(42)")).await.unwrap();
         });
+    }
+
+    fn install_options(addresses: &[SocketAddr], root: &Path, i: usize) -> ClusterOptions {
+        ClusterOptions { node_id: i as u64 + 1, listen: addresses[i].to_string(),
+            peers: addresses.iter().zip(1..).map(|(address, id)| PeerAddr { id, raft_addr: address.to_string() }).collect(),
+            dir: root.join(i.to_string()).join("raft"), secret: vec![42; 32], heartbeat_ms: 250, election_min_ms: 1500, election_max_ms: 3000 }
+    }
+
+    /// Nó 3 num processo próprio, para morrer no meio da instalação de um snapshot. Só roda quando o teste abaixo o chama.
+    #[test]
+    fn install_child_fixture() {
+        struct Stop { machine: Arc<Machine>, reached: PathBuf, point: String }
+        struct StopSnapshot { inner: Box<dyn PreparedSnapshot>, reached: PathBuf, point: String }
+        impl StopSnapshot {
+            fn stop_at(&self, point: &str) {
+                if self.point != point { return; }
+                File::create_new(&self.reached).unwrap().sync_all().unwrap();
+                loop { std::thread::park(); }
+            }
+        }
+        impl PreparedSnapshot for StopSnapshot {
+            fn begin_publication(&mut self) { self.inner.begin_publication(); }
+            fn install(&mut self, index: u64, epoch: LeaderEpoch) -> std::io::Result<()> {
+                self.stop_at("antes do seletor");
+                self.inner.install(index, epoch)?;
+                self.stop_at("depois do seletor");
+                Ok(())
+            }
+            fn complete(&mut self) {
+                self.stop_at("estado publicado");
+                self.inner.complete();
+            }
+        }
+        impl Applier for Stop {
+            fn snapshots_enabled(&self) -> bool { true }
+            fn capture_snapshot(&self, out: &mut dyn Write) -> std::io::Result<bool> { self.machine.capture_snapshot(out) }
+            fn apply(&self, index: u64, payload: &[u8]) { self.machine.apply(index, payload); }
+            fn apply_committed(&self, index: u64, epoch: LeaderEpoch, payload: Option<&[u8]>) { self.machine.apply_committed(index, epoch, payload); }
+            fn verify_snapshot_startup(&self, boundary: Option<(u64, LeaderEpoch)>) -> std::io::Result<()> { self.machine.verify_snapshot_startup(boundary) }
+            fn prepare_recovery(&self, input: File, epoch: LeaderEpoch) -> std::io::Result<Box<dyn SnapshotRecovery>> { self.machine.prepare_recovery(input, epoch) }
+            fn resume_recovery(&self, proof: &RecoveryProof, index: u64, epoch: LeaderEpoch) -> std::io::Result<bool> { self.machine.resume_recovery(proof, index, epoch) }
+            fn prepare_snapshot(&self, input: File, slot: Arc<OwnedSemaphorePermit>, deadline: tokio::time::Instant) -> SnapshotPreparation<'_> {
+                Box::pin(async move {
+                    let prepared = self.machine.prepare_snapshot(input, slot, deadline).await?;
+                    Ok(prepared.map(|inner| Box::new(StopSnapshot { inner, reached: self.reached.clone(), point: self.point.clone() }) as Box<dyn PreparedSnapshot>))
+                })
+            }
+        }
+
+        let Some(root) = std::env::var_os("CASSQL_TEST_INSTALL_ROOT") else { return; };
+        let root = PathBuf::from(root);
+        assert!(root.starts_with(std::env::temp_dir()));
+        let point = std::env::var("CASSQL_TEST_INSTALL_POINT").unwrap();
+        let addresses: Vec<SocketAddr> = serde_json::from_reader(File::open(root.join("peers.json")).unwrap()).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        runtime.block_on(async {
+            let applier = Arc::new(Stop { machine: Arc::new(Machine::for_raft(root.join("2"), 16)), reached: root.join("parado.fixture"), point });
+            let listener = tokio::net::TcpListener::bind(addresses[2]).await.unwrap();
+            let _node = ClusterNode::start_with_listener(install_options(&addresses, &root, 2), applier, listener).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+    }
+
+    /// O processo do nó morre em cada ponto da instalação de um snapshot, ou com o log escrito e não confirmado. Ele volta, alcança
+    /// o grupo e fica igual aos outros, sem aplicar nada duas vezes. Um grupo novo por ponto: cada nó só guarda três gerações.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn no_morto_durante_a_instalacao_do_snapshot_volta_igual_ao_grupo() {
+        const WAIT: Duration = Duration::from_secs(60);
+        const AFTER: &str = "depois do seletor";
+        const MARKED: &str = "depois do seletor, marca da versão anterior";
+        const TAIL: &str = "log escrito sem confirmação";
+        async fn caught_up(backend: &Backend) {
+            tokio::time::timeout(WAIT, async {
+                while backend.node.authorize_read(Duration::from_millis(500)).await.is_err() { tokio::time::sleep(Duration::from_millis(40)).await; }
+            }).await.expect("o nó não alcançou o grupo");
+        }
+        async fn write(nodes: &[Arc<Backend>], sql: &str) {
+            let leader = tokio::time::timeout(WAIT, async {
+                loop {
+                    for backend in nodes { if backend.node.is_leader() && backend.node.authorize_read(Duration::from_millis(500)).await.is_ok() { return backend; } }
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+            }).await.expect("líder do grupo");
+            let principal = leader.machine.engine().unwrap().auth.get_login("sa").unwrap().principal_id;
+            let mut session = SessionState { cluster_principal_id: Some(principal), ..Default::default() };
+            leader.batch(&Arc::new(Uuid::new_v4()), &mut session, sql.into(), false).await.unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+        /// Linhas de cada tabela, sem a posição física. Aqui o cluster não aceita índice nem contador.
+        fn content(engine: &Engine) -> BTreeMap<String, Vec<Vec<u8>>> {
+            let catalog = engine.catalog.lock().unwrap();
+            catalog.list_tables_in_db("master", None).into_iter().map(|table| {
+                let mut rows = catalog.storage_ref().scan_rows(&table.storage_key).unwrap();
+                rows.sort();
+                (table.name, rows)
+            }).collect()
+        }
+        async fn same(nodes: &[Arc<Backend>], rows: usize, label: &str) {
+            let mut states = Vec::new();
+            for backend in nodes {
+                caught_up(backend).await;
+                states.push(content(&backend.machine.engine().unwrap()));
+            }
+            assert!(states.iter().all(|state| *state == states[0]), "{label}: nós diferentes");
+            assert_eq!(states[0].values().map(Vec::len).max(), Some(rows), "{label}");
+        }
+        async fn stop(backend: Arc<Backend>) {
+            let backend = Arc::try_unwrap(backend).ok().expect("nó ainda em uso");
+            Arc::try_unwrap(backend.node).ok().expect("consenso ainda em uso").shutdown().await.unwrap();
+        }
+        fn backend(node: ClusterNode, machine: Arc<Machine>) -> Arc<Backend> {
+            Arc::new(Backend { node: Arc::new(node), machine, routing: None, sharding: None })
+        }
+        async fn run(point: &'static str) -> Result<(), String> {
+            let root = std::env::temp_dir().join(format!("cassql_install_kill_{}", Uuid::new_v4()));
+            fs::create_dir_all(&root).unwrap();
+            let (base, listeners) = (17600..=17690u16).find_map(|base| {
+                let listeners = (base..base + 3).map(|port| std::net::TcpListener::bind(("127.0.0.1", port))).collect::<Result<Vec<_>, _>>().ok()?;
+                Some((base, listeners))
+            }).expect("portas 176xx disponíveis");
+            let addresses: Vec<SocketAddr> = (0..3).map(|i| SocketAddr::from(([127, 0, 0, 1], base + i))).collect();
+            serde_json::to_writer(File::create_new(root.join("peers.json")).unwrap(), &addresses).unwrap();
+            let password = cassql_auth::generate_random_sa_password();
+            let mut nodes = Vec::new();
+            for (i, listener) in listeners.into_iter().enumerate() {
+                let path = root.join(i.to_string());
+                cassql_auth::AuthManager::open_with_sa_password(&path, Some(&password)).unwrap();
+                let machine = Arc::new(Machine::for_raft(path, 16));
+                machine.engine().unwrap();
+                listener.set_nonblocking(true).unwrap();
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                nodes.push(backend(ClusterNode::start_with_listener(install_options(&addresses, &root, i), machine.clone(), listener).await.unwrap(), machine));
+            }
+            write(&nodes, "CREATE TABLE t(id int NOT NULL, v int NOT NULL)").await;
+            for id in 0..3 { write(&nodes, &format!("INSERT t VALUES ({id}, 0)")).await; }
+            same(&nodes, 3, "início").await;
+
+            // O nó 3 publica a própria imagem e sai. Só assim ele tem de onde se refazer.
+            let (dir, reached) = (root.join("2"), root.join("parado.fixture"));
+            let raft_dir = dir.join("raft");
+            tokio::time::timeout(WAIT, async {
+                while !fs::read_dir(&raft_dir).unwrap().flatten().any(|entry| {
+                    entry.file_name().to_str().is_some_and(|name| name.starts_with("snapshot-") && name.ends_with(".raft"))
+                }) {
+                    nodes[2].node.request_snapshot().await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }).await.expect("imagem do nó 3");
+            stop(nodes.pop().unwrap()).await;
+
+            for id in 100..112 { write(&nodes, &format!("INSERT t VALUES ({id}, 0)")).await; }
+            write(&nodes, "UPDATE t SET v = v + 1").await;
+            write(&nodes, "DELETE t WHERE id = 100").await;
+            let log_len = |i: usize| ["log.raft", "log-alt.raft"].iter()
+                .filter_map(|name| fs::metadata(root.join(i.to_string()).join("raft").join(name)).ok()).map(|meta| meta.len()).sum::<u64>();
+            if point != TAIL {
+                // Sem o começo do log nos dois, o nó 3 só volta por snapshot.
+                for (i, backend) in nodes.iter().enumerate() {
+                    caught_up(backend).await;
+                    tokio::time::timeout(WAIT, async {
+                        while log_len(i) > 1000 {
+                            backend.node.request_snapshot().await.unwrap();
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                    }).await.unwrap_or_else(|_| panic!("o log do nó {} não foi compactado: {} bytes", i + 1, log_len(i)));
+                }
+            }
+
+            let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "cluster::tests::install_child_fixture", "--nocapture"])
+                .env("CASSQL_TEST_INSTALL_ROOT", &root).env("CASSQL_TEST_INSTALL_POINT", if point == MARKED { AFTER } else { point })
+                .kill_on_drop(true).spawn().unwrap();
+            let (block, start, mut rows) = (raft_dir.join("hard.tmp"), log_len(2), 14);
+            let mut before = start;
+            if point == TAIL {
+                // Com o nó em dia e parado, uma pasta no lugar do temporário impede a troca de hard.raft: o registro seguinte chega ao
+                // log, e nada dele é confirmado.
+                tokio::time::timeout(WAIT, async {
+                    let mut quiet = 0;
+                    while quiet < 40 {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        let len = log_len(2);
+                        quiet = if len > start && len == before { quiet + 1 } else { 0 };
+                        before = len;
+                    }
+                }).await.expect("o nó 3 não ficou em dia");
+                fs::create_dir(&block).unwrap();
+                write(&nodes, "INSERT t VALUES (500, 0)").await;
+                rows += 1;
+            }
+            tokio::time::timeout(WAIT, async {
+                while !(reached.exists() || point == TAIL && log_len(2) > before) {
+                    assert!(child.try_wait().unwrap().is_none(), "o nó 3 saiu antes do ponto");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.expect("o nó 3 não chegou ao ponto");
+            child.kill().await.unwrap();
+            if point == TAIL { fs::remove_dir(&block).unwrap(); }
+
+            // Sem imagem própria, o aprendiz abre pelo caminho normal: só o seletor já trocado o impede.
+            let learner = Machine::for_raft(dir.clone(), 16).verify_snapshot_startup(None);
+            assert_eq!(learner.is_err(), !matches!(point, "antes do seletor" | TAIL), "aprendiz: {learner:?}");
+            if point == AFTER {
+                // A abertura de quem parou limpo não aceita o motor adiante do estado.
+                let listener = tokio::net::TcpListener::bind(addresses[2]).await.unwrap();
+                let opened = ClusterNode::start_with_listener(install_options(&addresses, &root, 2), Arc::new(Machine::for_raft(dir.clone(), 16)), listener).await;
+                println!("ponto: {point}: abertura normal: {}", opened.as_ref().err().map_or("ACEITA".into(), ToString::to_string));
+                assert!(opened.is_err(), "abertura normal aceita");
+            }
+            if point == MARKED {
+                // Chave derivada do segredo fixo de `install_options`, para gravar no estado a marca que a versão anterior deixava.
+                let cipher = cassql_crypto::Aes256GcmCipher::new([158, 62, 238, 161, 211, 120, 140, 172, 48, 133, 218, 136, 165, 21, 86, 90,
+                    46, 10, 30, 121, 217, 235, 37, 70, 66, 158, 39, 180, 214, 236, 57, 21]);
+                let (path, aad) = (raft_dir.join("state.raft"), Some(&b"casSQL raft applied state v1"[..]));
+                let mut state: serde_json::Value = serde_json::from_slice(&cipher.decrypt(&fs::read(&path).unwrap(), aad).unwrap()).unwrap();
+                let mark = serde_json::Value::from(engine_selector(&dir).unwrap().unwrap().index);
+                assert!(state["applying"].is_null() || state["applying"] == mark, "marca {} no lugar de {mark}", state["applying"]);
+                println!("ponto: {point}: aplicada {}, marca {mark}", state["last_applied"]["index"]);
+                state["applying"] = mark;
+                fs::write(&path, cipher.encrypt(&serde_json::to_vec(&state).unwrap(), aad).unwrap()).unwrap();
+            }
+
+            let machine = Arc::new(Machine::for_raft(dir.clone(), 16));
+            let listener = tokio::net::TcpListener::bind(addresses[2]).await.unwrap();
+            let node = match ClusterNode::recover_with_listener(install_options(&addresses, &root, 2), machine.clone(), listener).await {
+                Ok(node) => node,
+                Err(error) => {
+                    for backend in nodes { stop(backend).await; }
+                    return Err(format!("não voltou: {error}; dados em {}", root.display()));
+                }
+            };
+            nodes.push(backend(node, machine));
+            same(&nodes, rows, "volta").await;
+            write(&nodes, "INSERT t VALUES (1000, 0)").await;
+            write(&nodes, "UPDATE t SET v = v + 1").await;
+            same(&nodes, rows + 1, "gravação seguinte").await;
+            for backend in nodes { stop(backend).await; }
+            let _ = fs::remove_dir_all(root);
+            Ok(())
+        }
+
+        let mut failures = Vec::new();
+        for point in ["antes do seletor", AFTER, MARKED, "estado publicado", TAIL] {
+            let result = tokio::spawn(run(point)).await.unwrap_or_else(|error| Err(error.to_string()));
+            println!("ponto: {point}: {}", result.as_ref().err().map_or("ok, três nós iguais", String::as_str));
+            if result.is_err() { failures.push(point); }
+        }
+        assert!(failures.is_empty(), "o nó não voltou: {failures:?}");
     }
 
     #[test]

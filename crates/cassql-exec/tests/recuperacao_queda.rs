@@ -1028,6 +1028,105 @@ fn pagina_antiga_zerada_no_meio_so_impede_a_propria_tabela() {
     }
 }
 
+/// COR-58: com uma tabela ilegível, a página ilegível que nenhuma linha alcança pode ser dela, e fica como está para um resgate.
+/// Sem nenhuma, ela é sobra e vira vazia.
+#[test]
+fn pagina_ilegivel_sem_dono_fica_se_uma_tabela_ficou_ilegivel() {
+    let zerada = |dir: &Path, pagina: usize| std::fs::read(dir.join("casdata.db")).unwrap()[pagina * PAGINA..(pagina + 1) * PAGINA].iter().all(|b| *b == 0);
+    for caso in ["duas da mesma linha", "ponteiro e parte", "sem dono"] {
+        let b = tres_tabelas(&"a".repeat(20_000));
+        let heap = {
+            let cat = b.engine.catalog.lock().unwrap();
+            let chave = cat.storage_key_for("master", "dbo", "t").unwrap();
+            cat.storage_ref().table_pages(&chave).unwrap()[0] as usize
+        };
+        // A primeira linha de `t` ocupa as três páginas depois da dela.
+        let perdidas = match caso {
+            "duas da mesma linha" => vec![heap + 1, heap + 2],
+            "ponteiro e parte" => vec![heap, heap + 2],
+            _ => {
+                b.run(&mut b.engine.new_session(), "DELETE t WHERE id = 1; CHECKPOINT");
+                vec![heap + 2]
+            }
+        };
+        paginas_no_meio(&b, "SELECT 1", "COMMIT");
+        let dir = b.copia();
+        zerar(&dir, &perdidas);
+        let total = std::fs::metadata(dir.join("casdata.db")).unwrap().len();
+        let mut caido = Banco::abrir(dir, 256);
+        for vez in 0..3 {
+            let quando = format!("{caso}, {vez}");
+            for pagina in &perdidas {
+                assert_eq!(zerada(&caido.dir, *pagina), caso != "sem dono", "{quando}: página {pagina}");
+            }
+            if caso == "sem dono" {
+                assert_eq!(caido.ver("SELECT id FROM t ORDER BY id"), "2;3", "{quando}");
+                assert!(caido.ver("DBCC CHECKDB").ends_with(",OK"), "{quando}");
+            } else {
+                assert!(caido.ver("SELECT COUNT(*) FROM t").contains("dados ilegíveis"), "{quando}");
+            }
+            assert_eq!(caido.ver("SELECT v FROM z UNION ALL SELECT id FROM outro.dbo.x ORDER BY v"), "7;80;90;91", "{quando}");
+            // Páginas novas não ocupam as que ficaram, nem em outra queda.
+            caido.run(&mut caido.engine.new_session(), &format!("INSERT vazia VALUES ({vez}, 1, '{}')", "n".repeat(20_000)));
+            assert!(std::fs::metadata(caido.dir.join("casdata.db")).unwrap().len() > total, "{quando}");
+            caido = Banco::abrir(caido.copia(), 256);
+            assert_eq!(caido.ver("SELECT COUNT(*) FROM vazia"), (vez + 1).to_string(), "{quando}");
+        }
+        caido.run(&mut caido.engine.new_session(), "DROP TABLE t; CREATE TABLE t(id int); INSERT t VALUES (1)");
+        caido.confere_queda("SELECT id FROM t", "1");
+    }
+}
+
+/// COR-58: a página ilegível preservada não impede o RESTORE, nem de outro banco nem por cima do banco que a tinha.
+#[test]
+fn restore_com_pagina_ilegivel_preservada() {
+    const AVISO: &str = "Aviso: Há dados ilegíveis fora do banco restaurado.";
+    let bak = pasta("bak");
+    std::fs::create_dir_all(&bak).unwrap();
+    let (outro, ruim) = (bak.join("outro.bak").display().to_string(), bak.join("ruim.bak").display().to_string());
+    let b = tres_tabelas("a");
+    b.run(&mut b.engine.new_session(), &format!("CREATE DATABASE ruim; CREATE TABLE ruim.dbo.t(id int NOT NULL PRIMARY KEY, p varchar(max)); \
+        INSERT ruim.dbo.t VALUES (1, '{}'); BACKUP DATABASE outro TO DISK = '{outro}'; BACKUP DATABASE ruim TO DISK = '{ruim}'", "p".repeat(20_000)));
+    let b = Banco::abrir(b.copia(), 256);
+    let heap = {
+        let cat = b.engine.catalog.lock().unwrap();
+        cat.storage_ref().table_pages(&cat.storage_key_for("ruim", "dbo", "t").unwrap()).unwrap()[0] as usize
+    };
+    paginas_no_meio(&b, "SELECT 1", "COMMIT");
+    let dir = b.copia();
+    let perdidas = [heap + 1, heap + 2];
+    zerar(&dir, &perdidas);
+    let mut caido = Banco::abrir(dir, 256);
+    let restaurar = |b: &Banco, sql: String| b.engine.execute_in_session_strict(&mut b.engine.new_session(), &sql)
+        .unwrap_or_else(|e| panic!("{sql}: {e}")).info_messages;
+    let confere = |b: &Banco, quando: &str| {
+        for sql in ["SELECT COUNT(*) FROM ruim.dbo.t", "SELECT LEN(p) FROM ruim.dbo.t WHERE id = 1"] {
+            assert!(b.ver(sql).contains("dados ilegíveis"), "{quando}: {sql}: {}", b.ver(sql));
+        }
+        // consistency_errors: as duas páginas, e no banco delas também a tabela.
+        for (db, erros) in [("outro", "2"), ("novo", "2"), ("ruim", "3")] {
+            assert_eq!(b.ver(&format!("DBCC CHECKDB ({db})")).split(',').nth(5), Some(erros), "{quando}: {db}");
+        }
+        assert_eq!(b.ver("SELECT v FROM z UNION ALL SELECT id FROM outro.dbo.x UNION ALL SELECT id FROM novo.dbo.x ORDER BY v"), "7;7;80;90;91", "{quando}");
+    };
+    for sql in [format!("RESTORE DATABASE outro FROM DISK = '{outro}' WITH REPLACE"), format!("RESTORE DATABASE novo FROM DISK = '{outro}'")] {
+        let mensagens = restaurar(&caido, sql);
+        assert!(mensagens.iter().any(|m| m == AVISO), "{mensagens:?}");
+    }
+    confere(&caido, "depois do RESTORE");
+    caido = Banco::abrir(caido.copia(), 256);
+    confere(&caido, "reaberto");
+    let mensagens = restaurar(&caido, format!("RESTORE DATABASE ruim FROM DISK = '{ruim}' WITH REPLACE"));
+    assert!(mensagens.iter().any(|m| m == AVISO), "{mensagens:?}");
+    caido = Banco::abrir(caido.copia(), 256);
+    assert_eq!(caido.ver("SELECT id, LEN(p) FROM ruim.dbo.t WHERE id = 1"), "1,20000");
+    // As páginas antigas ficam sem dono e continuam no arquivo.
+    let dados = std::fs::read(caido.dir.join("casdata.db")).unwrap();
+    assert!(perdidas.iter().all(|p| dados[p * PAGINA..(p + 1) * PAGINA].iter().all(|b| *b == 0)));
+    assert_eq!(caido.ver("DBCC CHECKDB (ruim)").split(',').nth(5), Some("2"));
+    let _ = std::fs::remove_dir_all(bak);
+}
+
 /// Uma falha em cada arquivo que a recuperação grava: a abertura para antes de cortar o WAL, e a seguinte recupera tudo.
 #[test]
 fn falha_em_qualquer_arquivo_interrompe_a_recuperacao() {
@@ -1723,4 +1822,537 @@ fn carga_com_quedas_sorteadas() {
     for semente in inicio.parse().unwrap()..fim.parse().unwrap() {
         carga(semente, passos);
     }
+}
+
+/// Prende o caswal.log: enquanto o arquivo devolvido viver, nenhuma gravação nele passa.
+#[cfg(windows)]
+fn prender_log(b: &Banco) -> std::fs::File {
+    let arquivo = std::fs::OpenOptions::new().write(true).open(b.dir.join("caswal.log")).unwrap();
+    arquivo.try_lock().unwrap();
+    arquivo
+}
+
+/// Para o servidor sem queda e devolve o que ficou em casdata.db.
+#[cfg(windows)]
+fn parar(b: &mut Banco) -> Vec<u8> {
+    drop(std::mem::replace(&mut b.engine, Engine::open(pasta("vazia")).unwrap()));
+    std::fs::read(b.dir.join("casdata.db")).unwrap()
+}
+
+/// COR-29: sem o registro no log, a página com linha não confirmada não vai ao disco, nem na expulsão, nem na parada.
+#[test]
+#[cfg(windows)]
+fn log_sem_gravacao_nao_deixa_pagina_ir_ao_disco() {
+    const SOMA: &str = "SELECT COUNT(*), SUM(v) FROM t";
+    let linhas: Vec<_> = (1..=45).map(|id| format!("({id}, 1, '{}')", "a".repeat(2500))).collect();
+    let grandes: Vec<_> = (1..=40).map(|id| format!("({id}, '{}')", "g".repeat(5000))).collect();
+    let mut b = Banco::novo("log_preso", 16, &format!("CREATE TABLE t(id int NOT NULL, v int, p varchar(8000)); \
+        INSERT t VALUES {}; CREATE TABLE g(id int, p varchar(8000)); INSERT g VALUES {}; CREATE TABLE y(id int); INSERT y VALUES (7); CHECKPOINT",
+        linhas.join(","), grandes.join(",")));
+    let antes = std::fs::read(b.dir.join("casdata.db")).unwrap();
+    let igual = |agora: &[u8]| agora[..antes.len()] == antes[..];
+
+    let mut a = b.engine.new_session();
+    b.run(&mut a, "BEGIN TRAN");
+    let preso = prender_log(&b);
+    // O registro cabe no buffer do log. A leitura de `g`, maior que o cache, expulsa a página mudada: é a primeira a precisar dele.
+    b.erro(&mut a, "UPDATE t SET v = 99 WHERE id = 1");
+    b.ver("SELECT SUM(LEN(p)) FROM g");
+    assert!(igual(&std::fs::read(b.dir.join("casdata.db")).unwrap()), "página sem registro no log foi ao disco");
+    drop(preso);
+
+    // Mesmo com o log de volta, nada mais é gravado até reabrir; a leitura continua, sem o que não foi confirmado.
+    for sql in ["INSERT y VALUES (8)", "CREATE TABLE z(id int)", "CHECKPOINT", "BEGIN TRAN"] {
+        let r = b.ver(sql);
+        assert!(r.starts_with("erro") && r.contains("suspensa"), "{sql}: {r}");
+    }
+    assert_ne!(b.erro(&mut a, "COMMIT"), 0);
+    assert_eq!(b.ver(SOMA), "45,45");
+    assert_eq!(b.ver("SELECT id FROM y"), "7");
+    assert_eq!(b.ver("SELECT SUM(LEN(p)) FROM g"), "200000");
+
+    let caida = b.copia();
+    b.engine.close_session(&mut a);
+    assert!(igual(&parar(&mut b)), "a parada gravou página sem registro no log");
+    for dir in [caida, b.copia()] {
+        let aberto = Banco::abrir(dir, 8);
+        assert_eq!((aberto.ver(SOMA), aberto.ver("SELECT id FROM y")), ("45,45".into(), "7".into()));
+        assert!(aberto.ver("DBCC CHECKDB").ends_with(",OK"));
+        aberto.run(&mut aberto.engine.new_session(), "INSERT y VALUES (8)");
+        aberto.confere_queda("SELECT id FROM y ORDER BY id", "7;8");
+    }
+}
+
+/// COR-29: COMMIT que não chegou ao log dá erro, e reabrir confirma que ele não valeu, na transação e no comando avulso.
+#[test]
+#[cfg(windows)]
+fn commit_com_log_preso_da_erro_e_nao_vale() {
+    for sql in ["COMMIT", "INSERT t VALUES (3, 30)"] {
+        let mut b = Banco::novo("commit_preso", 64, "CREATE TABLE t(id int NOT NULL PRIMARY KEY, v int); INSERT t VALUES (1, 10), (2, 20)");
+        let mut a = b.engine.new_session();
+        if sql == "COMMIT" { b.run(&mut a, "BEGIN TRAN; UPDATE t SET v = 11 WHERE id = 1"); }
+        let preso = prender_log(&b);
+        assert_ne!(b.erro(&mut a, sql), 0, "{sql}");
+        drop(preso);
+        assert_ne!(b.erro(&mut a, sql), 0, "{sql}, de novo");
+        assert_eq!(b.ver("SELECT id, v FROM t ORDER BY id"), "1,10;2,20", "{sql}");
+        let caida = b.copia();
+        b.engine.close_session(&mut a);
+        parar(&mut b);
+        for dir in [caida, b.copia()] {
+            let aberto = Banco::abrir(dir, 64);
+            assert_eq!(aberto.ver("SELECT id, v FROM t ORDER BY id"), "1,10;2,20", "{sql}");
+            assert!(aberto.ver("DBCC CHECKDB").ends_with(",OK"), "{sql}");
+        }
+    }
+}
+
+/// COR-29: o log falha no meio do ROLLBACK. Ninguém lê o que ficou pela metade, e reabrir termina de desfazer.
+#[test]
+#[cfg(windows)]
+fn rollback_interrompido_pelo_log_nao_mostra_linha_pela_metade() {
+    let linhas: Vec<_> = (1..=60).map(|id| format!("({id}, 1, '{}')", "a".repeat(2500))).collect();
+    let mut b = Banco::novo("rollback_preso", 256, &format!("CREATE TABLE t(id int NOT NULL, v int, p varchar(8000)); INSERT t VALUES {}", linhas.join(",")));
+    let mut a = b.engine.new_session();
+    b.run(&mut a, "BEGIN TRAN; UPDATE t SET v = 99");
+    let preso = prender_log(&b);
+    assert_ne!(b.erro(&mut a, "ROLLBACK"), 0);
+    drop(preso);
+    let r = b.ver("SELECT SUM(v) FROM t");
+    assert!(r.contains("ROLLBACK interrompido"), "{r}");
+    let caida = b.copia();
+    parar(&mut b);
+    for dir in [caida, b.copia()] {
+        let aberto = Banco::abrir(dir, 256);
+        assert_eq!(aberto.ver("SELECT COUNT(*), SUM(v) FROM t"), "60,60");
+        assert!(aberto.ver("DBCC CHECKDB").ends_with(",OK"));
+    }
+}
+
+/// Outro programa lê o arquivo sem deixar trocá-lo, como um antivírus ou um backup.
+#[cfg(windows)]
+fn prender(b: &Banco, arquivo: &str) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().read(true).share_mode(1).open(b.dir.join(arquivo)).unwrap()
+}
+
+/// COR-59: com o arquivo preso o tempo todo, o comando dá erro e não vale: nem agora, nem depois de solto, nem depois de uma queda.
+#[test]
+#[cfg(windows)]
+fn ddl_com_arquivo_preso_nao_fica_so_na_memoria() {
+    const LINHAS: &str = "SELECT id, v FROM t ORDER BY id";
+    for arquivo in ["catalog.json", "catalog_meta.json", "indexes.json"] {
+        let b = Banco::novo("arquivo_preso", 256, "CREATE TABLE t(id int NOT NULL PRIMARY KEY, v int); INSERT t VALUES (1, 10), (2, 20); CHECKPOINT");
+        let mut a = b.engine.new_session();
+        // Outra transação já fez a tabela crescer: as páginas novas dela têm de chegar ao arquivo no COMMIT.
+        b.run(&mut a, "CREATE TABLE g(id int NOT NULL, p varchar(8000)); BEGIN TRAN; INSERT g VALUES (1, REPLICATE('a', 7000)), (2, REPLICATE('b', 7000)), (3, REPLICATE('c', 7000))");
+        let preso = prender(&b, arquivo);
+        let mut s = b.engine.new_session();
+        if arquivo != "indexes.json" {
+            assert_ne!(b.erro(&mut s, "CREATE TABLE nova(id int NOT NULL PRIMARY KEY)"), 0, "{arquivo}");
+        }
+        if arquivo != "catalog.json" {
+            for sql in ["CREATE INDEX iv ON t(v)", "CREATE UNIQUE INDEX uv ON t(v)"] {
+                assert_ne!(b.erro(&mut s, sql), 0, "{arquivo}: {sql}");
+            }
+        }
+        if arquivo == "catalog_meta.json" {
+            assert_ne!(b.erro(&mut s, "DROP TABLE t"), 0);
+        }
+        let confere = |b: &Banco, quando: &str| {
+            assert_eq!(b.ver("SELECT name FROM sys.tables ORDER BY name"), "g;t", "{arquivo}: {quando}");
+            assert_eq!(b.ver("SELECT COUNT(*) FROM sys.indexes WHERE name IN ('iv', 'uv')"), "0", "{arquivo}: {quando}");
+            assert_eq!(b.ver("SELECT id FROM t WHERE v = 10"), "1", "{arquivo}: {quando}");
+        };
+        confere(&b, "preso");
+        drop(preso);
+        confere(&b, "solto");
+        b.run(&mut a, "COMMIT");
+        // A chave primária segue valendo, e o índice recusado não barra a repetição.
+        assert_eq!(b.erro(&mut s, "INSERT t VALUES (1, 99)"), 2627, "{arquivo}");
+        b.run(&mut s, "INSERT t VALUES (3, 20)");
+        let caida = Banco::abrir(b.copia(), 256);
+        confere(&caida, "queda");
+        assert_eq!(caida.ver(LINHAS), "1,10;2,20;3,20", "{arquivo}");
+        assert_eq!(caida.ver("SELECT id, LEN(p) FROM g ORDER BY id"), "1,7000;2,7000;3,7000", "{arquivo}");
+        assert!(caida.ver("DBCC CHECKDB").ends_with(",OK"), "{arquivo}: {}", caida.ver("DBCC CHECKDB"));
+        // O mesmo nome volta a poder ser usado, com a chave valendo.
+        b.run(&mut s, "CREATE TABLE nova(id int NOT NULL PRIMARY KEY); INSERT nova VALUES (1); CREATE INDEX iv ON t(v)");
+        assert_eq!(b.erro(&mut s, "INSERT nova VALUES (1)"), 2627, "{arquivo}");
+        assert_eq!(b.ver("SELECT COUNT(*) FROM t WHERE v = 20"), "2", "{arquivo}");
+        b.confere_queda("SELECT id FROM nova", "1");
+    }
+}
+
+/// COR-59: DROP TABLE recusado dentro de transação já tem registro no log. A tabela e o que vier depois seguem valendo.
+#[test]
+#[cfg(windows)]
+fn drop_recusado_em_transacao_nao_apaga_a_tabela() {
+    const LINHAS: &str = "SELECT id, v FROM t ORDER BY id";
+    for (fim, esperado) in [("COMMIT", "1,10;2,21;3,30"), ("ROLLBACK", "1,10;2,20"), ("", "1,10;2,20")] {
+        let b = Banco::novo("drop_recusado", 256, "CREATE TABLE t(id int NOT NULL PRIMARY KEY, v int); INSERT t VALUES (1, 10), (2, 20)");
+        let mut a = b.engine.new_session();
+        b.run(&mut a, "BEGIN TRAN");
+        let preso = prender(&b, "catalog_meta.json");
+        assert_ne!(b.erro(&mut a, "DROP TABLE t"), 0, "{fim}");
+        drop(preso);
+        b.run(&mut a, &format!("INSERT t VALUES (3, 30); UPDATE t SET v = 21 WHERE id = 2; {fim}"));
+        if !fim.is_empty() {
+            assert_eq!(b.ver(LINHAS), esperado, "{fim}");
+        }
+        b.engine.wal.lock().unwrap().flush().unwrap();
+        b.confere_queda(LINHAS, esperado);
+        let caida = Banco::abrir(b.copia(), 256);
+        assert!(caida.ver("DBCC CHECKDB").ends_with(",OK"), "{fim}: {}", caida.ver("DBCC CHECKDB"));
+        assert_eq!(caida.erro(&mut caida.engine.new_session(), "INSERT t VALUES (1, 99)"), 2627, "{fim}");
+    }
+}
+
+/// COR-59: o que outro DDL recusado deixa na memória chega ao disco no COMMIT seguinte, e as linhas confirmadas não somem.
+#[test]
+#[cfg(windows)]
+fn catalogo_pendente_e_gravado_no_commit_seguinte() {
+    let b = Banco::novo("pendente", 256, "CREATE TABLE t(id int NOT NULL PRIMARY KEY); INSERT t VALUES (1)");
+    let mut s = b.engine.new_session();
+    let preso = prender(&b, "catalog_meta.json");
+    assert_ne!(b.erro(&mut s, "CREATE PROCEDURE p AS SELECT 5"), 0);
+    drop(preso);
+    b.run(&mut s, "INSERT t VALUES (2)");
+    let agora = b.ver("SELECT COUNT(*) FROM sys.procedures");
+    let caida = Banco::abrir(b.copia(), 256);
+    assert_eq!(caida.ver("SELECT COUNT(*) FROM sys.procedures"), agora, "a memória e o disco discordam");
+    assert_eq!(caida.ver("SELECT id FROM t ORDER BY id"), "1;2");
+}
+
+/// Sem queda e reaberta depois de parada limpa: o resultado é o mesmo, e o CHECKDB fica limpo.
+#[cfg(windows)]
+#[track_caller]
+fn confere_queda_e_parada(b: &mut Banco, sql: &str, esperado: &str) {
+    for dir in [b.copia(), { parar(b); b.copia() }] {
+        let aberto = Banco::abrir(dir, b.paginas);
+        assert_eq!(aberto.ver(sql), esperado);
+        assert!(aberto.ver("DBCC CHECKDB").ends_with(",OK"), "{}", aberto.ver("DBCC CHECKDB"));
+    }
+}
+
+/// COR-67: o ROLLBACK que não conseguiu gravar não é desfeito de novo por cima do que outra sessão confirmou.
+#[test]
+#[cfg(windows)]
+fn rollback_sem_gravacao_nao_apaga_commit_posterior() {
+    let mut b = Banco::novo("abort_pendente", 256, "CREATE TABLE t(id int NOT NULL PRIMARY KEY, v int); INSERT t VALUES (1, 10); CHECKPOINT");
+    let preso = prender(&b, "catalog.json");
+    assert_ne!(b.erro(&mut b.engine.new_session(), "CREATE TABLE nova(id int)"), 0);
+    assert_ne!(b.erro(&mut b.engine.new_session(), "UPDATE t SET v = 20 WHERE id = 1"), 0);
+    drop(preso);
+    b.run(&mut b.engine.new_session(), "UPDATE t SET v = 30 WHERE id = 1");
+    confere_queda_e_parada(&mut b, "SELECT v FROM t", "30");
+}
+
+/// COR-67: ROLLBACK de DDL com o catálogo preso não perde linhas, nem antes nem depois de uma queda.
+#[test]
+#[cfg(windows)]
+fn rollback_de_ddl_com_catalogo_preso_nao_perde_linhas() {
+    const ESTADO: &str = "SELECT id, v FROM t ORDER BY id";
+    for arquivo in ["catalog_meta.json", "catalog.json"] {
+        for ddl in ["DROP TABLE t", "CREATE TABLE n(id int)", "ALTER TABLE t ALTER COLUMN v bigint", "CREATE INDEX iv ON t(v)"] {
+            let mut b = Banco::novo("ddl_volta", 256, "CREATE TABLE t(id int NOT NULL PRIMARY KEY, v int); INSERT t VALUES (1, 10), (2, 20); CHECKPOINT");
+            let mut a = b.engine.new_session();
+            b.run(&mut a, &format!("BEGIN TRAN; {ddl}"));
+            let preso = prender(&b, arquivo);
+            let _ = b.erro(&mut a, "ROLLBACK");
+            drop(preso);
+            assert_eq!(b.ver(ESTADO), "1,10;2,20", "{arquivo}: {ddl}");
+            assert_eq!(b.ver("SELECT name FROM sys.tables"), "t", "{arquivo}: {ddl}");
+            let caida = Banco::abrir(b.copia(), 256);
+            assert_eq!(caida.ver(ESTADO), "1,10;2,20", "queda, {arquivo}: {ddl}");
+            assert_eq!(caida.ver("SELECT name FROM sys.tables"), "t", "queda, {arquivo}: {ddl}");
+            b.run(&mut b.engine.new_session(), "INSERT t VALUES (3, 30)");
+            b.engine.close_session(&mut a);
+            // CREATE INDEX não vai ao log: some do disco na primeira gravação depois que o arquivo é solto.
+            let caida = Banco::abrir(b.copia(), 256);
+            assert_eq!(caida.ver("SELECT COUNT(*) FROM sys.indexes WHERE name = 'iv'"), "0", "{arquivo}: {ddl}");
+            confere_queda_e_parada(&mut b, ESTADO, "1,10;2,20;3,30");
+        }
+    }
+}
+
+/// COR-67: ROLLBACK que parou no meio não é confirmado na segunda tentativa nem no fim da sessão.
+#[test]
+#[cfg(windows)]
+fn rollback_pela_metade_nao_e_confirmado_depois() {
+    let mut b = Banco::novo("metade", 256, "CREATE TABLE t(id int NOT NULL PRIMARY KEY, v int); INSERT t VALUES (1, 10); CREATE USER u WITHOUT LOGIN");
+    let mut a = b.engine.new_session();
+    b.run(&mut a, "BEGIN TRAN; UPDATE t SET v = 99; GRANT SELECT ON t TO u");
+    let preso = prender(&b, "security.json");
+    assert_ne!(b.erro(&mut a, "ROLLBACK"), 0);
+    drop(preso);
+    let _ = b.erro(&mut a, "ROLLBACK");
+    b.engine.close_session(&mut a);
+    confere_queda_e_parada(&mut b, "SELECT v FROM t", "10");
+}
+
+/// COR-67: a falha do log na expulsão de página durante o ROLLBACK bloqueia a leitura até reabrir.
+#[test]
+#[cfg(windows)]
+fn rollback_maior_que_o_cache_com_log_preso_bloqueia_a_leitura() {
+    const SOMA: &str = "SELECT COUNT(*), SUM(v) FROM t";
+    let linhas: Vec<_> = (1..=60).map(|id| format!("({id}, 1, '{}')", "a".repeat(2500))).collect();
+    for sql in ["UPDATE t SET v = 99", "DELETE FROM t", "INSERT t SELECT id + 100, v, p FROM t"] {
+        let mut b = Banco::novo("volta_expulsa", 16, &format!("CREATE TABLE t(id int NOT NULL, v int, p varchar(8000)); INSERT t VALUES {}; CHECKPOINT", linhas.join(",")));
+        let mut a = b.engine.new_session();
+        b.run(&mut a, &format!("BEGIN TRAN; {sql}"));
+        let preso = prender_log(&b);
+        assert_ne!(b.erro(&mut a, "ROLLBACK"), 0, "{sql}");
+        drop(preso);
+        let r = b.ver(SOMA);
+        assert!(r.contains("ROLLBACK interrompido"), "{sql}: {r}");
+        confere_queda_e_parada(&mut b, SOMA, "60,60");
+    }
+}
+
+/// COR-67: DROP INDEX recusado não tira o índice, nem agora nem depois de uma queda.
+#[test]
+#[cfg(windows)]
+fn drop_index_com_arquivo_preso_nao_vale() {
+    const INDICES: &str = "SELECT COUNT(*) FROM sys.indexes WHERE name = 'iv'";
+    for arquivo in ["catalog_meta.json", "indexes.json"] {
+        let mut b = Banco::novo("drop_index", 256, "CREATE TABLE t(id int NOT NULL PRIMARY KEY, v int); INSERT t VALUES (1, 10); CREATE UNIQUE INDEX iv ON t(v); CHECKPOINT");
+        let preso = prender(&b, arquivo);
+        assert_ne!(b.erro(&mut b.engine.new_session(), "DROP INDEX iv ON t"), 0, "{arquivo}");
+        assert_eq!(b.ver(INDICES), "1", "{arquivo}: preso");
+        drop(preso);
+        assert_eq!(b.ver(INDICES), "1", "{arquivo}: solto");
+        assert_eq!(b.ver("SELECT id FROM t WHERE v = 10"), "1", "{arquivo}");
+        assert_eq!(b.erro(&mut b.engine.new_session(), "INSERT t VALUES (2, 10)"), 2601, "{arquivo}");
+        confere_queda_e_parada(&mut b, INDICES, "1");
+    }
+}
+
+/// COR-67: DELETE recusado não tira a linha da busca pelo índice.
+#[test]
+#[cfg(windows)]
+fn delete_recusado_nao_tira_a_linha_do_indice() {
+    // Uma linha pequena e uma grande por página e cache de 8: o registro do DELETE é curto, e a expulsão vem antes de o buffer do log encher.
+    let linhas: Vec<_> = (1..=24).map(|id| format!("({id}, 1, 'x'), ({}, 0, '{}')", id + 100, "g".repeat(6000))).collect();
+    let mut b = Banco::novo("delete_recusado", 8, &format!("CREATE TABLE t(id int NOT NULL PRIMARY KEY, v int, p varchar(8000)); INSERT t VALUES {}; CHECKPOINT", linhas.join(",")));
+    let mut a = b.engine.new_session();
+    b.run(&mut a, "BEGIN TRAN");
+    let preso = prender_log(&b);
+    assert_ne!(b.erro(&mut a, "DELETE FROM t WHERE v = 1"), 0);
+    let mut linhas_de = |sql: &str| {
+        b.engine.execute_in_session_strict(&mut a, sql).unwrap_or_else(|e| panic!("{sql}: {e}")).rows.iter().map(|l| l.join(",")).collect::<Vec<_>>()
+    };
+    let na_tabela = linhas_de("SELECT id FROM t WHERE v = 1 ORDER BY id");
+    assert!(!na_tabela.is_empty());
+    for id in na_tabela {
+        assert_eq!(linhas_de(&format!("SELECT id FROM t WHERE id = {id}")), std::slice::from_ref(&id), "linha {id} fora do índice");
+    }
+    drop(preso);
+    b.engine.close_session(&mut a);
+    confere_queda_e_parada(&mut b, "SELECT COUNT(*) FROM t", "48");
+}
+
+/// COR-67: ROLLBACK a um savepoint com o catálogo preso não perde a tabela numa queda.
+#[test]
+#[cfg(windows)]
+fn rollback_a_savepoint_com_catalogo_preso_nao_perde_a_tabela() {
+    let b = Banco::novo("ddl_ponto", 256, "CREATE TABLE t(id int NOT NULL PRIMARY KEY); INSERT t VALUES (1); CHECKPOINT");
+    let mut a = b.engine.new_session();
+    b.run(&mut a, "BEGIN TRAN; SAVE TRAN s; DROP TABLE t");
+    let preso = prender(&b, "catalog_meta.json");
+    let _ = b.erro(&mut a, "ROLLBACK TRAN s");
+    drop(preso);
+    b.engine.wal.lock().unwrap().flush().unwrap();
+    b.confere_queda("SELECT id FROM t", "1");
+}
+
+/// Queda com o motor aberto: vale o esperado, e o CHECKDB fica limpo.
+#[cfg(windows)]
+#[track_caller]
+fn confere_queda_limpa(b: &Banco, sql: &str, esperado: &str) {
+    b.confere_queda(sql, esperado);
+    let r = Banco::abrir(b.copia(), b.paginas).ver("DBCC CHECKDB");
+    assert!(r.ends_with(",OK"), "{r}");
+}
+
+/// COR-67: depois de um ROLLBACK que não gravou o Abort, o GRANT/DENY avulso o grava antes, e a queda não desfaz o DENY.
+#[test]
+#[cfg(windows)]
+fn deny_depois_de_rollback_pendente_sobrevive_a_queda() {
+    const ESTADO: &str = "SELECT p.state_desc FROM sys.database_permissions p JOIN sys.database_principals u \
+        ON u.principal_id = p.grantee_principal_id WHERE u.name = 'u' AND p.permission_name = 'SELECT'";
+    let b = Banco::novo("deny_pendente", 256, "CREATE TABLE t(id int); CREATE USER u WITHOUT LOGIN; CHECKPOINT");
+    let mut a = b.engine.new_session();
+    b.run(&mut a, "BEGIN TRAN; GRANT SELECT ON t TO u; CREATE TABLE n(id int)");
+    let preso = prender(&b, "catalog_meta.json");
+    b.run(&mut a, "ROLLBACK");
+    assert_ne!(b.erro(&mut b.engine.new_session(), "DENY SELECT ON t TO u"), 0);
+    assert_eq!(b.ver(ESTADO), "", "o DENY recusado não pode ter efeito");
+    drop(preso);
+    b.run(&mut b.engine.new_session(), "DENY SELECT ON t TO u");
+    confere_queda_limpa(&b, ESTADO, "DENY");
+}
+
+/// COR-67: a tabela apagada depois de um ROLLBACK pendente não volta numa queda.
+#[test]
+#[cfg(windows)]
+fn drop_table_depois_de_rollback_pendente_sobrevive_a_queda() {
+    for (depois, esperado) in [("DROP TABLE t", ""), ("DROP TABLE t; SELECT 7 AS id INTO t", "t")] {
+        let b = Banco::novo("drop_pendente", 256, "CREATE TABLE t(id int); INSERT t VALUES (1); CHECKPOINT");
+        let mut a = b.engine.new_session();
+        b.run(&mut a, "BEGIN TRAN; DROP TABLE t");
+        let preso = prender(&b, "catalog_meta.json");
+        b.run(&mut a, "ROLLBACK");
+        assert_ne!(b.erro(&mut b.engine.new_session(), "DROP TABLE t"), 0);
+        assert_eq!(b.ver("SELECT id FROM t"), "1", "o DROP recusado não pode ter efeito");
+        drop(preso);
+        b.run(&mut b.engine.new_session(), depois);
+        confere_queda_limpa(&b, "SELECT name FROM sys.tables", esperado);
+        if !esperado.is_empty() {
+            confere_queda_limpa(&b, "SELECT id FROM t", "7");
+        }
+    }
+}
+
+/// COR-67: repetir o ROLLBACK a um savepoint com o catálogo preso não grava o RollbackTo antes do catálogo.
+#[test]
+#[cfg(windows)]
+fn rollback_a_savepoint_repetido_nao_perde_a_tabela() {
+    let b = Banco::novo("ponto_repetido", 256, "CREATE TABLE t(id int NOT NULL PRIMARY KEY); INSERT t VALUES (1); CHECKPOINT");
+    let mut a = b.engine.new_session();
+    b.run(&mut a, "BEGIN TRAN; SAVE TRAN s; DROP TABLE t");
+    let preso = prender(&b, "catalog_meta.json");
+    assert_ne!(b.erro(&mut a, "ROLLBACK TRAN s"), 0);
+    let _ = b.erro(&mut a, "ROLLBACK TRAN s");
+    b.engine.wal.lock().unwrap().flush().unwrap();
+    confere_queda_limpa(&b, "SELECT id FROM t", "1");
+    drop(preso);
+    b.run(&mut a, "ROLLBACK TRAN s");
+    b.engine.wal.lock().unwrap().flush().unwrap();
+    confere_queda_limpa(&b, "SELECT id FROM t", "1");
+}
+
+/// COR-67: desfazer um DROP INDEX sem poder ler a tabela não deixa o índice vazio respondendo.
+#[test]
+#[cfg(windows)]
+fn drop_index_desfeito_sem_log_nao_responde_com_indice_vazio() {
+    let linhas: Vec<_> = (1..=60).map(|id| format!("({id}, {id}, '{}')", "a".repeat(2500))).collect();
+    let mut b = Banco::novo("indice_vazio", 16, &format!(
+        "CREATE TABLE t(id int NOT NULL, v int, p varchar(8000)); INSERT t VALUES {}; CREATE INDEX iv ON t(v); CHECKPOINT", linhas.join(",")));
+    let mut a = b.engine.new_session();
+    b.run(&mut a, "BEGIN TRAN; DROP INDEX iv ON t; UPDATE t SET p = 'b' WHERE id = 1");
+    let preso = prender_log(&b);
+    let _ = b.erro(&mut a, "ROLLBACK");
+    drop(preso);
+    for v in [1, 30, 60] {
+        let r = b.ver(&format!("SELECT id FROM t WHERE v = {v}"));
+        assert!(r.starts_with("erro") || r == v.to_string(), "v = {v}: {r:?}");
+    }
+    confere_queda_e_parada(&mut b, "SELECT id FROM t WHERE v = 30", "30");
+}
+
+/// COR-67: desfazer só linhas não regrava o catálogo.
+#[test]
+fn rollback_de_linhas_nao_grava_o_catalogo() {
+    let b = Banco::novo("so_linhas", 256, "CREATE TABLE t(id int NOT NULL PRIMARY KEY, v int); INSERT t VALUES (1, 10); \
+        CREATE TABLE i(id int IDENTITY, v int UNIQUE); INSERT i VALUES (1); CHECKPOINT");
+    let arquivo = b.dir.join("catalog_meta.json");
+    let estado = || (std::fs::read(&arquivo).unwrap(), std::fs::metadata(&arquivo).unwrap().modified().unwrap());
+    let antes = estado();
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    assert_eq!(b.erro(&mut b.engine.new_session(), "INSERT t VALUES (1, 99)"), 2627);
+    b.run(&mut b.engine.new_session(), "BEGIN TRAN; UPDATE t SET v = 20; DELETE t; INSERT t VALUES (2, 2); ROLLBACK");
+    b.run(&mut b.engine.new_session(), "BEGIN TRAN; SAVE TRAN s; UPDATE t SET v = 20; ROLLBACK TRAN s; ROLLBACK");
+    // O contador IDENTITY adiado também não: espera o próximo COMMIT.
+    assert_eq!(b.erro(&mut b.engine.new_session(), "INSERT i VALUES (1)"), 2627);
+    b.run(&mut b.engine.new_session(), "BEGIN TRAN; SAVE TRAN s; INSERT i VALUES (2); ROLLBACK TRAN s; ROLLBACK");
+    assert!(estado() == antes, "catalog_meta.json foi regravado");
+}
+
+/// COR-67: o CHECKPOINT grava o Abort que ficou pendente.
+#[test]
+#[cfg(windows)]
+fn checkpoint_grava_o_abort_pendente() {
+    let mut b = Banco::novo("abort_checkpoint", 256, "CREATE TABLE t(id int); INSERT t VALUES (1); CHECKPOINT");
+    let mut a = b.engine.new_session();
+    b.run(&mut a, "BEGIN TRAN; DROP TABLE t");
+    let preso = prender(&b, "catalog_meta.json");
+    b.run(&mut a, "ROLLBACK");
+    drop(preso);
+    let abortadas = |b: &Banco| format!("{:?}", b.engine.wal.lock().unwrap().read_all().unwrap()).matches("Abort").count();
+    assert_eq!(abortadas(&b), 0);
+    b.run(&mut b.engine.new_session(), "CHECKPOINT");
+    assert_eq!(abortadas(&b), 1);
+    confere_queda_e_parada(&mut b, "SELECT id FROM t", "1");
+}
+
+/// COR-67: o que muda o catálogo ou as permissões sem COMMIT grava antes o ROLLBACK pendente. Recusado, não tem efeito.
+#[test]
+#[cfg(windows)]
+fn comando_avulso_depois_de_rollback_pendente_sobrevive_a_queda() {
+    const GRANTS: &str = "SELECT COUNT(*) FROM sys.database_permissions p JOIN sys.database_principals u \
+        ON u.principal_id = p.grantee_principal_id WHERE u.name IN ('u', 'w') AND p.permission_name = 'SELECT'";
+    const PERMISSOES: &str = "CREATE TABLE t(id int); CREATE USER u WITHOUT LOGIN; GRANT SELECT ON t TO u";
+    const REVOKE: &str = "REVOKE SELECT ON t FROM u; CREATE TABLE n(id int)";
+    const BANCO: &str = "CREATE DATABASE d; CREATE TABLE d.dbo.t(id int); INSERT d.dbo.t VALUES (1)";
+    let mut falhas = Vec::new();
+    for (antes, desfeito, avulso, depois, sql, esperado) in [
+        (PERMISSOES, REVOKE, "DROP USER u", "CREATE USER u WITHOUT LOGIN", GRANTS, "0"),
+        (PERMISSOES, REVOKE, "EXEC sp_dropuser 'u'", "CREATE USER u WITHOUT LOGIN", GRANTS, "0"),
+        (PERMISSOES, REVOKE, "ALTER USER u WITH NAME = w", "", GRANTS, "1"),
+        (BANCO, "DROP TABLE d.dbo.t", "DROP DATABASE d", "CREATE DATABASE d", "SELECT COUNT(*) FROM d.sys.tables", "0"),
+        (BANCO, "DROP TABLE d.dbo.t", "ALTER DATABASE d MODIFY NAME = e", "", "SELECT id FROM e.dbo.t", "1"),
+        ("CREATE SCHEMA s; CREATE SEQUENCE dbo.q AS int START WITH 1 INCREMENT BY 1", "ALTER SCHEMA s TRANSFER dbo.q", "SELECT NEXT VALUE FOR dbo.q", "",
+            "SELECT NEXT VALUE FOR dbo.q", "2"),
+        ("CREATE TABLE t(id int IDENTITY(50, 1), v int); INSERT t VALUES (1)", "DROP TABLE t", "DBCC CHECKIDENT('t', RESEED, 5)", "",
+            "SELECT IDENT_CURRENT('t')", "5"),
+    ] {
+        let b = Banco::novo("avulso", 256, &format!("{antes}; CHECKPOINT"));
+        let mut a = b.engine.new_session();
+        b.run(&mut a, &format!("BEGIN TRAN; {desfeito}"));
+        let preso = prender(&b, "catalog_meta.json");
+        b.run(&mut a, "ROLLBACK");
+        let recusado = b.erro(&mut b.engine.new_session(), avulso) != 0;
+        drop(preso);
+        let mut s = b.engine.new_session();
+        let erros = (if recusado { b.erro(&mut s, avulso) } else { 0 }, if depois.is_empty() { 0 } else { b.erro(&mut s, depois) });
+        let depois_da_queda = Banco::abrir(b.copia(), 256).ver(sql);
+        if recusado && erros == (0, 0) && depois_da_queda == esperado {
+            confere_queda_limpa(&b, sql, esperado);
+        } else {
+            falhas.push(format!("{avulso}: recusado={recusado} erros={erros:?} depois da queda={depois_da_queda:?}, esperado={esperado:?}"));
+        }
+    }
+    assert!(falhas.is_empty(), "{falhas:#?}");
+}
+
+/// COR-67: os Aborts pendentes vão ao log na ordem de chegada. Uma queda entre eles não recoloca a linha que outro já tirou.
+#[test]
+#[cfg(windows)]
+fn aborts_pendentes_vao_ao_log_na_ordem_de_chegada() {
+    const LINHAS: &str = "SELECT id, v FROM t";
+    let b = Banco::novo("ordem_aborts", 256, "CREATE TABLE t(id int NOT NULL PRIMARY KEY, v int); CREATE TABLE y(id int); INSERT t VALUES (1, 10); CHECKPOINT");
+    let preso = prender(&b, "catalog_meta.json");
+    assert_ne!(b.erro(&mut b.engine.new_session(), "CREATE PROCEDURE p AS SELECT 1"), 0);
+    for sql in ["UPDATE t SET v = 20 WHERE id = 1", "DELETE t WHERE id = 1"] {
+        let mut s = b.engine.new_session();
+        b.run(&mut s, &format!("BEGIN TRAN; {sql}"));
+        b.run(&mut s, "ROLLBACK");
+    }
+    drop(preso);
+    b.run(&mut b.engine.new_session(), "INSERT y VALUES (1)");
+    let log = b.engine.wal.lock().unwrap().read_all().unwrap();
+    let aborts: Vec<_> = log.iter().enumerate().filter(|(_, r)| r.rtype == cassql_wal::WalRecordType::Abort).collect();
+
+    let dir = b.copia();
+    cortar_wal(&dir, log.len() - aborts[0].0 - 1);
+    let conferida = pasta("copia");
+    copiar(&dir, &conferida);
+    b.confere_pasta(dir, LINHAS, "1,10");
+    let r = Banco::abrir(conferida, 256).ver("DBCC CHECKDB");
+    assert!(r.ends_with(",OK"), "{r}");
+
+    let ordem: Vec<_> = aborts.iter().map(|(_, r)| r.txn_id).collect();
+    assert!(ordem.len() == 2 && ordem[0] < ordem[1], "{ordem:?}");
+    confere_queda_limpa(&b, LINHAS, "1,10");
 }

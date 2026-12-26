@@ -667,8 +667,9 @@ impl RaftStateMachine<Types> for StateMachine {
             }
             if let Some(prepared) = snapshot.prepared.as_mut() { prepared.begin_publication(); }
             let published = snapshot.publish(dir, manifest)?;
+            // Sem marca de aplicação: o motor novo fica em outra pasta e entra por uma troca só. Até `persist_snapshot`, valem o
+            // estado, a imagem e o log anteriores, e depois de uma queda a recuperação refaz o motor inteiro por eles.
             progress.recovery = None;
-            progress.applying = Some(last.index);
             write_metadata(&dir.join(STATE_FILE), &cipher, STATE_AAD, &progress)?;
             let leader = last.committed_leader_id();
             let epoch = LeaderEpoch { term: leader.term, node_id: leader.node_id };
@@ -677,7 +678,6 @@ impl RaftStateMachine<Types> for StateMachine {
             } else {
                 applier.restore_snapshot(last.index, epoch, &mut snapshot.file)?;
             }
-            progress.applying = None;
             progress.last_applied = Some(last);
             progress.membership = meta.last_membership;
             progress.replacements = published.manifest.replacements.clone();
@@ -855,6 +855,309 @@ mod tests {
         let entries = open().try_get_log_entries(..).await.unwrap();
         assert_eq!(entries.iter().map(|entry| entry.log_id).collect::<Vec<_>>(), vec![suffix]);
         assert_eq!(std::fs::read(dir.join("applied.fixture")).unwrap(), bytes);
+    }
+
+    /// Queda em cada ponto entre a escrita do log, o fsync e a troca de `hard.raft`: o nó volta com tudo o que confirmou, sem a
+    /// entrada que não chegou a confirmar, e aceita essa mesma posição de novo.
+    #[tokio::test]
+    async fn queda_entre_o_log_e_o_estado_descarta_so_o_que_nao_foi_confirmado() {
+        use openraft::storage::{IOFlushed, RaftLogStorage};
+
+        struct Fixture;
+        struct Replay;
+        impl crate::SnapshotRecovery for Replay {
+            fn apply(&mut self, _: u64, _: LeaderEpoch, _: Option<&[u8]>) {}
+            fn checkpoint(&mut self) -> io::Result<Option<crate::RecoveryProof>> { Ok(None) }
+            fn preserve_checkpoint(&mut self) {}
+            fn publish(self: Box<Self>, _: u64, _: LeaderEpoch) -> io::Result<()> { Ok(()) }
+        }
+        impl Applier for Fixture {
+            fn apply(&self, _: u64, _: &[u8]) {}
+            fn snapshots_enabled(&self) -> bool { true }
+            fn capture_snapshot(&self, output: &mut dyn Write) -> io::Result<bool> { output.write_all(&[7; 64]).map(|()| true) }
+            fn prepare_recovery(&self, _: File, _: LeaderEpoch) -> io::Result<Box<dyn crate::SnapshotRecovery>> { Ok(Box::new(Replay)) }
+        }
+        let open = |dir: &Path| Arc::new(DirectoryLock::open(dir, tokio::sync::oneshot::channel().0).unwrap());
+        let root = std::env::temp_dir().join(format!("cassql_raft_queda_{}", Uuid::new_v4()));
+        let cipher = Arc::new(Aes256GcmCipher::generate());
+        let nodes = std::collections::BTreeMap::from([(1, BasicNode::default())]);
+        let vote = Vote::new_committed(1, 1);
+        let id = |index| LogId::new(vote.leader_id().to_committed(), index);
+        let sql = |index: u64| Entry { log_id: id(index), payload: EntryPayload::Normal(Payload::Sql(vec![b'x'; 2000])) };
+        let base = root.join("base");
+        let (synced, written) = {
+            let directory = open(&base);
+            directory.bootstrap(1, &cipher).unwrap();
+            let (mut log, _) = LogStore::open(directory.clone(), cipher.clone(), None).unwrap();
+            let mut state = StateMachine::open(directory.clone(), cipher.clone(), Arc::new(Fixture)).unwrap();
+            let members = Membership::new(vec![[1].into_iter().collect()], nodes.clone()).unwrap();
+            log.save_vote(&vote).await.unwrap();
+            log.append([Entry::new_membership(id(0), members.clone()), sql(1), sql(2)], IOFlushed::noop()).await.unwrap();
+            log.save_committed(Some(id(2))).await.unwrap();
+            state.apply_entry(Entry::new_membership(id(0), members)).await.unwrap();
+            state.capture().await.unwrap().unwrap().build_snapshot().await.unwrap();
+            let synced = std::fs::read(base.join("log.raft")).unwrap();
+            // O registro chega ao arquivo, e a troca de hard.raft falha: `append` devolve erro e nada é confirmado.
+            std::fs::create_dir(base.join("hard.tmp")).unwrap();
+            assert!(log.append([sql(3)], IOFlushed::noop()).await.is_err());
+            std::fs::remove_dir(base.join("hard.tmp")).unwrap();
+            (synced, std::fs::read(base.join("log.raft")).unwrap())
+        };
+        assert!(written.starts_with(&synced) && written.len() > synced.len() + 2000);
+        let copy = |name: &str, log: &[u8]| {
+            let dir = root.join(name);
+            std::fs::create_dir(&dir).unwrap();
+            for entry in std::fs::read_dir(&base).unwrap().flatten().filter(|entry| entry.file_name() != "node.lock") {
+                std::fs::copy(entry.path(), dir.join(entry.file_name())).unwrap();
+            }
+            std::fs::write(dir.join("log.raft"), log).unwrap();
+            dir
+        };
+
+        let header = synced.len() + 8;
+        let torn = |len: usize, fill: u8| { let mut bytes = written[..len].to_vec(); bytes.resize(written.len(), fill); bytes };
+        let mut failures = Vec::new();
+        for (point, bytes) in [
+            ("antes da escrita", synced.clone()), ("cabeçalho pela metade", written[..synced.len() + 5].to_vec()),
+            ("só o cabeçalho", written[..header].to_vec()), ("registro pela metade", written[..header + 900].to_vec()),
+            ("tamanho no disco, conteúdo não", torn(header + 900, 0)), ("setor antigo no meio", torn(header + 512, 0xA5)),
+            ("lixo no lugar do registro", torn(synced.len(), 9)), ("antes do fsync", written[..written.len() - 1].to_vec()),
+            ("entre o fsync e hard.raft", written.clone()),
+        ] {
+            let dir = copy(point, &bytes);
+            let mut result = Ok(());
+            for _ in 0..2 {
+                result = match StateMachine::recover(open(&dir), cipher.clone(), Arc::new(Fixture), &nodes, false) {
+                    Err(error) => Err(error.to_string()),
+                    Ok((state, mut log)) => {
+                        assert_eq!(state.last_applied(), Some(id(2)), "{point}");
+                        assert_eq!(log.get_log_state().await.unwrap().last_log_id, Some(id(2)), "{point}");
+                        assert_eq!(std::fs::read(dir.join("log.raft")).unwrap(), synced, "{point}");
+                        Ok(())
+                    }
+                };
+            }
+            if result.is_ok() {
+                let (_, mut log) = StateMachine::recover(open(&dir), cipher.clone(), Arc::new(Fixture), &nodes, false).unwrap();
+                log.append([sql(3)], IOFlushed::noop()).await.unwrap();
+                assert_eq!(log.get_log_state().await.unwrap().last_log_id, Some(id(3)), "{point}");
+            }
+            eprintln!("cauda: {point}: {}", result.as_ref().err().map_or("ok", String::as_str));
+            if result.is_err() { failures.push(point); }
+        }
+
+        // Dano na parte sincronizada continua recusado, e a cauda fica no lugar.
+        let mut damaged = written.clone();
+        damaged[synced.len() / 2] ^= 1;
+        let dir = copy("dano", &damaged);
+        let error = StateMachine::recover(open(&dir), cipher.clone(), Arc::new(Fixture), &nodes, false).err().unwrap().to_string();
+        assert!(error.contains("CRC inválido"), "{error}");
+        assert_eq!(std::fs::read(dir.join("log.raft")).unwrap(), damaged);
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(failures.is_empty(), "o nó não voltou: {failures:?}");
+    }
+
+    /// Queda em cada ponto da instalação de um snapshot, com o último commit gravado ou perdido: o nó volta pela recuperação, duas
+    /// vezes seguidas, e cada entrada é refeita uma vez só.
+    #[tokio::test]
+    async fn queda_na_instalacao_do_snapshot_reabre_o_no() {
+        use openraft::storage::{IOFlushed, RaftLogStorage};
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct Fixture { copy: Mutex<Option<(PathBuf, PathBuf)>>, replayed: Arc<Mutex<Vec<u64>>> }
+        struct Replay(Arc<Mutex<Vec<u64>>>);
+        impl crate::SnapshotRecovery for Replay {
+            fn apply(&mut self, index: u64, _: LeaderEpoch, _: Option<&[u8]>) { self.0.lock().unwrap().push(index); }
+            fn checkpoint(&mut self) -> io::Result<Option<crate::RecoveryProof>> { Ok(None) }
+            fn preserve_checkpoint(&mut self) {}
+            fn publish(self: Box<Self>, _: u64, _: LeaderEpoch) -> io::Result<()> { Ok(()) }
+        }
+        impl Applier for Fixture {
+            fn apply(&self, _: u64, _: &[u8]) {}
+            fn snapshots_enabled(&self) -> bool { true }
+            fn capture_snapshot(&self, output: &mut dyn Write) -> io::Result<bool> { output.write_all(&[7; 64]).map(|()| true) }
+            fn restore_snapshot(&self, _: u64, _: LeaderEpoch, _: &mut dyn Read) -> io::Result<()> {
+                // O disco como fica se o processo morrer enquanto o motor é trocado.
+                let (from, to) = self.copy.lock().unwrap().take().unwrap();
+                copy(&from, &to);
+                Ok(())
+            }
+            fn prepare_recovery(&self, _: File, _: LeaderEpoch) -> io::Result<Box<dyn crate::SnapshotRecovery>> {
+                self.replayed.lock().unwrap().clear();
+                Ok(Box::new(Replay(self.replayed.clone())))
+            }
+        }
+        fn copy(from: &Path, to: &Path) {
+            std::fs::create_dir_all(to).unwrap();
+            for entry in std::fs::read_dir(from).unwrap().flatten().filter(|entry| entry.file_name() != "node.lock") {
+                std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+            }
+        }
+
+        let open = |dir: &Path| Arc::new(DirectoryLock::open(dir, tokio::sync::oneshot::channel().0).unwrap());
+        let root = std::env::temp_dir().join(format!("cassql_raft_instala_{}", Uuid::new_v4()));
+        let cipher = Arc::new(Aes256GcmCipher::generate());
+        let nodes = std::collections::BTreeMap::from([(1, BasicNode::default())]);
+        let members = Membership::new(vec![[1].into_iter().collect()], nodes.clone()).unwrap();
+        let vote = Vote::new_committed(1, 1);
+        let id = |index| LogId::new(vote.leader_id().to_committed(), index);
+        let sql = |index: u64| Entry { log_id: id(index), payload: EntryPayload::Normal(Payload::Sql(vec![b'x'; 200])) };
+
+        let meta = SnapshotMeta { last_log_id: Some(id(10)), last_membership: StoredMembershipOf::<Types>::new(Some(id(0)), members.clone()) };
+        let received = |dir: &Path| {
+            let mut snapshot = SnapshotFile::stage(dir).unwrap();
+            let bytes = b"imagem do lider";
+            snapshot.file.write_all(bytes).unwrap();
+            snapshot.manifest = Some(SnapshotManifest { meta: meta.clone(), len: bytes.len() as u64, digest: Sha256::digest(bytes).into(), format: 1,
+                replacements: Vec::new(), shard_records: Default::default() });
+            snapshot
+        };
+
+        // (caso, pasta, última aplicada na volta, entradas refeitas)
+        let mut cases = Vec::new();
+        for (saved, last) in [(false, 4), (true, 4), (false, 12)] {
+            let name = format!("log até {last}, commit {}", if saved { "gravado" } else { "perdido" });
+            let at = |point: &str| root.join(format!("{point}-{saved}-{last}"));
+            let base = at("base");
+            let directory = open(&base);
+            directory.bootstrap(1, &cipher).unwrap();
+            let (mut log, _) = LogStore::open(directory.clone(), cipher.clone(), None).unwrap();
+            let applier = Arc::new(Fixture::default());
+            let mut state = StateMachine::open(directory.clone(), cipher.clone(), applier.clone()).unwrap();
+            log.save_vote(&vote).await.unwrap();
+            let entries: Vec<_> = std::iter::once(Entry::new_membership(id(0), members.clone())).chain((1..=last).map(sql)).collect();
+            log.append(entries, IOFlushed::noop()).await.unwrap();
+            log.save_committed(Some(id(2))).await.unwrap();
+            state.apply_entry(Entry::new_membership(id(0), members.clone())).await.unwrap();
+            state.capture().await.unwrap().unwrap().build_snapshot().await.unwrap();
+            for index in 1..=2 { state.apply_entry(sql(index)).await.unwrap(); }
+            if saved { log.save_committed(Some(id(4))).await.unwrap(); }
+            let old_state = std::fs::read(base.join(STATE_FILE)).unwrap();
+
+            *applier.copy.lock().unwrap() = Some((directory.path.clone(), at("durante")));
+            state.install_snapshot(&meta, received(&directory.path)).await.unwrap();
+            copy(&directory.path, &at("publicado"));
+            copy(&directory.path, &root.join(format!("publicado-{saved}-{last}-b")));
+            log.purge(id(10)).await.unwrap();
+            copy(&directory.path, &at("trocado"));
+            copy(&at("durante"), &at("imagem"));
+            copy(&at("durante"), &root.join(format!("durante-{saved}-{last}-b")));
+            std::fs::write(at("imagem").join(STATE_FILE), old_state).unwrap();
+
+            let committed = if saved { 4 } else { 2 };
+            let replayed: Vec<u64> = (1..=committed).collect();
+            cases.push((format!("{name}: imagem no disco, estado antigo"), at("imagem"), committed, replayed.clone()));
+            cases.push((format!("{name}: durante a troca do motor"), at("durante"), committed, replayed));
+            cases.push((format!("{name}: estado publicado, log não trocado"), at("publicado"), 10, Vec::new()));
+            cases.push((format!("{name}: log trocado"), at("trocado"), 10, Vec::new()));
+        }
+
+        let mut failures = Vec::new();
+        for (case, dir, applied, replayed) in cases {
+            let mut result = Ok(());
+            for attempt in 0..2 {
+                let applier = Arc::new(Fixture::default());
+                result = match StateMachine::recover(open(&dir), cipher.clone(), applier.clone(), &nodes, false) {
+                    Err(error) => Err(format!("não abriu: {error}")),
+                    Ok((state, mut log)) => {
+                        let seen = applier.replayed.lock().unwrap().clone();
+                        let committed = log.read_committed().await.unwrap();
+                        let last = log.get_log_state().await.unwrap().last_log_id.unwrap();
+                        let next = if attempt == 1 { log.append([sql(last.index + 1)], IOFlushed::noop()).await } else { Ok(()) };
+                        if state.last_applied() != Some(id(applied)) || seen != replayed || committed > state.last_applied() || last.index < applied || next.is_err() {
+                            Err(format!("aplicada {:?}, refeitas {seen:?}, commit {committed:?}, última {last}, próxima {next:?}", state.last_applied()))
+                        } else { Ok(()) }
+                    }
+                };
+                if result.is_err() { break; }
+            }
+            eprintln!("caso: {case}: {}", result.as_ref().err().map_or("ok", String::as_str));
+            if result.is_err() { failures.push(case); }
+        }
+        // Cauda sem fsync no log: também volta.
+        let files = |dir: &Path| -> std::collections::BTreeMap<_, _> {
+            std::fs::read_dir(dir).unwrap().flatten().filter(|entry| entry.file_name() != "node.lock")
+                .map(|entry| (entry.file_name(), std::fs::read(entry.path()).unwrap())).collect()
+        };
+        let source = |to: &str| { let dir = root.join(to); copy(&root.join("publicado-true-4-b"), &dir); dir };
+        let tail = source("cauda");
+        let mut log = std::fs::read(tail.join("log.raft")).unwrap();
+        log.extend([9; 700]);
+        std::fs::write(tail.join("log.raft"), log).unwrap();
+        let back = StateMachine::recover(open(&tail), cipher.clone(), Arc::new(Fixture::default()), &nodes, false);
+        if back.map(|(state, _)| state.last_applied()).ok() != Some(Some(id(10))) { failures.push("cauda sem fsync".into()); }
+
+        // Marca deixada pela versão anterior: a da instalação volta pela imagem antiga e pelo log; a de uma entrada sem commit e a
+        // de uma já aplicada continuam recusadas, sem alterar nenhum arquivo.
+        for (saved, mark, expected) in [(true, 10, Some(4)), (false, 10, Some(2)), (false, 3, None), (false, 2, None)] {
+            let dir = root.join(format!("marca-{saved}-{mark}"));
+            copy(&root.join(format!("durante-{saved}-4-b")), &dir);
+            let mut progress: Progress = read_metadata(&dir.join(STATE_FILE), &cipher, STATE_AAD).unwrap();
+            progress.applying = Some(mark);
+            write_metadata(&dir.join(STATE_FILE), &cipher, STATE_AAD, &progress).unwrap();
+            let before = files(&dir);
+            let applier = Arc::new(Fixture::default());
+            let result = StateMachine::recover(open(&dir), cipher.clone(), applier.clone(), &nodes, false);
+            eprintln!("marca: {mark}, commit {}: {}", if saved { 4 } else { 2 }, result.as_ref().err().map_or("voltou".into(), ToString::to_string));
+            let done = result.map(|(state, _)| state.last_applied().unwrap().index).ok();
+            let replayed = applier.replayed.lock().unwrap().clone();
+            if done != expected || replayed != (1..=expected.unwrap_or(0)).collect::<Vec<u64>>() || (expected.is_none() && files(&dir) != before) {
+                failures.push(format!("marca {mark}: {done:?}, refeitas {replayed:?}"));
+            }
+        }
+
+        // Aprendiz que ainda não tem imagem: sem a marca, ele segue esperando a primeira e a recebe de novo.
+        let first = open(&root.join("aprendiz"));
+        first.bootstrap(1, &cipher).unwrap();
+        for (from, to) in [("aprendiz", "aprendiz-morto"), ("aprendiz-morto", "aprendiz-de-novo")] {
+            let directory = if from == "aprendiz" { first.clone() } else { open(&root.join(from)) };
+            assert!(StateMachine::awaiting_first_snapshot(&directory.path, &cipher).unwrap(), "{from}");
+            let applier = Arc::new(Fixture::default());
+            let mut state = StateMachine::open(directory.clone(), cipher.clone(), applier.clone()).unwrap();
+            let (mut log, _) = LogStore::open(directory.clone(), cipher.clone(), state.last_applied()).unwrap();
+            log.save_vote(&vote).await.unwrap();
+            *applier.copy.lock().unwrap() = Some((directory.path.clone(), root.join(to)));
+            state.install_snapshot(&meta, received(&directory.path)).await.unwrap();
+            assert_eq!(state.last_applied(), Some(id(10)), "{from}");
+        }
+        eprintln!("caso: aprendiz morto antes de publicar o estado: ok");
+
+        // O resto continua recusado, sem alterar nenhum arquivo.
+        let image = |dir: &Path| {
+            let progress: Progress = read_metadata(&dir.join(STATE_FILE), &cipher, STATE_AAD).unwrap();
+            snapshot_path(dir, progress.snapshot.unwrap().generation)
+        };
+        for case in ["imagem adulterada", "imagem ausente", "aplicada além da imagem", "voto anterior ao snapshot", "voto anterior e cauda", "log cortado", "registro do log adulterado"] {
+            let dir = source(case);
+            match case {
+                "imagem adulterada" => { let path = image(&dir); let mut bytes = std::fs::read(&path).unwrap(); bytes[3] ^= 1; std::fs::write(path, bytes).unwrap(); }
+                "imagem ausente" => std::fs::remove_file(image(&dir)).unwrap(),
+                "aplicada além da imagem" => {
+                    let mut progress: Progress = read_metadata(&dir.join(STATE_FILE), &cipher, STATE_AAD).unwrap();
+                    progress.last_applied = Some(id(11));
+                    write_metadata(&dir.join(STATE_FILE), &cipher, STATE_AAD, &progress).unwrap();
+                }
+                "voto anterior ao snapshot" | "voto anterior e cauda" => {
+                    let (mut log, _) = LogStore::open(open(&dir), cipher.clone(), Some(id(4))).unwrap();
+                    log.save_vote(&Vote::new_committed(0, 1)).await.unwrap();
+                    if case == "voto anterior e cauda" {
+                        std::fs::OpenOptions::new().append(true).open(dir.join("log.raft")).unwrap().write_all(&[9; 700]).unwrap();
+                    }
+                }
+                _ => {
+                    let mut bytes = std::fs::read(dir.join("log.raft")).unwrap();
+                    if case == "log cortado" { bytes.pop(); } else { let at = bytes.len() / 2; bytes[at] ^= 1; }
+                    std::fs::write(dir.join("log.raft"), bytes).unwrap();
+                }
+            }
+            let before = files(&dir);
+            let result = StateMachine::recover(open(&dir), cipher.clone(), Arc::new(Fixture::default()), &nodes, false);
+            eprintln!("recusa: {case}: {}", result.as_ref().err().map_or("ACEITO".into(), ToString::to_string));
+            if result.is_ok() || files(&dir) != before { failures.push(format!("{case}: aceito ou alterado")); }
+        }
+        let _ = std::fs::remove_dir_all(root);
+        assert!(failures.is_empty(), "o nó não voltou em {} casos: {failures:#?}", failures.len());
     }
 
     #[tokio::test]
