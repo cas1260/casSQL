@@ -25,7 +25,7 @@
 <meta name="twitter:card" content="summary_large_image">
 <script type="application/ld+json">
 {"@context":"https://schema.org","@graph":[
-{"@type":"SoftwareApplication","name":"casSQL","url":"https://cassql.pages.dev/","image":"https://cassql.pages.dev/og.png","description":"Banco de dados relacional open source escrito em Rust, compatível com o protocolo MS-TDS e a linguagem T-SQL do Microsoft SQL Server.","applicationCategory":"DeveloperApplication","applicationSubCategory":"Database","operatingSystem":"Windows, macOS, Linux","softwareVersion":"0.2.1","license":"https://opensource.org/licenses/MIT","downloadUrl":"https://github.com/cas1260/casSQL/releases/latest","offers":{"@type":"Offer","price":"0","priceCurrency":"BRL"},"author":{"@id":"#autor"},"sameAs":["https://github.com/cas1260/casSQL"]},
+{"@type":"SoftwareApplication","name":"casSQL","url":"https://cassql.pages.dev/","image":"https://cassql.pages.dev/og.png","description":"Banco de dados relacional open source escrito em Rust, compatível com o protocolo MS-TDS e a linguagem T-SQL do Microsoft SQL Server.","applicationCategory":"DeveloperApplication","applicationSubCategory":"Database","operatingSystem":"Windows, macOS, Linux","softwareVersion":"0.2.2","license":"https://opensource.org/licenses/MIT","downloadUrl":"https://github.com/cas1260/casSQL/releases/latest","offers":{"@type":"Offer","price":"0","priceCurrency":"BRL"},"author":{"@id":"#autor"},"sameAs":["https://github.com/cas1260/casSQL"]},
 {"@type":"Person","@id":"#autor","name":"Cleber Almeida Soares","email":"mailto:cas1260@gmail.com","url":"https://github.com/cas1260"},
 {"@type":"FAQPage","mainEntity":[
 {"@type":"Question","name":"O que é o casSQL?","acceptedAnswer":{"@type":"Answer","text":"Um banco de dados relacional open source, escrito em Rust, que implementa o protocolo MS-TDS e a linguagem T-SQL do Microsoft SQL Server. Para as ferramentas e os drivers, ele se apresenta como um SQL Server 2025."}},
@@ -354,7 +354,7 @@ footer a:hover{text-decoration:underline;color:#262626}
           <a href="#migracao">Migração</a>
           <a href="#compatibilidade">Compatibilidade</a>
           <a href="#studio">Studio</a>
-          <a href="#novidades">Novidades da 0.2.1</a>
+          <a href="#novidades">Novidades da 0.2.2</a>
           <a href="#download">Download</a>
           <a href="#perguntas">Perguntas frequentes</a>
         </div>
@@ -370,7 +370,7 @@ footer a:hover{text-decoration:underline;color:#262626}
     </details>
   </div>
 </header>
-<p class="news"><strong>casSQL 0.2.1 saiu.</strong> Correções em gravações simultâneas, recuperação após queda, backup e permissões, e imagem Docker pronta. <a href="https://github.com/cas1260/casSQL/blob/main/CHANGELOG.md" rel="noopener">Veja o que mudou</a></p>
+<p class="news"><strong>casSQL 0.2.2 saiu.</strong> Correções em falhas de gravação, <code>ROLLBACK</code>, pool de conexões, <code>RESTORE</code> e cluster, e opção para <code>localhost</code> no Windows. <a href="https://github.com/cas1260/casSQL/blob/main/CHANGELOG.md" rel="noopener">Veja o que mudou</a></p>
 
 <main id="conteudo">
 <section class="hero" aria-labelledby="titulo">
@@ -379,7 +379,7 @@ footer a:hover{text-decoration:underline;color:#262626}
     <h1 id="titulo">casSQL</h1>
     <p class="lead">O banco de dados relacional open source, escrito em Rust, que fala o protocolo MS-TDS e a linguagem T-SQL do SQL Server. Suas ferramentas, drivers e scripts conectam nele sem mudar nada.</p>
     <div class="ctas">
-      <a class="btn pri" href="#download"><svg aria-hidden="true"><use href="#down"/></svg>Baixar a v0.2.1</a>
+      <a class="btn pri" href="#download"><svg aria-hidden="true"><use href="#down"/></svg>Baixar a v0.2.2</a>
       <a class="btn sec" href="https://github.com/cas1260/casSQL" rel="noopener"><svg aria-hidden="true"><use href="#gh"/></svg>Ver no GitHub</a>
     </div>
     <div class="glass">
@@ -596,7 +596,7 @@ Bruno    <span class="n"> 80.00</span>  <span class="n">2</span>
     <ul class="stats">
       <li><strong>462</strong><span>comandos T-SQL executados um a um contra o servidor.</span></li>
       <li><strong>0 falhas</strong><span>na auditoria de compatibilidade com o SQL Server.</span></li>
-      <li><strong>931 testes Rust</strong><span>automatizados passando, além dos da interface, com Clippy sem erros em Windows, Linux e macOS.</span></li>
+      <li><strong>996 testes Rust</strong><span>automatizados passando, além dos da interface, com Clippy sem erros em Windows e Linux.</span></li>
     </ul>
     <div class="tblcard">
       <table class="tbl">
@@ -604,7 +604,7 @@ Bruno    <span class="n"> 80.00</span>  <span class="n">2</span>
         <tbody>
           <tr><td>SSMS 19 e 20 + SMO</td><td class="mono" data-label="Pilha">SqlClient 6.0.1</td><td data-label="Status"><span class="ok">OK</span></td><td data-label="Validado">Conexão, Object Explorer, criação e script de tabelas e views, backup e restore</td></tr>
           <tr><td>Biblioteca SMO do SSMS 21/22</td><td class="mono" data-label="Pilha">SMO 181.48.0</td><td data-label="Status"><span class="ok">43/43</span></td><td data-label="Validado">Criação e script de bancos e tabelas, nível 170 e <code>KillDatabase</code> com sessão aberta (interface gráfica não testada)</td></tr>
-          <tr><td>SqlClient, ODBC e JDBC</td><td class="mono" data-label="Pilha">6.1.8 · ODBC 17/18 · 12.10</td><td data-label="Status"><span class="ok">OK</span></td><td data-label="Validado">Login com TLS, banco padrão e recusa de senha errada contra o pacote da 0.2.1</td></tr>
+          <tr><td>SqlClient, ODBC e JDBC</td><td class="mono" data-label="Pilha">6.1.8 · ODBC 17/18 · 12.10</td><td data-label="Status"><span class="ok">OK</span></td><td data-label="Validado">Login com TLS, banco padrão e recusa de senha errada contra o pacote da 0.2.2</td></tr>
           <tr><td>DBeaver</td><td class="mono" data-label="Pilha">mssql-jdbc 13.2.1</td><td data-label="Status"><span class="ok">42/42</span></td><td data-label="Validado">Todas as consultas do plugin oficial de SQL Server</td></tr>
           <tr><td>sqlcmd</td><td class="mono" data-label="Pilha">ODBC Driver 17</td><td data-label="Status"><span class="ok">OK</span></td><td data-label="Validado">Auditoria completa dos 462 comandos T-SQL</td></tr>
           <tr><td>.NET</td><td class="mono" data-label="Pilha">SqlClient 8.0.0</td><td data-label="Status"><span class="ok">OK</span></td><td data-label="Validado"><span><code>json</code> e <code>vector</code> idênticos a um SQL Server 2025 real</span></td></tr>
@@ -662,49 +662,49 @@ Bruno    <span class="n"> 80.00</span>  <span class="n">2</span>
 <section id="novidades" aria-labelledby="t-nov">
   <div class="wrap">
     <div class="head">
-      <span class="eyebrow">Novidades da 0.2.1</span>
-      <h2 id="t-nov">Mais segurança para os seus dados</h2>
-      <p class="lead">Uma versão de correções: gravações simultâneas, recuperação após queda, backup e permissões. E agora com imagem Docker pronta.</p>
+      <span class="eyebrow">Novidades da 0.2.2</span>
+      <h2 id="t-nov">Falhas de gravação tratadas com mais segurança</h2>
+      <p class="lead">Uma versão de correções: log e arquivos da pasta de dados, <code>ROLLBACK</code>, pool de conexões, <code>RESTORE</code>, cluster e permissões.</p>
     </div>
     <div class="nov">
         <article class="card">
           <h3>Dados e transações</h3>
           <ul class="ck">
-            <li>Gravações simultâneas na mesma linha não apagam mais a alteração uma da outra</li>
-            <li>Consultas não mostram dado ainda não confirmado</li>
-            <li>Sem chave duplicada nem linha filha sem pai entre transações simultâneas</li>
-            <li>Deadlock encerra a transação da vítima, como no SQL Server</li>
-            <li>Cancelar a consulta para o lote inteiro</li>
-            <li><code>SET LOCK_TIMEOUT</code> e <code>sp_getapplock</code> respeitam o prazo</li>
+            <li>Falha ao gravar o log não deixa mais a mudança ir para o arquivo de dados</li>
+            <li>Depois dessa falha, as gravações param até o servidor ser reiniciado</li>
+            <li>Fora do cluster, <code>DROP TABLE</code> desfeito com arquivo preso não volta mais vazio</li>
+            <li>Se o desfazer parar no meio, o servidor pede reinício e termina ao abrir</li>
+            <li>No Windows, a troca de um arquivo preso é repetida por um instante, fora da aplicação do log no cluster</li>
+            <li><code>DROP INDEX</code> recusado não tem efeito: o índice continua valendo</li>
           </ul>
         </article>
         <article class="card">
-          <h3>Consultas e estrutura</h3>
+          <h3>Conexões e acesso</h3>
           <ul class="ck">
-            <li>Busca em texto com índice acha também as linhas que só diferem em maiúsculas</li>
-            <li><code>JOIN</code> entre colunas de tipos diferentes</li>
-            <li><code>WHILE</code> sem o limite de 100 mil voltas</li>
-            <li><code>ALTER TABLE</code> regrava as linhas existentes corretamente</li>
-            <li><code>sp_rename</code> não apaga mais outros objetos</li>
-            <li>Renomear o banco mantém usuários, permissões e chaves</li>
+            <li>Trava de sessão do <code>sp_getapplock</code>, pedida fora de transação, é solta quando a conexão fecha</li>
+            <li>Fora do cluster, o reset do pool vale também ao preservar a transação</li>
+            <li>Fora do cluster, o reset junto com <code>BeginTransaction</code> é atendido</li>
+            <li>Se a transação anterior não puder ser desfeita, a conexão é fechada com erro</li>
+            <li>Nova opção <code>--listen-local-ips</code> para <code>localhost</code> no Windows</li>
+            <li>A opção vem desligada e recusa outros computadores antes do logon</li>
           </ul>
         </article>
         <article class="card">
-          <h3>Backup, queda e parada</h3>
+          <h3>Restauração e cluster</h3>
           <ul class="ck">
-            <li>Recuperação mais segura depois de uma queda do servidor</li>
-            <li><code>RESTORE</code> refaz os índices, inclusive os únicos</li>
-            <li>Backup cifrado pode ser restaurado, e o incompleto é recusado</li>
-            <li>Parada limpa mesmo com um comando demorado em curso</li>
+            <li>Página já ilegível, que o banco restaurado não usa, não impede mais o <code>RESTORE</code></li>
+            <li>Página usada pelo banco restaurado continua recusada</li>
+            <li>Nó que caía instalando snapshot ou gravando o log volta a abrir, com três exceções</li>
+            <li>Nó atrasado não para mais antes de alcançar o líder por prazo curto de gravação</li>
           </ul>
         </article>
         <article class="card">
-          <h3>Segurança e Docker</h3>
+          <h3>Segurança e limites</h3>
           <ul class="ck">
-            <li>Permissões seguem o objeto, e não o nome</li>
-            <li>Colunas negadas, views, papéis e usuários conferidos em mais comandos</li>
-            <li>SQL Agent exige <code>sysadmin</code></li>
-            <li>Imagem <code>webfinan/cassql</code> no Docker Hub, só com o motor e a linha de comando</li>
+            <li>Quem esperava uma tabela tem a permissão conferida de novo</li>
+            <li>Vale também para <code>CREATE</code>, <code>ALTER</code> e <code>DROP</code></li>
+            <li>Reset do pool ainda não devolve o banco atual nem opções <code>SET</code></li>
+            <li>Os limites conhecidos estão descritos no changelog</li>
           </ul>
         </article>
     </div>
@@ -833,7 +833,7 @@ Bruno    <span class="n"> 80.00</span>  <span class="n">2</span>
 <section id="download" aria-labelledby="t-dl">
   <div class="wrap">
     <div class="head">
-      <span class="eyebrow">Download · v0.2.1</span>
+      <span class="eyebrow">Download · v0.2.2</span>
       <h2 id="t-dl">Comece hoje com o casSQL</h2>
       <p class="lead">Instaladores nativos com serviço do sistema, pacotes portáteis e checksums SHA-256 em toda release.</p>
     </div>
@@ -841,26 +841,26 @@ Bruno    <span class="n"> 80.00</span>  <span class="n">2</span>
       <div class="card">
         <h3>Windows x64</h3>
         <p>Instalador gráfico com serviço nativo e casStudio.</p>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.1/casSQL-0.2.1-x86_64-setup.exe">Instalador <small>.exe</small></a>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.1/casSQL-0.2.1-x86_64.zip">Portátil <small>.zip</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.2/casSQL-0.2.2-x86_64-setup.exe">Instalador <small>.exe</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.2/casSQL-0.2.2-x86_64.zip">Portátil <small>.zip</small></a>
       </div>
       <div class="card">
         <h3>macOS</h3>
-        <p>Universal: Intel e Apple Silicon. Sem assinatura Apple: abra com botão direito → Abrir.</p>
+        <p>Universal: Intel e Apple Silicon. Sem assinatura Apple: abra com botão direito → Abrir. Por enquanto, a 0.2.1.</p>
         <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.1/casSQL-0.2.1-universal.dmg">Imagem de disco <small>.dmg</small></a>
         <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.1/casSQL-0.2.1-universal.pkg">Instalador Apple <small>.pkg</small></a>
       </div>
       <div class="card">
         <h3>Linux</h3>
         <p>x86-64 com glibc 2.39 ou mais nova (Ubuntu 24.04+). Unit systemd e usuário dedicado.</p>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.1/cassql_0.2.1_amd64.deb">Debian e Ubuntu <small>.deb</small></a>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.1/cassql-0.2.1-1.x86_64.rpm">Fedora, RHEL e openSUSE <small>.rpm</small></a>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.1/cassql-0.2.1-amd64-linux.tar.gz">Portátil <small>.tar.gz</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.2/cassql_0.2.2_amd64.deb">Debian e Ubuntu <small>.deb</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.2/cassql-0.2.2-1.x86_64.rpm">Fedora, RHEL e openSUSE <small>.rpm</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.2/cassql-0.2.2-amd64-linux.tar.gz">Portátil <small>.tar.gz</small></a>
       </div>
       <div class="card">
         <h3>Docker</h3>
         <p>Imagem pronta no <a href="https://hub.docker.com/r/webfinan/cassql" rel="noopener">Docker Hub</a>, para Intel/AMD de 64 bits: só o motor e a linha de comando. Troque a senha.</p>
-<pre>docker run -d --name cassql -p 127.0.0.1:1433:1433 -e CASSQL_SA_PASSWORD='MinhaSenhaForte!2026' -v cassql_data:/var/lib/cassql webfinan/cassql:0.2.1</pre>
+<pre>docker run -d --name cassql -p 127.0.0.1:1433:1433 -e CASSQL_SA_PASSWORD='MinhaSenhaForte!2026' -v cassql_data:/var/lib/cassql webfinan/cassql:0.2.2</pre>
         <a class="f" href="https://github.com/cas1260/casSQL#docker" rel="noopener">Guia do Docker <small>Compose e TLS</small></a>
       </div>
     </div>
