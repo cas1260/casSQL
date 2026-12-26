@@ -3,10 +3,23 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<!-- mesmo script nas duas páginas; o hash está no CSP do _headers: depois de editar, rode python langpage/csp-hash.py -->
+<script>
+// idioma: clicar em PT | EN guarda a escolha; só a página em português redireciona
+// não redireciona robôs nem quem veio de uma página do próprio site (vale mesmo com o localStorage bloqueado)
+(()=>{const K='cassql-lang';
+document.addEventListener('click',e=>{const a=e.target.closest('.lang a');if(a)try{localStorage.setItem(K,a.lang)}catch{}});
+if(document.documentElement.lang!=='pt-BR'||/bot|crawl|spider|slurp/i.test(navigator.userAgent)||document.referrer.startsWith(new URL('.',location.href).href))return;
+let c;try{c=localStorage.getItem(K)}catch{}
+if(c?c==='en':!(navigator.languages||[navigator.language]).some(l=>/^pt/i.test(l)))location.replace('en/'+location.hash)})();
+</script>
 <title>casSQL — banco de dados compatível com SQL Server, escrito em Rust</title>
 <meta name="description" content="casSQL é um banco de dados relacional open source em Rust que fala MS-TDS e T-SQL. SSMS, DBeaver, sqlcmd, ODBC, JDBC e .NET conectam sem driver novo.">
-<!-- ponytail: domínio fixo; troque cassql.pages.dev aqui, em robots.txt e sitemap.xml quando tiver domínio próprio -->
+<!-- ponytail: domínio fixo; troque cassql.pages.dev aqui, em en/index.html, 404.html, robots.txt e sitemap.xml quando tiver domínio próprio -->
 <link rel="canonical" href="https://cassql.pages.dev/">
+<link rel="alternate" hreflang="pt-BR" href="https://cassql.pages.dev/">
+<link rel="alternate" hreflang="en" href="https://cassql.pages.dev/en/">
+<link rel="alternate" hreflang="x-default" href="https://cassql.pages.dev/">
 <meta name="theme-color" content="#ffffff">
 <meta name="color-scheme" content="light">
 <meta name="author" content="Cleber Almeida Soares">
@@ -14,6 +27,7 @@
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <meta property="og:type" content="website">
 <meta property="og:locale" content="pt_BR">
+<meta property="og:locale:alternate" content="en_US">
 <meta property="og:site_name" content="casSQL">
 <meta property="og:url" content="https://cassql.pages.dev/">
 <meta property="og:title" content="casSQL — o SQL Server que você conhece, reescrito em Rust">
@@ -27,7 +41,7 @@
 {"@context":"https://schema.org","@graph":[
 {"@type":"SoftwareApplication","name":"casSQL","url":"https://cassql.pages.dev/","image":"https://cassql.pages.dev/og.png","description":"Banco de dados relacional open source escrito em Rust, compatível com o protocolo MS-TDS e a linguagem T-SQL do Microsoft SQL Server.","applicationCategory":"DeveloperApplication","applicationSubCategory":"Database","operatingSystem":"Windows, macOS, Linux","softwareVersion":"0.2.2","license":"https://opensource.org/licenses/MIT","downloadUrl":"https://github.com/cas1260/casSQL/releases/latest","offers":{"@type":"Offer","price":"0","priceCurrency":"BRL"},"author":{"@id":"#autor"},"sameAs":["https://github.com/cas1260/casSQL"]},
 {"@type":"Person","@id":"#autor","name":"Cleber Almeida Soares","email":"mailto:cas1260@gmail.com","url":"https://github.com/cas1260"},
-{"@type":"FAQPage","mainEntity":[
+{"@type":"FAQPage","inLanguage":"pt-BR","mainEntity":[
 {"@type":"Question","name":"O que é o casSQL?","acceptedAnswer":{"@type":"Answer","text":"Um banco de dados relacional open source, escrito em Rust, que implementa o protocolo MS-TDS e a linguagem T-SQL do Microsoft SQL Server. Para as ferramentas e os drivers, ele se apresenta como um SQL Server 2025."}},
 {"@type":"Question","name":"Preciso de um driver novo para conectar?","acceptedAnswer":{"@type":"Answer","text":"Não. SSMS, DBeaver, sqlcmd e os drivers ODBC, JDBC e .NET conectam no casSQL como em um SQL Server, com autenticação SQL Server."}},
 {"@type":"Question","name":"Como trago um banco do SQL Server para o casSQL?","acceptedAnswer":{"@type":"Answer","text":"Com RESTORE DATABASE a partir de um backup completo (.bak) ou com CREATE DATABASE ... FOR ATTACH usando os arquivos .mdf e .ndf. Tabelas, colunas, linhas e IDENTITY são importados."}},
@@ -77,7 +91,7 @@ code{font:.88em var(--mono);background:#eaf0f6;padding:.1em .35em;border-radius:
 /* cabeçalho */
 .top{position:sticky;top:0;z-index:30;background:rgba(255,255,255,.94);-webkit-backdrop-filter:saturate(1.6) blur(12px);backdrop-filter:saturate(1.6) blur(12px);border-bottom:1px solid #e3e8ef}
 .top .wrap{display:flex;align-items:center;gap:clamp(12px,2.2vw,28px);height:60px}
-.links{display:flex;gap:clamp(14px,1.7vw,24px)}
+.links{display:flex;gap:14px}
 .links a{color:#243a5e;font-weight:600;font-size:.9rem;text-decoration:none;white-space:nowrap;padding:18px 0 15px;border-bottom:3px solid transparent}
 .links a:hover,.links a.on{border-bottom-color:#243a5e}
 .menu nav a.on{color:var(--blue)}
@@ -98,13 +112,18 @@ code{font:.88em var(--mono);background:#eaf0f6;padding:.1em .35em;border-radius:
 .menu nav a{display:flex;align-items:center;min-height:48px;color:var(--ink);font-weight:600;text-decoration:none;border-bottom:1px solid #eef2f6}
 .menu nav a:hover{color:var(--blue)}
 .menu nav div a:last-child{border-bottom:0}
-@media (max-width:1179px){.links{display:none}.menu{display:block}}
+@media (max-width:1239px){.links{display:none}.menu{display:block}}
 .brand{display:flex;align-items:center;gap:10px;color:var(--ink);text-decoration:none;font:600 1.2rem var(--disp);letter-spacing:-.02em}
 .brand svg{width:28px;height:28px}
-.top .ctas{margin-left:auto;gap:8px;flex-wrap:nowrap}
+.lang{margin-left:auto;display:flex;align-items:center;color:#8794a8;font-size:.85rem}
+.lang a{display:grid;place-items:center;min-width:30px;min-height:44px;color:var(--muted);font-weight:600;text-decoration:none}
+.lang a:hover{color:var(--blue)}
+.lang a[aria-current]{color:var(--ink);text-decoration:underline;text-decoration-thickness:2px;text-underline-offset:5px}
+.top .ctas{gap:8px;flex-wrap:nowrap}
+@media (max-width:374px){.top .brand{font-size:0;gap:0}}
 @media (max-width:520px){.top .btn.sec{display:none}}
 @media (max-width:380px){.top .wrap{gap:10px}.top .btn.pri{padding:8px 12px}}
-@media (max-width:480px){.hero .ctas .btn{flex:1 1 100%}}
+@media (max-width:480px){.hero .ctas .btn{flex:1 1 100%}main .btn{white-space:normal;text-align:center}}
 .news{background:var(--blue);color:#fff;text-align:center;padding:12px 24px;font-size:.95rem}
 .news a{color:#fff;font-weight:600;display:inline-block;padding:2px 0}
 .news code{background:#0a4f8c;color:#fff}
@@ -251,7 +270,7 @@ img{max-width:100%;height:auto}
 .nov h3{font-size:1.25rem;display:flex;align-items:baseline;justify-content:space-between;gap:12px}
 .nov h3 small{flex:none;font:600 .78rem var(--font);color:#0b6a2b;background:#e3f4e8;padding:3px 10px;border-radius:999px;letter-spacing:0}
 .ck{list-style:none;padding:0;margin:0;display:grid;gap:9px;font-size:.95rem}
-.ck li{position:relative;padding-left:30px;color:var(--text)}
+.ck li{position:relative;padding-left:30px;color:var(--text);overflow-wrap:anywhere}
 .ck li::before{content:"";position:absolute;left:0;top:.08em;width:20px;height:20px;background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Cpath d='M3.6 10.6c1.4 1 2.6 2.4 3.6 4 .4-.9 2.6-6 9.4-10.8' fill='none' stroke='%231a8f3c' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center/20px no-repeat}
 
 /* downloads */
@@ -338,6 +357,7 @@ footer a:hover{text-decoration:underline;color:#262626}
       <a href="#novidades">Novidades</a>
       <a href="#perguntas">Perguntas</a>
     </nav>
+    <nav class="lang" aria-label="Idioma"><a href="./" lang="pt-BR" hreflang="pt-BR" aria-label="PT, português" aria-current="page">PT</a><span aria-hidden="true">|</span><a href="en/" lang="en" hreflang="en" aria-label="EN, English">EN</a></nav>
     <div class="ctas">
       <a class="btn pri sm" href="#download">Baixar grátis</a>
       <a class="btn sec sm" href="https://github.com/cas1260/casSQL" rel="noopener"><svg aria-hidden="true"><use href="#gh"/></svg>GitHub</a>
@@ -354,7 +374,7 @@ footer a:hover{text-decoration:underline;color:#262626}
           <a href="#migracao">Migração</a>
           <a href="#compatibilidade">Compatibilidade</a>
           <a href="#studio">Studio</a>
-          <a href="#novidades">Novidades da 0.2.2</a>
+          <a href="#novidades">Novidades por versão</a>
           <a href="#download">Download</a>
           <a href="#perguntas">Perguntas frequentes</a>
         </div>
@@ -665,6 +685,7 @@ Bruno    <span class="n"> 80.00</span>  <span class="n">2</span>
       <span class="eyebrow">Novidades da 0.2.2</span>
       <h2 id="t-nov">Falhas de gravação tratadas com mais segurança</h2>
       <p class="lead">Uma versão de correções: log e arquivos da pasta de dados, <code>ROLLBACK</code>, pool de conexões, <code>RESTORE</code>, cluster e permissões.</p>
+      <nav class="lead" style="margin-top:16px" aria-label="Novidades por versão">Versões: <a href="#novidades">0.2.2</a> · <a href="#novidades-021">0.2.1</a> · <a href="#novidades-020">0.2.0</a> · <a href="#novidades-011">0.1.1</a> · <a href="#novidades-010">0.1.0</a></nav>
     </div>
     <div class="nov">
         <article class="card">
@@ -693,7 +714,7 @@ Bruno    <span class="n"> 80.00</span>  <span class="n">2</span>
           <h3>Restauração e cluster</h3>
           <ul class="ck">
             <li>Página já ilegível, que o banco restaurado não usa, não impede mais o <code>RESTORE</code></li>
-            <li>Página usada pelo banco restaurado continua recusada</li>
+            <li>Página danificada que o banco restaurado usa continua recusada</li>
             <li>Nó que caía instalando snapshot ou gravando o log volta a abrir, com três exceções</li>
             <li>Nó atrasado não para mais antes de alcançar o líder por prazo curto de gravação</li>
           </ul>
@@ -708,7 +729,58 @@ Bruno    <span class="n"> 80.00</span>  <span class="n">2</span>
           </ul>
         </article>
     </div>
-    <div class="ctas" style="justify-content:center;margin-top:36px"><a class="btn pri" href="https://github.com/cas1260/casSQL/blob/main/CHANGELOG.md" rel="noopener">Leia o changelog completo</a></div>
+  </div>
+</section>
+
+<section id="novidades-021" aria-labelledby="t-nov21">
+  <div class="wrap">
+    <div class="head">
+      <span class="eyebrow">Novidades da 0.2.1</span>
+      <h2 id="t-nov21">Mais segurança para os seus dados</h2>
+      <p class="lead">Uma versão de correções: gravações simultâneas, recuperação após queda, backup e permissões. E agora com imagem Docker pronta.</p>
+    </div>
+    <div class="nov">
+        <article class="card">
+          <h3>Dados e transações</h3>
+          <ul class="ck">
+            <li>Gravações simultâneas na mesma linha não apagam mais a alteração uma da outra</li>
+            <li>Consultas não mostram dado ainda não confirmado</li>
+            <li>Sem chave duplicada nem linha filha sem pai entre transações simultâneas</li>
+            <li>Deadlock encerra a transação da vítima, como no SQL Server</li>
+            <li>Cancelar a consulta para o lote inteiro</li>
+            <li><code>SET LOCK_TIMEOUT</code> e <code>sp_getapplock</code> respeitam o prazo</li>
+          </ul>
+        </article>
+        <article class="card">
+          <h3>Consultas e estrutura</h3>
+          <ul class="ck">
+            <li>Busca em texto com índice acha também as linhas que só diferem em maiúsculas</li>
+            <li><code>JOIN</code> entre colunas de tipos diferentes</li>
+            <li><code>WHILE</code> sem o limite de 100 mil voltas</li>
+            <li><code>ALTER TABLE</code> regrava as linhas existentes corretamente</li>
+            <li><code>sp_rename</code> não apaga mais outros objetos</li>
+            <li>Renomear o banco mantém usuários, permissões e chaves</li>
+          </ul>
+        </article>
+        <article class="card">
+          <h3>Backup, queda e parada</h3>
+          <ul class="ck">
+            <li>Recuperação mais segura depois de uma queda do servidor</li>
+            <li><code>RESTORE</code> refaz os índices, inclusive os únicos</li>
+            <li>Backup cifrado pode ser restaurado, e o incompleto é recusado</li>
+            <li>Parada limpa mesmo com um comando demorado em curso</li>
+          </ul>
+        </article>
+        <article class="card">
+          <h3>Segurança e Docker</h3>
+          <ul class="ck">
+            <li>Permissões seguem o objeto, e não o nome</li>
+            <li>Colunas negadas, views, papéis e usuários conferidos em mais comandos</li>
+            <li>SQL Agent exige <code>sysadmin</code></li>
+            <li>Imagem <code>webfinan/cassql</code> no Docker Hub, só com o motor e a linha de comando</li>
+          </ul>
+        </article>
+    </div>
   </div>
 </section>
 
@@ -827,9 +899,54 @@ Bruno    <span class="n"> 80.00</span>  <span class="n">2</span>
           </ul>
         </article>
     </div>
+  </div>
+</section>
+
+<section id="novidades-011" aria-labelledby="t-nov11">
+  <div class="wrap">
+    <div class="head">
+      <span class="eyebrow">Novidades da 0.1.1</span>
+      <h2 id="t-nov11">Bancos do SQL Server e serviço nativo do Windows</h2>
+      <p class="lead">Leitura de backups da Microsoft, datas com mais precisão e tipos novos em binário.</p>
+    </div>
+    <div class="card nov-topo">
+      <ul class="ck ck2">
+        <li>Serviço nativo do Windows com <code>sc.exe</code>, sem WinSW nem NSSM</li>
+        <li>Precisão de 100 ns em <code>datetime2(7)</code>, <code>time(7)</code> e <code>datetimeoffset(7)</code></li>
+        <li>Tipos <code>json</code> e <code>vector(n)</code> em binário no TDS, para clientes que negociam o recurso</li>
+        <li><code>RESTORE DATABASE</code> de <code>.bak</code> completo do SQL Server, em um arquivo, sem compressão nem criptografia</li>
+        <li><code>HEADERONLY</code>, <code>FILELISTONLY</code>, <code>LABELONLY</code> e <code>VERIFYONLY</code> leem os metadados reais do backup</li>
+        <li><code>FOR ATTACH</code> traz schema real, <code>IDENTITY</code>, valores fora da linha e arquivos <code>.ndf</code></li>
+        <li><code>FOR ATTACH</code> não troca mais colunas quando a chave clustered não é a primeira</li>
+        <li>Dados gravados pela <code>0.1.1</code> não devem ser abertos na <code>0.1.0</code></li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section id="novidades-010" aria-labelledby="t-nov10">
+  <div class="wrap">
+    <div class="head">
+      <span class="eyebrow">Novidades da 0.1.0</span>
+      <h2 id="t-nov10">A primeira versão pública</h2>
+      <p class="lead">O motor relacional em Rust, com protocolo MS-TDS e T-SQL, em estágio Alpha / Beta.</p>
+    </div>
+    <div class="card nov-topo">
+      <ul class="ck ck2">
+        <li>Protocolo MS-TDS 7.4 e 8.0 com TLS nativo via <code>rustls</code></li>
+        <li>Joins, CTEs recursivas, window functions, <code>PIVOT</code>, <code>MERGE</code> e <code>FOR JSON PATH</code></li>
+        <li>Procedures, functions, triggers, cursores e <code>TRY</code>/<code>CATCH</code></li>
+        <li>Páginas de 8 KB com CRC32, WAL e recuperação ARIES</li>
+        <li>6 níveis de isolamento, 12 modos de lock, MVCC e detector de deadlocks</li>
+        <li>Backup e restore em <code>.bak</code> com compressão, checksum e AES-256-GCM</li>
+        <li>SQL Agent, <code>DBCC CHECKDB</code> e linha de comando <code>cassql-cli</code></li>
+        <li>Escuta em <code>127.0.0.1</code> por padrão e bloqueio do login após 5 tentativas</li>
+      </ul>
+    </div>
     <div class="ctas" style="justify-content:center;margin-top:36px"><a class="btn pri" href="https://github.com/cas1260/casSQL/blob/main/CHANGELOG.md" rel="noopener">Leia o changelog completo</a></div>
   </div>
 </section>
+
 <section id="download" aria-labelledby="t-dl">
   <div class="wrap">
     <div class="head">
@@ -955,15 +1072,15 @@ Bruno    <span class="n"> 80.00</span>  <span class="n">2</span>
 <!-- o hash do script abaixo está no CSP do _headers: depois de editar, rode python langpage/csp-hash.py -->
 <script>
 // menu ☰: fecha ao escolher um link, ao tocar fora, com Esc ou ao passar para tela larga
-// links: marcam a seção que está no meio da tela
+// links: marcam a seção que está no meio da tela; as versões antigas (novidades-021...) contam como novidades
 (()=>{const m=document.querySelector('.menu'),c=()=>{m.open=false};
 m.addEventListener('click',e=>{if(e.target.closest('nav a'))c()});
 document.addEventListener('click',e=>{if(m.open&&!m.contains(e.target))c()});
 document.addEventListener('keydown',e=>{if(e.key==='Escape'&&m.open){c();m.querySelector('summary').focus()}});
-matchMedia('(min-width:1180px)').addEventListener('change',e=>{if(e.matches)c()});
+matchMedia('(min-width:1240px)').addEventListener('change',e=>{if(e.matches)c()});
 const L=[...document.querySelectorAll('.links a,.menu nav a[href^="#"]')];
 const io=new IntersectionObserver(es=>es.forEach(x=>{if(!x.isIntersecting)return;
-L.forEach(a=>{const on=a.hash==='#'+x.target.id;a.classList.toggle('on',on);if(on)a.setAttribute('aria-current','true');else a.removeAttribute('aria-current')})}),{rootMargin:'-45% 0px -50% 0px'});
+L.forEach(a=>{const on=a.hash==='#'+x.target.id.replace(/-\d+$/,'');a.classList.toggle('on',on);if(on)a.setAttribute('aria-current','true');else a.removeAttribute('aria-current')})}),{rootMargin:'-45% 0px -50% 0px'});
 document.querySelectorAll('main section[id]').forEach(s=>io.observe(s));})();
 </script>
 <a class="float" href="mailto:cas1260@gmail.com" aria-label="Fale com o autor por e-mail"><svg aria-hidden="true"><use href="#mail"/></svg><span>Fale com o autor</span></a>
