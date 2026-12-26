@@ -95,10 +95,10 @@ impl LocalListener {
 /// De onde vem a lista de IPs.
 pub(crate) enum Source {
     Machine(Scan),
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     Fixed(Vec<Ipv4Addr>),
     /// Consulta que nunca responde.
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     Stuck,
 }
 
@@ -110,9 +110,9 @@ impl Source {
     async fn ips(&mut self) -> BTreeSet<Ipv4Addr> {
         match self {
             Self::Machine(scan) => scan.ips().await,
-            #[cfg(test)]
+            #[cfg(all(test, windows))]
             Self::Fixed(ips) => ips.iter().copied().collect(),
-            #[cfg(test)]
+            #[cfg(all(test, windows))]
             Self::Stuck => std::future::pending().await,
         }
     }
