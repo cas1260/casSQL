@@ -38,7 +38,7 @@ if(c?c==='en':!(navigator.languages||[navigator.language]).some(l=>/^pt/i.test(l
 <meta name="twitter:card" content="summary_large_image">
 <script type="application/ld+json">
 {"@context":"https://schema.org","@graph":[
-{"@type":"SoftwareApplication","name":"casSQL","url":"https://cassql.pages.dev/en/","image":"https://cassql.pages.dev/og.png","description":"Open source relational database written in Rust, compatible with the MS-TDS protocol and the T-SQL language of Microsoft SQL Server.","applicationCategory":"DeveloperApplication","applicationSubCategory":"Database","operatingSystem":"Windows, macOS, Linux","softwareVersion":"0.2.2","license":"https://opensource.org/licenses/MIT","downloadUrl":"https://github.com/cas1260/casSQL/releases/latest","offers":{"@type":"Offer","price":"0","priceCurrency":"BRL"},"author":{"@id":"#autor"},"sameAs":["https://github.com/cas1260/casSQL"]},
+{"@type":"SoftwareApplication","name":"casSQL","url":"https://cassql.pages.dev/en/","image":"https://cassql.pages.dev/og.png","description":"Open source relational database written in Rust, compatible with the MS-TDS protocol and the T-SQL language of Microsoft SQL Server.","applicationCategory":"DeveloperApplication","applicationSubCategory":"Database","operatingSystem":"Windows, macOS, Linux","softwareVersion":"0.2.3","license":"https://opensource.org/licenses/MIT","downloadUrl":"https://github.com/cas1260/casSQL/releases/latest","offers":{"@type":"Offer","price":"0","priceCurrency":"BRL"},"author":{"@id":"#autor"},"sameAs":["https://github.com/cas1260/casSQL"]},
 {"@type":"Person","@id":"#autor","name":"Cleber Almeida Soares","email":"mailto:cas1260@gmail.com","url":"https://github.com/cas1260"},
 {"@type":"FAQPage","inLanguage":"en","mainEntity":[
 {"@type":"Question","name":"What is casSQL?","acceptedAnswer":{"@type":"Answer","text":"An open source relational database, written in Rust, that implements the MS-TDS protocol and the T-SQL language of Microsoft SQL Server. To tools and drivers, it presents itself as SQL Server 2025."}},
@@ -389,7 +389,7 @@ footer a:hover{text-decoration:underline;color:#262626}
     </details>
   </div>
 </header>
-<p class="news"><strong>casSQL 0.2.2 is out.</strong> Fixes for write failures, <code>ROLLBACK</code>, connection pooling, <code>RESTORE</code> and the cluster, plus an option for <code>localhost</code> on Windows. <a href="https://github.com/cas1260/casSQL/blob/main/README.en.md#what-changed-from-021-to-022" rel="noopener">See what changed</a></p>
+<p class="news"><strong>casSQL 0.2.3 is out.</strong> Fixes for <code>MERGE</code>, locking, connections, recovery, permissions and Linux packages. <a href="https://github.com/cas1260/casSQL/blob/main/README.en.md#what-changed-from-022-to-023" rel="noopener">See what changed</a></p>
 
 <main id="conteudo">
 <section class="hero" aria-labelledby="titulo">
@@ -398,7 +398,7 @@ footer a:hover{text-decoration:underline;color:#262626}
     <h1 id="titulo">casSQL</h1>
     <p class="lead">The open source relational database, written in Rust, that speaks SQL Server's MS-TDS protocol and T-SQL language. Your tools, drivers and scripts connect to it with no changes.</p>
     <div class="ctas">
-      <a class="btn pri" href="#download"><svg aria-hidden="true"><use href="#down"/></svg>Download v0.2.2</a>
+      <a class="btn pri" href="#download"><svg aria-hidden="true"><use href="#down"/></svg>Download v0.2.3</a>
       <a class="btn sec" href="https://github.com/cas1260/casSQL" rel="noopener"><svg aria-hidden="true"><use href="#gh"/></svg>View on GitHub</a>
     </div>
     <div class="glass">
@@ -615,7 +615,7 @@ Bruno    <span class="n"> 80.00</span>  <span class="n">2</span>
     <ul class="stats">
       <li><strong>462</strong><span>T-SQL commands run one by one against the server.</span></li>
       <li><strong>0 failures</strong><span>in the SQL Server compatibility audit.</span></li>
-      <li><strong>996 Rust tests</strong><span>passing, plus the interface tests, with Clippy reporting no errors on Windows, Linux and macOS.</span></li>
+      <li><strong>1,091 Rust tests</strong><span>passing on Windows, plus the interface tests, with Clippy reporting no errors on Windows and Linux.</span></li>
     </ul>
     <div class="tblcard">
       <table class="tbl">
@@ -623,7 +623,7 @@ Bruno    <span class="n"> 80.00</span>  <span class="n">2</span>
         <tbody>
           <tr><td>SSMS 19 and 20 + SMO</td><td class="mono" data-label="Stack">SqlClient 6.0.1</td><td data-label="Status"><span class="ok">OK</span></td><td data-label="Validated">Connection, Object Explorer, creating and scripting tables and views, backup and restore</td></tr>
           <tr><td>SMO library of SSMS 21/22</td><td class="mono" data-label="Stack">SMO 181.48.0</td><td data-label="Status"><span class="ok">43/43</span></td><td data-label="Validated">Creating and scripting databases and tables, level 170 and <code>KillDatabase</code> with an open session (graphical interface not tested)</td></tr>
-          <tr><td>SqlClient, ODBC and JDBC</td><td class="mono" data-label="Stack">6.1.8 · ODBC 17/18 · 12.10</td><td data-label="Status"><span class="ok">OK</span></td><td data-label="Validated">Login over TLS, default database and wrong password refused, against the 0.2.2 package</td></tr>
+          <tr><td>SqlClient, ODBC and JDBC</td><td class="mono" data-label="Stack">8.0.0 · ODBC 17/18 · 13.6.3</td><td data-label="Status"><span class="ok">OK</span></td><td data-label="Validated">Pool reset, parameterized and prepared commands, and cancellation, against the 0.2.3 package</td></tr>
           <tr><td>DBeaver</td><td class="mono" data-label="Stack">mssql-jdbc 13.2.1</td><td data-label="Status"><span class="ok">42/42</span></td><td data-label="Validated">Every query of the official SQL Server plugin</td></tr>
           <tr><td>sqlcmd</td><td class="mono" data-label="Stack">ODBC Driver 17</td><td data-label="Status"><span class="ok">OK</span></td><td data-label="Validated">Full audit of the 462 T-SQL commands</td></tr>
           <tr><td>.NET</td><td class="mono" data-label="Stack">SqlClient 8.0.0</td><td data-label="Status"><span class="ok">OK</span></td><td data-label="Validated"><span><code>json</code> and <code>vector</code> identical to a real SQL Server 2025</span></td></tr>
@@ -681,10 +681,61 @@ Bruno    <span class="n"> 80.00</span>  <span class="n">2</span>
 <section id="novidades" aria-labelledby="t-nov">
   <div class="wrap">
     <div class="head">
+      <span class="eyebrow">What's new in 0.2.3</span>
+      <h2 id="t-nov">MERGE with triggers, locking and package fixes</h2>
+      <p class="lead">A bug-fix release: <code>MERGE</code>, constraints, locking, connections, recovery, permissions and Linux packages.</p>
+      <nav class="lead" style="margin-top:16px" aria-label="What's new by version">Versions: <a href="#novidades">0.2.3</a> · <a href="#novidades-022">0.2.2</a> · <a href="#novidades-021">0.2.1</a> · <a href="#novidades-020">0.2.0</a> · <a href="#novidades-011">0.1.1</a> · <a href="#novidades-010">0.1.0</a></nav>
+    </div>
+    <div class="nov">
+        <article class="card">
+          <h3>Data and transactions</h3>
+          <ul class="ck">
+            <li><code>MERGE</code> fires triggers and accepts temporary tables and table variables</li>
+            <li><code>WITH CHECK</code> validates existing rows and the catalog tells whether the constraint is trusted</li>
+            <li>Fixes for read locks, <code>READPAST</code>, isolation, deadlocks and <code>DEADLOCK_PRIORITY</code></li>
+            <li>Unique index keys, including filtered ones, follow the collation</li>
+            <li>The log protects interrupted DDL, and <code>INSERT</code> with a sequence no longer wastes a number while waiting for a table</li>
+          </ul>
+        </article>
+        <article class="card">
+          <h3>Connections and packages</h3>
+          <ul class="ck">
+            <li>The pool reset restores the current database and options</li>
+            <li>A batch cancelled while being sent is discarded</li>
+            <li>The DMVs show the real IP and port; through a gateway, the IP is the gateway's</li>
+            <li>The RPM package can now be upgraded and removed</li>
+            <li>The DEB requires <code>libc6</code> 2.39 or newer</li>
+          </ul>
+        </article>
+        <article class="card">
+          <h3>Security</h3>
+          <ul class="ck">
+            <li>LEDGER, which is not implemented, is refused</li>
+            <li>The pool closes a connection left under <code>EXECUTE AS</code> without <code>REVERT</code></li>
+            <li>Rolling back permissions does not move them to recreated users or roles</li>
+            <li>A database <code>GRANT</code> writes its permissions together</li>
+          </ul>
+        </article>
+        <article class="card">
+          <h3>Before you upgrade</h3>
+          <ul class="ck">
+            <li><code>MERGE</code> now fires triggers, and <code>ADD CONSTRAINT</code> may return 547</li>
+            <li>Errors such as 245 end the batch; with <code>XACT_ABORT ON</code>, <code>ROLLBACK</code> in the <code>CATCH</code></li>
+            <li>Lock waits have no timeout by default: use <code>SET LOCK_TIMEOUT</code></li>
+            <li>The 0.2.2 RPM needs a special command: <a href="https://github.com/cas1260/casSQL/blob/main/CHANGELOG.md" rel="noopener">see the commands in the changelog</a></li>
+            <li>The 0.2.3 macOS package is being tested; use 0.2.2 for now</li>
+          </ul>
+        </article>
+    </div>
+  </div>
+</section>
+
+<section id="novidades-022" aria-labelledby="t-nov22">
+  <div class="wrap">
+    <div class="head">
       <span class="eyebrow">What's new in 0.2.2</span>
-      <h2 id="t-nov">Safer handling of write failures</h2>
+      <h2 id="t-nov22">Safer handling of write failures</h2>
       <p class="lead">A bug-fix release: log and data folder files, <code>ROLLBACK</code>, connection pooling, <code>RESTORE</code>, cluster and permissions.</p>
-      <nav class="lead" style="margin-top:16px" aria-label="What's new by version">Versions: <a href="#novidades">0.2.2</a> · <a href="#novidades-021">0.2.1</a> · <a href="#novidades-020">0.2.0</a> · <a href="#novidades-011">0.1.1</a> · <a href="#novidades-010">0.1.0</a></nav>
     </div>
     <div class="nov">
         <article class="card">
@@ -949,7 +1000,7 @@ Bruno    <span class="n"> 80.00</span>  <span class="n">2</span>
 <section id="download" aria-labelledby="t-dl">
   <div class="wrap">
     <div class="head">
-      <span class="eyebrow">Download · v0.2.2</span>
+      <span class="eyebrow">Download · v0.2.3</span>
       <h2 id="t-dl">Get started with casSQL today</h2>
       <p class="lead">Native installers with a system service, portable packages and SHA-256 checksums in every release.</p>
     </div>
@@ -957,26 +1008,27 @@ Bruno    <span class="n"> 80.00</span>  <span class="n">2</span>
       <div class="card">
         <h3>Windows x64</h3>
         <p>Graphical installer with a native service and casStudio.</p>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.2/casSQL-0.2.2-x86_64-setup.exe">Installer <small>.exe</small></a>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.2/casSQL-0.2.2-x86_64.zip">Portable <small>.zip</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.3/casSQL-0.2.3-x86_64-setup.exe">Installer <small>.exe</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.3/casSQL-0.2.3-x86_64.zip">Portable <small>.zip</small></a>
       </div>
       <div class="card">
         <h3>macOS</h3>
         <p>Universal: Intel and Apple Silicon. Not signed by Apple: open it with right-click → Open.</p>
+        <p><strong>Version 0.2.2: 0.2.3 for macOS is being tested</strong></p>
         <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.2/casSQL-0.2.2-universal.dmg">Disk image <small>.dmg</small></a>
         <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.2/casSQL-0.2.2-universal.pkg">Apple installer <small>.pkg</small></a>
       </div>
       <div class="card">
         <h3>Linux</h3>
         <p>x86-64 with glibc 2.39 or newer (Ubuntu 24.04+). systemd unit and a dedicated user.</p>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.2/cassql_0.2.2_amd64.deb">Debian and Ubuntu <small>.deb</small></a>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.2/cassql-0.2.2-1.x86_64.rpm">Fedora, RHEL and openSUSE <small>.rpm</small></a>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.2/cassql-0.2.2-amd64-linux.tar.gz">Portable <small>.tar.gz</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.3/cassql_0.2.3_amd64.deb">Debian and Ubuntu <small>.deb</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.3/cassql-0.2.3-1.x86_64.rpm">Fedora, RHEL and openSUSE <small>.rpm</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.3/cassql-0.2.3-amd64-linux.tar.gz">Portable <small>.tar.gz</small></a>
       </div>
       <div class="card">
         <h3>Docker</h3>
         <p>Ready-made image on <a href="https://hub.docker.com/r/webfinan/cassql" rel="noopener">Docker Hub</a>, for 64-bit Intel/AMD: only the engine and the command line. Change the password.</p>
-<pre>docker run -d --name cassql -p 127.0.0.1:1433:1433 -e CASSQL_SA_PASSWORD='MyStrongPassword!2026' -v cassql_data:/var/lib/cassql webfinan/cassql:0.2.2</pre>
+<pre>docker run -d --name cassql -p 127.0.0.1:1433:1433 -e CASSQL_SA_PASSWORD='MyStrongPassword!2026' -v cassql_data:/var/lib/cassql webfinan/cassql:0.2.3</pre>
         <a class="f" href="https://github.com/cas1260/casSQL/blob/main/README.en.md#docker" rel="noopener">Docker guide <small>Compose and TLS</small></a>
       </div>
     </div>

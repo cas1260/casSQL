@@ -381,8 +381,8 @@ Pacotes da **`0.2.3`** (página do release: [`v0.2.3`](https://github.com/cas126
 | :--- | :--- | :--- |
 | Windows x64 | [`casSQL-0.2.3-x86_64-setup.exe`](https://github.com/cas1260/casSQL/releases/download/v0.2.3/casSQL-0.2.3-x86_64-setup.exe) | Instalador gráfico (servidor, serviço, casStudio e ferramentas) |
 | Windows x64 | [`casSQL-0.2.3-x86_64.zip`](https://github.com/cas1260/casSQL/releases/download/v0.2.3/casSQL-0.2.3-x86_64.zip) | Pacote portátil, sem instalação (executáveis em `bin\`) |
-| macOS (Intel + Apple Silicon) | [`casSQL-0.2.3-universal.dmg`](https://github.com/cas1260/casSQL/releases/download/v0.2.3/casSQL-0.2.3-universal.dmg) | `casSQL Setup.app`, `cas Management Studio.app` e os binários |
-| macOS (Intel + Apple Silicon) | [`casSQL-0.2.3-universal.pkg`](https://github.com/cas1260/casSQL/releases/download/v0.2.3/casSQL-0.2.3-universal.pkg) | Instalador nativo da Apple (instala em `/usr/local/bin`) |
+| macOS (Intel + Apple Silicon) | [`casSQL-0.2.2-universal.dmg`](https://github.com/cas1260/casSQL/releases/download/v0.2.2/casSQL-0.2.2-universal.dmg) | `casSQL Setup.app`, `cas Management Studio.app` e os binários (`0.2.2`; a `0.2.3` está em teste) |
+| macOS (Intel + Apple Silicon) | [`casSQL-0.2.2-universal.pkg`](https://github.com/cas1260/casSQL/releases/download/v0.2.2/casSQL-0.2.2-universal.pkg) | Instalador nativo da Apple (instala em `/usr/local/bin`) (`0.2.2`; a `0.2.3` está em teste) |
 | Debian / Ubuntu | [`cassql_0.2.3_amd64.deb`](https://github.com/cas1260/casSQL/releases/download/v0.2.3/cassql_0.2.3_amd64.deb) | Pacote `.deb` com unit systemd e usuário `cassql` |
 | Fedora / RHEL / openSUSE | [`cassql-0.2.3-1.x86_64.rpm`](https://github.com/cas1260/casSQL/releases/download/v0.2.3/cassql-0.2.3-1.x86_64.rpm) | Pacote `.rpm` com unit systemd e usuário `cassql` |
 | Linux x86-64 (glibc 2.39 ou mais nova) | [`cassql-0.2.3-amd64-linux.tar.gz`](https://github.com/cas1260/casSQL/releases/download/v0.2.3/cassql-0.2.3-amd64-linux.tar.gz) | Pacote portátil (pasta `cassql-0.2.3-amd64`) |
@@ -397,7 +397,7 @@ Os pacotes portáveis trazem `cassql`, `cassql-cli`, `cassql-installer`, `casstu
 
 ```bash
 sha256sum -c SHA256SUMS.txt --ignore-missing                # Linux
-shasum -a 256 -c casSQL-0.2.3-universal.dmg.sha256          # macOS
+shasum -a 256 -c casSQL-0.2.2-universal.dmg.sha256          # macOS
 ```
 
 ```powershell
@@ -450,7 +450,7 @@ Com `/GENERATEPASSWORD` em modo silencioso, a senha gerada fica em `<destino>\sa
 **Opção B, `.pkg`:**
 
 ```bash
-sudo installer -pkg casSQL-0.2.3-universal.pkg -target /
+sudo installer -pkg casSQL-0.2.2-universal.pkg -target /
 sudo cassql-installer install --generate-password --system-wide
 ```
 
