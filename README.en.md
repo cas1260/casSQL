@@ -48,8 +48,8 @@ The linked documents (changelog, compatibility matrix, operations guide) are in 
 | :--- | :--- |
 | **Published version** | [`v0.2.3`](https://github.com/cas1260/casSQL/releases/tag/v0.2.3), 2026-12-27. Previous: [`v0.2.2`](https://github.com/cas1260/casSQL/releases/tag/v0.2.2), 2026-12-25 |
 | **New in `0.2.3`** | Bug-fix release: `MERGE` and constraints, locks and unique indexes, TDS and pool reset, interrupted DDL, permissions and the RPM package. See [what changed and the limits](#what-changed-from-022-to-023). |
-| **`0.2.3` tests** | Windows: 1,091 Rust tests passed, 0 failures and 16 ignored. Ubuntu 24.04: 1,041 passed, 0 failures and 14 ignored. 313 interface tests; the three cluster tests that require OpenSSL passed separately; Clippy with no errors on both; 400 random crash scenarios on Ubuntu; SqlClient 8.0.0, ODBC 17 and 18, JDBC 13.6.3 and SMO 181.48.0 on Windows; data folders and backups from `0.2.0`, `0.2.1` and `0.2.2` checked with `DBCC CHECKDB`. Measured on 2026-12-27. |
-| **Not tested in `0.2.3`** | The macOS packages on a real Mac, the SSMS graphical interface, physical power cut, an end-to-end run of the `.exe` installer, the service on a Linux system with systemd, and the Docker image on a real Linux server or accessed from another computer. |
+| **`0.2.3` tests** | Windows: 1,091 Rust tests passed, 0 failures and 16 ignored. Ubuntu 24.04: 1,041 passed, 0 failures and 14 ignored. macOS 27.3.1 (M1 Pro): 1,041 passed, 0 failures and 14 ignored, on 2026-12-27. 313 interface tests; the three cluster tests that require OpenSSL passed separately; Clippy with no errors on both; 400 random crash scenarios on Ubuntu; SqlClient 8.0.0, ODBC 17 and 18, JDBC 13.6.3 and SMO 181.48.0 on Windows; data folders and backups from `0.2.0`, `0.2.1` and `0.2.2` checked with `DBCC CHECKDB`. Measured on 2026-12-27. |
+| **Not tested in `0.2.3`** | The macOS graphical installers and service, macOS on an Intel Mac, the SSMS graphical interface, physical power cut, an end-to-end run of the `.exe` installer, the service on a Linux system with systemd, and the Docker image on a real Linux server or accessed from another computer. |
 | **New in `0.2.2`** | Bug-fix release: log write failure, files held by another program, `ROLLBACK`, `sp_getapplock`, pool reset, `RESTORE`, cluster and permissions. It adds the `--listen-local-ips` option for `localhost` on Windows. See [what changed and the limits](#what-changed-from-021-to-022). |
 | **`0.2.2` tests** | 996 Rust tests passed, 0 failures and 14 ignored; 313 interface tests; the three cluster tests that require OpenSSL passed separately; Clippy with no errors on Windows. Measured on 2026-12-25. Docker image tested on 2026-12-25, with Docker Desktop on Windows: 24 checks, 0 failures (start from scratch, keep data when recreated, crash with an open transaction, backup and `RESTORE`, `CHECKDB`, TLS and a `0.2.0` data folder). |
 | **External drivers in `0.2.2`** | SqlClient, ODBC 17 and 18, JDBC and the SSMS SMO libraries were tested on Windows. |
@@ -86,7 +86,7 @@ The linked documents (changelog, compatibility matrix, operations guide) are in 
 - `sp_executesql` returns 8114 when the value does not convert to the parameter type; before, it used the original value without a warning. `READPAST` with `HOLDLOCK` or `SERIALIZABLE`, or in a `SERIALIZABLE` or `READ UNCOMMITTED` session, returns 650.
 - If you have the `0.2.2` RPM, you need a specific command to upgrade or remove it. The DEB now requires `libc6` 2.39 or newer.
 
-**Limits:** triggers still share the caller's variables; table hints on the target of `UPDATE` and `DELETE` are ignored; the macOS packages on a real Mac, the SSMS graphical interface and physical power cut have not been tested.
+**Limits:** triggers still share the caller's variables; table hints on the target of `UPDATE` and `DELETE` are ignored; the macOS graphical installers, the SSMS graphical interface and physical power cut have not been tested.
 
 The full list, with the RPM commands, is in [`CHANGELOG.md`](CHANGELOG.md).
 
@@ -385,13 +385,13 @@ Packages for **`0.2.3`** (release page: [`v0.2.3`](https://github.com/cas1260/ca
 | :--- | :--- | :--- |
 | Windows x64 | [`casSQL-0.2.3-x86_64-setup.exe`](https://github.com/cas1260/casSQL/releases/download/v0.2.3/casSQL-0.2.3-x86_64-setup.exe) | Graphical installer (server, service, casStudio and tools) |
 | Windows x64 | [`casSQL-0.2.3-x86_64.zip`](https://github.com/cas1260/casSQL/releases/download/v0.2.3/casSQL-0.2.3-x86_64.zip) | Portable package, no installation (executables in `bin\`) |
-| macOS (Intel + Apple Silicon) | [`casSQL-0.2.2-universal.dmg`](https://github.com/cas1260/casSQL/releases/download/v0.2.2/casSQL-0.2.2-universal.dmg) | `casSQL Setup.app`, `cas Management Studio.app` and the binaries (`0.2.2`; `0.2.3` is being tested) |
-| macOS (Intel + Apple Silicon) | [`casSQL-0.2.2-universal.pkg`](https://github.com/cas1260/casSQL/releases/download/v0.2.2/casSQL-0.2.2-universal.pkg) | Native Apple installer (installs to `/usr/local/bin`) (`0.2.2`; `0.2.3` is being tested) |
+| macOS (Intel + Apple Silicon) | [`casSQL-0.2.3-universal.dmg`](https://github.com/cas1260/casSQL/releases/download/v0.2.3/casSQL-0.2.3-universal.dmg) | `casSQL Setup.app`, `cas Management Studio.app` and the binaries |
+| macOS (Intel + Apple Silicon) | [`casSQL-0.2.3-universal.pkg`](https://github.com/cas1260/casSQL/releases/download/v0.2.3/casSQL-0.2.3-universal.pkg) | Native Apple installer (installs to `/usr/local/bin`) |
 | Debian / Ubuntu | [`cassql_0.2.3_amd64.deb`](https://github.com/cas1260/casSQL/releases/download/v0.2.3/cassql_0.2.3_amd64.deb) | `.deb` package with a systemd unit and the `cassql` user |
 | Fedora / RHEL / openSUSE | [`cassql-0.2.3-1.x86_64.rpm`](https://github.com/cas1260/casSQL/releases/download/v0.2.3/cassql-0.2.3-1.x86_64.rpm) | `.rpm` package with a systemd unit and the `cassql` user |
 | Linux x86-64 (glibc 2.39 or newer) | [`cassql-0.2.3-amd64-linux.tar.gz`](https://github.com/cas1260/casSQL/releases/download/v0.2.3/cassql-0.2.3-amd64-linux.tar.gz) | Portable package (folder `cassql-0.2.3-amd64`) |
 
-The `0.2.3` Linux binaries (`.deb`, `.rpm` and `.tar.gz`) require glibc 2.39 or newer, as in Ubuntu 24.04. The macOS packages are neither signed nor notarized (see [macOS](#macos)), and the `0.2.3` ones have not been tested on a real Mac yet. The Microsoft Entra helper is not included in the packages (see [Microsoft Entra (experimental)](#microsoft-entra-experimental)).
+The `0.2.3` Linux binaries (`.deb`, `.rpm` and `.tar.gz`) require glibc 2.39 or newer, as in Ubuntu 24.04. The macOS packages are neither signed nor notarized (see [macOS](#macos)), and the `0.2.3` executables were tested on an M1 Pro Mac and, through Rosetta, in the Intel build; the graphical installers were not. The Microsoft Entra helper is not included in the packages (see [Microsoft Entra (experimental)](#microsoft-entra-experimental)).
 
 Packages of earlier versions: [Releases](https://github.com/cas1260/casSQL/releases).
 
@@ -401,7 +401,7 @@ The portable packages contain `cassql`, `cassql-cli`, `cassql-installer`, `casst
 
 ```bash
 sha256sum -c SHA256SUMS.txt --ignore-missing                # Linux
-shasum -a 256 -c casSQL-0.2.2-universal.dmg.sha256          # macOS
+shasum -a 256 -c casSQL-0.2.3-universal.dmg.sha256          # macOS
 ```
 
 ```powershell
@@ -454,7 +454,7 @@ With `/GENERATEPASSWORD` in silent mode, the generated password is stored in `<d
 **Option B, `.pkg`:**
 
 ```bash
-sudo installer -pkg casSQL-0.2.2-universal.pkg -target /
+sudo installer -pkg casSQL-0.2.3-universal.pkg -target /
 sudo cassql-installer install --generate-password --system-wide
 ```
 

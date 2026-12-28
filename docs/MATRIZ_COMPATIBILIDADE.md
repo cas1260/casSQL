@@ -19,7 +19,7 @@ Este documento estabelece a matriz oficial de compatibilidade técnica do **casS
 | casStudio | 313 testes JavaScript aprovados | Suíte local; não equivale à homologação de SSMS |
 | Drivers | SqlClient 8.0.0, ODBC 17/18, JDBC 13.6.3 e SMO 181.48.0 | Binário do pacote Windows, com reset, comandos preparados, cancelamento e scripting conforme a sonda |
 | Compatibilidade em disco | Abertura e restauração de dados 0.2.0, 0.2.1 e 0.2.2; reabertura de pasta 0.2.3 pela 0.2.2 | Instâncias locais descartáveis; `DBCC CHECKDB` OK |
-| macOS | Pacotes não testados num Mac real | `.dmg` e `.pkg` universais, sem assinatura da Apple |
+| macOS | Suíte e executáveis testados num M1 Pro (macOS 27.3.1); instaladores gráficos e Mac Intel, não | `.dmg` e `.pkg` universais, sem assinatura da Apple |
 
 | Classificação | Definição Rigorosa |
 | :--- | :--- |
