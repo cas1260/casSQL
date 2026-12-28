@@ -2663,8 +2663,8 @@ fn eval_function_expr(
                     return Ok(SqlValue::Null);
                 }
                 if upper == "SESSION_CONTEXT" {
-                    let key = format!("ctx:{}", eval_args[0].to_string_repr().to_ascii_lowercase());
-                    return Ok(session.variables.get(&key).cloned().unwrap_or(SqlValue::Null));
+                    let key = eval_args[0].to_string_repr().to_ascii_lowercase();
+                    return Ok(session.session_context.get(&key).cloned().unwrap_or(SqlValue::Null));
                 }
                 let raw = eval_args[0].to_string_repr().trim().replace(['[', ']'], "");
                 let (db, schema, obj) = resolve_three_part_str(&session.current_db, &raw);
@@ -2849,8 +2849,23 @@ fn eval_function_expr(
             }
             "CONNECTIONPROPERTY" if name.parts.len() == 1 => {
                 let eval_args = eval_func_args(engine, session, args, row, ctes, overrides)?;
-                if eval_args.first().is_some_and(|v| !v.is_null() && v.to_string_repr().trim().eq_ignore_ascii_case("auth_scheme")) {
-                    return Ok(SqlValue::String(session.auth_scheme.clone()));
+                if let [value] = eval_args.as_slice() {
+                    if cassql_core::det::current().is_some() {
+                        return Ok(SqlValue::Null);
+                    }
+                    let property = value.to_string_repr().trim().to_ascii_lowercase();
+                    let conn = engine.diag.connection(i32::from(session.session_id));
+                    let val = match (property.as_str(), conn) {
+                        ("auth_scheme", Some(c)) => SqlValue::String(c.auth_scheme),
+                        ("net_transport", Some(_)) => SqlValue::String("TCP".into()),
+                        ("protocol_type", Some(_)) => SqlValue::String("TSQL".into()),
+                        ("client_net_address", Some(c)) if !c.client_net_address.is_empty() => SqlValue::String(c.client_net_address),
+                        ("client_tcp_port", Some(c)) => c.client_tcp_port.map_or(SqlValue::Null, |p| SqlValue::I32(p.into())),
+                        ("local_net_address", Some(c)) => c.local_net_address.map_or(SqlValue::Null, SqlValue::String),
+                        ("local_tcp_port", Some(c)) if c.local_tcp_port != 0 => SqlValue::I32(c.local_tcp_port.into()),
+                        _ => SqlValue::Null,
+                    };
+                    return Ok(val);
                 }
             }
             // SEC: criptografia (chave simetrica aberta na sessao / frase-senha)

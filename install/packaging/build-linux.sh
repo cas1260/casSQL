@@ -159,7 +159,7 @@ Priority: optional
 Architecture: ${ARCH}
 Maintainer: casSQL Team <cassql@example.invalid>
 Installed-Size: ${INSTALLED_KB}
-Depends: libc6, adduser
+Depends: libc6 (>= 2.39), adduser
 Recommends: chromium | chromium-browser | google-chrome-stable | microsoft-edge-stable, xdg-utils
 Homepage: https://github.com/cassql/casSQL
 Description: Motor de banco de dados relacional compativel com SQL Server
@@ -299,7 +299,9 @@ getent passwd cassql >/dev/null || useradd --system -g cassql -d /var/lib/cassql
 exit 0
 
 %post
-%systemd_post cassql.service
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload || true
+fi
 cat <<'MSG'
 
 casSQL instalado. Defina a senha do \`sa\` antes de iniciar o servico:
@@ -309,10 +311,20 @@ casSQL instalado. Defina a senha do \`sa\` antes de iniciar o servico:
 MSG
 
 %preun
-%systemd_preun cassql.service
+# \$1 = 0 na remocao; na atualizacao o servico fica ligado.
+if [ "\$1" -eq 0 ] && [ -d /run/systemd/system ]; then
+    systemctl disable --now cassql.service >/dev/null 2>&1 || true
+fi
+exit 0
 
 %postun
-%systemd_postun_with_restart cassql.service
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload || true
+    if [ "\$1" -ge 1 ]; then
+        systemctl try-restart cassql.service || true
+    fi
+fi
+exit 0
 EOF
   rpmbuild --define "_topdir ${RPM_TOP}" -bb "${RPM_TOP}/SPECS/cassql.spec" >/dev/null
   find "${RPM_TOP}/RPMS" -name '*.rpm' -exec cp {} "${OUT_DIR}/" \;

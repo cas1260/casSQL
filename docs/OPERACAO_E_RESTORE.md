@@ -1,6 +1,6 @@
 # Guia de Operação, Segurança, Monitoramento e Backup/Restore — casSQL
 
-Este manual reúne os procedimentos operacionais reais do **casSQL** (`0.2.2`), cobrindo compilação multiplataforma (**Windows x64 MSVC**, **macOS** e **Linux**), execução via **Docker / Docker Compose**, configuração segura do servidor `cassql`, uso completo do `cassql-cli` (incluindo TLS 8.0, `--file` e `CASSQL_PASSWORD`), instalação como serviço nativo (**macOS `launchd`**, **Linux `systemd`** e **Windows via WinSW/NSSM**), operações de Backup e Restore (`.bak` / MTF 1.0), segurança, monitoramento via DMVs/`DBCC CHECKDB` e resolução de problemas.
+Este manual reúne os procedimentos operacionais reais do **casSQL** (`0.2.3`), cobrindo compilação multiplataforma (**Windows x64 MSVC**, **macOS** e **Linux**), execução via **Docker / Docker Compose**, configuração segura do servidor `cassql`, uso completo do `cassql-cli` (incluindo TLS 8.0, `--file` e `CASSQL_PASSWORD`), instalação como serviço nativo (**macOS `launchd`**, **Linux `systemd`** e **Windows via WinSW/NSSM**), operações de Backup e Restore (`.bak` / MTF 1.0), segurança, monitoramento via DMVs/`DBCC CHECKDB` e resolução de problemas.
 
 A última verificação completa dos comandos, flags, arquivos e comportamentos deste manual, no código-fonte e em testes ao vivo, foi em **2026-11-30**, na `v0.1.0`.
 

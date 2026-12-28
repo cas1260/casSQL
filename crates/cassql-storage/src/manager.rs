@@ -8,7 +8,7 @@ use cassql_types::SqlValue;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -99,17 +99,19 @@ pub fn readable<T>(read: CasResult<T>) -> CasResult<Option<T>> {
 
 fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> CasResult<()> {
     // PERF: JSON compacto (o formato "pretty" multiplicava por ~10x o tamanho de indexes.json: 1 numero por linha).
-    let bytes = serde_json::to_vec(value).map_err(|e| CasError::Serde(e.to_string()))?;
     let tmp_path = path.with_extension("json.tmp");
     {
-        let mut f = OpenOptions::new()
+        let file = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .open(&tmp_path)?;
-        f.write_all(&bytes)?;
-        f.flush()?;
-        f.sync_all()?;
+        let mut writer = BufWriter::with_capacity(1024 * 1024, file);
+        serde_json::to_writer(&mut writer, value).map_err(|error| {
+            if error.is_io() { CasError::Io(error.into()) } else { CasError::Serde(error.to_string()) }
+        })?;
+        writer.flush()?;
+        writer.get_ref().sync_all()?;
     }
     cassql_core::replace::replace_file(&tmp_path, path)?;
     Ok(())
@@ -1378,6 +1380,108 @@ mod tests {
             name,
             uuid::Uuid::new_v4()
         ))
+    }
+
+    #[test]
+    fn json_e_gravado_em_fluxo() {
+        struct EmFluxo(PathBuf);
+        impl Serialize for EmFluxo {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                use serde::ser::SerializeSeq;
+                let mut seq = serializer.serialize_seq(Some(64))?;
+                let parte = "a".repeat(1024 * 1024);
+                for i in 0..64 {
+                    seq.serialize_element(&parte)?;
+                    if i == 2 {
+                        assert!(std::fs::metadata(&self.0).unwrap().len() >= 1024 * 1024);
+                    }
+                }
+                seq.end()
+            }
+        }
+        let dir = temp_dir("json_fluxo");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("dados.json");
+        atomic_write_json(&path, &EmFluxo(path.with_extension("json.tmp"))).unwrap();
+        assert!(std::fs::metadata(path).unwrap().len() >= 64 * 1024 * 1024);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn arquivo_igual_ao_de_antes() {
+        let dir = temp_dir("json_igual");
+        let mut sm = StorageManager::open(dir.clone()).unwrap();
+        sm.create_table(TableDef { name: "t".into(), columns: vec![], pages: vec![] }).unwrap();
+        sm.create_index(IndexMeta::new("i", "t", vec!["v".into()], vec![0], IndexKind::Nonclustered)).unwrap();
+        let row = [SqlValue::I32(7)];
+        let rid = sm.insert_row_returning_id("t", serde_json::to_vec(&row).unwrap()).unwrap();
+        sm.maintain_indexes_on_insert("t", &row, rid).unwrap();
+        sm.checkpoint().unwrap();
+        assert_eq!(std::fs::read(dir.join("catalog.json")).unwrap(), serde_json::to_vec(&sm.catalog).unwrap());
+        let index_store = IndexStoreRef { format: INDEX_KEY_FORMAT, indexes: &sm.indexes };
+        assert_eq!(std::fs::read(dir.join("indexes.json")).unwrap(), serde_json::to_vec(&index_store).unwrap());
+        drop(sm);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn falha_no_meio_mantem_o_anterior() {
+        struct Falha;
+        impl Serialize for Falha {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                use serde::ser::{Error, SerializeSeq};
+                let mut seq = serializer.serialize_seq(None)?;
+                seq.serialize_element(&"a".repeat(2 * 1024 * 1024))?;
+                Err(S::Error::custom("falha após gravar parte do arquivo"))
+            }
+        }
+        let dir = temp_dir("json_falha");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("dados.json");
+        atomic_write_json(&path, &"anterior").unwrap();
+        assert!(matches!(atomic_write_json(&path, &Falha), Err(CasError::Serde(_))));
+        assert_eq!(std::fs::read(&path).unwrap(), b"\"anterior\"");
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let lock = OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+            assert!(matches!(atomic_write_json(&path, &"novo"), Err(CasError::Io(_))));
+            assert_eq!(std::fs::read(&path).unwrap(), b"\"anterior\"");
+            drop(lock);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[ignore = "medição em release com um milhão de entradas de índice"]
+    fn mede_checkpoint_de_indice_com_um_milhao() {
+        let dir = temp_dir("checkpoint_milhao");
+        let mut sm = StorageManager::open(dir.clone()).unwrap();
+        sm.create_table(TableDef { name: "t".into(), columns: vec![], pages: vec![] }).unwrap();
+        let mut index = BTreeIndex::new(IndexMeta::new("i", "t", vec!["v".into()], vec![0], IndexKind::Nonclustered));
+        for n in 0..1_000_000 {
+            index.insert(&[SqlValue::I32(n)], RowId::new((n / 128) as u64, (n % 128) as u16)).unwrap();
+        }
+        sm.indexes.insert("i".into(), index);
+        sm.mark_indexes_dirty().unwrap();
+        let baseline = std::time::Instant::now();
+        let before = IndexStoreRef { format: INDEX_KEY_FORMAT, indexes: &sm.indexes };
+        let bytes = serde_json::to_vec(&before).unwrap();
+        let mut file = std::fs::File::create(dir.join("baseline.json")).unwrap();
+        file.write_all(&bytes).unwrap();
+        file.flush().unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        let baseline_ms = baseline.elapsed().as_secs_f64() * 1000.0;
+        let size = bytes.len();
+        drop(bytes);
+        let start = std::time::Instant::now();
+        sm.checkpoint().unwrap();
+        let checkpoint_ms = start.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(std::fs::metadata(dir.join("indexes.json")).unwrap().len(), size as u64);
+        println!("baseline_ms={baseline_ms:.3} checkpoint_ms={checkpoint_ms:.3} bytes={size}");
+        drop(sm);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

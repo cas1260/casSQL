@@ -8,6 +8,19 @@ Este documento estabelece a matriz oficial de compatibilidade técnica do **casS
 
 ## 1. Critérios de Classificação
 
+### Evidências da versão 0.2.3
+
+| Recurso | Validação | Escopo |
+| :--- | :--- | :--- |
+| TDS: reset, cancelamento, Transaction Manager | Testes locais de lote, RPC e Transaction Manager | Windows; casos de log suspenso nos dois bits de reset |
+| Endereço e porta da conexão | Conexões TDS IPv4 e IPv6; DMV, `sys.sysprocesses` e `CONNECTIONPROPERTY` | Windows; aplicação do log Raft devolve `NULL` |
+| Travas e deadlocks | Provas locais, inclusive 600 sessões; seis conflitos reproduzidos no SQL Server Developer 17.0.5075.4 | `REPEATABLE READ`, `UPDLOCK`, `XLOCK`, `HOLDLOCK`, `SERIALIZABLE` e `TABLOCKX` |
+| `ROLLBACK` e recuperação de DDL | Testes após quedas e arquivos presos no Windows; DDL e recuperação também no WSL | Sem corte físico de energia |
+| casStudio | 313 testes JavaScript aprovados | Suíte local; não equivale à homologação de SSMS |
+| Drivers | SqlClient 8.0.0, ODBC 17/18, JDBC 13.6.3 e SMO 181.48.0 | Binário do pacote Windows, com reset, comandos preparados, cancelamento e scripting conforme a sonda |
+| Compatibilidade em disco | Abertura e restauração de dados 0.2.0, 0.2.1 e 0.2.2; reabertura de pasta 0.2.3 pela 0.2.2 | Instâncias locais descartáveis; `DBCC CHECKDB` OK |
+| macOS | Pacotes não testados num Mac real | `.dmg` e `.pkg` universais, sem assinatura da Apple |
+
 | Classificação | Definição Rigorosa |
 | :--- | :--- |
 | **`COMPATÍVEL`** | Funcionalidade implementada de forma real no código-fonte e comprovada por testes automatizados, drivers reais e/ou auditoria T-SQL ao vivo no escopo descrito. |

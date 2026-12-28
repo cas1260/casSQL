@@ -4,7 +4,7 @@ use cassql_core::{CasError, CasResult};
 use cassql_storage::{ColumnDef, IndexKind, IndexMeta, StorageManager, TableDef};
 use cassql_types::SqlType;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -627,6 +627,8 @@ pub struct ConstraintMeta {
     #[serde(default)]
     pub is_disabled: bool,
     #[serde(default)]
+    pub is_not_trusted: bool,
+    #[serde(default)]
     pub is_system_named: bool,
     #[serde(default)]
     pub created_at_ms: i64,
@@ -651,6 +653,7 @@ impl ConstraintMeta {
                 is_clustered,
             },
             is_disabled: false,
+            is_not_trusted: false,
             is_system_named: false,
             created_at_ms: now_epoch_ms(),
         }
@@ -674,6 +677,7 @@ impl ConstraintMeta {
                 is_clustered,
             },
             is_disabled: false,
+            is_not_trusted: false,
             is_system_named: false,
             created_at_ms: now_epoch_ms(),
         }
@@ -706,6 +710,7 @@ impl ConstraintMeta {
                 on_update,
             },
             is_disabled: false,
+            is_not_trusted: false,
             is_system_named: false,
             created_at_ms: now_epoch_ms(),
         }
@@ -727,6 +732,7 @@ impl ConstraintMeta {
                 expr_sql: expr_sql.into(),
             },
             is_disabled: false,
+            is_not_trusted: false,
             is_system_named: false,
             created_at_ms: now_epoch_ms(),
         }
@@ -750,6 +756,7 @@ impl ConstraintMeta {
                 expr_sql: expr_sql.into(),
             },
             is_disabled: false,
+            is_not_trusted: false,
             is_system_named: false,
             created_at_ms: now_epoch_ms(),
         }
@@ -821,12 +828,12 @@ impl TableMeta {
         if places.is_empty() {
             return None;
         }
-        let kind = if idx.is_unique {
+        let kind = if idx.filter_expr.is_some() {
+            IndexKind::Filtered
+        } else if idx.is_unique {
             IndexKind::Unique
         } else if idx.is_clustered {
             IndexKind::Clustered
-        } else if idx.filter_expr.is_some() {
-            IndexKind::Filtered
         } else {
             IndexKind::Nonclustered
         };
@@ -1163,6 +1170,8 @@ const CATALOG_VERSION: u32 = 1;
 struct CatalogFile {
     #[serde(default)]
     catalog_version: u32,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pending_storage_drops: BTreeSet<String>,
     #[serde(default)]
     extended_properties: Vec<ExtendedPropertyMeta>,
     #[serde(default)]
@@ -1375,6 +1384,7 @@ pub struct CatalogManager {
     current_db: String,
     databases: HashMap<String, DatabaseMeta>,
     tables: HashMap<String, TableMeta>,
+    pending_storage_drops: BTreeSet<String>,
     views: HashMap<String, ViewMeta>,
     procedures: HashMap<String, ProcedureMeta>,
     functions: HashMap<String, FunctionMeta>,
@@ -1386,26 +1396,39 @@ pub struct CatalogManager {
     next_object_id: i32,
     storage: StorageManager,
     extended_properties: Vec<ExtendedPropertyMeta>,
-    // PERF: contador IDENTITY alterado e ainda nao gravado em catalog_meta.json (gravado no commit/shutdown).
+    /// Fim da faixa já gravada, por ID de banco e de tabela. O catálogo em memória mantém o último valor entregue.
+    identity_reserved: HashMap<(i32, i32), i64>,
     identity_dirty: bool,
     /// DDL ou IDENTITY mudou na memória e ainda não chegou ao disco. `planning` não conta: é ensaio ou desfazer.
     catalog_dirty: bool,
 }
 
-// PERF: encerramento normal grava o contador IDENTITY adiado.
 impl Drop for CatalogManager {
     fn drop(&mut self) {
-        let _ = self.flush_pending();
+        let _ = self.flush_identity_exact();
     }
 }
 
 impl CatalogManager {
-    /// PERF: grava catalog_meta.json se houver contador IDENTITY adiado (chamado no COMMIT do motor).
+    /// Grava alterações pendentes de catálogo usando as faixas IDENTITY já reservadas.
     pub fn flush_pending(&mut self) -> CasResult<()> {
-        if self.identity_dirty || self.catalog_dirty {
+        if self.catalog_dirty {
             self.persist()?;
+        }
+        Ok(())
+    }
+
+    /// Na parada normal e no backup, grava o valor exato e invalida as reservas anteriores.
+    pub fn flush_identity_exact(&mut self) -> CasResult<()> {
+        if self.identity_dirty || !self.identity_reserved.is_empty() {
+            let reserved = std::mem::take(&mut self.identity_reserved);
+            if let Err(error) = self.persist_identity() {
+                self.identity_reserved = reserved;
+                return Err(error);
+            }
             self.identity_dirty = false;
-            self.catalog_dirty = false;
+        } else {
+            self.flush_pending()?;
         }
         Ok(())
     }
@@ -1445,7 +1468,9 @@ impl CatalogManager {
 
     pub fn open_with_buffer_pool(data_dir: PathBuf, buffer_pool_pages: usize) -> CasResult<Self> {
         recover_pending_restore(&data_dir)?;
-        Self::open_catalog(data_dir, buffer_pool_pages)
+        let mut catalog = Self::open_catalog(data_dir, buffer_pool_pages)?;
+        catalog.finish_storage_drops();
+        Ok(catalog)
     }
 
     fn open_catalog(data_dir: PathBuf, buffer_pool_pages: usize) -> CasResult<Self> {
@@ -1470,6 +1495,7 @@ impl CatalogManager {
             current_db: "master".to_string(),
             databases: HashMap::new(),
             tables: HashMap::new(),
+            pending_storage_drops: cf.pending_storage_drops,
             views: HashMap::new(),
             procedures: HashMap::new(),
             functions: HashMap::new(),
@@ -1481,6 +1507,7 @@ impl CatalogManager {
             next_object_id: cf.next_object_id.max(FIRST_USER_OBJECT_ID),
             storage,
             extended_properties: cf.extended_properties.clone(),
+            identity_reserved: HashMap::new(),
             identity_dirty: false, // PERF
             catalog_dirty: false,
         };
@@ -1682,7 +1709,7 @@ impl CatalogManager {
         loop {
             let id = self.alloc_object_id();
             let key = Self::new_storage_key(db, schema, name, id);
-            if !self.storage.has_table(&key) {
+            if !self.storage.has_table(&key) && !self.pending_storage_drops.contains(&key) {
                 return (id, key);
             }
         }
@@ -1731,7 +1758,65 @@ impl CatalogManager {
 
     /// Objetos e restrições dividem os nomes do schema. O índice só divide os da própria tabela.
     pub fn object_name_taken(&self, db: &str, schema: &str, name: &str) -> bool {
-        self.object_name_exists_in_schema(db, schema, name) || self.constraint_table(db, schema, name).is_some()
+        self.object_name_exists_in_schema(db, schema, name) || self.tables_in_db(db).any(|t|
+            t.schema.eq_ignore_ascii_case(schema) && t.constraints.iter().any(|c| c.name.eq_ignore_ascii_case(name)))
+    }
+
+    pub fn constraint_name_taken_elsewhere(&self, db: &str, schema: &str, table: &str, name: &str) -> bool {
+        self.object_name_exists_in_schema(db, schema, name) || self.tables_in_db(db).any(|t|
+            t.schema.eq_ignore_ascii_case(schema) && !t.name.eq_ignore_ascii_case(table)
+            && t.constraints.iter().any(|c| c.name.eq_ignore_ascii_case(name)))
+    }
+
+    fn constraint_name(
+        &self, db: &str, schema: &str, base: &str, generated: bool, reserved: &HashSet<String>,
+    ) -> CasResult<String> {
+        let taken = |name: &str| reserved.contains(&name.to_ascii_lowercase()) || self.object_name_taken(db, schema, name);
+        if !taken(base) {
+            return Ok(base.to_string());
+        }
+        if !generated {
+            return Err(CasError::Sql { number: 2714, message: format!("There is already an object named '{base}' in the database.") });
+        }
+        for i in 1..=u32::MAX {
+            let name = format!("{base}_{i}");
+            if !taken(&name) {
+                return Ok(name);
+            }
+        }
+        Err(CasError::Invalid(format!("Não foi possível gerar nome para a restrição '{base}'.")))
+    }
+
+    /// Calcula os nomes de todas as restrições do CREATE antes de criar o armazenamento.
+    pub fn prepare_table_constraints(
+        &self, db: &str, schema: &str, table: &str, columns: &[ColumnMeta], mut constraints: Vec<ConstraintMeta>,
+    ) -> CasResult<Vec<ConstraintMeta>> {
+        let mut reserved = HashSet::from([table.to_ascii_lowercase()]);
+        if !constraints.iter().any(|c| matches!(c.kind, ConstraintKind::PrimaryKey { .. })) {
+            let pk: Vec<_> = columns.iter().filter(|c| c.is_pk).map(|c| c.name.clone()).collect();
+            if !pk.is_empty() {
+                let clustered = !constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Unique { is_clustered: true, .. }));
+                let mut c = ConstraintMeta::primary_key(format!("PK_{table}"), schema, table, pk, clustered);
+                c.is_system_named = true;
+                constraints.push(c);
+            }
+        }
+        for col in columns {
+            if let Some(expr) = col.default_expr.as_ref() {
+                if !constraints.iter().any(|c| matches!(&c.kind, ConstraintKind::Default { column, .. } if column.eq_ignore_ascii_case(&col.name))) {
+                    let mut c = ConstraintMeta::default_constraint(format!("DF_{table}_{}", col.name), schema, table, &col.name, expr);
+                    c.is_system_named = true;
+                    constraints.push(c);
+                }
+            }
+        }
+        for generated in [false, true] {
+            for c in constraints.iter_mut().filter(|c| c.is_system_named == generated) {
+                c.name = self.constraint_name(db, schema, &c.name, generated, &reserved)?;
+                reserved.insert(c.name.to_ascii_lowercase());
+            }
+        }
+        Ok(constraints)
     }
 
     pub fn data_dir(&self) -> &PathBuf {
@@ -1816,42 +1901,84 @@ impl CatalogManager {
             });
         }
         let db_canon = db_meta.name.clone();
+        let database_id = db_meta.database_id;
         if self.tables.values().any(|table| table.database.eq_ignore_ascii_case(&db_canon) && table.partition_map.is_some()) {
             return Err(CasError::Invalid("O banco com tabelas particionadas não pode ser removido localmente".into()));
         }
-        // Drop all storage tables belonging to this database
-        let table_keys: Vec<(String, String)> = self
-            .tables
-            .iter()
-            .filter(|(_, t)| t.database.eq_ignore_ascii_case(&db_canon))
-            .map(|(k, t)| (k.clone(), t.storage_key.clone()))
-            .collect();
-        for (k, sk) in table_keys {
-            self.tables.remove(&k);
-            let _ = self.storage.drop_table(&sk);
-        }
-        self.views
-            .retain(|_, v| !v.database.eq_ignore_ascii_case(&db_canon));
-        self.procedures
-            .retain(|_, p| !p.database.eq_ignore_ascii_case(&db_canon));
-        self.functions
-            .retain(|_, f| !f.database.eq_ignore_ascii_case(&db_canon));
-        self.triggers
-            .retain(|_, t| !t.database.eq_ignore_ascii_case(&db_canon));
-        self.sequences
-            .retain(|_, s| !s.database.eq_ignore_ascii_case(&db_canon));
-        self.synonyms
-            .retain(|_, s| !s.database.eq_ignore_ascii_case(&db_canon));
-        self.user_types
-            .retain(|_, s| !s.database.eq_ignore_ascii_case(&db_canon)); // CAT2
-        self.extended_properties
-            .retain(|p| !p.database.eq_ignore_ascii_case(&db_canon));
+        cassql_core::det::ensure_writable()?;
+        self.storage.ensure_writable()?;
+        let mut next = self.catalog_file();
+        next.pending_storage_drops.extend(next.tables.values().filter(|t| t.database.eq_ignore_ascii_case(&db_canon))
+            .map(|t| t.storage_key.clone()));
+        next.tables.retain(|_, t| !t.database.eq_ignore_ascii_case(&db_canon));
+        next.views.retain(|_, v| !v.database.eq_ignore_ascii_case(&db_canon));
+        next.procedures.retain(|_, p| !p.database.eq_ignore_ascii_case(&db_canon));
+        next.functions.retain(|_, f| !f.database.eq_ignore_ascii_case(&db_canon));
+        next.triggers.retain(|_, t| !t.database.eq_ignore_ascii_case(&db_canon));
+        next.sequences.retain(|_, s| !s.database.eq_ignore_ascii_case(&db_canon));
+        next.synonyms.retain(|_, s| !s.database.eq_ignore_ascii_case(&db_canon));
+        next.user_types.retain(|_, t| !t.database.eq_ignore_ascii_case(&db_canon));
+        next.extended_properties.retain(|p| !p.database.eq_ignore_ascii_case(&db_canon));
+        next.databases.remove(&key);
 
-        self.databases.remove(&key);
+        // A remoção e a lista exata de chaves a limpar são publicadas juntas, antes de apagar qualquer página.
+        let (staged, target) = self.stage_catalog(&next)?;
+        cassql_core::replace::replace_file_durable(&staged, &target)?;
+        self.pending_storage_drops = next.pending_storage_drops;
+        self.databases = next.databases;
+        self.tables.retain(|_, t| !t.database.eq_ignore_ascii_case(&db_canon));
+        self.identity_reserved.retain(|(db, _), _| *db != database_id);
+        self.views = next.views;
+        self.procedures = next.procedures;
+        self.functions = next.functions;
+        self.triggers = next.triggers;
+        self.sequences = next.sequences;
+        self.synonyms = next.synonyms;
+        self.user_types = next.user_types;
+        self.extended_properties = next.extended_properties;
         if self.current_db.eq_ignore_ascii_case(&db_canon) {
             self.current_db = "master".to_string();
         }
-        self.persist()
+        self.catalog_dirty = false;
+        if let Err(error) = sync_restore_dir(&self.data_dir) {
+            self.storage.require_recovery();
+            return Err(error);
+        }
+        self.finish_storage_drops();
+        Ok(())
+    }
+
+    fn finish_storage_drops(&mut self) {
+        if self.pending_storage_drops.is_empty() {
+            return;
+        }
+        for key in &self.pending_storage_drops {
+            if self.tables.values().any(|table| &table.storage_key == key) {
+                tracing::warn!(%key, "Armazenamento pendente continua referenciado no catálogo");
+                return;
+            }
+            if self.storage.has_table(key) {
+                if let Err(error) = self.storage.drop_table(key) {
+                    tracing::warn!(%error, "Limpeza de armazenamento de banco adiada");
+                    return;
+                }
+            }
+            for index in self.storage.list_table_indexes(key) {
+                if let Err(error) = self.storage.drop_index_or_keep(&index.name) {
+                    tracing::warn!(%error, "Limpeza de índices de banco adiada");
+                    return;
+                }
+            }
+        }
+        if let Err(error) = self.storage.commit_flush() {
+            tracing::warn!(%error, "Gravação da limpeza de banco adiada");
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_storage_drops);
+        if let Err(error) = self.persist() {
+            self.pending_storage_drops = pending;
+            tracing::warn!(%error, "Lista de limpeza de banco ainda pendente");
+        }
     }
 
     pub fn list_databases(&self) -> Vec<DatabaseMeta> {
@@ -2221,14 +2348,27 @@ impl CatalogManager {
         db: &str,
         schema: &str,
         name: &str,
+        columns: Vec<ColumnMeta>,
+        extra_constraints: Vec<ConstraintMeta>,
+    ) -> CasResult<TableMeta> {
+        self.create_table_with_undo(db, schema, name, columns, extra_constraints, |_| Ok(()))
+    }
+
+    /// Executa a preparação do WAL antes de criar o armazenamento ou publicar a tabela.
+    pub fn create_table_with_undo(
+        &mut self,
+        db: &str,
+        schema: &str,
+        name: &str,
         mut columns: Vec<ColumnMeta>,
         extra_constraints: Vec<ConstraintMeta>,
+        before_storage: impl FnOnce(&str) -> CasResult<()>,
     ) -> CasResult<TableMeta> {
         let (db_canon, schema_canon, db_collation) = self.resolve_db_and_schema(db, schema)?;
         if name.trim().is_empty() {
             return Err(CasError::Invalid("table name cannot be empty".into()));
         }
-        if self.object_name_exists_in_schema(&db_canon, &schema_canon, name) {
+        if self.object_name_taken(&db_canon, &schema_canon, name) {
             return Err(CasError::Invalid(format!(
                 "table exists: {}.{}",
                 schema_canon, name
@@ -2253,8 +2393,10 @@ impl CatalogManager {
         for col in &mut columns {
             col.normalize_type_metadata(&db_collation);
         }
+        let extra_constraints = self.prepare_table_constraints(&db_canon, &schema_canon, name, &columns, extra_constraints)?;
 
         let (object_id, storage_key) = self.free_storage_key(&db_canon, &schema_canon, name);
+        before_storage(&storage_key)?;
         let cols_def: Vec<ColumnDef> = columns
             .iter()
             .map(|c| ColumnDef {
@@ -2274,7 +2416,6 @@ impl CatalogManager {
         let mut indexes: Vec<IndexCatalogMeta> = Vec::new();
 
         // Register explicit constraints first
-        let mut has_explicit_pk = false;
         for mut c in extra_constraints {
             c.object_id = self.alloc_object_id();
             c.database = db_canon.clone();
@@ -2288,7 +2429,6 @@ impl CatalogManager {
                     columns: pk_cols,
                     is_clustered,
                 } => {
-                    has_explicit_pk = true;
                     for pkc in pk_cols {
                         if let Some(col) = columns
                             .iter_mut()
@@ -2351,86 +2491,6 @@ impl CatalogManager {
                 _ => {}
             }
             constraints.push(c);
-        }
-
-        // Auto-create PK constraint + clustered PK index if columns have is_pk=true and no explicit PK
-        if !has_explicit_pk {
-            let pk_cols: Vec<String> = columns
-                .iter()
-                .filter(|c| c.is_pk)
-                .map(|c| c.name.clone())
-                .collect();
-            if !pk_cols.is_empty() {
-                let pk_name = format!("PK_{}", name);
-                let pk_oid = self.alloc_object_id();
-                let is_clustered = !indexes.iter().any(|i| i.is_clustered);
-                constraints.push(ConstraintMeta {
-                    object_id: pk_oid,
-                    database: db_canon.clone(),
-                    name: pk_name.clone(),
-                    schema: schema_canon.clone(),
-                    table_name: name.to_string(),
-                    kind: ConstraintKind::PrimaryKey {
-                        columns: pk_cols.clone(),
-                        is_clustered,
-                    },
-                    is_disabled: false,
-                    is_system_named: true,
-                    created_at_ms: now,
-                });
-                let idx_id = Self::next_index_id_for(&indexes, is_clustered);
-                indexes.push(IndexCatalogMeta {
-                    index_id: idx_id,
-                    database: db_canon.clone(),
-                    name: pk_name,
-                    schema: schema_canon.clone(),
-                    table: name.to_string(),
-                    is_unique: true,
-                    is_clustered,
-                    is_primary_key: true,
-                    is_unique_constraint: false,
-                    columns: pk_cols
-                        .into_iter()
-                        .map(|cn| IndexColumnMeta {
-                            name: cn,
-                            is_descending: false,
-                        })
-                        .collect(),
-                    include_columns: Vec::new(),
-                    filter_expr: None,
-                    is_disabled: false,
-                });
-            }
-        }
-
-        // Auto-register Default constraints for inline column default_expr if not already in constraints
-        for col in &columns {
-            if let Some(ref expr) = col.default_expr {
-                let already = constraints.iter().any(|c| {
-                    matches!(
-                        &c.kind,
-                        ConstraintKind::Default { column, .. }
-                        if column.eq_ignore_ascii_case(&col.name)
-                    )
-                });
-                if !already {
-                    let df_oid = self.alloc_object_id();
-                    constraints.push(ConstraintMeta {
-                        object_id: df_oid,
-                        database: db_canon.clone(),
-                        name: format!("DF_{}_{}", name, col.name),
-                        schema: schema_canon.clone(),
-                        table_name: name.to_string(),
-                        kind: ConstraintKind::Default {
-                            column: col.name.clone(),
-                            expr_sql: expr.clone(),
-                        },
-                        is_disabled: false,
-                        is_system_named: true,
-                        created_at_ms: now,
-                    });
-                }
-            }
         }
 
         let meta = TableMeta {
@@ -2521,19 +2581,19 @@ impl CatalogManager {
             }
         }
 
+        let map = Box::new(map);
         let mut catalog = self.catalog_file();
-        catalog.tables.get_mut(&key).unwrap().partition_map = Some(Box::new(map));
+        catalog.tables.get_mut(&key).unwrap().partition_map = Some(map.clone());
         let (staged, target) = self.stage_catalog(&catalog)?;
         if let Err(error) = move_restore_file(&staged, &target, true) {
             self.storage.require_recovery();
             return Err(error);
         }
-        self.tables = catalog.tables;
+        self.tables.get_mut(&key).unwrap().partition_map = Some(map);
         if let Err(error) = sync_restore_dir(&self.data_dir) {
             self.storage.require_recovery();
             return Err(error);
         }
-        self.identity_dirty = false;
         self.catalog_dirty = false;
         Ok(())
     }
@@ -2900,6 +2960,10 @@ impl CatalogManager {
         column.normalize_type_metadata(&db_collation);
         let default_expr = column.default_expr.clone();
         let col_name = column.name.clone();
+        let table_name = &self.tables[&key].name;
+        let df_name = default_expr.as_ref().map(|_| self.constraint_name(
+            db, schema, &format!("DF_{table_name}_{col_name}"), true, &HashSet::new(),
+        )).transpose()?;
         let df_oid = if default_expr.is_some() {
             Some(self.alloc_object_id())
         } else {
@@ -2908,11 +2972,11 @@ impl CatalogManager {
         let now = now_epoch_ms();
         let tbl = self.tables.get_mut(&key).unwrap();
         tbl.columns.push(column);
-        if let (Some(expr), Some(oid)) = (default_expr, df_oid) {
+        if let (Some(expr), Some(oid), Some(name)) = (default_expr, df_oid, df_name) {
             tbl.constraints.push(ConstraintMeta {
                 object_id: oid,
                 database: tbl.database.clone(),
-                name: format!("DF_{}_{}", tbl.name, col_name),
+                name,
                 schema: tbl.schema.clone(),
                 table_name: tbl.name.clone(),
                 kind: ConstraintKind::Default {
@@ -2920,6 +2984,7 @@ impl CatalogManager {
                     expr_sql: expr,
                 },
                 is_disabled: false,
+                is_not_trusted: false,
                 is_system_named: true,
                 created_at_ms: now,
             });
@@ -3063,42 +3128,17 @@ impl CatalogManager {
 
     pub fn next_identity_in_db(&mut self, db: &str, schema: &str, table: &str) -> CasResult<i64> {
         let key = Self::obj_key(db, schema, table);
-        let tbl = self
-            .tables
-            .get_mut(&key)
-            .ok_or_else(|| CasError::NotFound(format!("table '{}.{}'", schema, table)))?;
-        let col = tbl
-            .columns
-            .iter_mut()
-            .find(|c| c.is_identity)
-            .ok_or_else(|| {
-                CasError::Invalid(format!(
-                    "table '{}.{}' does not have an IDENTITY column",
-                    schema, table
-                ))
-            })?;
+        let (table_id, at) = self.identity_column(db, &key)?;
+        let col = &self.tables[&key].columns[at];
         if col.identity_increment == 0 {
             return Err(CasError::Invalid("IDENTITY increment cannot be 0".into()));
         }
-        let next_val = if !col.identity_has_generated {
-            col.identity_current = col.identity_seed;
-            col.identity_has_generated = true;
-            col.identity_current
+        let next_val = if col.identity_has_generated {
+            col.identity_current.checked_add(col.identity_increment).ok_or_else(identity_overflow)?
         } else {
-            let next = col
-                .identity_current
-                .checked_add(col.identity_increment)
-                .ok_or_else(|| CasError::Sql {
-                    number: 8115,
-                    message: "Arithmetic overflow error converting IDENTITY to data type.".into(),
-                })?;
-            col.identity_current = next;
-            next
+            col.identity_seed
         };
-        // PERF: nao regrava catalog_meta.json por linha; o motor chama flush_pending() no COMMIT.
-        // Queda antes do commit: o contador volta ao ultimo valor gravado (lacuna nunca duplicata, pois as linhas
-        // nao confirmadas tambem somem).
-        self.identity_dirty = true;
+        self.advance_identity(&key, table_id, at, next_val, false)?;
         Ok(next_val)
     }
 
@@ -3111,23 +3151,64 @@ impl CatalogManager {
         new_reseed_value: i64,
     ) -> CasResult<()> {
         let key = Self::obj_key(db, schema, table);
-        let tbl = self
-            .tables
-            .get_mut(&key)
-            .ok_or_else(|| CasError::NotFound(format!("table '{}.{}'", schema, table)))?;
-        let col = tbl
-            .columns
-            .iter_mut()
-            .find(|c| c.is_identity)
-            .ok_or_else(|| {
-                CasError::Invalid(format!(
-                    "table '{}.{}' does not have an IDENTITY column",
-                    schema, table
-                ))
-            })?;
-        col.identity_current = new_reseed_value;
-        col.identity_has_generated = true;
-        self.persist()
+        let (table_id, at) = self.identity_column(db, &key)?;
+        self.advance_identity(&key, table_id, at, new_reseed_value, true)
+    }
+
+    pub fn reset_identity(&mut self, db: &str, schema: &str, table: &str) -> CasResult<()> {
+        let key = Self::obj_key(db, schema, table);
+        let (table_id, at) = self.identity_column(db, &key)?;
+        self.store_identity(&key, table_id, at, 0, false, None)
+    }
+
+    fn identity_column(&self, db: &str, key: &str) -> CasResult<((i32, i32), usize)> {
+        let table = self.tables.get(key).ok_or_else(|| CasError::NotFound(format!("table '{key}'")))?;
+        let at = table.columns.iter().position(|col| col.is_identity)
+            .ok_or_else(|| CasError::Invalid(format!("table '{key}' does not have an IDENTITY column")))?;
+        let database = self.get_database(db).ok_or_else(|| CasError::NotFound(format!("database '{db}'")))?;
+        Ok(((database.database_id, table.object_id), at))
+    }
+
+    fn advance_identity(&mut self, key: &str, table_id: (i32, i32), at: usize, value: i64, reseed: bool) -> CasResult<()> {
+        let col = &self.tables[key].columns[at];
+        let (min, max, block) = identity_range(col);
+        if !(min..=max).contains(&value) {
+            return Err(identity_overflow());
+        }
+        let increment = i128::from(col.identity_increment);
+        if !reseed && self.identity_reserved.get(&table_id).is_some_and(|&end| {
+            if increment < 0 { value >= end } else { value <= end }
+        }) {
+            self.tables.get_mut(key).unwrap().columns[at].identity_current = value;
+            self.identity_dirty = true;
+            return Ok(());
+        }
+        let max_steps = if increment < 0 {
+            (i128::from(value) - i128::from(min)) / -increment
+        } else if increment > 0 {
+            (i128::from(max) - i128::from(value)) / increment
+        } else {
+            0
+        };
+        let end = (i128::from(value) + increment * max_steps.min(block - 1)) as i64;
+        self.store_identity(key, table_id, at, value, true, Some(end))
+    }
+
+    fn store_identity(&mut self, key: &str, table_id: (i32, i32), at: usize, value: i64, generated: bool, end: Option<i64>) -> CasResult<()> {
+        let col = &mut self.tables.get_mut(key).unwrap().columns[at];
+        let previous = (col.identity_current, col.identity_has_generated);
+        (col.identity_current, col.identity_has_generated) = (value, generated);
+        let previous_end = self.identity_reserved.remove(&table_id);
+        self.identity_reserved.extend(end.map(|end| (table_id, end)));
+        if let Err(error) = self.persist_identity() {
+            let col = &mut self.tables.get_mut(key).unwrap().columns[at];
+            (col.identity_current, col.identity_has_generated) = previous;
+            self.identity_reserved.remove(&table_id);
+            self.identity_reserved.extend(previous_end.map(|end| (table_id, end)));
+            return Err(error);
+        }
+        self.identity_dirty |= end.is_some_and(|end| end != value);
+        Ok(())
     }
 
     // -------------------------------------------------------------------------
@@ -3157,21 +3238,9 @@ impl CatalogManager {
                 .tables
                 .get(&key)
                 .ok_or_else(|| CasError::NotFound(format!("table '{}.{}'", schema, table)))?;
-            if tbl
-                .constraints
-                .iter()
-                .any(|c| c.name.eq_ignore_ascii_case(&constraint.name))
-            {
-                return Err(CasError::Sql {
-                    number: 2714,
-                    message: format!(
-                        "There is already an object named '{}' in the database.",
-                        constraint.name
-                    ),
-                });
-            }
             (tbl.database.clone(), tbl.schema.clone(), tbl.name.clone())
         };
+        constraint.name = self.constraint_name(&db_canon, &schema_canon, &constraint.name, constraint.is_system_named, &HashSet::new())?;
 
         // Validate referenced table for ForeignKey
         if let ConstraintKind::ForeignKey {
@@ -3533,7 +3602,7 @@ impl CatalogManager {
         columns: Vec<ColumnMeta>,
     ) -> CasResult<ViewMeta> {
         let (db_canon, schema_canon, _) = self.resolve_db_and_schema(db, schema)?;
-        if self.object_name_exists_in_schema(&db_canon, &schema_canon, name) {
+        if self.object_name_taken(&db_canon, &schema_canon, name) {
             return Err(CasError::Sql {
                 number: 2714,
                 message: format!(
@@ -3649,7 +3718,7 @@ impl CatalogManager {
         mut proc_meta: ProcedureMeta,
     ) -> CasResult<ProcedureMeta> {
         let (db_canon, schema_canon, _) = self.resolve_db_and_schema(db, &proc_meta.schema)?;
-        if self.object_name_exists_in_schema(&db_canon, &schema_canon, &proc_meta.name) {
+        if self.object_name_taken(&db_canon, &schema_canon, &proc_meta.name) {
             return Err(CasError::Sql {
                 number: 2714,
                 message: format!(
@@ -3757,7 +3826,7 @@ impl CatalogManager {
         mut func_meta: FunctionMeta,
     ) -> CasResult<FunctionMeta> {
         let (db_canon, schema_canon, _) = self.resolve_db_and_schema(db, &func_meta.schema)?;
-        if self.object_name_exists_in_schema(&db_canon, &schema_canon, &func_meta.name) {
+        if self.object_name_taken(&db_canon, &schema_canon, &func_meta.name) {
             return Err(CasError::Sql {
                 number: 2714,
                 message: format!(
@@ -3861,7 +3930,7 @@ impl CatalogManager {
         mut trig_meta: TriggerMeta,
     ) -> CasResult<TriggerMeta> {
         let (db_canon, schema_canon, _) = self.resolve_db_and_schema(db, &trig_meta.schema)?;
-        if self.object_name_exists_in_schema(&db_canon, &schema_canon, &trig_meta.name) {
+        if self.object_name_taken(&db_canon, &schema_canon, &trig_meta.name) {
             return Err(CasError::Sql {
                 number: 2714,
                 message: format!(
@@ -3991,7 +4060,7 @@ impl CatalogManager {
         mut seq: SequenceMeta,
     ) -> CasResult<SequenceMeta> {
         let (db_canon, schema_canon, _) = self.resolve_db_and_schema(db, &seq.schema)?;
-        if self.object_name_exists_in_schema(&db_canon, &schema_canon, &seq.name) {
+        if self.object_name_taken(&db_canon, &schema_canon, &seq.name) {
             return Err(CasError::Sql {
                 number: 2714,
                 message: format!(
@@ -4322,7 +4391,7 @@ impl CatalogManager {
         target_name: &str,
     ) -> CasResult<SynonymMeta> {
         let (db_canon, schema_canon, _) = self.resolve_db_and_schema(db, schema)?;
-        if self.object_name_exists_in_schema(&db_canon, &schema_canon, name) {
+        if self.object_name_taken(&db_canon, &schema_canon, name) {
             return Err(CasError::Sql {
                 number: 2714,
                 message: format!(
@@ -4979,11 +5048,21 @@ impl CatalogManager {
     // -------------------------------------------------------------------------
 
     fn catalog_file(&self) -> CatalogFile {
+        let mut tables = self.tables.clone();
+        for table in tables.values_mut() {
+            let Some(db) = self.databases.get(&Self::db_key(&table.database)) else { continue };
+            let Some(col) = table.columns.iter_mut().find(|col| col.is_identity && col.identity_has_generated) else { continue };
+            let id = (db.database_id, table.object_id);
+            if let Some(&end) = self.identity_reserved.get(&id) {
+                col.identity_current = if col.identity_increment < 0 { col.identity_current.min(end) } else { col.identity_current.max(end) };
+            }
+        }
         CatalogFile {
             catalog_version: CATALOG_VERSION,
+            pending_storage_drops: self.pending_storage_drops.clone(),
             extended_properties: self.extended_properties.clone(),
             databases: self.databases.clone(),
-            tables: self.tables.clone(),
+            tables,
             views: self.views.clone(),
             procedures: self.procedures.clone(),
             functions: self.functions.clone(),
@@ -5023,6 +5102,40 @@ impl CatalogManager {
         })();
         self.catalog_dirty = saved.is_err();
         saved
+    }
+
+    fn persist_identity(&mut self) -> CasResult<()> {
+        cassql_core::det::ensure_writable()?;
+        self.storage.ensure_writable()?;
+        let (staged, target) = self.stage_catalog(&self.catalog_file())?;
+        cassql_core::replace::replace_file_durable(&staged, &target)?;
+        if let Err(error) = sync_restore_dir(&self.data_dir) {
+            self.storage.require_recovery();
+            return Err(error);
+        }
+        self.catalog_dirty = false;
+        Ok(())
+    }
+}
+
+fn identity_overflow() -> CasError {
+    CasError::Sql { number: 8115, message: "Arithmetic overflow error converting IDENTITY to data type.".into() }
+}
+
+fn identity_range(col: &ColumnMeta) -> (i64, i64, i128) {
+    let ty = col.type_name.split('(').next().and_then(SqlType::from_name);
+    match ty {
+        Some(SqlType::TinyInt) => (0, i64::from(u8::MAX), 10),
+        Some(SqlType::SmallInt) => (i64::from(i16::MIN), i64::from(i16::MAX), 100),
+        Some(SqlType::Int) => (i64::from(i32::MIN), i64::from(i32::MAX), 1000),
+        Some(SqlType::Decimal { .. } | SqlType::Numeric { .. }) => {
+            let (_, precision, scale) = parse_type_attributes(&col.type_name);
+            let digits = precision.saturating_sub(scale);
+            let block = match digits { 0..=3 => 10, 4..=5 => 100, 6..=10 => 1000, _ => 10000 };
+            if digits >= 19 { (i64::MIN, i64::MAX, block) }
+            else { let max = 10i64.pow(u32::from(digits)) - 1; (-max, max, block) }
+        }
+        _ => (i64::MIN, i64::MAX, 10000),
     }
 }
 

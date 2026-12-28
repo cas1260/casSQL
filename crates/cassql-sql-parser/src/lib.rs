@@ -33,6 +33,7 @@ pub struct Parser {
     // PAR: viu PERIOD FOR SYSTEM_TIME / GENERATED ALWAYS AS ROW START|END / SYSTEM_VERSIONING = ON
     // (tabela temporal): o CREATE TABLE vira um THROW 40000 claro na execução.
     pub(crate) temporal_seen: bool,
+    ledger_seen: bool,
 }
 
 /// RT: prefixo dos marcadores de linha (`Statement::Label`) emitidos por `parse_sql_lined`.
@@ -67,6 +68,7 @@ impl Parser {
             emit_lines: None,
             inline_indexes: Vec::new(),
             temporal_seen: false,
+            ledger_seen: false,
         }
     }
 
@@ -187,6 +189,22 @@ impl Parser {
                 self.temporal_seen = true;
             }
             i += 1;
+        }
+    }
+
+    fn ledger_on(tokens: &[SpannedToken]) -> bool {
+        matches!(tokens, [SpannedToken { token: Token::Ident(option), .. },
+            SpannedToken { token: Token::Eq, .. }, SpannedToken { token: Token::On, .. }, ..]
+            if option.eq_ignore_ascii_case("ledger"))
+    }
+
+    fn ledger_unsupported(object: &str) -> Statement {
+        Statement::Throw {
+            error_number: Some(Expr::Literal(Literal::Int(40000))),
+            message: Some(Expr::Literal(Literal::String(format!(
+                "{object} WITH (LEDGER = ON) is not supported by casSQL. No object was created."
+            )))),
+            state: Some(Expr::Literal(Literal::Int(1))),
         }
     }
 
@@ -2372,6 +2390,7 @@ impl Parser {
         self.expect(&Token::Merge)?;
         self.consume_if(&Token::Into);
         let target = self.parse_object_name()?;
+        self.parse_optional_table_hints()?;
 
         let target_alias = if matches!(self.peek(), Token::As) {
             self.advance();
@@ -2393,6 +2412,7 @@ impl Parser {
             None
         };
 
+        self.parse_optional_table_hints()?;
         self.expect(&Token::Using)?;
         let source = self.parse_table_factor()?;
         self.expect(&Token::On)?;
@@ -2634,7 +2654,9 @@ impl Parser {
         let mut files = Vec::new();
         let mut depth = 0usize;
         let mut attach: Option<bool> = None;
+        let mut ledger = false;
         while !matches!(self.peek(), Token::Eof | Token::Semicolon | Token::Go) {
+            ledger |= depth == 0 && Self::ledger_on(&self.toks[self.pos..]);
             match self.peek() {
                 Token::LParen => depth += 1,
                 Token::RParen => depth = depth.saturating_sub(1),
@@ -2667,6 +2689,9 @@ impl Parser {
             }
             options.push(format!("{:?}", self.advance()));
         }
+        if ledger {
+            return Ok(Self::ledger_unsupported(&format!("CREATE DATABASE '{name}'")));
+        }
         match attach {
             Some(rebuild_log) => Ok(Statement::AttachDatabase { name, files, rebuild_log }),
             None => Ok(Statement::CreateDatabase { name, options }),
@@ -2678,10 +2703,14 @@ impl Parser {
         let name = self.parse_object_name()?;
         self.inline_indexes.clear();
         self.temporal_seen = false;
+        self.ledger_seen = false;
         let (columns, constraints) = self.parse_table_elements()?;
         let idxs = std::mem::take(&mut self.inline_indexes);
         // W1: `ON [PRIMARY]`, `TEXTIMAGE_ON [PRIMARY]`, `WITH (...)` are accepted and ignored
         self.skip_storage_options()?;
+        if std::mem::take(&mut self.ledger_seen) {
+            return Ok(Self::ledger_unsupported(&format!("CREATE TABLE '{}'", name.full_name())));
+        }
         if std::mem::take(&mut self.temporal_seen) {
             return Ok(Self::temporal_unsupported(&format!("CREATE TABLE '{}' with PERIOD FOR SYSTEM_TIME / SYSTEM_VERSIONING", name.full_name())));
         }
@@ -3800,13 +3829,15 @@ impl Parser {
         let mut actions = Vec::new();
 
         // W1: `WITH CHECK | WITH NOCHECK` prefix before ADD / CHECK / NOCHECK
-        if matches!(self.peek(), Token::With)
+        let with_check = if matches!(self.peek(), Token::With)
             && (matches!(self.peek_at(1), Token::Check)
                 || matches!(self.peek_at(1), Token::Ident(s) if s.eq_ignore_ascii_case("nocheck")))
         {
             self.advance();
-            self.advance();
-        }
+            Some(matches!(self.advance(), Token::Check))
+        } else {
+            None
+        };
 
         // W1: `[NO]CHECK CONSTRAINT x | ALL`, `ENABLE|DISABLE TRIGGER x | ALL`, `REBUILD [WITH (...)]`
         let check_kind = match self.peek() {
@@ -3830,7 +3861,7 @@ impl Parser {
                     }
                 }
             }
-            actions.push(AlterTableAction::CheckConstraint { names, enable });
+            actions.push(AlterTableAction::CheckConstraint { names, enable, validate: enable && with_check == Some(true) });
             return Ok(Statement::AlterTable { name, actions });
         }
         if matches!(self.peek(), Token::Enable | Token::Disable)
@@ -3892,9 +3923,10 @@ impl Parser {
                     if self.is_table_constraint_start()
                         || matches!(self.peek(), Token::Default)
                     {
-                        actions.push(AlterTableAction::AddConstraint(
-                            self.parse_table_constraint()?,
-                        ));
+                        actions.push(AlterTableAction::AddConstraint {
+                            constraint: self.parse_table_constraint()?,
+                            validate: with_check.unwrap_or(true),
+                        });
                     } else {
                         self.consume_if(&Token::Column);
                         actions.push(AlterTableAction::AddColumn(self.parse_column_def()?));
@@ -5524,12 +5556,24 @@ impl Parser {
     fn skip_storage_options(&mut self) -> CasResult<()> {
         loop {
             match self.peek().clone() {
+                Token::With if matches!(self.peek_at(1), Token::Ident(s) if s.eq_ignore_ascii_case("ledger"))
+                    && matches!(self.peek_at(2), Token::Eq) && matches!(self.peek_at(3), Token::On | Token::Off) => {
+                    self.advance();
+                    self.ledger_seen |= Self::ledger_on(&self.toks[self.pos..]);
+                    self.advance();
+                    self.advance();
+                    self.advance();
+                    if matches!(self.peek(), Token::LParen) {
+                        self.skip_balanced_parens()?;
+                    }
+                }
                 Token::With if matches!(self.peek_at(1), Token::LParen) => {
                     self.advance();
                     let start = self.pos;
                     self.skip_balanced_parens()?;
                     let end = self.pos;
                     self.note_system_versioning(start, end); // PAR
+                    self.ledger_seen |= self.toks[start..end].windows(3).any(Self::ledger_on);
                 }
                 // PAR: opção legada sem parênteses: `WITH IGNORE_DUP_KEY`, `WITH PAD_INDEX, FILLFACTOR = 80`
                 // (não confundir com CTE `WITH nome AS (...)` / `WITH nome (cols) AS`).
@@ -7138,19 +7182,23 @@ mod tests {
         };
         assert!(matches!(
             first("ALTER TABLE t WITH CHECK ADD CONSTRAINT fk FOREIGN KEY (a) REFERENCES p (id)"),
-            AlterTableAction::AddConstraint(TableConstraint::ForeignKey { .. })
+            AlterTableAction::AddConstraint { constraint: TableConstraint::ForeignKey { .. }, validate: true }
         ));
         assert!(matches!(
             first("ALTER TABLE t WITH NOCHECK ADD CONSTRAINT ck CHECK (a > 0)"),
-            AlterTableAction::AddConstraint(TableConstraint::Check { .. })
+            AlterTableAction::AddConstraint { constraint: TableConstraint::Check { .. }, validate: false }
         ));
         assert!(matches!(
             first("ALTER TABLE t CHECK CONSTRAINT fk"),
-            AlterTableAction::CheckConstraint { enable: true, .. }
+            AlterTableAction::CheckConstraint { enable: true, validate: false, .. }
+        ));
+        assert!(matches!(
+            first("ALTER TABLE t WITH CHECK CHECK CONSTRAINT fk"),
+            AlterTableAction::CheckConstraint { enable: true, validate: true, .. }
         ));
         assert!(matches!(
             first("ALTER TABLE t NOCHECK CONSTRAINT ALL"),
-            AlterTableAction::CheckConstraint { enable: false, ref names } if names.is_empty()
+            AlterTableAction::CheckConstraint { enable: false, validate: false, ref names } if names.is_empty()
         ));
         assert!(matches!(
             first("ALTER TABLE t DROP CONSTRAINT IF EXISTS x"),

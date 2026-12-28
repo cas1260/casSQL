@@ -4,12 +4,19 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Versão a empacotar, sem publicar
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  RELEASE_REF: ${{ inputs.version || github.ref_name }}
 
 jobs:
   build:
@@ -41,6 +48,14 @@ jobs:
       - name: Checkout do código-fonte
         uses: actions/checkout@v4
 
+      - name: Validar versão de empacotamento
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${RELEASE_REF#v}"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
+          grep -Fx "version = \"$version\"" Cargo.toml
+
       - name: Instalar toolchain Rust fixada e target
         shell: bash
         run: |
@@ -60,7 +75,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
+          TAG="v${RELEASE_REF#v}"
           PKG_NAME="cassql-${TAG}-${{ matrix.target }}"
           STAGE_DIR="dist/${PKG_NAME}"
           mkdir -p "${STAGE_DIR}"
@@ -87,7 +102,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $Tag = $env:GITHUB_REF_NAME
+          $Tag = 'v' + ($env:RELEASE_REF -replace '^v','')
           $PkgName = "cassql-$Tag-${{ matrix.target }}"
           $StageDir = Join-Path "dist" $PkgName
           New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
@@ -135,6 +150,14 @@ jobs:
       - name: Checkout do código-fonte
         uses: actions/checkout@v4
 
+      - name: Validar versão de empacotamento
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${RELEASE_REF#v}"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
+          grep -Fx "version = \"$version\"" Cargo.toml
+
       - name: Instalar toolchain Rust fixada
         shell: bash
         run: rustup toolchain install
@@ -152,7 +175,7 @@ jobs:
         if: matrix.kind == 'windows-exe'
         shell: pwsh
         run: |
-          $Tag = $env:GITHUB_REF_NAME -replace '^v',''
+          $Tag = $env:RELEASE_REF -replace '^v',''
           .\install\packaging\build-windows.ps1 -Version $Tag
 
       - name: Gerar .dmg e .pkg (macOS universal)
@@ -163,7 +186,7 @@ jobs:
           CASSQL_CODESIGN_ID: ${{ secrets.CASSQL_CODESIGN_ID }}
         run: |
           set -euo pipefail
-          TAG="${GITHUB_REF_NAME#v}"
+          TAG="${RELEASE_REF#v}"
           chmod +x install/packaging/build-macos.sh
           install/packaging/build-macos.sh --version "${TAG}" --arch universal
 
@@ -189,7 +212,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake rpm
-          TAG="${GITHUB_REF_NAME#v}"
+          TAG="${RELEASE_REF#v}"
           chmod +x install/packaging/build-linux.sh
           install/packaging/build-linux.sh --version "${TAG}" --arch amd64
 
@@ -210,6 +233,7 @@ jobs:
 
   publish:
     name: Publicar GitHub Release
+    if: github.event_name == 'push'
     needs: [build, installers]
     runs-on: ubuntu-latest
     permissions:

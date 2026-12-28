@@ -40,6 +40,10 @@ pub struct RequestInfo {
 pub struct ConnectionInfo {
     pub session_id: i32,
     pub client_net_address: String,
+    #[serde(default)]
+    pub client_tcp_port: Option<u16>,
+    #[serde(default)]
+    pub local_net_address: Option<String>,
     pub local_tcp_port: u16,
     pub protocol_version: String,
     pub encrypt_option: bool,
@@ -298,6 +302,10 @@ impl DiagnosticsRegistry {
         let mut out: Vec<ConnectionInfo> = guard.connections.values().cloned().collect();
         out.sort_by_key(|c| c.session_id);
         out
+    }
+
+    pub fn connection(&self, session_id: i32) -> Option<ConnectionInfo> {
+        self.inner.read().ok()?.connections.get(&session_id).cloned()
     }
 
     // ---- Requests ----
@@ -707,9 +715,9 @@ impl DiagnosticsRegistry {
                     conn_time,
                     "4096".into(),
                     c.client_net_address,
-                    "0".into(),
-                    "0.0.0.0".into(),
-                    c.local_tcp_port.to_string(),
+                    c.client_tcp_port.map_or_else(|| "NULL".into(), |port| port.to_string()),
+                    c.local_net_address.unwrap_or_else(|| "NULL".into()),
+                    if c.local_tcp_port == 0 { "NULL".into() } else { c.local_tcp_port.to_string() },
                     conn_id,
                     "NULL".into(),
                     "NULL".into(),
@@ -838,6 +846,8 @@ mod tests {
         reg.register_connection(ConnectionInfo {
             session_id: 51,
             client_net_address: "127.0.0.1".into(),
+            client_tcp_port: Some(41234),
+            local_net_address: Some("127.0.0.1".into()),
             local_tcp_port: 1433,
             protocol_version: "7.4".into(),
             encrypt_option: true,
@@ -918,8 +928,8 @@ mod tests {
         assert_eq!(col_val(&c_cols, &c_rows[0], "num_writes"), "4");
         assert_eq!(col_val(&c_cols, &c_rows[0], "net_packet_size"), "4096");
         assert_eq!(col_val(&c_cols, &c_rows[0], "client_net_address"), "127.0.0.1");
-        assert_eq!(col_val(&c_cols, &c_rows[0], "client_tcp_port"), "0");
-        assert_eq!(col_val(&c_cols, &c_rows[0], "local_net_address"), "0.0.0.0");
+        assert_eq!(col_val(&c_cols, &c_rows[0], "client_tcp_port"), "41234");
+        assert_eq!(col_val(&c_cols, &c_rows[0], "local_net_address"), "127.0.0.1");
         assert_eq!(col_val(&c_cols, &c_rows[0], "local_tcp_port"), "1433");
         assert_eq!(col_val(&c_cols, &c_rows[0], "connection_id").len(), 36);
         assert_eq!(col_val(&c_cols, &c_rows[0], "parent_connection_id"), "NULL");

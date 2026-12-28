@@ -203,10 +203,8 @@ pub async fn read_packet_with_limit_async<R: AsyncRead + Unpin>(
             .await
             .map_err(CasError::Io)?;
         let next = PacketHeader::parse(&next_hdr_buf)?;
-        if next.ptype != first.ptype
-            && matches!(PacketType::from_u8(first.ptype), Some(PacketType::Login7 | PacketType::Sspi | PacketType::PreLogin | PacketType::FedAuth))
-        {
-            return Err(CasError::Protocol("Tipo de pacote mudou durante a negociação TDS.".into()));
+        if next.ptype != first.ptype {
+            return Err(CasError::Protocol("Tipo de pacote mudou durante a mensagem TDS.".into()));
         }
         debug!(
             ptype = next.ptype,

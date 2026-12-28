@@ -627,7 +627,7 @@ pub enum TableConstraint {
 #[derive(Debug, Clone, PartialEq)]
 pub enum AlterTableAction {
     AddColumn(ColumnDef),
-    AddConstraint(TableConstraint),
+    AddConstraint { constraint: TableConstraint, validate: bool },
     AlterColumn {
         name: String,
         data_type: DataType,
@@ -641,7 +641,7 @@ pub enum AlterTableAction {
     /// W1: `DROP CONSTRAINT IF EXISTS a, b`.
     DropConstraintIfExists(Vec<String>),
     /// W1: `CHECK CONSTRAINT x` / `NOCHECK CONSTRAINT x` (`enable` = CHECK). `names` empty = `ALL`.
-    CheckConstraint { names: Vec<String>, enable: bool },
+    CheckConstraint { names: Vec<String>, enable: bool, validate: bool },
     /// W1: `ENABLE TRIGGER x` / `DISABLE TRIGGER x` inside ALTER TABLE. `names` empty = `ALL`.
     EnableTrigger { names: Vec<String>, enable: bool },
     /// W1: `REBUILD [WITH (...)]` (options ignored).

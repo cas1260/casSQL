@@ -1107,7 +1107,15 @@ mod tests {
         assert!(learner.is_voter(4));
         assert!(!primary.is_voter(retired_id));
         assert_eq!(counter.0.load(Ordering::Relaxed), 1);
-        let old_listener = TcpListener::bind(addresses[retired_index]).await.unwrap();
+        let old_listener = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match TcpListener::bind(addresses[retired_index]).await {
+                    Ok(listener) => break listener,
+                    Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => tokio::time::sleep(Duration::from_millis(50)).await,
+                    Err(error) => panic!("Falha ao reabrir a porta do nó aposentado: {error}"),
+                }
+            }
+        }).await.expect("A porta do nó aposentado não foi liberada");
         let old_name = names[retired_index];
         let old_tls = PeerTls::from_files(&root.join("ca.pem"), &root.join(format!("{old_name}.pem")),
             &root.join(format!("{old_name}.key")), tls_peers).unwrap();

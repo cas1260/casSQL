@@ -8,6 +8,67 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o 
 
 ## [Não lançado]
 
+## [0.2.3] - 2026-12-27
+
+### Corrigido
+
+- `MERGE` executa os gatilhos das ações correspondentes e aceita tabelas temporárias e variáveis de tabela. `WITH CHECK` valida as linhas existentes e o catálogo informa se a restrição é confiável.
+- Reservas de leitura, `READPAST`, isolamento, deadlocks entre donos da mesma sessão e `DEADLOCK_PRIORITY`. Chaves de índices únicos, inclusive filtrados, seguem a colação; consultas parametrizadas podem procurar pelo índice. O desfazer de operações grandes remapeia linhas em uma passada.
+- TDS descarta lote cancelado durante o envio. Reset de pool restaura banco e opções; Transaction Manager responde erros. As DMVs e `CONNECTIONPROPERTY` mostram IP e porta reais da conexão.
+- O log protege DDL interrompido; `DROP DATABASE` publica a remoção antes de limpar o armazenamento. A gravação em fluxo de `catalog.json` e `indexes.json` preserva seus bytes. `INSERT` com sequência não gasta número ao esperar destino ou tabela pai.
+- O pacote RPM pode ser atualizado e removido. Os scripts dos pacotes anteriores falhavam.
+- `MERGE` com gatilho `INSTEAD OF` em só parte das ações retorna 5316 sem esperar a trava da tabela.
+- `GRANT`, `DENY` e `REVOKE` que misturam permissões de servidor e de banco são recusados (4620), e um beneficiário inexistente não deixa parte gravada. Transação condenada não grava por `OUTPUT INTO` fora de variável de tabela. Se o `ROLLBACK` falha no log depois de abortar, a sessão sai da transação.
+
+### Segurança
+
+- LEDGER não implementado é recusado. O pool fecha a conexão sob `EXECUTE AS` sem `REVERT`. O rollback de permissões não as transfere a usuários ou papéis recriados. Alterações de permissão em bancos consultados são verificadas depois da espera. Um `GRANT` de banco grava suas permissões juntas. O `ROLLBACK` mantém a permissão cujo concedente foi apagado ou renomeado.
+
+### Atenção
+
+- `ADD CONSTRAINT` pode retornar 547. Restrições com nome repetido no schema retornam 2714. `MERGE` passa a executar gatilhos. Índices únicos podem retornar 2601 pela colação; filtros não suportados retornam 10735.
+- Erros como 245 encerram o lote e, dentro de `TRY`, podem condenar a transação. Com `XACT_ABORT ON`, faça `ROLLBACK` no `CATCH` antes de tentar gravar. Rollback para savepoint condenado retorna 3931; `ALTER DATABASE` em transação retorna 226.
+- Por padrão, a espera por trava não tem prazo. Configure `SET LOCK_TIMEOUT` quando necessário. Consulte `sys.dm_tran_locks` e `sp_who` para identificar a sessão dona.
+- `IDENTITY` pode saltar números após queda: a reserva é feita antes da entrega. O reset descarta estado do dono anterior. `sp_executesql` e `EXEC(...)` deixam de enxergar variáveis do chamador.
+- `sp_executesql`, `sp_execute` e `sp_prepexec` retornam 8114, sem rodar o texto, quando o valor não converte para o tipo do parâmetro; antes, o valor original era usado sem aviso.
+- `READPAST` com `HOLDLOCK` ou `SERIALIZABLE`, ou em sessão `SERIALIZABLE` ou `READ UNCOMMITTED`, retorna 650 e encerra o lote. `READCOMMITTED`, `READCOMMITTEDLOCK` ou `REPEATABLEREAD` na própria tabela prevalece sobre o nível da sessão.
+- **RPM: quem tem a 0.2.2 precisa de um comando próprio.** Os scripts daquele pacote têm um defeito, e `rpm -U`, `dnf upgrade`, `rpm -e` e `dnf remove` comuns falham. Os dados em `/var/lib/cassql` são mantidos nos três casos abaixo.
+
+  Atualizar para a 0.2.3:
+
+  ```bash
+  sudo rpm -U --nopreun --nopostun cassql-0.2.3-1.x86_64.rpm
+  sudo systemctl daemon-reload
+  sudo systemctl try-restart cassql.service
+  ```
+
+  Se a atualização comum já foi tentada e `rpm -q cassql` mostra as duas versões:
+
+  ```bash
+  sudo rpm -e --nopreun --nopostun cassql-0.2.2-1.x86_64
+  sudo systemctl daemon-reload
+  sudo systemctl try-restart cassql.service
+  ```
+
+  Remover a 0.2.2:
+
+  ```bash
+  sudo systemctl disable --now cassql.service
+  sudo rpm -e --nopreun --nopostun cassql
+  sudo systemctl daemon-reload
+  ```
+- O DEB passa a exigir `libc6` 2.39 ou mais nova (Ubuntu 24.04, por exemplo). Antes, ele instalava em sistemas mais antigos, onde os executáveis não abrem.
+
+### Limites
+
+- Subconsultas que esperam após a emissão de um número de sequência ainda podem provocar saltos. Gatilhos ainda compartilham variáveis do chamador. `UPDATE` e `IDENTITY` de temporárias mantêm as limitações anteriores.
+- As dicas de tabela no alvo de `UPDATE` e `DELETE` são aceitas e ignoradas; ali, `READPAST` não pula linhas nem retorna 650.
+- Se a auditoria (`security_audit.log`) não puder ser gravada, `GRANT`, `DENY` e `REVOKE` de banco devolvem erro, mas todas as permissões do comando já ficaram valendo. Na `0.2.2`, valiam só as gravadas até a falha. Depois de um erro desses, confira `sys.database_permissions`.
+- `ALTER TABLE ... SET (LEDGER = ON)` ainda é aceito e ignorado: a tabela continua sem proteção contra adulteração.
+- O IP através de um gateway é o do gateway. Os pacotes do macOS não têm assinatura da Apple. Não foram testados: pacotes do macOS num Mac real, interface gráfica do SSMS, corte físico de energia, execução do instalador `.exe` de ponta a ponta, o serviço em um Linux com systemd e a imagem Docker em servidor Linux real ou acessada de outro computador.
+
+Validação local medida em 2026-12-27: no Windows, 1.091 testes Rust aprovados, 0 falhas e 16 ignorados, compilados em release, como nos pacotes; no Ubuntu 24.04, 1.041 aprovados, 0 falhas e 14 ignorados; 313 testes do casStudio; os três testes de cluster que exigem OpenSSL, à parte; Clippy sem erros nos dois sistemas; 400 cenários de queda sorteados no Ubuntu; e sondas de SqlClient 8.0.0, ODBC 17 e 18, JDBC 13.6.3 e SMO 181.48.0 no pacote do Windows. Pastas e backups das versões 0.2.0, 0.2.1 e 0.2.2 passaram pela abertura ou restauração com `DBCC CHECKDB` OK. A 0.2.2 reabriu uma pasta gravada pela 0.2.3 com restrição não confiável e índice filtrado. A imagem Docker passou em 24 verificações com Docker Desktop no Windows.
+
 ---
 
 ## [0.2.2] - 2026-12-25
@@ -212,6 +273,7 @@ Primeira publicação da `0.2.0`. Reúne as mudanças abaixo e as de "Concluído
 - **Redirecionamento TDS no Raft:** entradas opcionais emitem `ENVCHANGE` tipo 20 no login, com destino TLS verificado e seleção por liderança/quórum. Os gateways TCP continuam disponíveis para clientes sem Routing.
 - **Sharding experimental:** mapa de partição versionado, roteamento por chave `INT` e transações distribuídas de inserção, com decisão por quórum e retomada da finalização.
 - **Autenticação do Windows:** negociação SSPI via TLS, vínculo por SID para logins individuais `FROM WINDOWS` e opção no casStudio para Windows. O cliente exige certificado TLS validado e TDS 8.0 Strict. Logins Windows não aceitam senha SQL nem alteração de política de senha pelo casSQL.
+- Pacote DMG para macOS.
 
 ### Corrigido
 
@@ -224,6 +286,8 @@ Primeira publicação da `0.2.0`. Reúne as mudanças abaixo e as de "Concluído
 - `ALTER USER ... WITH LOGIN` passa a exigir `CONTROL` no banco e recusa usuário sem login (33016), troca entre SQL e Windows (33017) e login já mapeado (15063).
 - `auth_scheme` (`sys.dm_exec_connections`, `CONNECTIONPROPERTY`) e o SID de `sys.dm_exec_sessions` refletem o logon real. Falhas de logon Windows entram na auditoria.
 - casStudio: banco vazio aplica o banco padrão do logon; projetos só reutilizam conexão com o mesmo método e CA; logon Windows pode ser criado pela interface.
+- `POWER` preserva o tipo numérico aplicável; `DATEDIFF` e `DATEDIFF_BIG` consideram o deslocamento de `datetimeoffset`.
+- A CLI devolve código de saída diferente de zero em falha SQL; o casStudio evita reenviar lotes que podem ter sido executados.
 
 ### Não homologado nesta versão
 

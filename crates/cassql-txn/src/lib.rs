@@ -415,6 +415,22 @@ impl TxnManager {
         }
     }
 
+    /// Reaponta todas as linhas movidas durante o rollback em uma passada no undo pendente.
+    pub fn remap_undo_rows_with(&self, id: TxnId, mut resolve: impl FnMut(&str, (u64, u16)) -> (u64, u16)) {
+        let mut g = self.txns.lock().unwrap();
+        let Some(txn) = g.get_mut(&id) else { return };
+        for entry in &mut txn.undo_log {
+            match entry {
+                UndoEntry::Insert { table, page_id, slot_id }
+                | UndoEntry::Update { table, page_id, slot_id, .. }
+                | UndoEntry::Delete { table, page_id, slot_id, .. } => {
+                    (*page_id, *slot_id) = resolve(table, (*page_id, *slot_id));
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Armazenamentos que o COMMIT de `id` deve apagar.
     pub fn dropped_storage(&self, id: TxnId) -> Vec<String> {
         let g = self.txns.lock().unwrap();

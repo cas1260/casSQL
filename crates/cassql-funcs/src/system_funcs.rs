@@ -516,9 +516,6 @@ fn fn_connectionproperty(args: &[SqlValue]) -> CasResult<SqlValue> {
         "net_transport" => SqlValue::String("TCP".to_string()),
         "protocol_type" => SqlValue::String("TSQL".to_string()),
         "auth_scheme" => SqlValue::String("SQL".to_string()),
-        "local_net_address" => SqlValue::String("0.0.0.0".to_string()),
-        "local_tcp_port" => SqlValue::I32(1433),
-        "client_net_address" => SqlValue::String("127.0.0.1".to_string()),
         _ => SqlValue::Null,
     };
     Ok(val)

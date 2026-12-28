@@ -352,6 +352,7 @@ pub struct LockGrant {
     pub upgraded: bool,
     pub reentrant: bool,
     pub escalated: bool,
+    pub waited: bool,
 }
 
 /// Lock status reported in `LockSnapshot` (`sys.dm_tran_locks`).
@@ -573,6 +574,10 @@ impl LockManager {
         dl.detector.set_priority(txn_id, deadlock_priority);
     }
 
+    pub fn register_session(&self, txn_id: TxnId, spid: u16) {
+        self.deadlock.lock().unwrap().detector.register_session(txn_id, spid);
+    }
+
     /// Records undo/log work performed by a transaction (used as deadlock victim tie-breaker).
     pub fn record_log_work(&self, txn_id: TxnId, count: u64) {
         let mut dl = self.deadlock.lock().unwrap();
@@ -600,7 +605,6 @@ impl LockManager {
     }
 
     /// `acquire` cuja espera termina com o erro de `check`, consultado a cada volta (KILL, cancelamento do cliente).
-    /// ponytail: a espera por KeyRange não consulta `check`; estender se o executor passar a usá-la.
     pub fn acquire_checked(
         &self,
         txn_id: TxnId,
@@ -624,6 +628,7 @@ impl LockManager {
                             upgraded: false,
                             reentrant: true,
                             escalated: true,
+                            waited: false,
                         });
                     }
                 }
@@ -631,7 +636,7 @@ impl LockManager {
         }
 
         if let LockResource::KeyRange(ref table, ref low, ref high) = resource {
-            return self.acquire_key_range(txn_id, table, low, high, mode, timeout_ms);
+            return self.acquire_key_range(txn_id, (table, low, high), mode, timeout_ms, check);
         }
 
         let grant = self.acquire_standard(txn_id, resource.clone(), mode, timeout_ms, check)?;
@@ -639,7 +644,8 @@ impl LockManager {
         // Check automatic lock escalation if this was a fine-grained Row/Page lock.
         if resource.counts_for_escalation() {
             if let Some(table) = resource.table_name() {
-                if let Some(escalated_grant) = self.maybe_escalate(txn_id, table) {
+                if let Some(mut escalated_grant) = self.maybe_escalate(txn_id, table) {
+                    escalated_grant.waited = grant.waited;
                     return Ok(escalated_grant);
                 }
             }
@@ -657,7 +663,7 @@ impl LockManager {
         check: &dyn Fn() -> CasResult<()>,
     ) -> CasResult<LockGrant> {
         let entry = self.get_or_create_entry(&resource);
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let deadline = if timeout_ms == u64::MAX { None } else { Instant::now().checked_add(Duration::from_millis(timeout_ms)) };
 
         let mut state = entry.state.lock().unwrap();
 
@@ -675,6 +681,7 @@ impl LockManager {
                     upgraded: false,
                     reentrant: true,
                     escalated: false,
+                    waited: false,
                 });
             }
             (existing.mode.combine(mode), true)
@@ -694,6 +701,7 @@ impl LockManager {
                 upgraded: is_upgrade,
                 reentrant: false,
                 escalated: false,
+                waited: false,
             });
         }
 
@@ -764,12 +772,13 @@ impl LockManager {
                     upgraded: is_upgrade,
                     reentrant: false,
                     escalated: false,
+                    waited: true,
                 });
             }
 
             // 3. Check timeout.
             let now = Instant::now();
-            if now >= deadline {
+            if deadline.is_some_and(|deadline| now >= deadline) {
                 remove_waiter_by_id(&mut state.wait_queue, req_id);
                 self.clear_wait_state(txn_id);
                 entry.cvar.notify_all();
@@ -778,8 +787,9 @@ impl LockManager {
             }
 
             // 4. Wait on this resource's Condvar (capped slice guarantees immunity to victim wakeup races).
-            let remaining = deadline.saturating_duration_since(now);
-            let slice = remaining.min(Duration::from_millis(5));
+            let slice = deadline.map_or(Duration::from_millis(5), |deadline| {
+                deadline.saturating_duration_since(now).min(Duration::from_millis(5))
+            });
             let (guard, _) = entry.cvar.wait_timeout(state, slice).unwrap();
             state = guard;
 
@@ -802,15 +812,14 @@ impl LockManager {
     fn acquire_key_range(
         &self,
         txn_id: TxnId,
-        table: &str,
-        low: &str,
-        high: &str,
+        (table, low, high): (&str, &str, &str),
         mode: LockMode,
         timeout_ms: u64,
+        check: &dyn Fn() -> CasResult<()>,
     ) -> CasResult<LockGrant> {
         let resource = LockResource::KeyRange(table.to_string(), low.to_string(), high.to_string());
         let entry = self.get_or_create_range_entry(table);
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let deadline = if timeout_ms == u64::MAX { None } else { Instant::now().checked_add(Duration::from_millis(timeout_ms)) };
 
         let mut state = entry.state.lock().unwrap();
 
@@ -832,6 +841,7 @@ impl LockManager {
                     upgraded: false,
                     reentrant: true,
                     escalated: false,
+                    waited: false,
                 });
             }
             (existing.mode.combine(mode), true)
@@ -850,9 +860,13 @@ impl LockManager {
                 upgraded: is_upgrade,
                 reentrant: false,
                 escalated: false,
+                waited: false,
             });
         }
 
+        if timeout_ms == 0 {
+            return Err(lock_timeout_error(&resource));
+        }
         let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
         let wait_req = RangeWaitRequest {
             req_id,
@@ -884,6 +898,7 @@ impl LockManager {
                 Ok(wakeup) => wakeup,
                 Err(err) => {
                     remove_range_waiter_by_id(&mut state.wait_queue, req_id);
+                    self.clear_wait_state(txn_id);
                     entry.cvar.notify_all();
                     drop(state);
                     return Err(err);
@@ -907,11 +922,12 @@ impl LockManager {
                     upgraded: is_upgrade,
                     reentrant: false,
                     escalated: false,
+                    waited: true,
                 });
             }
 
             let now = Instant::now();
-            if now >= deadline {
+            if deadline.is_some_and(|deadline| now >= deadline) {
                 remove_range_waiter_by_id(&mut state.wait_queue, req_id);
                 self.clear_wait_state(txn_id);
                 entry.cvar.notify_all();
@@ -919,17 +935,23 @@ impl LockManager {
                 return Err(lock_timeout_error(&resource));
             }
 
-            let remaining = deadline.saturating_duration_since(now);
-            let slice = remaining.min(Duration::from_millis(5));
+            let slice = deadline.map_or(Duration::from_millis(5), |deadline| {
+                deadline.saturating_duration_since(now).min(Duration::from_millis(5))
+            });
             let (guard, _) = entry.cvar.wait_timeout(state, slice).unwrap();
             state = guard;
 
-            if self.take_victim_report(txn_id).is_some() {
+            let stop = if self.take_victim_report(txn_id).is_some() {
+                Err(deadlock_error(txn_id, &resource))
+            } else {
+                check()
+            };
+            if let Err(err) = stop {
                 remove_range_waiter_by_id(&mut state.wait_queue, req_id);
                 self.clear_wait_state(txn_id);
                 entry.cvar.notify_all();
                 drop(state);
-                return Err(deadlock_error(txn_id, &resource));
+                return Err(err);
             }
         }
     }
@@ -987,6 +1009,7 @@ impl LockManager {
                 upgraded: false,
                 reentrant: false,
                 escalated: true,
+                waited: false,
             });
         }
 

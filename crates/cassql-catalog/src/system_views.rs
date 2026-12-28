@@ -508,14 +508,12 @@ fn extra_fk() -> Vec<(&'static str, SqlValue)> {
     let mut v = extra_constraint_flags();
     v.push(("is_system_named", b0()));
     v.push(("is_not_for_replication", b0()));
-    v.push(("is_not_trusted", b0()));
     v
 }
 
 fn extra_check() -> Vec<(&'static str, SqlValue)> {
     let mut v = extra_constraint_flags();
     v.push(("is_not_for_replication", b0()));
-    v.push(("is_not_trusted", b0()));
     v.push(("parent_column_id", i32v(0)));
     v.push(("uses_database_collation", SqlValue::Bool(true)));
     v
@@ -1874,6 +1872,7 @@ fn sys_foreign_keys(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec
         "delete_referential_action_desc",
         "update_referential_action",
         "update_referential_action_desc",
+        "is_not_trusted",
     ]);
     let mut rows = Vec::new();
     for t in catalog.list_tables_in_db(db, None) {
@@ -1913,6 +1912,7 @@ fn sys_foreign_keys(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec
                     s(on_delete.desc()),
                     SqlValue::I8(on_update.code() as i8),
                     s(on_update.desc()),
+                    SqlValue::Bool(c.is_not_trusted),
                 ]);
             }
         }
@@ -2027,6 +2027,7 @@ fn sys_check_constraints(catalog: &CatalogManager, db: &str) -> (Vec<String>, Ve
         "is_disabled",
         "definition",
         "is_system_named",
+        "is_not_trusted",
     ]);
     let mut rows = Vec::new();
     for t in catalog.list_tables_in_db(db, None) {
@@ -2046,6 +2047,7 @@ fn sys_check_constraints(catalog: &CatalogManager, db: &str) -> (Vec<String>, Ve
                     SqlValue::Bool(c.is_disabled),
                     s(expr_sql.clone()),
                     SqlValue::Bool(c.is_system_named),
+                    SqlValue::Bool(c.is_not_trusted),
                 ]);
             }
         }

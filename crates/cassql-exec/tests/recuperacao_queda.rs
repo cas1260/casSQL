@@ -147,6 +147,24 @@ impl Drop for Banco {
 
 const TAMANHOS: &str = "SELECT id, v, LEN(p) FROM t ORDER BY id";
 
+#[test]
+fn merge_com_gatilho_que_falha_sobrevive_a_queda() {
+    let b = Banco::novo("merge_gatilho", 256, "CREATE TABLE t(id int PRIMARY KEY, v int); \
+        INSERT t VALUES (1, 1); CREATE TABLE aud(id int)");
+    let mut s = b.engine.new_session();
+    b.run(&mut s, "CREATE TRIGGER falha_merge ON t AFTER UPDATE AS BEGIN INSERT aud VALUES (1); RAISERROR('recusado',16,1); END");
+    let merge = "MERGE t USING (SELECT 1 AS id UNION ALL SELECT 2) s ON t.id=s.id \
+        WHEN MATCHED THEN UPDATE SET v=9 WHEN NOT MATCHED THEN INSERT VALUES(s.id,9);";
+    for explicita in [false, true] {
+        if explicita { b.run(&mut s, "BEGIN TRAN"); }
+        assert_eq!(b.erro(&mut s, merge), 50000);
+        b.confere_queda("SELECT id, v, (SELECT COUNT(*) FROM aud) FROM t ORDER BY id", "1,1,0");
+        let check = Banco::abrir(b.copia(), b.paginas).ver("DBCC CHECKDB");
+        assert!(!check.contains("Orphan") && !check.contains("missing in storage") && !check.starts_with("erro"), "{check}");
+        if explicita { b.run(&mut s, "ROLLBACK"); }
+    }
+}
+
 /// Uma página com três linhas de 2.500 bytes.
 fn pagina_cheia(tag: &str) -> Banco {
     let p = "a".repeat(2500);
@@ -213,6 +231,42 @@ fn linha_movida_volta_sem_espaco_na_origem() {
     b.confere_queda(TAMANHOS, "1,10,2500;2,20,7000;3,30,2500");
     b.run(&mut a, "UPDATE t SET v = 97 WHERE id = 3");
     b.confere_queda(TAMANHOS, "1,10,2500;2,20,7000;3,30,2500");
+}
+
+#[test]
+fn rollback_de_linha_movida_varias_vezes() {
+    let b = pagina_cheia("cadeia_de_remapeamento");
+    let mut s = b.engine.new_session();
+    let antes = "1,10,2500;2,20,2500;3,30,2500";
+    b.run(&mut s, &format!("BEGIN TRAN; INSERT t VALUES (4,40,'curta'); {}; SAVE TRAN s; {}; DELETE t WHERE id=4",
+        crescer(4, 4000), crescer(4, 7000)));
+    b.confere_queda(TAMANHOS, antes);
+    b.run(&mut s, "ROLLBACK TRAN s");
+    assert_eq!(b.engine.execute_in_session_strict(&mut s, "SELECT LEN(p) FROM t WHERE id=4").unwrap().rows, [["4000"]]);
+    b.run(&mut s, &format!("{}; {}; DELETE t WHERE id=4; ROLLBACK", crescer(4, 6000), crescer(4, 7500)));
+    b.confere_queda(TAMANHOS, antes);
+}
+
+#[test]
+#[ignore = "medição em release com 100 mil linhas"]
+fn mede_delete_e_rollback_de_100_mil_linhas() {
+    let b = Banco::novo("mede_rollback", 8192, "CREATE TABLE t(id int PRIMARY KEY, v int)");
+    let mut s = b.engine.new_session();
+    for lote in 0..100 {
+        let linhas = (1..=1000).map(|i| format!("({},1)", lote * 1000 + i)).collect::<Vec<_>>().join(",");
+        b.run(&mut s, &format!("INSERT t VALUES {linhas}"));
+    }
+    b.run(&mut s, "BEGIN TRAN");
+    let inicio = std::time::Instant::now();
+    b.run(&mut s, "DELETE t");
+    let delete = inicio.elapsed();
+    let inicio = std::time::Instant::now();
+    b.run(&mut s, "ROLLBACK");
+    let rollback = inicio.elapsed();
+    assert_eq!(b.ver("SELECT COUNT(*) FROM t"), "100000");
+    let fator = rollback.as_secs_f64() / delete.as_secs_f64();
+    println!("DELETE {delete:?}; ROLLBACK {rollback:?}; razão {fator:.3}");
+    assert!(fator <= 3.0, "ROLLBACK excedeu três vezes o DELETE");
 }
 
 #[test]
@@ -487,7 +541,16 @@ fn indices_deixados_pela_0_2_0_sao_refeitos_na_primeira_abertura() {
             CREATE UNIQUE INDEX ur ON r(v); INSERT r VALUES (1, 7); CREATE TABLE ruim(id int NOT NULL PRIMARY KEY, v int); INSERT ruim VALUES (1, 1); \
             CREATE TABLE fim(id int)");
         // Com o índice vazio, a chave repetida entra.
-        let base = gravada_pela_0_2_0(&b, "INSERT t VALUES (4, 40, 'x'); INSERT r VALUES (2, 7)");
+        let base = gravada_pela_0_2_0(&b, "INSERT t VALUES (4, 40, 'x')");
+        // A regra atual de unicidade usa também as linhas da tabela: a duplicata legada vem do heap.
+        let mut legado = cassql_storage::StorageManager::open(base.clone()).unwrap();
+        let chave = b.engine.catalog.lock().unwrap().storage_key_for("master", "dbo", "r").unwrap();
+        let linha = serde_json::to_vec(&[cassql_types::SqlValue::I32(2), cassql_types::SqlValue::I32(7)]).unwrap();
+        legado.insert_row_returning_id(&chave, linha).unwrap();
+        legado.checkpoint().unwrap();
+        drop(legado);
+        let indices = base.join("indexes.json");
+        std::fs::write(&indices, std::fs::read_to_string(&indices).unwrap().replace("\"format\":3,", "\"format\":2,")).unwrap();
         if ilegivel {
             let cat = b.engine.catalog.lock().unwrap();
             let chave = cat.storage_key_for("master", "dbo", "ruim").unwrap();
@@ -1936,6 +1999,238 @@ fn prender(b: &Banco, arquivo: &str) -> std::fs::File {
     std::fs::OpenOptions::new().read(true).share_mode(1).open(b.dir.join(arquivo)).unwrap()
 }
 
+#[test]
+#[cfg(windows)]
+fn create_table_recusado_nao_existe_ao_reabrir() {
+    for em_transacao in [false, true] {
+        for arquivo in ["catalog.json", "catalog_meta.json", "caswal.log"] {
+            let b = Banco::novo("create_recusado", 256, "CREATE TABLE t(id int PRIMARY KEY); INSERT t VALUES (1); CHECKPOINT");
+            let mut s = b.engine.new_session();
+            if em_transacao { b.run(&mut s, "BEGIN TRAN"); }
+            let preso = if arquivo == "caswal.log" { prender_log(&b) } else { prender(&b, arquivo) };
+            let sql = if arquivo == "caswal.log" && !em_transacao {
+                "SET IMPLICIT_TRANSACTIONS ON; CREATE TABLE recusada(id int PRIMARY KEY)"
+            } else { "CREATE TABLE recusada(id int PRIMARY KEY)" };
+            assert_ne!(b.erro(&mut s, sql), 0, "{arquivo}, transação {em_transacao}");
+            drop(preso);
+            let copia = b.copia();
+            let caido = Banco::abrir(copia, 256);
+            assert_eq!(caido.ver("SELECT name FROM sys.tables ORDER BY name"), "t", "{arquivo}, transação {em_transacao}");
+            assert!(caido.ver("DBCC CHECKDB").ends_with(",OK"), "{arquivo}, transação {em_transacao}");
+            caido.confere_queda("SELECT name FROM sys.tables ORDER BY name", "t");
+        }
+    }
+}
+
+#[test]
+fn create_index_interrompido_nao_volta() {
+    let b = Banco::novo("create_index_queda", 256, "CREATE TABLE t(id int PRIMARY KEY, v int); INSERT t VALUES(1,7),(2,9)");
+    let mut s = b.engine.new_session();
+    b.run(&mut s, "BEGIN TRAN; CREATE INDEX iv ON t(v)");
+    let indices = "SELECT COUNT(*) FROM sys.indexes WHERE name='iv'";
+    assert_eq!(b.ver(indices), "1");
+    b.confere_queda(indices, "0");
+    b.run(&mut s, "ROLLBACK");
+    b.confere_queda(indices, "0");
+    assert!(Banco::abrir(b.copia(), 256).ver("DBCC CHECKDB").ends_with(",OK"));
+}
+
+#[test]
+#[cfg(windows)]
+fn drop_database_interrompido_some_ou_fica_inteiro() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let b = Banco::novo("drop_database_queda", 256, "CREATE DATABASE d; CREATE TABLE d.dbo.a(id int PRIMARY KEY); \
+        CREATE TABLE d.dbo.b(id int PRIMARY KEY); INSERT d.dbo.a VALUES(1); INSERT d.dbo.b VALUES(2); CHECKPOINT");
+    let check = "SELECT COUNT(*) FROM sys.databases WHERE name='d'";
+    let keys = b.engine.catalog.lock().unwrap().tables_in_db("d").map(|t| t.storage_key.clone()).collect::<Vec<_>>();
+    let mut s = b.engine.new_session();
+    let preso = prender(&b, "catalog_meta.json");
+    assert_ne!(b.erro(&mut s, "DROP DATABASE d"), 0);
+    drop(preso);
+    let antes = Banco::abrir(b.copia(), 256);
+    assert_eq!(antes.ver(check), "1");
+    assert_eq!(antes.ver("SELECT id FROM d.dbo.a UNION ALL SELECT id FROM d.dbo.b ORDER BY id"), "1;2");
+    assert!(antes.ver("DBCC CHECKDB").ends_with(",OK"));
+
+    let preso = prender(&b, "catalog.json");
+    b.run(&mut s, "DROP DATABASE d");
+    assert_eq!(b.ver(check), "0");
+    drop(preso);
+    for arquivo in ["catalog.json", "indexes.json", "catalog_meta.json"] {
+        let queda = b.copia();
+        let caminho = queda.join(arquivo);
+        let preso = std::fs::OpenOptions::new().read(true)
+            .share_mode(1).open(caminho).unwrap();
+        let parcial = Engine::open(queda.clone());
+        drop(preso);
+        drop(parcial);
+        let reaberto = Banco::abrir(queda, 256);
+        assert_eq!(reaberto.ver(check), "0", "{arquivo}");
+        assert!(reaberto.ver("DBCC CHECKDB").ends_with(",OK"), "{arquivo}");
+    }
+    let depois = Banco::abrir(b.copia(), 256);
+    assert_eq!(depois.ver(check), "0");
+    depois.confere_queda(check, "0");
+    assert!(keys.iter().all(|key| !depois.engine.catalog.lock().unwrap().storage_ref().has_table(key)));
+    assert!(depois.ver("DBCC CHECKDB").ends_with(",OK"));
+}
+
+#[test]
+fn ddl_de_modulo_desfeito_sobrevive_a_queda() {
+    let b = Banco::novo("modulo_queda", 256, "CREATE TABLE t(id int); INSERT t VALUES (7)");
+    let mut s = b.engine.new_session();
+    for (criar, apagar, conferir, esperado) in [
+        ("CREATE VIEW v AS SELECT id FROM t", "DROP VIEW v", "SELECT id FROM v", "7"),
+        ("CREATE PROCEDURE p AS SELECT id FROM t", "DROP PROCEDURE p", "EXEC p", "7"),
+        ("CREATE FUNCTION f() RETURNS int AS BEGIN RETURN 7 END", "DROP FUNCTION f", "SELECT dbo.f()", "7"),
+        ("CREATE TRIGGER tr ON t AFTER INSERT AS SELECT 7", "DROP TRIGGER tr", "SELECT COUNT(*) FROM sys.triggers WHERE name='tr'", "1"),
+        ("CREATE SEQUENCE sq START WITH 7", "DROP SEQUENCE sq", "SELECT COUNT(*) FROM sys.sequences WHERE name='sq'", "1"),
+        ("CREATE SYNONYM sn FOR t", "DROP SYNONYM sn", "SELECT id FROM sn", "7"),
+        ("CREATE TYPE tt FROM int", "DROP TYPE tt", "SELECT COUNT(*) FROM sys.types WHERE name='tt'", "1"),
+        ("CREATE SCHEMA s", "DROP SCHEMA s", "SELECT COUNT(*) FROM sys.schemas WHERE name='s'", "1"),
+        ("CREATE INDEX iv ON t(id)", "DROP INDEX iv ON t", "SELECT COUNT(*) FROM sys.indexes WHERE name='iv'", "1"),
+    ] {
+        b.run(&mut s, criar);
+        b.run(&mut s, "BEGIN TRAN; SAVE TRAN antes");
+        b.run(&mut s, apagar);
+        b.confere_queda(conferir, esperado);
+        b.run(&mut s, "ROLLBACK TRAN antes");
+        b.confere_queda(conferir, esperado);
+        b.run(&mut s, "COMMIT");
+        assert_eq!(b.ver(conferir), esperado);
+    }
+    assert!(Banco::abrir(b.copia(), 256).ver("DBCC CHECKDB").ends_with(",OK"));
+}
+
+#[test]
+fn drop_table_em_gatilho_que_falha_nao_perde_a_tabela() {
+    let b = Banco::novo("drop_gatilho", 256, "CREATE TABLE t(id int PRIMARY KEY); INSERT t VALUES(1),(2); CREATE TABLE g(id int)");
+    let mut s = b.engine.new_session();
+    b.run(&mut s, "CREATE TRIGGER tr ON g AFTER INSERT AS BEGIN DROP TABLE t; THROW 50001, 'falha', 1; END");
+    for inicio in ["", "BEGIN TRAN"] {
+        b.run(&mut s, inicio);
+        assert_eq!(b.erro(&mut s, "INSERT g VALUES(9)"), 50001);
+        b.confere_queda("SELECT id FROM t ORDER BY id", "1;2");
+        if s.current_txn.is_some() { b.run(&mut s, "COMMIT"); }
+    }
+    let caido = Banco::abrir(b.copia(), 256);
+    assert_eq!(caido.ver("SELECT COUNT(*) FROM g"), "0");
+    assert!(caido.ver("DBCC CHECKDB").ends_with(",OK"));
+}
+
+#[test]
+fn identity_desfeito_nao_volta_depois_da_queda() {
+    let b = Banco::novo("identity_queda", 256, "CREATE TABLE t(id int IDENTITY PRIMARY KEY); CREATE SEQUENCE sq START WITH 1");
+    let mut s = b.engine.new_session();
+    b.run(&mut s, "BEGIN TRAN; INSERT t DEFAULT VALUES");
+    assert_eq!(b.ver("SELECT IDENT_CURRENT('t')"), "1");
+    b.run(&mut s, "ROLLBACK");
+    assert_eq!(b.ver("SELECT NEXT VALUE FOR sq"), "1");
+    let caido = Banco::abrir(b.copia(), 256);
+    assert_eq!(caido.ver("SELECT COUNT(*) FROM t"), "0");
+    let mut depois = caido.engine.new_session();
+    caido.run(&mut depois, "INSERT t DEFAULT VALUES");
+    assert_eq!(caido.ver("SELECT id FROM t"), "1001");
+    assert_eq!(caido.ver("SELECT NEXT VALUE FOR sq"), "2");
+}
+
+#[test]
+fn identity_exato_depois_da_parada() {
+    let dir = pasta("identity_parada");
+    {
+        let b = Engine::open(dir.clone()).unwrap();
+        let mut s = b.new_session();
+        b.execute_in_session_strict(&mut s, "CREATE TABLE t(id int IDENTITY PRIMARY KEY); INSERT t DEFAULT VALUES").unwrap();
+    }
+    let b = Banco::abrir(dir, 256);
+    b.run(&mut b.engine.new_session(), "INSERT t DEFAULT VALUES");
+    assert_eq!(b.ver("SELECT id FROM t ORDER BY id"), "1;2");
+}
+
+#[test]
+fn salto_de_identity_segue_o_tipo() {
+    for (tipo, passo, proximo) in [
+        ("tinyint", "1", "11"), ("smallint", "1", "101"), ("int", "1", "1001"), ("bigint", "1", "10001"),
+        ("decimal(3,0)", "1", "11"), ("numeric(5,0)", "1", "101"), ("decimal(10,0)", "1", "1001"),
+        ("decimal(18,0)", "1", "10001"), ("int", "-1", "-999"),
+    ] {
+        let b = Banco::novo("identity_tipo", 256, &format!("CREATE TABLE t(id {tipo} IDENTITY(1,{passo}) PRIMARY KEY); INSERT t DEFAULT VALUES"));
+        let caido = Banco::abrir(b.copia(), 256);
+        caido.run(&mut caido.engine.new_session(), "INSERT t DEFAULT VALUES");
+        assert_eq!(caido.ver("SELECT IDENT_CURRENT('t')"), proximo, "{tipo}, passo {passo}");
+    }
+    let b = Banco::novo("identity_limite", 256, "CREATE TABLE t(id tinyint IDENTITY(254,1) PRIMARY KEY); INSERT t DEFAULT VALUES");
+    let caido = Banco::abrir(b.copia(), 256);
+    assert_eq!(caido.erro(&mut caido.engine.new_session(), "INSERT t DEFAULT VALUES"), 8115);
+    b.run(&mut b.engine.new_session(), "TRUNCATE TABLE t; INSERT t DEFAULT VALUES");
+    assert_eq!(b.ver("SELECT id FROM t"), "254");
+
+    let mut dir = pasta("tinyint_20_quedas");
+    for i in 0..20 {
+        let b = Banco::abrir(dir, 256);
+        let mut s = b.engine.new_session();
+        if i == 0 { b.run(&mut s, "CREATE TABLE t(id tinyint IDENTITY PRIMARY KEY)"); }
+        b.run(&mut s, "INSERT t DEFAULT VALUES");
+        assert_eq!(b.ver("SELECT MAX(id) FROM t"), (i * 10 + 1).to_string());
+        dir = b.copia();
+    }
+    assert_eq!(Banco::abrir(dir, 256).ver("SELECT COUNT(*) FROM t"), "20");
+}
+
+#[test]
+fn identity_reseed_explicito_alter_e_backup_preservam_o_contador() {
+    let b = Banco::novo("identity_alter", 256, "CREATE TABLE t(v int); INSERT t VALUES(7),(8); ALTER TABLE t ADD id int IDENTITY(1,1)");
+    let caido = Banco::abrir(b.copia(), 256);
+    caido.run(&mut caido.engine.new_session(), "INSERT t(v) VALUES(9)");
+    assert_eq!(caido.ver("SELECT id FROM t ORDER BY id"), "1;2;1002");
+
+    let mut s = b.engine.new_session();
+    b.run(&mut s, "DBCC CHECKIDENT('t', RESEED, 10); SET IDENTITY_INSERT t ON; INSERT t(v,id) VALUES(9,20); SET IDENTITY_INSERT t OFF");
+    b.run(&mut s, "EXEC sp_rename 't.id', 'codigo', 'COLUMN'");
+    let caido = Banco::abrir(b.copia(), 256);
+    caido.run(&mut caido.engine.new_session(), "INSERT t(v) VALUES(10)");
+    assert_eq!(caido.ver("SELECT MAX(codigo) FROM t"), "1020");
+
+    let backup = b.dir.join("identity.bak").to_string_lossy().replace('\'', "''");
+    b.run(&mut s, &format!("BACKUP DATABASE master TO DISK='{backup}' WITH INIT"));
+    let caido = Banco::abrir(b.copia(), 256);
+    caido.run(&mut caido.engine.new_session(), "INSERT t(v) VALUES(10)");
+    assert_eq!(caido.ver("SELECT MAX(codigo) FROM t"), "21");
+}
+
+#[test]
+fn identity_nao_repete_com_oito_sessoes_e_quedas() {
+    let mut dir = pasta("identity_concorrente");
+    for i in 0..3 {
+        let b = Banco::abrir(dir, 256);
+        if i == 0 { b.run(&mut b.engine.new_session(), "CREATE TABLE t(id bigint IDENTITY PRIMARY KEY)"); }
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    let mut sessao = b.engine.new_session();
+                    b.run(&mut sessao, "INSERT t DEFAULT VALUES");
+                    b.engine.close_session(&mut sessao);
+                });
+            }
+        });
+        assert_eq!(b.ver("SELECT COUNT(*), COUNT(DISTINCT id) FROM t"), format!("{0},{0}", 8 * (i + 1)));
+        dir = b.copia();
+    }
+    assert!(Banco::abrir(dir, 256).ver("DBCC CHECKDB").ends_with(",OK"));
+}
+
+#[cfg(windows)]
+#[test]
+fn reserva_de_identity_recusada_nao_entrega_numero() {
+    let b = Banco::novo("identity_arquivo", 256, "CREATE TABLE t(id int IDENTITY PRIMARY KEY)");
+    let preso = prender(&b, "catalog_meta.json");
+    assert_ne!(b.erro(&mut b.engine.new_session(), "INSERT t DEFAULT VALUES"), 0);
+    drop(preso);
+    b.run(&mut b.engine.new_session(), "INSERT t DEFAULT VALUES");
+    assert_eq!(b.ver("SELECT id FROM t"), "1");
+}
+
 /// COR-59: com o arquivo preso o tempo todo, o comando dá erro e não vale: nem agora, nem depois de solto, nem depois de uma queda.
 #[test]
 #[cfg(windows)]
@@ -2305,7 +2600,7 @@ fn comando_avulso_depois_de_rollback_pendente_sobrevive_a_queda() {
         ("CREATE SCHEMA s; CREATE SEQUENCE dbo.q AS int START WITH 1 INCREMENT BY 1", "ALTER SCHEMA s TRANSFER dbo.q", "SELECT NEXT VALUE FOR dbo.q", "",
             "SELECT NEXT VALUE FOR dbo.q", "2"),
         ("CREATE TABLE t(id int IDENTITY(50, 1), v int); INSERT t VALUES (1)", "DROP TABLE t", "DBCC CHECKIDENT('t', RESEED, 5)", "",
-            "SELECT IDENT_CURRENT('t')", "5"),
+            "SELECT IDENT_CURRENT('t')", "1004"),
     ] {
         let b = Banco::novo("avulso", 256, &format!("{antes}; CHECKPOINT"));
         let mut a = b.engine.new_session();
@@ -2316,6 +2611,9 @@ fn comando_avulso_depois_de_rollback_pendente_sobrevive_a_queda() {
         drop(preso);
         let mut s = b.engine.new_session();
         let erros = (if recusado { b.erro(&mut s, avulso) } else { 0 }, if depois.is_empty() { 0 } else { b.erro(&mut s, depois) });
+        if avulso.starts_with("DBCC CHECKIDENT") && erros.0 == 0 {
+            assert_eq!(b.ver(sql), "5");
+        }
         let depois_da_queda = Banco::abrir(b.copia(), 256).ver(sql);
         if recusado && erros == (0, 0) && depois_da_queda == esperado {
             confere_queda_limpa(&b, sql, esperado);

@@ -33,6 +33,12 @@ fn erro(b: &Base, s: &mut SessionState, sql: &str) -> i32 {
     }
 }
 
+fn sem_espera(b: &Base) -> SessionState {
+    let mut sessao = b.e.new_session();
+    ok(b, &mut sessao, "SET LOCK_TIMEOUT 0");
+    sessao
+}
+
 fn ids(b: &Base) -> String {
     let rows = ok(b, &mut b.e.new_session(), "SELECT id FROM master.dbo.t ORDER BY id");
     rows.iter().map(|r| r[0].as_str()).collect::<Vec<_>>().join(";")
@@ -47,7 +53,7 @@ fn nome_de_tabela_apagada_fica_reservado_ate_o_fim_da_transacao() {
     std::thread::scope(|scope| {
         for sql in ["CREATE TABLE t(id int)", "SELECT 100 AS id INTO t", "CREATE VIEW t AS SELECT 1 AS id", "EXEC sp_rename 'outra', 't'"] {
             let b = &b;
-            scope.spawn(move || assert_eq!(erro(b, &mut b.e.new_session(), sql), 1222, "{sql}"));
+            scope.spawn(move || assert_eq!(erro(b, &mut sem_espera(b), sql), 1222, "{sql}"));
         }
     });
     // A própria transação pode reaproveitar o nome.
@@ -60,12 +66,12 @@ fn nome_de_tabela_apagada_fica_reservado_ate_o_fim_da_transacao() {
 #[test]
 fn drop_table_espera_a_transacao_que_mexeu_nas_linhas() {
     let b = base();
-    let (mut a, mut c) = (b.e.new_session(), b.e.new_session());
+    let (mut a, mut c) = (b.e.new_session(), sem_espera(&b));
     ok(&b, &mut a, "BEGIN TRAN; DELETE t WHERE id = 1; INSERT t VALUES (3)");
     ok(&b, &mut c, "BEGIN TRAN");
     std::thread::scope(|scope| {
         scope.spawn(|| assert_eq!(erro(&b, &mut c, "DROP TABLE t"), 1222));
-        scope.spawn(|| assert_eq!(erro(&b, &mut b.e.new_session(), "DROP TABLE t"), 1222));
+        scope.spawn(|| assert_eq!(erro(&b, &mut sem_espera(&b), "DROP TABLE t"), 1222));
     });
     ok(&b, &mut a, "ROLLBACK");
     ok(&b, &mut c, "IF @@TRANCOUNT > 0 ROLLBACK");
@@ -77,9 +83,9 @@ fn tabela_e_indice_nao_somem_com_o_rollback_de_outra_sessao() {
     let b = base();
     let mut a = b.e.new_session();
     ok(&b, &mut a, "BEGIN TRAN; CREATE TABLE n(id int)");
-    assert_eq!(erro(&b, &mut b.e.new_session(), "INSERT n VALUES (1)"), 1222);
+    assert_eq!(erro(&b, &mut sem_espera(&b), "INSERT n VALUES (1)"), 1222);
     ok(&b, &mut a, "ROLLBACK; BEGIN TRAN; ALTER TABLE t ADD x int NOT NULL DEFAULT 1");
-    let mut c = b.e.new_session();
+    let mut c = sem_espera(&b);
     assert_eq!(erro(&b, &mut c, "CREATE UNIQUE INDEX ix ON t(id)"), 1222);
     ok(&b, &mut a, "ROLLBACK");
     ok(&b, &mut c, "CREATE UNIQUE INDEX ix ON t(id)");
@@ -205,7 +211,7 @@ fn gatilho_e_schema_nao_mudam_com_o_rollback_de_outra_sessao() {
     std::thread::scope(|scope| {
         for sql in comandos {
             let b = &b;
-            scope.spawn(move || assert_eq!(erro(b, &mut b.e.new_session(), sql), 1222, "{sql}"));
+            scope.spawn(move || assert_eq!(erro(b, &mut sem_espera(b), sql), 1222, "{sql}"));
         }
     });
     ok(&b, &mut a, "ROLLBACK");

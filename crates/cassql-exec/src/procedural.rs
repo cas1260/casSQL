@@ -160,6 +160,7 @@ pub fn exec_single_statement(
     crate::ensure_not_killed(engine, session)?;
     session.effects += 1;
     session.permissions_seen = engine.auth.permission_versions();
+    session.permission_databases = Default::default();
     let empty_row = RowContext::empty();
     let empty_ctes = CteMap::new();
 
@@ -323,6 +324,11 @@ pub fn exec_single_statement(
                 // Cancelamento do cliente: o CATCH não roda.
                 Err(err @ CasError::Sql { number: 3617, .. }) => Err(err),
                 Err(err) => {
+                    if !cassql_core::det::is_active() && (crate::aborts_batch(&err) || session.xact_abort) {
+                        if let Some(tid) = session.current_txn {
+                            engine.txn.lock().unwrap().mark_uncommittable(tid)?;
+                        }
+                    }
                     crate::absorb_partial(session, out);
                     let ee = crate::exec_error_from(session, &err);
                     let info = CatchErrorInfo {
@@ -489,6 +495,7 @@ pub fn exec_single_statement(
         Statement::Reconfigure { with_override } => {
             // mesmo caso do ALTER DATABASE: o 5812 de `sec.rs` nunca saía por este caminho
             crate::sec::check_stmt(engine, session, stmt)?;
+            crate::ensure_session_can_write(engine, session)?;
             engine.admin.lock().unwrap().reconfigure(*with_override)?;
             out.message = "Configuration option changed. Run the RECONFIGURE statement to install.".into();
             Ok(FlowControl::Normal)
@@ -566,7 +573,12 @@ pub fn exec_single_statement(
             // o caminho procedural não passava por `check_stmt`: qualquer login alterava (e deixava OFFLINE) banco alheio,
             // e o 5011 de `sec.rs` nunca saía (R15-C2)
             crate::sec::check_stmt(engine, session, stmt)?;
-            cassql_core::det::ensure_writable()?;
+            if !cassql_core::det::is_active() && session.current_txn.is_some() {
+                return Err(CasError::Sql {
+                    number: 226,
+                    message: "ALTER DATABASE statement not allowed within multi-statement transaction.".into(),
+                });
+            }
             exec_alter_database_w3(engine, session, name, action, out)?;
             Ok(FlowControl::Normal)
         }
@@ -798,6 +810,7 @@ fn exec_alter_database_w3(
     action: &str,
     out: &mut ExecResult,
 ) -> CasResult<()> {
+    crate::ensure_session_can_write(engine, session)?;
     use cassql_catalog::{DatabaseState, RecoveryModel};
     let canon = {
         let cat = engine.catalog.lock().unwrap();
@@ -827,6 +840,14 @@ fn exec_alter_database_w3(
     let upper = action.to_ascii_uppercase();
     let toks: Vec<&str> = upper.split_whitespace().collect();
     let has = |w: &str| toks.contains(&w);
+    if toks.first() == Some(&"SET") && (toks.windows(3).any(|p| p == ["LEDGER", "EQ", "ON"])
+        || toks.windows(2).any(|p| p == ["LEDGER", "ON"]))
+    {
+        return Err(CasError::Sql {
+            number: 5058,
+            message: format!("Option 'LEDGER' cannot be set in database '{canon}'. casSQL does not support LEDGER ON in this version; the option is still OFF."),
+        });
+    }
     // SEC: nada seria gravado, e o acesso entre bancos segue as regras de quando os dois estão desligados.
     if let Some(p) = toks.windows(2).find(|p| toks[0] == "SET" && matches!(p[0], "TRUSTWORTHY" | "DB_CHAINING") && p[1] == "ON") {
         return Err(CasError::Sql {
@@ -1068,6 +1089,9 @@ fn exec_set_option(
     opt: &SetOption,
 ) -> CasResult<()> {
     match opt {
+        SetOption::OnOff { option, .. } if option.eq_ignore_ascii_case("DEADLOCK_PRIORITY") => {
+            return Err(invalid_deadlock_priority());
+        }
         SetOption::OnOff { option, on } => match option.to_ascii_uppercase().as_str() {
             "NOCOUNT" => session.nocount = *on,
             "IMPLICIT_TRANSACTIONS" => session.implicit_transactions = *on,
@@ -1148,6 +1172,20 @@ fn exec_set_option(
                     };
                 }
                 "lock_timeout" => session.lock_timeout = value.trim().parse::<i64>().unwrap_or(-1),
+                "deadlock_priority" => {
+                    let value = value.trim().to_ascii_lowercase();
+                    let priority = match value.as_str() {
+                        "low" => Some(-5),
+                        "normal" => Some(0),
+                        "high" => Some(5),
+                        _ if value.starts_with('@') => session.variables.get(&value)
+                            .filter(|value| !value.is_null())
+                            .and_then(|value| value.to_i64().ok()),
+                        _ => value.parse().ok(),
+                    }.filter(|priority| (-10..=10).contains(priority))
+                        .ok_or_else(invalid_deadlock_priority)?;
+                    session.set_deadlock_priority(engine, priority as i8)?;
+                }
                 "datefirst" => {
                     session.date_first = value.trim().parse::<u8>().ok().filter(|d| (1..=7).contains(d)).unwrap_or(7)
                 }
@@ -1186,6 +1224,10 @@ fn exec_set_option(
         }
     }
     Ok(())
+}
+
+fn invalid_deadlock_priority() -> CasError {
+    CasError::Sql { number: 102, message: "DEADLOCK_PRIORITY exige LOW, NORMAL, HIGH ou um inteiro de -10 a 10.".into() }
 }
 
 fn session_opt_on(session: &SessionState, key: &str, default: bool) -> bool {
@@ -1360,7 +1402,7 @@ fn exec_dbcc(
     session: &mut SessionState,
     command: &str,
     args: &[Expr],
-    _options: &[String],
+    options: &[String],
     out: &mut ExecResult,
 ) -> CasResult<()> {
     let upper = command.trim().to_ascii_uppercase();
@@ -1390,6 +1432,7 @@ fn exec_dbcc(
     crate::sec::check_dbcc_command(engine, session, &upper, arg0.as_deref(), arg1.as_deref())?;
 
     match upper.as_str() {
+        "CHECKCONSTRAINTS" => check_constraints(engine, session, arg0.as_deref(), options, out),
         "USEROPTIONS" => {
             let rows = user_options_rows(session)
                 .into_iter()
@@ -1467,7 +1510,7 @@ fn exec_dbcc(
             };
             if mode == "RESEED" { crate::check_writable(engine, session, &db)?; }
             if mode == "RESEED" && args.len() >= 3 {
-                cassql_core::det::ensure_writable()?;
+                crate::ensure_session_can_write(engine, session)?;
                 let new_val = dbcc_arg_str(engine, session, &args[2])?
                     .trim()
                     .parse::<i64>()
@@ -1641,6 +1684,96 @@ fn exec_dbcc(
     }
 }
 
+fn check_constraints(
+    engine: &Engine, session: &mut SessionState, target: Option<&str>, options: &[String], out: &mut ExecResult,
+) -> CasResult<()> {
+    let optional = |name: &str| options.iter().any(|opt| opt.eq_ignore_ascii_case(name));
+    let all = optional("ALL_CONSTRAINTS");
+    let limit = if optional("ALL_ERRORMSGS") { usize::MAX } else { 200 };
+    let (db, schema, name) = target.map(|t| crate::eval::resolve_three_part_str(&session.current_db, t))
+        .unwrap_or_else(|| (session.current_db.clone(), String::new(), String::new()));
+    let id = target.and_then(|t| t.trim().parse::<i32>().ok());
+    let tables = engine.catalog.lock().unwrap().list_tables_in_db(&db, None);
+    let mut matched = target.is_none();
+    let mut rows = Vec::new();
+    for table in tables {
+        let named = |object: &str, object_id| id.map_or_else(
+            || (schema.is_empty() || table.schema.eq_ignore_ascii_case(&schema)) && object.eq_ignore_ascii_case(&name),
+            |id| object_id == id,
+        );
+        let whole_table = target.is_none() || named(&table.name, table.object_id);
+        matched |= whole_table;
+        for c in &table.constraints {
+            let explicit = !whole_table && named(&c.name, c.object_id);
+            matched |= explicit;
+            if !(explicit || whole_table && (!c.is_disabled || all)) {
+                continue;
+            }
+            let (mut columns, keys) = match &c.kind {
+                ConstraintKind::Check { expr_sql } => {
+                    let tokens = crate::tokenize_spanned(expr_sql)?;
+                    let columns = table.columns.iter().enumerate().filter(|(_, column)| tokens.iter().any(|token|
+                        matches!(&token.token, crate::Token::Ident(s) if s.eq_ignore_ascii_case(&column.name))))
+                        .map(|(i, _)| i).collect::<Vec<_>>();
+                    (columns, None)
+                }
+                ConstraintKind::ForeignKey { columns, ref_schema, ref_table, ref_columns, .. } => {
+                    let parent = engine.catalog.lock().unwrap().get_table_in_db(&db, ref_schema, ref_table).cloned();
+                    let mut keys = std::collections::HashSet::new();
+                    if let Some(parent) = parent {
+                        let (_, parent_cols) = crate::fk_columns(&table, columns, &parent, ref_columns);
+                        for record in crate::committed_scan(engine, session, &parent.storage_key)? {
+                            crate::ensure_not_interrupted(engine, session)?;
+                            let fields = serde_json::from_slice::<Vec<SqlValue>>(&record)?;
+                            keys.insert(crate::perf_key_bytes(&fields, &parent_cols, session.collation));
+                        }
+                    }
+                    (crate::positions(&table, columns), Some(keys))
+                }
+                _ => continue,
+            };
+            if columns.is_empty() {
+                columns.extend(0..table.columns.len());
+            }
+            for record in crate::committed_scan(engine, session, &table.storage_key)? {
+                crate::ensure_not_interrupted(engine, session)?;
+                let values = serde_json::from_slice::<Vec<SqlValue>>(&record)?;
+                match crate::check_row_constraint(engine, session, &table, &values, c, keys.as_ref()) {
+                    Ok(()) => continue,
+                    Err(CasError::Sql { number: 547, .. }) => {}
+                    Err(error) => return Err(error),
+                }
+                let predicate = columns.iter().map(|&i| {
+                    let name = table.columns[i].name.replace(']', "]]");
+                    match values.get(i) {
+                        None | Some(SqlValue::Null) => format!("[{name}] IS NULL"),
+                        Some(v) => format!("[{name}] = '{}'", v.to_string_repr().replace('\'', "''")),
+                    }
+                }).collect::<Vec<_>>().join(" AND ");
+                rows.push(vec![SqlValue::String(format!("{}.{}", table.schema, table.name)),
+                    SqlValue::String(c.name.clone()), SqlValue::String(predicate)]);
+                if rows.len() == limit {
+                    break;
+                }
+            }
+            if rows.len() == limit { break; }
+        }
+        if rows.len() == limit { break; }
+    }
+    if !matched {
+        return Err(CasError::Sql { number: 2501, message: format!(
+            "Cannot find a table or constraint named '{}' in database '{db}'.", target.unwrap_or_default()) });
+    }
+    out.push_result_set(ResultSet {
+        columns: vec![varchar_col("Table", 517), varchar_col("Constraint", 128), varchar_col("Where", 8000)],
+        rows,
+    });
+    if !optional("NO_INFOMSGS") {
+        out.info_messages.push("DBCC execution completed. If DBCC printed error messages, contact your system administrator.".into());
+    }
+    Ok(())
+}
+
 fn user_messages() -> &'static std::sync::Mutex<HashMap<i32, (u8, String)>> {
     static M: std::sync::OnceLock<std::sync::Mutex<HashMap<i32, (u8, String)>>> = std::sync::OnceLock::new();
     M.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
@@ -1689,7 +1822,8 @@ fn exec_exec_stmt(
             // SEC: SQL dinamico dentro de procedure quebra a cadeia de propriedade
             let db = session.current_db.clone();
             let set_scope = session.set_scope_save(); // RT2
-            let sub = crate::sec::in_dynamic(engine, session, true, |s| engine.execute_in_session(s, &dyn_sql));
+            let sub = with_dynamic_variables(session, |s, _| crate::sec::in_dynamic(engine, s, true,
+                |s| engine.execute_in_session(s, &dyn_sql)));
             session.set_scope_end(engine, set_scope, sub.is_err()); // RT2
             let mut sub = sub?;
             sub.db_changed_to = db_left(session, &db);
@@ -1721,7 +1855,17 @@ fn exec_exec_stmt(
             }
 
             let proc_name = obj.full_name();
-            let sub = execute_procedure_call(engine, session, &proc_name, &params)?;
+            let sub = match execute_procedure_call(engine, session, &proc_name, &params) {
+                Ok(sub) => sub,
+                Err(err @ CasError::ProcedureParameterConversion(_)) if !cassql_core::det::is_active()
+                    && obj.name().eq_ignore_ascii_case("sp_executesql") => {
+                    if let Some(ret_var) = &exec_stmt.return_var {
+                        session.variables.insert(ret_var.to_ascii_lowercase(), SqlValue::I32(8114));
+                    }
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            };
 
             // RT: nome real do parametro na posicao `idx` (EXEC p 5, 6, @o OUTPUT com DEFAULT no meio).
             let positional_names: Vec<String> = if obj.name().starts_with('#') {
@@ -1881,24 +2025,23 @@ fn call_procedure(
                     .map(|(_, v, _)| v.clone())
                     .unwrap_or(SqlValue::Null)
             };
-            let key = format!("ctx:{}", get("key", 0).to_string_repr().to_ascii_lowercase());
-            session.variables.insert(key, get("value", 1));
+            let key = get("key", 0).to_string_repr().to_ascii_lowercase();
+            session.session_context.insert(key, get("value", 1));
             return Ok(ExecResult::default());
         }
         "sp_addextendedproperty" | "sp_updateextendedproperty" | "sp_dropextendedproperty" => {
-            cassql_core::det::ensure_writable()?;
             return exec_cat_extended_property(engine, session, short_lower.as_str(), params) // CAT
         }
         // BAK: sp_addumpdevice / sp_dropdevice / sp_helpdevice / sp_delete_backuphistory / sp_delete_database_backuphistory
         "sp_addumpdevice" | "sp_dropdevice" | "sp_helpdevice" | "sp_delete_backuphistory"
         | "sp_delete_database_backuphistory" => {
-            if short_lower != "sp_helpdevice" {
-                cassql_core::det::ensure_writable()?;
-            }
             match short_lower.as_str() {
                 "sp_helpdevice" => {}
                 "sp_addumpdevice" | "sp_dropdevice" => crate::sec::require_server_role(engine, session, "diskadmin")?,
                 _ => crate::sec::require_server_role(engine, session, "sysadmin")?,
+            }
+            if short_lower != "sp_helpdevice" {
+                crate::ensure_session_can_write(engine, session)?;
             }
             return crate::bak_exec_proc(engine, short_lower.as_str(), params)
         }
@@ -1907,7 +2050,7 @@ fn call_procedure(
         "sp_execute" => return exec_sp_execute(engine, session, params),
         "sp_prepexec" => return exec_sp_prepexec(engine, session, params),
         "sp_unprepare" => return exec_sp_unprepare(session, params),
-        "sp_configure" => return exec_sp_configure(engine, params),
+        "sp_configure" => return exec_sp_configure(engine, session, params),
         // SMO ServerConnection.UserProfile (Script > "Acao de Script no Trabalho", Agent): bitmask de privilegios.
         "sp_msdbuserpriv" => {
             let mode = params.first().map(|(_, v, _)| v.to_string_repr().to_ascii_lowercase()).unwrap_or_default();
@@ -2089,7 +2232,6 @@ fn call_procedure(
             return Ok(res);
         }
         "sp_rename" => {
-            cassql_core::det::ensure_writable()?;
             return exec_sp_rename(engine, session, params);
         }
         "sp_getapplock" => return exec_sp_getapplock(engine, session, params),
@@ -2460,7 +2602,13 @@ fn exec_user_procedure(
             if v.is_null() {
                 SqlValue::Null
             } else {
-                implicit_convert(v, &ptype).unwrap_or_else(|_| v.clone())
+                match implicit_convert(v, &ptype) {
+                    Ok(value) => value,
+                    Err(CasError::Sql { number: 8114, message }) if !cassql_core::det::is_active() => {
+                        return Err(CasError::ProcedureParameterConversion(message));
+                    }
+                    Err(_) => v.clone(),
+                }
             }
         } else if let Some(ref def_sql) = pdef.default_sql {
             let parsed = parse_sql(&format!("SELECT {}", def_sql))?;
@@ -2874,6 +3022,25 @@ fn rpc_raft_rejeita_vinculacao_invalida() {
     assert!(bind("@a int", &[a]).is_ok());
 }
 
+type TableVariables = HashMap<String, (cassql_catalog::TableMeta, Vec<Vec<SqlValue>>)>;
+
+fn with_dynamic_variables<T>(
+    session: &mut SessionState, run: impl FnOnce(&mut SessionState, &TableVariables) -> CasResult<T>,
+) -> CasResult<T> {
+    let mut caller_vars = std::mem::take(&mut session.variables);
+    let is_cursor = |key: &str| matches!(key, "@@fetch_status" | "@@cursor_rows");
+    session.variables.extend(caller_vars.iter().filter(|(k, _)| k.starts_with("set:") || is_cursor(k))
+        .map(|(k, v)| (k.clone(), v.clone())));
+    let caller_tables = session.temp_tables.extract_if(|name, _| name.starts_with('@')).collect();
+    let result = run(session, &caller_tables);
+    caller_vars.retain(|k, _| !is_cursor(k));
+    caller_vars.extend(session.variables.extract_if(|k, _| is_cursor(k)));
+    session.variables = caller_vars;
+    session.temp_tables.retain(|name, _| !name.starts_with('@'));
+    session.temp_tables.extend(caller_tables);
+    result
+}
+
 fn exec_sp_executesql(
     engine: &Engine,
     session: &mut SessionState,
@@ -2907,21 +3074,32 @@ fn exec_sp_executesql(
         .map(|(_, v, _)| v.to_string_repr())
         .unwrap_or_default();
 
-    let decls = parse_param_decl_list(&params_decl);
-    let saved_vars = session.variables.clone();
+    with_dynamic_variables(session, |session, caller_tables| {
+        execute_dynamic_parameters(engine, session, caller_tables, params, &params_decl, &stmt_sql)
+    })
+}
+
+fn execute_dynamic_parameters(
+    engine: &Engine, session: &mut SessionState, caller_tables: &TableVariables,
+    params: &[(Option<String>, SqlValue, bool)], params_decl: &str, stmt_sql: &str,
+) -> CasResult<ExecResult> {
+    let decls = parse_param_decl_list(params_decl);
+    let mut tvp_bound = Vec::new();
 
     // Bind supplied parameter values (starting at index 2 for positional, or by name)
     let value_params = if params.len() > 2 { &params[2..] } else { &[] };
-    // RT2: TVP (SqlDbType.Structured) em texto: `@t dbo.tipo READONLY` + blob do cassql-tds vira variavel de tabela
-    // visivel so durante o lote; restaurada ao sair.
-    type TvpRestoreEntry = (String, Option<(cassql_catalog::TableMeta, Vec<Vec<SqlValue>>)>);
-    let mut tvp_restore: Vec<TvpRestoreEntry> = Vec::new();
+    // TVP de texto ou RPC vira variável de tabela visível somente no lote dinâmico.
     for (idx, (pname, _, _)) in decls.iter().enumerate() {
         let found = value_params
             .iter()
             .find(|(n, _, _)| n.as_deref().map(|s| s.eq_ignore_ascii_case(pname)).unwrap_or(false))
             .or_else(|| value_params.get(idx));
-        let Some((_, SqlValue::Bytes(b), _)) = found else { continue };
+        let Some((_, value, _)) = found else { continue };
+        let supplied_table = match value {
+            SqlValue::String(name) => name.strip_prefix("\u{1}tvp:").and_then(|n| caller_tables.get(&n.to_ascii_lowercase())),
+            _ => None,
+        };
+        if supplied_table.is_none() && !matches!(value, SqlValue::Bytes(_)) { continue; }
         let raw_ty = params_decl
             .split(',')
             .map(|p| p.trim())
@@ -2936,14 +3114,17 @@ fn exec_sp_executesql(
             let mut meta = crate::build_temp_table_meta(pname, &[], &[], "tempdb");
             meta.columns = ut.columns.clone();
             meta.constraints = ut.constraints.clone();
-            let rows = decode_tvp_blob(b, &meta.columns);
+            let rows = match value {
+                SqlValue::Bytes(b) => decode_tvp_blob(b, &meta.columns),
+                _ => supplied_table.map(|(_, rows)| rows.clone()).unwrap_or_default(),
+            };
             let k = pname.to_ascii_lowercase();
-            let prev = session.temp_tables.insert(k.clone(), (meta, rows));
-            tvp_restore.push((k, prev));
+            session.temp_tables.insert(k.clone(), (meta, rows));
+            tvp_bound.push(k);
         }
     }
     for (idx, (pname, ptype, _is_out)) in decls.iter().enumerate() {
-        if tvp_restore.iter().any(|(k, _)| *k == pname.to_ascii_lowercase()) {
+        if tvp_bound.iter().any(|k| k.eq_ignore_ascii_case(pname)) {
             continue;
         }
         let found = value_params
@@ -2955,7 +3136,19 @@ fn exec_sp_executesql(
             })
             .or_else(|| value_params.get(idx));
         let val = match found {
-            Some((_, v, _)) if !v.is_null() => implicit_convert(v, ptype).unwrap_or_else(|_| v.clone()),
+            Some((_, v, _)) if !v.is_null() => match implicit_convert(v, ptype) {
+                Ok(value) => value,
+                Err(_) if cassql_core::det::is_active() => v.clone(),
+                Err(_) => {
+                    let source = crate::eval::sql_type_to_string(&v.sql_type());
+                    let target = crate::eval::sql_type_to_string(ptype);
+                    let source = source.split('(').next().unwrap_or(&source);
+                    let target = target.split('(').next().unwrap_or(&target);
+                    return Err(CasError::ProcedureParameterConversion(format!(
+                        "Error converting data type {source} to {target}."
+                    )));
+                }
+            },
             _ => SqlValue::Null,
         };
         session.variables.insert(pname.to_ascii_lowercase(), val);
@@ -2975,24 +3168,12 @@ fn exec_sp_executesql(
     }
 
     let set_scope = session.set_scope_save(); // RT2
-    let exec_res = crate::sec::in_dynamic(engine, session, false, |s| engine.execute_in_session(s, &stmt_sql));
+    let exec_res = crate::sec::in_dynamic(engine, session, false, |s| engine.execute_in_session(s, stmt_sql));
     session.set_scope_end(engine, set_scope, exec_res.is_err()); // RT2
-    for (k, prev) in tvp_restore {
-        match prev {
-            Some(p) => {
-                session.temp_tables.insert(k, p);
-            }
-            None => {
-                session.temp_tables.remove(&k);
-            }
-        }
-    }
-    let after_vars = std::mem::replace(&mut session.variables, saved_vars);
-
     let mut out = exec_res?;
     for (pname, _, is_out) in &decls {
         if *is_out {
-            let v = after_vars
+            let v = session.variables
                 .get(&pname.to_ascii_lowercase())
                 .cloned()
                 .unwrap_or(SqlValue::Null);
@@ -3119,6 +3300,7 @@ fn exec_sp_unprepare(
 
 fn exec_sp_configure(
     engine: &Engine,
+    session: &SessionState,
     params: &[(Option<String>, SqlValue, bool)],
 ) -> CasResult<ExecResult> {
     let opt_name = params
@@ -3129,6 +3311,7 @@ fn exec_sp_configure(
         Some((_, v, _)) if !v.is_null() => Some(v.to_i64()?),
         _ => None,
     };
+    if opt_val.is_some() { crate::ensure_session_can_write(engine, session)?; }
     let mut admin = engine.admin.lock().unwrap();
     let tbl = admin.sp_configure(opt_name.as_deref(), opt_val)?;
     let mut out = ExecResult::default();
@@ -3843,6 +4026,7 @@ fn sp_rename_other(
             if let Some(mut c) = cons {
                 cat.drop_constraint_in_db(cur_db, schema, table, idx)?;
                 c.name = new_name.clone();
+                c.is_system_named = false;
                 cat.add_constraint_in_db(cur_db, schema, table, c)?;
                 sync_renamed(cat, cur_db, schema, table)?;
                 return Ok(Some(caution));
@@ -3903,6 +4087,7 @@ fn sp_rename_other(
     if let Some((table, mut c)) = found {
         cat.drop_constraint_in_db(&db, &schema, &table, &name)?;
         c.name = new_name;
+        c.is_system_named = false;
         cat.add_constraint_in_db(&db, &schema, &table, c)?;
         sync_renamed(cat, &db, &schema, &table)?;
         return Ok(Some(caution));
@@ -3960,9 +4145,15 @@ fn exec_sp_rename(
         names.push((db.clone(), new_schema.trim().to_string(), new.trim().to_string()));
     }
     crate::sec::check_rename(engine, session, (&db, &schema, &name), moved_to)?;
+    crate::ensure_session_can_write(engine, session)?;
     crate::check_writable(engine, session, &db)?;
+    let mut lock_names = names.clone();
+    if kind == "INDEX" {
+        let old = old_name.rsplit('.').next().unwrap_or_default().trim();
+        lock_names.extend([old, new_name.trim()].map(|n| (db.clone(), schema.clone(), n.to_string())));
+    }
     // A restrição faz parte da imagem da tabela dela.
-    let _locks = crate::lock_objects(engine, session, &names, |cat| {
+    let _locks = crate::lock_objects(engine, session, &lock_names, |cat| {
         cat.storage_key_for(&db, &schema, &name).or_else(|| cat.constraint_table(&db, &schema, &name).map(|t| t.storage_key)).into_iter().collect()
     })?;
     if crate::sec::permissions_outdated(engine, session) {
@@ -4086,6 +4277,14 @@ fn rename_object(
                     )));
                 }
             };
+            if let Some(index) = cat.get_table_in_db(&db, &schema, &tbl).and_then(|table| {
+                table.indexes.iter().filter_map(|index| index.filter_expr.as_ref().map(|filter| (index, filter)))
+                    .find(|(_, filter)| crate::tokenize_spanned(filter).is_ok_and(|tokens| tokens.iter().any(|token|
+                        matches!(&token.token, crate::Token::Ident(name) | crate::Token::QuotedIdent(name) if name.eq_ignore_ascii_case(&old_col)))))
+            }) {
+                return Err(CasError::Sql { number: 15336, message: format!(
+                    "Cannot rename column '{old_col}' because filtered index '{}' depends on it.", index.0.name) });
+            }
             let (sch, tn, oc, nc) =
                 cat.rename_column_in_db(&db, &schema, &tbl, &old_col, new_name)?;
             format!(
@@ -4117,8 +4316,7 @@ fn exec_sp_getapplock(
         .unwrap_or_else(|| "Exclusive".into());
     let timeout_ms = find_param_by_name_or_pos(params, "@locktimeout", 3)
         .and_then(|v| v.to_i64().ok())
-        .map(|t| if t < 0 { 5000u64 } else { t.min(i64::from(i32::MAX)) as u64 })
-        .unwrap_or(1000u64);
+        .unwrap_or(session.lock_timeout);
 
     let mode = match mode_str.to_ascii_lowercase().as_str() {
         "shared" => LockMode::Shared,
@@ -4128,14 +4326,14 @@ fn exec_sp_getapplock(
         _ => LockMode::Exclusive,
     };
 
-    // Sem transação aberta, o dono é a sessão. Com ela, é a transação, mesmo que @LockOwner diga Session.
-    let owner = session.current_txn.unwrap_or(session_applock_owner(session.session_id));
+    let owner = applock_owner(session, params, 2);
     let lm = engine.txn.lock().unwrap().lock_manager().clone();
-    lm.register_txn(owner, 0);
+    lm.register_txn(owner, session.deadlock_priority);
+    lm.register_session(owner, session.session_id);
     // Uma espera só: quem sai da fila e volta perde a vez e forma ciclo falso com quem estava atrás.
-    let wait = cassql_core::det::lock_timeout_ms(timeout_ms);
-    let rc = match lm.acquire_checked(owner, LockResource::AppLock(resource), mode, wait, &|| crate::ensure_not_interrupted(engine, session)) {
-        Ok(_) => 0,
+    let wait = cassql_core::det::lock_timeout_ms(u64::try_from(timeout_ms).unwrap_or(u64::MAX));
+    let rc = match lm.acquire_checked(owner, LockResource::AppLock(resource), mode, wait, &crate::lock_wait_check(engine, session)) {
+        Ok(grant) => i32::from(grant.waited),
         Err(CasError::Sql { number: 1222, .. }) => -1,
         Err(CasError::Sql { number: 1205, .. }) => -3,
         Err(e) => return Err(e),
@@ -4154,13 +4352,24 @@ fn exec_sp_releaseapplock(
     let resource = find_param_by_name_or_pos(params, "@resource", 0)
         .map(|v| v.to_string_repr())
         .ok_or_else(|| CasError::Invalid("sp_releaseapplock requires @Resource".into()))?;
-    let owner = session.current_txn.unwrap_or(session_applock_owner(session.session_id));
+    let owner = applock_owner(session, params, 1);
     let lm = engine.txn.lock().unwrap().lock_manager().clone();
     let released = lm.release(owner, &LockResource::AppLock(resource));
     Ok(ExecResult {
         return_status: Some(if released { 0 } else { -999 }),
         ..Default::default()
     })
+}
+
+fn applock_owner(session: &SessionState, params: &[(Option<String>, SqlValue, bool)], position: usize) -> TxnId {
+    let session_owner = session_applock_owner(session.session_id);
+    if find_param_by_name_or_pos(params, "@lockowner", position)
+        .is_some_and(|value| value.to_string_repr().eq_ignore_ascii_case("Session"))
+    {
+        session_owner
+    } else {
+        session.current_txn.unwrap_or(session_owner)
+    }
 }
 
 /// Dono da trava pedida fora de transação. O bit alto fica fora da faixa dos ids de transação, então o COMMIT não a solta.
@@ -4198,6 +4407,7 @@ fn exec_cat_extended_property(
     // db_owner e db_ddladmin em qualquer objeto; os demais, só em objeto com ALTER ou CONTROL (Learn, Permissions). Antes qualquer
     // login gravava propriedade em qualquer objeto (NEO4A r18)
     crate::sec::check_extended_property(engine, session, (t0.as_deref(), n0.as_deref()), (t1.as_deref(), n1.as_deref()))?;
+    crate::ensure_session_can_write(engine, session)?;
     crate::check_writable(engine, session, &session.current_db)?;
     let mut cat = engine.catalog.lock().unwrap();
     let (class, major_id, minor_id) = cat.resolve_extended_property_target(
@@ -5064,6 +5274,28 @@ mod w3_tests {
     }
 
     #[test]
+    fn ledger_ligado_nao_cria_nada() {
+        let mut e = eng("ledger");
+        for (ddl, ver) in [
+            ("CREATE TABLE t (id int) WITH (LEDGER = ON (APPEND_ONLY = ON))", "SELECT OBJECT_ID('t')"),
+            ("CREATE DATABASE d WITH LEDGER = ON", "SELECT DB_ID('d')"),
+        ] {
+            let erro = e.execute(ddl).unwrap_err();
+            assert_eq!(crate::classify_error(&erro).0, 40000);
+            assert_eq!(e.execute(ver).unwrap().typed_rows[0][0], cassql_types::SqlValue::Null);
+            let sql = format!("BEGIN TRAN; BEGIN TRY {ddl}; END TRY BEGIN CATCH SELECT ERROR_NUMBER(); END CATCH; ROLLBACK");
+            let r = e.execute(&sql).unwrap();
+            assert_eq!(r.result_sets[0].rows[0][0], cassql_types::SqlValue::I32(40000));
+            assert_eq!(e.execute(ver).unwrap().typed_rows[0][0], cassql_types::SqlValue::Null);
+        }
+        e.execute("CREATE DATABASE ledger WITH LEDGER = OFF; CREATE TABLE ledger (ledger int) WITH (LEDGER = OFF)").unwrap();
+        assert!(e.execute("SELECT OBJECT_ID('ledger'), DB_ID('ledger')").unwrap().typed_rows[0].iter().all(|v| !v.is_null()));
+        let r = e.execute("BEGIN TRY ALTER DATABASE ledger SET LEDGER = ON; END TRY BEGIN CATCH SELECT ERROR_NUMBER(); END CATCH").unwrap();
+        assert_eq!(r.result_sets[0].rows[0][0], cassql_types::SqlValue::I32(5058));
+        e.execute("ALTER DATABASE ledger SET LEDGER = OFF").unwrap();
+    }
+
+    #[test]
     fn dbcc_useroptions_returns_set_options() {
         let mut e = eng("uo");
         let r = e.execute("DBCC USEROPTIONS").unwrap();
@@ -5474,6 +5706,11 @@ fn agt_exec_proc(
     params: &[(Option<String>, SqlValue, bool)],
 ) -> CasResult<ExecResult> {
     crate::sec::check_agent(engine, session, "EXECUTE", name)?;
+    if name.starts_with("sp_add_") || name.starts_with("sp_update_") || name.starts_with("sp_delete_")
+        || matches!(name, "sp_attach_schedule" | "sp_detach_schedule" | "sp_start_job" | "sp_stop_job" | "sp_purge_jobhistory")
+    {
+        crate::ensure_session_can_write(engine, session)?;
+    }
     // Sem autenticação o nome do login é o que o cliente mandar, e o dono do trabalho precisa ser sysadmin.
     let login = if session.auth_disabled { "sa" } else { &session.login_name };
     let out = {

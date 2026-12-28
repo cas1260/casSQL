@@ -231,9 +231,10 @@ fn outra_transacao_aberta_no_commit_da_troca() {
     b.run("CREATE TABLE alheia(id int NOT NULL)");
     let mut outra = b.engine.new_session();
     b.engine.execute_in_session_strict(&mut outra, "BEGIN TRAN; INSERT alheia VALUES (1)").unwrap();
-    for _ in 0..2 {
+    for passo in 0..2 {
         b.run("BEGIN TRAN");
-        b.run(TROCA);
+        // As restrições das duas tabelas coexistem antes do DROP.
+        b.run(&TROCA.replace("pk_tmp", &format!("pk_tmp_{passo}")));
         b.run("COMMIT");
         b.confere(NOVA);
     }
@@ -249,6 +250,7 @@ fn rename_recusado_nao_desfaz_ddl_de_outra_sessao() {
     b.run("CREATE TABLE u(id int NOT NULL); BEGIN TRAN");
     assert!(b.engine.execute_in_session_strict(&mut b.sessao, "EXEC sp_rename 't', 'u'").is_err());
     let mut outra = b.engine.new_session();
+    b.engine.execute_in_session_strict(&mut outra, "SET LOCK_TIMEOUT 0").unwrap();
     let erro = b.engine.execute_in_session_strict(&mut outra, "EXEC sp_rename 't', 'w'").unwrap_err().to_string();
     assert!(erro.contains("1222"), "{erro}");
     b.confere_queda(&[("SELECT * FROM t ORDER BY id", "1,10;2,20"), ("SELECT COUNT(*) FROM u", "0")]);
@@ -262,8 +264,8 @@ fn rename_recusado_nao_desfaz_ddl_de_outra_sessao() {
 fn rename_em_transacao_espera_a_tabela() {
     let mut b = Banco::novo("espera", T);
     let mut outra = b.engine.new_session();
-    b.engine.execute_in_session_strict(&mut outra, "BEGIN TRAN; UPDATE t SET v = 11 WHERE id = 1").unwrap();
-    b.run("BEGIN TRAN");
+    b.engine.execute_in_session_strict(&mut outra, "SET LOCK_TIMEOUT 0; BEGIN TRAN; UPDATE t SET v = 11 WHERE id = 1").unwrap();
+    b.run("SET LOCK_TIMEOUT 0; BEGIN TRAN");
     let erro = b.engine.execute_in_session_strict(&mut b.sessao, "EXEC sp_rename 't', 'z'").unwrap_err().to_string();
     assert!(erro.contains("1222") && erro.contains("OBJECT:dbo.t."), "{erro}");
     b.engine.execute_in_session_strict(&mut outra, "COMMIT").unwrap();
@@ -681,6 +683,124 @@ fn permissoes_voltam_com_o_rollback_e_com_a_queda() {
     b.confere(&[(PERMS, "r:SELECT:G:0;r:UPDATE:D:2")]);
 }
 
+#[test]
+fn usuario_recriado_nao_herda_permissao_desfeita() {
+    for (criar, recriar) in [
+        ("CREATE USER u WITHOUT LOGIN", "DROP USER u; CREATE USER u WITHOUT LOGIN"),
+        ("CREATE ROLE u", "DROP ROLE u; CREATE ROLE u"),
+    ] {
+        let mut b = Banco::novo("recriar_principal", &format!("{criar}; CREATE USER estavel WITHOUT LOGIN; \
+            CREATE TABLE t(id int); GRANT SELECT ON t TO u; GRANT UPDATE ON t TO estavel"));
+        b.run("BEGIN TRAN; REVOKE SELECT ON t FROM u; REVOKE UPDATE ON t FROM estavel");
+        let mut outra = b.engine.new_session();
+        b.engine.execute_in_session_strict(&mut outra, recriar).unwrap();
+        b.engine.close_session(&mut outra);
+        let esperado = [(PERMS, "t:UPDATE:G:0")];
+        b.confere_queda(&esperado);
+        b.run("ROLLBACK");
+        b.confere(&esperado);
+        b.confere_queda(&esperado);
+
+        // Imagens antigas sem IDs conservam o comportamento anterior.
+        b.run("GRANT SELECT ON t TO u");
+        let mut imagem: serde_json::Value = serde_json::from_str(&b.engine.auth.permission_image(
+            "master", cassql_auth::PermClass::Object, "dbo.t").unwrap()).unwrap();
+        imagem.as_object_mut().unwrap().remove("ids");
+        b.run("REVOKE SELECT ON t FROM u");
+        b.engine.auth.restore_permissions(&imagem.to_string()).unwrap();
+        b.confere(&[(PERMS, "t:SELECT:G:0;t:UPDATE:G:0")]);
+    }
+}
+
+const PERMS_GRANTOR: &str = "SELECT OBJECT_NAME(p.major_id) + ':' + p.permission_name + ':' + RTRIM(p.state) + ':' + g.name \
+    FROM sys.database_permissions p JOIN sys.database_principals g ON g.principal_id = p.grantor_principal_id \
+    WHERE p.class = 1 ORDER BY 1";
+
+fn grantors(b: &Banco) -> Vec<String> {
+    let image: serde_json::Value = serde_json::from_str(&b.engine.auth.permission_image(
+        "master", cassql_auth::PermClass::Object, "dbo.t").unwrap()).unwrap();
+    image["entries"].as_array().unwrap().iter().map(|p| p["grantor"].as_str().unwrap().to_string()).collect()
+}
+
+#[test]
+fn permissoes_voltam_quando_concedente_e_removido() {
+    let mut b = Banco::novo("apagado", "CREATE USER grantor WITHOUT LOGIN; CREATE USER estavel WITHOUT LOGIN; CREATE TABLE t(id int); \
+        GRANT SELECT ON t TO estavel AS grantor; DENY UPDATE ON t TO estavel AS grantor");
+    assert_eq!(grantors(&b), ["grantor", "grantor"]);
+    b.run("DROP USER grantor");
+    b.run("BEGIN TRAN; GRANT INSERT ON t TO estavel");
+    b.confere_queda(&[(PERMS_GRANTOR, "t:SELECT:G:dbo;t:UPDATE:D:dbo")]);
+    assert_eq!(grantors(&b.queda()), ["grantor", "grantor"]);
+    b.run("ROLLBACK");
+    b.confere(&[(PERMS_GRANTOR, "t:SELECT:G:dbo;t:UPDATE:D:dbo")]);
+    assert_eq!(grantors(&b), ["grantor", "grantor"]);
+}
+
+#[test]
+fn permissoes_voltam_quando_concedente_e_renomeado() {
+    let mut b = Banco::novo("renomeado", "CREATE USER grantor WITHOUT LOGIN; CREATE USER estavel WITHOUT LOGIN; CREATE TABLE t(id int); \
+        GRANT SELECT ON t TO estavel AS grantor; DENY UPDATE ON t TO estavel AS grantor");
+    assert_eq!(grantors(&b), ["grantor", "grantor"]);
+    b.run("ALTER USER grantor WITH NAME = renomeado");
+    b.run("BEGIN TRAN; GRANT INSERT ON t TO estavel");
+    b.confere_queda(&[(PERMS_GRANTOR, "t:SELECT:G:dbo;t:UPDATE:D:dbo")]);
+    assert_eq!(grantors(&b.queda()), ["grantor", "grantor"]);
+    b.run("ROLLBACK");
+    b.confere(&[(PERMS_GRANTOR, "t:SELECT:G:dbo;t:UPDATE:D:dbo")]);
+    assert_eq!(grantors(&b), ["grantor", "grantor"]);
+}
+
+#[test]
+fn concedente_recriado_na_transacao_nao_herda_a_concessao() {
+    let mut b = Banco::novo("grantor_recriado", "CREATE USER grantor WITHOUT LOGIN; CREATE USER estavel WITHOUT LOGIN; CREATE TABLE t(id int); \
+        GRANT SELECT ON t TO estavel AS grantor; DENY UPDATE ON t TO estavel AS grantor");
+    b.run("BEGIN TRAN; GRANT INSERT ON t TO estavel");
+    let mut outra = b.engine.new_session();
+    b.engine.execute_in_session_strict(&mut outra, "DROP USER grantor; CREATE USER grantor WITHOUT LOGIN").unwrap();
+    b.engine.close_session(&mut outra);
+    b.confere_queda(&[(PERMS_GRANTOR, "t:SELECT:G:dbo;t:UPDATE:D:dbo")]);
+    assert_eq!(grantors(&b.queda()), ["", ""]);
+    b.run("ROLLBACK");
+    b.confere(&[(PERMS_GRANTOR, "t:SELECT:G:dbo;t:UPDATE:D:dbo")]);
+    assert_eq!(grantors(&b), ["", ""]);
+}
+
+#[test]
+fn concedente_apagado_antes_e_criado_na_transacao_nao_herda_a_concessao() {
+    let mut b = Banco::novo("grantor_criado", "CREATE USER grantor WITHOUT LOGIN; CREATE USER estavel WITHOUT LOGIN; CREATE TABLE t(id int); \
+        GRANT SELECT ON t TO estavel AS grantor; DENY UPDATE ON t TO estavel AS grantor; DROP USER grantor");
+    b.run("BEGIN TRAN; GRANT INSERT ON t TO estavel");
+    let mut outra = b.engine.new_session();
+    b.engine.execute_in_session_strict(&mut outra, "CREATE USER grantor WITHOUT LOGIN").unwrap();
+    b.engine.close_session(&mut outra);
+    b.confere_queda(&[(PERMS_GRANTOR, "t:SELECT:G:dbo;t:UPDATE:D:dbo")]);
+    assert_eq!(grantors(&b.queda()), ["", ""]);
+    b.run("ROLLBACK");
+    b.confere(&[(PERMS_GRANTOR, "t:SELECT:G:dbo;t:UPDATE:D:dbo")]);
+    assert_eq!(grantors(&b), ["", ""]);
+}
+
+#[test]
+fn control_server_sem_usuario_no_banco_preserva_concedente_nao_mapeado() {
+    let mut b = Banco::novo("grantor_nao_mapeado", "CREATE LOGIN ctl WITH PASSWORD = 'Abc12345!x'; GRANT CONTROL SERVER TO ctl; \
+        CREATE USER estavel WITHOUT LOGIN; CREATE TABLE t(id int); EXECUTE AS LOGIN = 'ctl'; GRANT SELECT ON t TO estavel; REVERT");
+    assert_eq!(grantors(&b), ["ctl"]);
+    b.run("BEGIN TRAN; GRANT INSERT ON t TO estavel; ROLLBACK");
+    b.confere(&[(PERMS_GRANTOR, "t:SELECT:G:dbo")]);
+    assert_eq!(grantors(&b), ["ctl"]);
+}
+
+#[test]
+fn grant_de_varias_permissoes_e_atomico() {
+    let mut b = Banco::novo("grant_atomico", "CREATE TABLE t(id int); CREATE USER u WITHOUT LOGIN");
+    b.run("BEGIN TRAN");
+    assert_eq!(b.erro("GRANT SELECT, UPDATE ON t TO u, inexistente"), 15151);
+    b.confere(&[(PERMS, "")]);
+    b.confere_queda(&[(PERMS, "")]);
+    b.run("GRANT SELECT, UPDATE ON t TO u; COMMIT");
+    b.confere_queda(&[(PERMS, "t:SELECT:G:0;t:UPDATE:G:0")]);
+}
+
 /// A recuperação não reaplica a imagem de uma transação já desfeita por cima do que outra sessão concedeu depois.
 #[test]
 fn grant_posterior_ao_rollback_resiste_a_queda() {
@@ -704,6 +824,7 @@ fn grant_no_objeto_espera_a_transacao_que_o_mudou() {
     let mut b = Banco::novo("perms_trava", "CREATE USER u WITHOUT LOGIN; CREATE TABLE t(id int); CREATE TABLE o(id int)");
     b.run("BEGIN TRAN; GRANT SELECT ON t TO u");
     let mut outra = b.engine.new_session();
+    b.engine.execute_in_session_strict(&mut outra, "SET LOCK_TIMEOUT 0").unwrap();
     let mut numero = |sql: &str| b.engine.execute_in_session_strict(&mut outra, sql).map_or_else(|e| cassql_exec::classify_error(&e).0, |_| 0);
     assert_eq!(numero("DENY SELECT ON t TO u"), 1222);
     assert_eq!(numero("GRANT SELECT ON o TO u; GRANT INSERT ON SCHEMA::dbo TO u; GRANT CREATE TABLE TO u"), 0);
@@ -902,6 +1023,215 @@ fn add_constraint_confere_as_linhas_e_cria_o_indice() {
     assert_eq!(b.erro("ALTER TABLE t ADD CONSTRAINT IX UNIQUE (id)"), 1913);
     assert_eq!(b.erro("ALTER TABLE t ADD CONSTRAINT q UNIQUE (nada)"), 1911);
     confere_chave(&mut b, "nome em uso e coluna que não existe", &format!("{chave}:2;ix:2"), ("INSERT t VALUES (1, 1)", 2627));
+}
+
+#[test]
+fn add_check_e_fk_conferem_as_linhas() {
+    for (nome, definicao, correcao, view) in [
+        ("ck", "CHECK (v > 0)", "UPDATE t SET v = 1 WHERE v = -1", "sys.check_constraints"),
+        ("fk", "FOREIGN KEY (v) REFERENCES pai(id)", "INSERT pai VALUES (-1)", "sys.foreign_keys"),
+    ] {
+        let mut b = Banco::novo(nome, "CREATE TABLE pai(id int PRIMARY KEY); INSERT pai VALUES (1); \
+            CREATE TABLE t(id int PRIMARY KEY, v int NULL); INSERT t VALUES (1, -1), (2, NULL), (3, 1)");
+        let estado = format!("SELECT CAST(is_disabled AS int), CAST(is_not_trusted AS int) FROM {view} WHERE name = '{nome}'");
+        let add = format!("ADD CONSTRAINT {nome} {definicao}");
+        assert_eq!(b.erro(&format!("ALTER TABLE t {add}")), 547);
+        b.confere(&[(&estado, "")]);
+        b.run(&format!("BEGIN TRAN; ALTER TABLE t WITH NOCHECK {add}; ROLLBACK"));
+        b.confere(&[(&estado, "")]);
+        b.run(&format!("ALTER TABLE t WITH NOCHECK {add}"));
+        b.confere(&[(&estado, "0,1")]);
+        assert_eq!(b.erro("INSERT t VALUES (4, -1)"), 547);
+        b.run(&format!("ALTER TABLE t NOCHECK CONSTRAINT {nome}"));
+        b.confere(&[(&estado, "1,1")]);
+        b.run(&format!("ALTER TABLE t CHECK CONSTRAINT {nome}"));
+        b.confere(&[(&estado, "0,1")]);
+        assert_eq!(b.erro(&format!("ALTER TABLE t WITH CHECK CHECK CONSTRAINT {nome}")), 547);
+        b.confere(&[(&estado, "0,1")]);
+        b.run(correcao);
+        b.run("ALTER TABLE t WITH CHECK CHECK CONSTRAINT ALL");
+        b.confere(&[(&estado, "0,0")]);
+    }
+    let mut b = Banco::novo("add_check_temp", "SELECT 1");
+    b.run("CREATE TABLE #t(v int NULL); INSERT #t VALUES (-1), (-1)");
+    assert_eq!(b.erro("ALTER TABLE #t ADD CONSTRAINT ck CHECK (v > 0)"), 547);
+    assert_eq!(b.erro("ALTER TABLE #t ADD CONSTRAINT uq UNIQUE (v)"), 2627);
+    assert_eq!(b.erro("ALTER TABLE #t ADD CONSTRAINT pk PRIMARY KEY (v)"), 2627);
+    b.run("INSERT #t VALUES (-1)");
+    let mut b = Banco::novo("add_check_com_coluna", "CREATE TABLE t(v int); INSERT t VALUES (1)");
+    assert_eq!(b.erro("ALTER TABLE t ADD x int NOT NULL DEFAULT (-1), CONSTRAINT ck CHECK (x > 0)"), 547);
+    b.confere(&[("SELECT * FROM t", "1"), ("SELECT COUNT(*) FROM sys.check_constraints", "0")]);
+}
+
+#[test]
+fn with_check_confere_restricao_ja_ligada() {
+    let mut b = Banco::novo("check_ja_ligada", "CREATE TABLE t(v int); INSERT t VALUES (-1); \
+        ALTER TABLE t WITH NOCHECK ADD CONSTRAINT ck CHECK (v > 0)");
+    let id = "SELECT object_id FROM sys.check_constraints WHERE name = 'ck'";
+    let antes = b.ver(id);
+    assert_ne!(antes, "");
+    assert_eq!(b.erro("ALTER TABLE t WITH CHECK CHECK CONSTRAINT ALL"), 547);
+    assert_eq!(b.ver(id), antes);
+    b.run("UPDATE t SET v = 1; ALTER TABLE t WITH CHECK CHECK CONSTRAINT ck");
+    let confiavel = b.ver(id);
+    b.run("ALTER TABLE t WITH CHECK CHECK CONSTRAINT ck");
+    assert_eq!(b.ver(id), confiavel);
+    // Simula linhas que uma versão anterior deixou sob uma restrição marcada confiável.
+    let mut cat = b.engine.catalog.lock().unwrap();
+    let storage = cat.storage_key_for("master", "dbo", "t").unwrap();
+    cat.storage().insert_row(&storage, br#"[{"I32":-1}]"#.to_vec()).unwrap();
+    drop(cat);
+    assert_eq!(b.erro("ALTER TABLE t WITH CHECK CHECK CONSTRAINT ck"), 547);
+    assert_eq!(b.ver(id), confiavel);
+}
+
+#[test]
+fn add_fk_espera_quem_mexe_no_pai() {
+    use std::time::{Duration, Instant};
+    let mut b = Banco::novo("add_fk_espera", "CREATE TABLE pai(id int PRIMARY KEY); INSERT pai VALUES (1); \
+        CREATE TABLE t(v int); INSERT t VALUES (1)");
+    b.run("BEGIN TRAN; DELETE pai WHERE id = 1");
+    let engine = &b.engine;
+    std::thread::scope(|scope| {
+        let alter = scope.spawn(|| engine.execute_in_session_strict(&mut engine.new_session(),
+            "ALTER TABLE t ADD CONSTRAINT fk FOREIGN KEY (v) REFERENCES pai(id)"));
+        let limite = Instant::now() + Duration::from_secs(3);
+        let mut consulta = engine.new_session();
+        let esperou = loop {
+            let r = engine.execute_in_session_strict(&mut consulta,
+                "SELECT COUNT(*) FROM sys.dm_tran_locks WHERE request_status <> 'GRANT'").unwrap();
+            if r.rows[0][0] != "0" { break true; }
+            if alter.is_finished() || Instant::now() >= limite { break false; }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        engine.execute_in_session_strict(&mut b.sessao, "COMMIT").unwrap();
+        let resultado = alter.join().unwrap();
+        assert!(esperou, "ALTER não esperou pelo DELETE no pai: {resultado:?}");
+        assert_eq!(cassql_exec::classify_error(&resultado.unwrap_err()).0, 547);
+    });
+    b.confere(&[("SELECT COUNT(*) FROM sys.foreign_keys WHERE name = 'fk'", "0")]);
+}
+
+#[test]
+fn checkconstraints_lista_as_violacoes() {
+    let mut b = Banco::novo("dbcc_checkconstraints", "CREATE TABLE t(v int); INSERT t VALUES (-1), (NULL), (1); \
+        ALTER TABLE t WITH NOCHECK ADD CONSTRAINT ck CHECK (v > 0)");
+    let consulta = |b: &mut Banco, cmd: &str| {
+        b.engine.execute_in_session_strict(&mut b.sessao, cmd).unwrap().result_sets.remove(0)
+    };
+    let mut resposta = b.engine.execute_in_session_strict(&mut b.sessao, "DBCC CHECKCONSTRAINTS (t) WITH NO_INFOMSGS").unwrap();
+    assert!(resposta.info_messages.is_empty());
+    let obter = resposta.result_sets.remove(0);
+    assert_eq!(obter.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Table", "Constraint", "Where"]);
+    assert_eq!(obter.rows.len(), 1);
+    assert!(obter.rows[0][1].to_string_repr().contains("ck"));
+    assert_eq!(obter.rows[0][2].to_string_repr(), "[v] = '-1'");
+    b.run("ALTER TABLE t NOCHECK CONSTRAINT ck");
+    assert!(consulta(&mut b, "DBCC CHECKCONSTRAINTS").rows.is_empty());
+    assert_eq!(consulta(&mut b, "DBCC CHECKCONSTRAINTS WITH ALL_CONSTRAINTS").rows.len(), 1);
+    assert_eq!(consulta(&mut b, "DBCC CHECKCONSTRAINTS ('dbo.ck')").rows.len(), 1);
+    assert_eq!(b.erro("DBCC CHECKCONSTRAINTS (inexistente)"), 2501);
+    b.run("UPDATE t SET v = 1 WHERE v < 0");
+    assert!(consulta(&mut b, "DBCC CHECKCONSTRAINTS ('dbo.ck')").rows.is_empty());
+    let valores = std::iter::repeat_n("(-1)", 201).collect::<Vec<_>>().join(",");
+    b.run(&format!("INSERT t VALUES {valores}; ALTER TABLE t CHECK CONSTRAINT ck"));
+    assert_eq!(consulta(&mut b, "DBCC CHECKCONSTRAINTS (t)").rows.len(), 200);
+    assert_eq!(consulta(&mut b, "DBCC CHECKCONSTRAINTS (t) WITH ALL_ERRORMSGS").rows.len(), 201);
+    let id = b.ver("SELECT object_id FROM sys.check_constraints WHERE name = 'ck'");
+    assert_eq!(consulta(&mut b, &format!("DBCC CHECKCONSTRAINTS ({id})")).rows.len(), 200);
+    b.run("CREATE TABLE pai(id int PRIMARY KEY); INSERT pai VALUES (1); \
+        CREATE TABLE filha(id int); INSERT filha VALUES (1), (2), (NULL); \
+        ALTER TABLE filha WITH NOCHECK ADD CONSTRAINT fk FOREIGN KEY(id) REFERENCES pai(id)");
+    let fk = consulta(&mut b, "DBCC CHECKCONSTRAINTS (filha)");
+    assert_eq!(fk.rows.len(), 1);
+    assert_eq!(fk.rows[0][2].to_string_repr(), "[id] = '2'");
+}
+
+#[test]
+fn nome_de_restricao_repetido_e_recusado() {
+    for (definicao, tabela) in [
+        ("PRIMARY KEY (v)", "v int NOT NULL"), ("UNIQUE (v)", "v int"),
+        ("CHECK (v > 0)", "v int"), ("FOREIGN KEY (v) REFERENCES dbo.p(id)", "v int"),
+        ("DEFAULT 1 FOR v", "v int"),
+    ] {
+        let mut b = Banco::novo("nome_restricao", &format!("CREATE SCHEMA outro; CREATE TABLE p(id int PRIMARY KEY); \
+            CREATE TABLE a({tabela}); CREATE TABLE b({tabela}); CREATE TABLE outro.t({tabela}); \
+            ALTER TABLE a ADD CONSTRAINT repetida {definicao}; CREATE VIEW v_livre AS SELECT 1 AS n"));
+        assert_eq!(b.erro(&format!("ALTER TABLE b ADD CONSTRAINT REPETIDA {definicao}")), 2714, "{definicao}");
+        assert_eq!(b.erro(&format!("ALTER TABLE b ADD CONSTRAINT v_livre {definicao}")), 2714, "{definicao}");
+        assert_eq!(b.erro("CREATE TABLE repetida(v int)"), 2714);
+        assert_eq!(b.erro("CREATE VIEW repetida AS SELECT 1 AS n"), 2714);
+        b.run(&format!("ALTER TABLE outro.t ADD CONSTRAINT repetida {definicao}"));
+        b.run("BEGIN TRAN");
+        assert_eq!(b.erro(&format!("ALTER TABLE b ADD CONSTRAINT repetida {definicao}")), 2714);
+        b.run("ROLLBACK");
+    }
+    let mut b = Banco::novo("create_constraint_nome", "CREATE TABLE t(a int CONSTRAINT x CHECK (a > 0)); CREATE TABLE a(v int)");
+    assert_eq!(b.erro("CREATE TABLE b(a int CONSTRAINT x CHECK (a > 0))"), 2714);
+    assert_eq!(b.erro("CREATE TABLE b(a int CONSTRAINT b CHECK (a > 0))"), 2714);
+    assert_eq!(b.erro("CREATE TABLE b(a int CONSTRAINT y CHECK (a > 0), CONSTRAINT Y UNIQUE(a))"), 2714);
+    b.confere(&[("SELECT COUNT(*) FROM sys.tables WHERE name = 'b'", "0"),
+        ("SELECT COUNT(*) FROM sys.check_constraints WHERE name = 'x'", "1")]);
+}
+
+#[test]
+fn restricao_sem_nome_sempre_consegue_um() {
+    let mut b = Banco::novo("nome_gerado", "CREATE TABLE t(a int, b int); \
+        ALTER TABLE t ADD UNIQUE(a); ALTER TABLE t ADD UNIQUE(b); \
+        CREATE TABLE a(id int); CREATE TABLE a_b(id int); \
+        ALTER TABLE a ADD b_c int DEFAULT 1; ALTER TABLE a_b ADD c int DEFAULT 1; \
+        CREATE TABLE c(d_e int DEFAULT 1); CREATE TABLE c_d(e int DEFAULT 1)");
+    let uq = "SELECT name FROM sys.key_constraints WHERE parent_object_id = OBJECT_ID('t') ORDER BY name";
+    let df = "SELECT name FROM sys.default_constraints ORDER BY name";
+    b.confere(&[(uq, "UQ_t_0;UQ_t_0_1"), (df, "DF_a_b_c;DF_a_b_c_1;DF_c_d_e;DF_c_d_e_1")]);
+    b.run("ALTER TABLE a DROP CONSTRAINT DF_a_b_c; ALTER TABLE c_d DROP CONSTRAINT DF_c_d_e_1");
+    b.confere(&[(df, "DF_a_b_c_1;DF_c_d_e")]);
+}
+
+#[test]
+fn duas_sessoes_com_o_mesmo_nome_de_restricao() {
+    use std::time::{Duration, Instant};
+    for (acao, fim) in [
+        ("ALTER TABLE a ADD CONSTRAINT ck CHECK (v > 0)", "COMMIT"),
+        ("ALTER TABLE a DROP CONSTRAINT ck", "ROLLBACK"),
+        ("DROP TABLE a", "ROLLBACK"),
+    ] {
+        let mut b = Banco::novo("nome_concorrente", "CREATE TABLE a(v int); CREATE TABLE b(v int)");
+        if fim == "ROLLBACK" { b.run("ALTER TABLE a ADD CONSTRAINT ck CHECK (v > 0)"); }
+        b.run(&format!("BEGIN TRAN; {acao}"));
+        let engine = &b.engine;
+        std::thread::scope(|scope| {
+            let alter = scope.spawn(|| engine.execute_in_session_strict(&mut engine.new_session(),
+                "ALTER TABLE b ADD CONSTRAINT ck CHECK (v > 0)"));
+            let limite = Instant::now() + Duration::from_secs(3);
+            let mut consulta = engine.new_session();
+            let esperou = loop {
+                let r = engine.execute_in_session_strict(&mut consulta,
+                    "SELECT COUNT(*) FROM sys.dm_tran_locks WHERE request_status <> 'GRANT'").unwrap();
+                if r.rows[0][0] != "0" { break true; }
+                if alter.is_finished() || Instant::now() >= limite { break false; }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            engine.execute_in_session_strict(&mut b.sessao, fim).unwrap();
+            let resultado = alter.join().unwrap();
+            assert!(esperou, "{fim}: {resultado:?}");
+            assert_eq!(cassql_exec::classify_error(&resultado.unwrap_err()).0, 2714);
+        });
+        b.confere(&[("SELECT COUNT(*) FROM sys.check_constraints WHERE name = 'ck'", "1")]);
+    }
+}
+
+#[test]
+fn nomes_repetidos_de_antes_continuam_usaveis() {
+    let mut b = Banco::novo("nomes_legados", "CREATE TABLE a(v int CONSTRAINT ck CHECK (v > 0)); \
+        CREATE TABLE b(v int CONSTRAINT ck_antiga CHECK (v > 0))");
+    let mut cat = b.engine.catalog.lock().unwrap();
+    let mut table = cat.get_table_in_db("master", "dbo", "b").unwrap().clone();
+    table.constraints[0].name = "ck".into();
+    cat.replace_table(table).unwrap();
+    drop(cat);
+    b.run("ALTER TABLE b NOCHECK CONSTRAINT ck; ALTER TABLE b WITH CHECK CHECK CONSTRAINT ck");
+    b.confere(&[("SELECT COUNT(*) FROM sys.check_constraints WHERE name = 'ck' AND is_disabled = 0", "2")]);
 }
 
 #[test]

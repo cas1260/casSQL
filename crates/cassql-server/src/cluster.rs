@@ -3455,7 +3455,7 @@ mod tests {
         async fn run(point: &'static str) -> Result<(), String> {
             let root = std::env::temp_dir().join(format!("cassql_install_kill_{}", Uuid::new_v4()));
             fs::create_dir_all(&root).unwrap();
-            let (base, listeners) = (17600..=17690u16).find_map(|base| {
+            let (base, listeners) = (17810..=17890u16).find_map(|base| {
                 let listeners = (base..base + 3).map(|port| std::net::TcpListener::bind(("127.0.0.1", port))).collect::<Result<Vec<_>, _>>().ok()?;
                 Some((base, listeners))
             }).expect("portas 176xx disponíveis");
@@ -4813,6 +4813,12 @@ mod tests {
         }
         assert!(matches!(validate_batch("DENY CONNECT SQL TO app", None, true, &mut SessionState::default()),
             Err(CasError::Sql { number: 3906, .. })));
+    }
+
+    #[test]
+    fn raft_recusa_connectionproperty_em_default() {
+        assert!(matches!(validate_submission("CREATE TABLE t(ip varchar(48) DEFAULT (CONNECTIONPROPERTY('client_net_address')))", None, false),
+            Err(CasError::Sql { number: 40510, .. })));
     }
 
     #[test]

@@ -40,6 +40,45 @@ fn ok(e: &Engine, s: &mut SessionState, sql: &str) -> String {
     linhas
 }
 
+#[test]
+fn xact_abort_em_try_condena() {
+    let dir = pasta("xact_abort_try");
+    let e = Engine::open(dir.clone()).unwrap();
+    let mut s = e.new_session();
+    ok(&e, &mut s, "CREATE TABLE t(id int); CREATE TABLE u(id int PRIMARY KEY NOT NULL); INSERT u VALUES(1); \
+        CREATE TABLE f(id int REFERENCES u(id)); CREATE TABLE g(id int)");
+    ok(&e, &mut s, "CREATE TRIGGER falha_g ON g AFTER INSERT AS RAISERROR('gatilho',16,1)");
+    ok(&e, &mut s, "CREATE PROCEDURE liga AS SET XACT_ABORT ON; INSERT u VALUES(1)");
+    ok(&e, &mut s, "CREATE PROCEDURE dup AS INSERT u VALUES(1)");
+    let catch = "BEGIN CATCH SELECT ERROR_NUMBER(), XACT_STATE(); \
+        BEGIN TRY INSERT t VALUES(2); END TRY BEGIN CATCH SELECT ERROR_NUMBER(); END CATCH; \
+        BEGIN TRY COMMIT; END TRY BEGIN CATCH SELECT ERROR_NUMBER(); END CATCH; ROLLBACK; END CATCH";
+    for (cmd, numero, xact_abort) in [
+        ("INSERT u VALUES(1)", 2627, "ON"), ("INSERT u VALUES(NULL)", 515, "ON"), ("INSERT f VALUES(9)", 547, "ON"),
+        ("SELECT 1/0", 8134, "ON"), ("SELECT CAST('x' AS int)", 245, "ON"),
+        ("THROW 50001,'x',1", 50001, "ON"), ("RAISERROR('x',16,1)", 50000, "ON"),
+        ("EXEC('INSERT u VALUES(1)')", 2627, "ON"), ("EXEC sp_executesql N'INSERT u VALUES(1)'", 2627, "ON"),
+        ("EXEC dup", 2627, "ON"), ("EXEC liga", 2627, "OFF"), ("INSERT g VALUES(1)", 50000, "ON"),
+        ("BEGIN TRY INSERT u VALUES(1); END TRY BEGIN CATCH THROW; END CATCH", 2627, "ON"),
+    ] {
+        let texto = format!("SET XACT_ABORT {xact_abort}; BEGIN TRAN; INSERT t VALUES(1); BEGIN TRY {cmd}; END TRY {catch}");
+        assert_eq!(lote(&e, &mut s, &texto), (format!("{numero},-1|3930|3930"), vec![]), "{cmd}");
+        assert_eq!(ok(&e, &mut s, "SELECT COUNT(*) FROM t"), "0");
+    }
+    assert_eq!(lote(&e, &mut s, "SET XACT_ABORT ON; BEGIN TRAN; BEGIN TRY INSERT u VALUES(1); END TRY BEGIN CATCH SELECT XACT_STATE(); END CATCH"),
+        ("-1".into(), vec![3998]));
+    assert_eq!(ok(&e, &mut s, "BEGIN TRY INSERT u VALUES(1); END TRY BEGIN CATCH SELECT XACT_STATE(); END CATCH"), "0");
+    assert_eq!(ok(&e, &mut s, "SET XACT_ABORT OFF; BEGIN TRAN; BEGIN TRY INSERT u VALUES(1); END TRY BEGIN CATCH SELECT XACT_STATE(); END CATCH; COMMIT"), "1");
+    ok(&e, &mut s, "INSERT t VALUES(9)");
+    let copia = pasta("xact_abort_try_copia");
+    copiar(&dir, &copia);
+    let recuperado = Engine::open(copia.clone()).unwrap();
+    assert_eq!(ok(&recuperado, &mut recuperado.new_session(), "SELECT id FROM t"), "9");
+    drop((e, recuperado));
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(copia);
+}
+
 fn na_fila(e: &Engine) {
     let limite = Instant::now() + Duration::from_secs(60);
     loop {
@@ -101,8 +140,129 @@ fn base(tag: &str) -> (PathBuf, Arc<Engine>) {
 const PREPARO: &str = "BEGIN TRANSACTION; INSERT p VALUES (1), (10), (11)";
 const ESPERA: &str = "INSERT p VALUES (2)";
 
+#[test]
+fn applock_fora_de_transacao_entra_no_ciclo() {
+    let (dir, e) = base("applock_sessao");
+    let mut s = e.new_session();
+    ok(&e, &mut s, "SET DEADLOCK_PRIORITY LOW; BEGIN TRAN; INSERT p VALUES (2)");
+    let outra = Outra::nova(&e,
+        "EXEC sp_getapplock 'prova', 'Exclusive', 'Session'; BEGIN TRAN",
+        "INSERT p VALUES (2)");
+    assert_eq!(ok(&e, &mut s, "DECLARE @r int; EXEC @r = sp_getapplock 'prova', 'Exclusive'; SELECT @r"), "-3");
+    ok(&e, &mut s, "ROLLBACK");
+    outra.anda("applock retido pela sessão");
+    e.close_session(&mut s);
+    drop(e);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn leitura_que_espera_alter_entra_no_ciclo() {
+    let (dir, e) = base("leitura_alter");
+    let mut s = e.new_session();
+    ok(&e, &mut s, "SET DEADLOCK_PRIORITY LOW; BEGIN TRAN; INSERT p VALUES (2)");
+    let outra = Outra::nova(&e, "BEGIN TRAN; ALTER TABLE q ADD v int", "INSERT p VALUES (2)");
+    assert_eq!(lote(&e, &mut s, "SELECT COUNT(*) FROM q"), (String::new(), vec![1205]));
+    outra.anda("leitura espera ALTER");
+    e.close_session(&mut s);
+    drop(e);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn prioridade_escolhe_a_vitima() {
+    for (prioridade, vitima) in [("", true), ("SET DEADLOCK_PRIORITY LOW", true), ("SET DEADLOCK_PRIORITY HIGH", false)] {
+        let (dir, e) = base("prioridade");
+        let mut s = e.new_session();
+        ok(&e, &mut s, "BEGIN TRAN; INSERT p VALUES (2)");
+        ok(&e, &mut s, prioridade);
+        let outra = Outra::nova(&e, PREPARO, ESPERA);
+        let (_, erros) = lote(&e, &mut s, "INSERT p VALUES (1)");
+        if vitima {
+            assert_eq!(erros, [1205], "{prioridade}");
+            outra.anda(prioridade);
+        } else {
+            assert!(erros.is_empty(), "{erros:?}");
+            let (mut sessao, (_, erros), _) = outra.espera.join().unwrap();
+            assert_eq!(erros, [1205]);
+            e.close_session(&mut sessao);
+            ok(&e, &mut s, "COMMIT");
+        }
+        e.close_session(&mut s);
+        drop(e);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn prioridade_e_exibida_e_restaurada_no_fim_da_procedure() {
+    let (dir, e) = base("escopo_prioridade");
+    let mut s = e.new_session();
+    let mut observador = e.new_session();
+    let ver = "SELECT deadlock_priority FROM sys.dm_exec_sessions WHERE session_id = @@SPID";
+    ok(&e, &mut s, &format!("CREATE PROCEDURE dbo.prioridade AS SET DEADLOCK_PRIORITY HIGH; {ver}"));
+    assert_eq!(ok(&e, &mut s, &format!("DECLARE @p int = -10; SET DEADLOCK_PRIORITY @p; EXEC dbo.prioridade; {ver}")), "5|-10");
+    assert_eq!(ok(&e, &mut observador, &format!("SELECT deadlock_priority FROM sys.dm_exec_sessions WHERE session_id = {}", s.session_id)), "-10");
+    for invalido in ["ON", "11", "-11", "@inexistente"] {
+        assert_eq!(lote(&e, &mut s, &format!("SET DEADLOCK_PRIORITY {invalido}")).1, [102]);
+    }
+    e.close_session(&mut s);
+    e.close_session(&mut observador);
+    drop(e);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// O programa recebe o 1205, repete a transação e grava outra linha sem transação. As duas ficam, também depois de fechar a conexão e
 /// de uma queda. Dentro do CATCH a transação só lê, e o lote que a deixa aberta termina em 3998. Tudo medido no SQL Server 2025.
+#[test]
+fn transacao_condenada_nao_grava_por_comando_administrativo() {
+    let dir = pasta("xact_abort_admin");
+    let e = Engine::open(dir.clone()).unwrap();
+    let mut s = e.new_session();
+    ok(&e, &mut s, "CREATE TABLE t(id int IDENTITY PRIMARY KEY, v int); INSERT t(v) VALUES(1); CREATE DATABASE d");
+    let senha = cassql_auth::AuthManager::generate_random_sa_password().replace('\'', "''");
+    let login = format!("EXEC sp_addlogin 'login_prova', '{senha}'");
+    let chave = format!("CREATE MASTER KEY ENCRYPTION BY PASSWORD='{senha}'");
+    let backup = dir.join("dispositivo.bak").display().to_string().replace('\'', "''");
+    let dispositivo = format!("EXEC sp_addumpdevice 'disk', 'dispositivo_prova', '{backup}'");
+    let comandos = [
+        "ALTER DATABASE d SET READ_ONLY", "EXEC sp_renamedb 'd', 'd_renomeado'", "DBCC CHECKIDENT('t', RESEED, 99)",
+        "EXEC sp_addextendedproperty 'propriedade_prova', 'valor'", &dispositivo, &chave, &login,
+        "EXEC sp_addrole 'papel_prova'", "EXEC sp_configure 'show advanced options', 1", "RECONFIGURE",
+        "EXEC msdb.dbo.sp_add_job @job_name='trabalho_prova'",
+    ];
+    for cmd in comandos {
+        let numero = if cmd.starts_with("ALTER DATABASE ") { 226 } else { 3930 };
+        let sql = format!("SET XACT_ABORT ON; BEGIN TRAN; BEGIN TRY THROW 50000,'condenar',1; END TRY BEGIN CATCH \
+            BEGIN TRY {cmd}; END TRY BEGIN CATCH SELECT ERROR_NUMBER(), XACT_STATE(); END CATCH; ROLLBACK; END CATCH");
+        assert_eq!(lote(&e, &mut s, &sql), (format!("{numero},-1"), vec![]), "comando: {}", cmd.split_whitespace().take(2).collect::<Vec<_>>().join(" "));
+    }
+    let leituras = "SET XACT_ABORT ON; BEGIN TRAN; BEGIN TRY THROW 50000,'condenar',1; END TRY BEGIN CATCH \
+        DBCC CHECKIDENT('t', NORESEED); EXEC sp_configure 'show advanced options'; SELECT XACT_STATE(); ROLLBACK; END CATCH";
+    assert!(ok(&e, &mut s, leituras).ends_with("|-1"));
+    let verificar = |e: &Engine, s: &mut SessionState, identidade| {
+        assert_eq!(ok(e, s, "SELECT is_read_only FROM sys.databases WHERE name='d'"), "0");
+        assert_eq!(ok(e, s, "SELECT COUNT(*) FROM sys.extended_properties WHERE name='propriedade_prova'"), "0");
+        assert_eq!(ok(e, s, "SELECT COUNT(*) FROM sys.server_principals WHERE name='login_prova'"), "0");
+        assert_eq!(ok(e, s, "SELECT COUNT(*) FROM sys.database_principals WHERE name='papel_prova'"), "0");
+        assert_eq!(ok(e, s, "SELECT COUNT(*) FROM msdb.dbo.sysjobs WHERE name='trabalho_prova'"), "0");
+        assert_eq!(ok(e, s, "SELECT IDENT_CURRENT('t')"), identidade);
+    };
+    verificar(&e, &mut s, "1");
+    let copia = pasta("xact_abort_admin_copia");
+    copiar(&dir, &copia);
+    let recuperado = Engine::open(copia.clone()).unwrap();
+    verificar(&recuperado, &mut recuperado.new_session(), "1000");
+    for cmd in comandos {
+        let sql = if cmd.starts_with("ALTER DATABASE ") { cmd.to_string() } else { format!("BEGIN TRAN; {cmd}; COMMIT") };
+        let r = e.execute_in_session_strict(&mut s, &sql);
+        assert!(r.is_ok(), "comando saudável: {}: {:?}", cmd.split_whitespace().take(2).collect::<Vec<_>>().join(" "), r.err().map(|err| cassql_exec::classify_error(&err).0));
+    }
+    drop((e, recuperado));
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(copia);
+}
+
 #[test]
 fn vitima_que_repete_a_transacao_nao_perde_o_que_grava() {
     let mut errados = Vec::new();
@@ -326,7 +486,7 @@ fn applock_disputado_nao_e_recusado_antes_do_prazo() {
                 };
                 std::thread::sleep(Duration::from_millis(segura));
                 ok(e, s, fecha);
-                (r != "0").then_some(r)
+                (!matches!(r.as_str(), "0" | "1")).then_some(r)
             });
             if !saiu.is_empty() { errados.push(format!("{fecha}, prazo {prazo}: {} de {} recusados: {saiu:?}", saiu.len(), 8 * vezes)); }
         }
@@ -358,7 +518,7 @@ fn applock_segue_a_ordem_de_chegada() {
     std::thread::sleep(Duration::from_millis(1200));
     ok(&e, &mut dona, "COMMIT");
     fila.into_iter().for_each(|h| h.join().unwrap());
-    assert_eq!(*ordem.lock().unwrap(), (1..=7).map(|i| (i, "0".to_string())).collect::<Vec<_>>());
+    assert_eq!(*ordem.lock().unwrap(), (1..=7).map(|i| (i, "1".to_string())).collect::<Vec<_>>());
     drop(e);
     let _ = std::fs::remove_dir_all(dir);
 }

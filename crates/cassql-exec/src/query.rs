@@ -1063,6 +1063,20 @@ pub fn eval_from_and_where(
     ctes: &CteMap,
     outer_row: Option<&RowContext<'_>>,
 ) -> CasResult<RelTable> {
+    eval_from_with_reservation(engine, session, from, where_clause, ctes, outer_row, None)
+}
+
+#[derive(Clone, Copy)]
+struct QueueRead<'a> {
+    order_by: &'a [OrderByExpr],
+    limit: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_from_with_reservation(
+    engine: &Engine, session: &mut SessionState, from: &[TableWithJoins], where_clause: Option<&Expr>,
+    ctes: &CteMap, outer_row: Option<&RowContext<'_>>, queue: Option<QueueRead<'_>>,
+) -> CasResult<RelTable> {
     if from.is_empty() {
         // Single dummy row (SELECT without FROM)
         let rctx = match outer_row {
@@ -1082,7 +1096,23 @@ pub fn eval_from_and_where(
 
     // Index Seek fast-path for single regular table with no joins and equality predicate in WHERE
     if from.len() == 1 && from[0].joins.is_empty() {
-        if let TableFactor::Table { name, alias, .. } = &from[0].relation {
+        if let TableFactor::Table { name, alias, hints } = &from[0].relation {
+            if let Some(reservation) = Reservation::new(session, hints)? {
+                let mut filtered = false;
+                let mut rel = eval_named_table(engine, session, name, alias.as_ref(), ctes, outer_row,
+                    Some((reservation, where_clause, queue, false)), &mut filtered)?;
+                if !filtered {
+                    if let Some(expr) = where_clause {
+                        let mut rows = Vec::new();
+                        for row in rel.rows {
+                            let context = RowContext { columns: rel.bindings.clone(), values: row.clone(), outer: outer_row };
+                            if eval_bool(engine, session, expr, &context, ctes, None)? { rows.push(row); }
+                        }
+                        rel.rows = rows;
+                    }
+                }
+                return Ok(rel);
+            }
             if let Some(where_expr) = where_clause {
                 if let Some(mut seek_rel) =
                     try_index_seek_table(engine, session, name, alias.as_ref(), where_expr, ctes, outer_row)?
@@ -1106,9 +1136,9 @@ pub fn eval_from_and_where(
         }
     }
 
-    let mut combined = eval_table_with_joins(engine, session, &from[0], ctes, outer_row)?;
+    let mut combined = eval_join_sources(engine, session, &from[0], ctes, outer_row, where_clause)?;
     for extra in &from[1..] {
-        let right = eval_table_with_joins(engine, session, extra, ctes, outer_row)?;
+        let right = eval_join_sources(engine, session, extra, ctes, outer_row, where_clause)?;
         combined = cross_join_tables(engine, session, combined, right)?;
     }
 
@@ -1151,7 +1181,8 @@ fn try_index_seek_table(
     {
         return Ok(None);
     }
-    let eq_preds = collect_conjunctive_eq_literals(where_expr);
+    let qualifier = alias.map_or(raw_name, |a| a.name.as_str());
+    let eq_preds = collect_conjunctive_eq_literals(where_expr, session, qualifier, alias.is_some());
     if eq_preds.is_empty() {
         return Ok(None);
     }
@@ -1204,7 +1235,7 @@ fn try_index_seek_table(
                             t,
                             SqlType::Char { .. } | SqlType::VarChar { .. } | SqlType::NChar { .. } | SqlType::NVarChar { .. }
                         ),
-                        (SqlValue::I32(_) | SqlValue::I64(_), Some(t)) => matches!(
+                        (SqlValue::I8(_) | SqlValue::I16(_) | SqlValue::I32(_) | SqlValue::I64(_), Some(t)) => matches!(
                             t,
                             SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::BigInt
                         ),
@@ -1252,7 +1283,7 @@ fn try_index_seek_table(
     Ok(Some(rel))
 }
 
-fn collect_conjunctive_eq_literals(expr: &Expr) -> Vec<(String, SqlValue)> {
+fn collect_conjunctive_eq_literals(expr: &Expr, session: &SessionState, qualifier: &str, aliased: bool) -> Vec<(String, SqlValue)> {
     let mut out = Vec::new();
     match expr {
         Expr::Binary {
@@ -1260,18 +1291,18 @@ fn collect_conjunctive_eq_literals(expr: &Expr) -> Vec<(String, SqlValue)> {
             op: BinOp::And,
             right,
         } => {
-            out.extend(collect_conjunctive_eq_literals(left));
-            out.extend(collect_conjunctive_eq_literals(right));
+            out.extend(collect_conjunctive_eq_literals(left, session, qualifier, aliased));
+            out.extend(collect_conjunctive_eq_literals(right, session, qualifier, aliased));
         }
         Expr::Binary {
             left,
             op: BinOp::Eq,
             right,
         } => {
-            if let (Some(col), Some(val)) = (extract_col_name(left), extract_literal_val(right)) {
+            if let (Some(col), Some(val)) = (extract_seek_column(left, qualifier, aliased), extract_literal_val(right, session)) {
                 out.push((col, val));
             } else if let (Some(val), Some(col)) =
-                (extract_literal_val(left), extract_col_name(right))
+                (extract_literal_val(left, session), extract_seek_column(right, qualifier, aliased))
             {
                 out.push((col, val));
             }
@@ -1281,17 +1312,34 @@ fn collect_conjunctive_eq_literals(expr: &Expr) -> Vec<(String, SqlValue)> {
     out
 }
 
-fn extract_col_name(e: &Expr) -> Option<String> {
+fn extract_seek_column(e: &Expr, qualifier: &str, aliased: bool) -> Option<String> {
     match e {
         Expr::Identifier(s) => Some(s.clone()),
+        Expr::CompoundIdentifier(parts) if parts.len() == 2 || !aliased && parts.len() > 2 => {
+            let (name, prefix) = parts.split_last()?;
+            prefix.last().filter(|p| p.eq_ignore_ascii_case(qualifier))?;
+            Some(name.clone())
+        }
+        _ => None,
+    }
+}
+
+fn extract_col_name(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Identifier(name) => Some(name.clone()),
         Expr::CompoundIdentifier(parts) => parts.last().cloned(),
         _ => None,
     }
 }
 
-fn extract_literal_val(e: &Expr) -> Option<SqlValue> {
+fn extract_literal_val(e: &Expr, session: &SessionState) -> Option<SqlValue> {
     match e {
         Expr::Literal(lit) if !matches!(lit, Literal::Null) => Some(lit.to_sql_value()),
+        Expr::Variable(name) if !name.starts_with("@@") => session.variables.get(&name.to_ascii_lowercase()).filter(|v| !v.is_null()).cloned(),
+        Expr::Unary { op: cassql_sql_parser::UnaryOp::Minus, expr } => match expr.as_ref() {
+            Expr::Literal(Literal::Int(value)) => value.checked_neg().map(SqlValue::I64),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -1303,7 +1351,16 @@ pub fn eval_table_with_joins(
     ctes: &CteMap,
     outer_row: Option<&RowContext<'_>>,
 ) -> CasResult<RelTable> {
-    let mut left = eval_table_factor(engine, session, &twj.relation, ctes, outer_row)?;
+    eval_join_sources(engine, session, twj, ctes, outer_row, None)
+}
+
+fn eval_join_sources(
+    engine: &Engine, session: &mut SessionState, twj: &TableWithJoins, ctes: &CteMap,
+    outer_row: Option<&RowContext<'_>>, condition: Option<&Expr>,
+) -> CasResult<RelTable> {
+    let inner_only = twj.joins.iter().all(|j| matches!(j.join_type, JoinType::Inner | JoinType::Cross));
+    let condition = condition.filter(|_| inner_only);
+    let mut left = eval_factor_with_reservation(engine, session, &twj.relation, ctes, outer_row, condition)?;
     for join in &twj.joins {
         match join.join_type {
             JoinType::CrossApply | JoinType::OuterApply => {
@@ -1318,11 +1375,11 @@ pub fn eval_table_with_joins(
                 )?;
             }
             JoinType::Cross => {
-                let right = eval_table_factor(engine, session, &join.relation, ctes, outer_row)?;
+                let right = eval_factor_with_reservation(engine, session, &join.relation, ctes, outer_row, condition)?;
                 left = cross_join_tables(engine, session, left, right)?;
             }
             jt => {
-                let right = eval_table_factor(engine, session, &join.relation, ctes, outer_row)?;
+                let right = eval_factor_with_reservation(engine, session, &join.relation, ctes, outer_row, condition)?;
                 left = eval_join(
                     engine,
                     session,
@@ -1866,6 +1923,13 @@ fn eval_table_factor(
     ctes: &CteMap,
     outer_row: Option<&RowContext<'_>>,
 ) -> CasResult<RelTable> {
+    eval_factor_with_reservation(engine, session, tf, ctes, outer_row, None)
+}
+
+fn eval_factor_with_reservation(
+    engine: &Engine, session: &mut SessionState, tf: &TableFactor, ctes: &CteMap,
+    outer_row: Option<&RowContext<'_>>, condition: Option<&Expr>,
+) -> CasResult<RelTable> {
     match tf {
         TableFactor::NestedJoin(twj) => eval_table_with_joins(engine, session, twj, ctes, outer_row),
         TableFactor::Derived { subquery, alias } => {
@@ -1894,8 +1958,9 @@ fn eval_table_factor(
         TableFactor::TableFunction { name, args, alias } => {
             eval_table_function(engine, session, name, args, alias.as_ref(), ctes, outer_row)
         }
-        TableFactor::Table { name, alias, .. } => {
-            eval_named_table(engine, session, name, alias.as_ref(), ctes, outer_row)
+        TableFactor::Table { name, alias, hints } => {
+            let reservation = Reservation::new(session, hints)?.map(|request| (request, condition, None, true));
+            eval_named_table(engine, session, name, alias.as_ref(), ctes, outer_row, reservation, &mut false)
         }
     }
 }
@@ -2177,6 +2242,7 @@ fn eval_table_function(
     })
 }
 
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn eval_named_table(
     engine: &Engine,
     session: &mut SessionState,
@@ -2184,6 +2250,8 @@ fn eval_named_table(
     alias: Option<&TableAlias>,
     ctes: &CteMap,
     outer_row: Option<&RowContext<'_>>,
+    reservation: Option<(Reservation, Option<&Expr>, Option<QueueRead<'_>>, bool)>,
+    filtered: &mut bool,
 ) -> CasResult<RelTable> {
     let raw_name = name.name();
     let default_alias = alias
@@ -2438,6 +2506,11 @@ fn eval_named_table(
             Ok(rel)
         }
         CatalogSource::Table(meta) => {
+            if let Some((request, predicate, queue, joined)) = reservation {
+                let (rel, applied) = reserved_table(engine, session, &meta, alias, predicate, ctes, outer_row, request, queue, joined)?;
+                *filtered = applied;
+                return Ok(rel);
+            }
             // Acquire IS lock if inside an explicit transaction
             if let Some(tid) = session.current_txn.filter(|_| cassql_core::det::current().is_none()) {
                 crate::lock_wait(engine, session, tid, LockResource::Table(meta.storage_key.clone()), LockMode::IntentShared)?;
@@ -2447,6 +2520,264 @@ fn eval_named_table(
             build_rel_table_from_raw(engine, session, &meta, raw_rows, alias, ctes, outer_row)
         }
     }
+}
+
+fn has_hint(hints: &[String], option: &str) -> bool {
+    hints.iter().any(|hint| hint.eq_ignore_ascii_case(option))
+}
+
+pub(crate) fn query_reserves_rows(query: &Query) -> bool {
+    fn factor(tf: &TableFactor) -> bool {
+        match tf {
+            TableFactor::Table { hints, .. } => hints.iter().any(|hint| {
+                ["UPDLOCK", "HOLDLOCK", "XLOCK", "SERIALIZABLE", "REPEATABLEREAD", "TABLOCKX", "READPAST"]
+                    .iter().any(|option| hint.eq_ignore_ascii_case(option))
+            }),
+            TableFactor::Derived { subquery, .. } => query_reserves_rows(subquery),
+            TableFactor::NestedJoin(table) => tables(table),
+            TableFactor::TableFunction { args, .. } => args.iter().any(reservation_expr),
+        }
+    }
+    fn tables(table: &TableWithJoins) -> bool {
+        factor(&table.relation) || table.joins.iter().any(|join|
+            factor(&join.relation) || join.on.as_ref().is_some_and(reservation_expr))
+    }
+    fn body(set: &SetExpr) -> bool {
+        match set {
+            SetExpr::Select(select) => select.from.iter().any(tables)
+                || select.where_clause.as_ref().is_some_and(reservation_expr)
+                || select.having.as_ref().is_some_and(reservation_expr)
+                || select.projection.iter().any(|item| match item {
+                    SelectItem::Expr { expr, .. } | SelectItem::VarAssign { expr, .. } => reservation_expr(expr),
+                    _ => false,
+                }),
+            SetExpr::SetOperation { left, right, .. } => body(left) || body(right),
+            SetExpr::Query(query) => query_reserves_rows(query),
+            SetExpr::Values(rows) => rows.iter().flatten().any(reservation_expr),
+        }
+    }
+    query.ctes.iter().any(|cte| query_reserves_rows(&cte.query)) || body(&query.body)
+        || query.order_by.iter().any(|o| reservation_expr(&o.expr))
+}
+
+fn reservation_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Exists { subquery, .. } | Expr::Subquery(subquery) => query_reserves_rows(subquery),
+        Expr::InSubquery { expr, subquery, .. } | Expr::QuantifiedCompare { left: expr, subquery, .. } =>
+            reservation_expr(expr) || query_reserves_rows(subquery),
+        Expr::Unary { expr, .. } | Expr::Collate { expr, .. } | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => reservation_expr(expr),
+        Expr::Convert { expr, style, .. } => reservation_expr(expr) || style.as_deref().is_some_and(reservation_expr),
+        Expr::Binary { left, right, .. } | Expr::IsDistinctFrom { left, right, .. } => reservation_expr(left) || reservation_expr(right),
+        Expr::InList { expr, list, .. } => reservation_expr(expr) || list.iter().any(reservation_expr),
+        Expr::Between { expr, low, high, .. } => reservation_expr(expr) || reservation_expr(low) || reservation_expr(high),
+        Expr::Like { expr, pattern, escape, .. } => reservation_expr(expr) || reservation_expr(pattern) || escape.as_deref().is_some_and(reservation_expr),
+        Expr::Case { operand, when_clauses, else_result } => operand.as_deref().is_some_and(reservation_expr)
+            || when_clauses.iter().any(|(a, b)| reservation_expr(a) || reservation_expr(b)) || else_result.as_deref().is_some_and(reservation_expr),
+        Expr::Function { args, .. } => args.iter().any(|arg| matches!(arg, FunctionArg::Expr(expr) if reservation_expr(expr))),
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Reservation {
+    tid: cassql_core::TxnId,
+    row: LockMode,
+    range: bool,
+    all: bool,
+    readpast: bool,
+}
+
+impl Reservation {
+    fn new(session: &SessionState, hints: &[String]) -> CasResult<Option<Self>> {
+        let readpast = has_hint(hints, "READPAST");
+        let deterministic = cassql_core::det::is_active();
+        let serializable_hint = has_hint(hints, "HOLDLOCK") || has_hint(hints, "SERIALIZABLE");
+        if !deterministic && readpast && !has_hint(hints, "NOLOCK") && !has_hint(hints, "READUNCOMMITTED") {
+            let effective_level = if serializable_hint {
+                Some(IsolationLevel::Serializable)
+            } else if has_hint(hints, "REPEATABLEREAD") {
+                Some(IsolationLevel::RepeatableRead)
+            } else if has_hint(hints, "READCOMMITTED") || has_hint(hints, "READCOMMITTEDLOCK") {
+                Some(IsolationLevel::ReadCommitted)
+            } else {
+                Some(session.isolation_level)
+            };
+            if matches!(effective_level, Some(IsolationLevel::Serializable | IsolationLevel::ReadUncommitted)) {
+                return Err(CasError::Sql {
+                    number: 650,
+                    message: "You can only specify the READPAST lock in the READ COMMITTED or REPEATABLE READ isolation levels.".into(),
+                });
+            }
+        }
+        let Some(tid) = session.current_txn.filter(|_| !cassql_core::det::is_active()) else { return Ok(None) };
+        let all = has_hint(hints, "TABLOCKX");
+        let level_hint_overrides_session = !deterministic && readpast && (has_hint(hints, "READCOMMITTED")
+            || has_hint(hints, "READCOMMITTEDLOCK") || has_hint(hints, "REPEATABLEREAD"));
+        let range = serializable_hint || session.isolation_level == IsolationLevel::Serializable
+            && !level_hint_overrides_session;
+        let row = if all || has_hint(hints, "XLOCK") { LockMode::Exclusive }
+            else if has_hint(hints, "UPDLOCK") { LockMode::Update }
+            else if range || readpast || has_hint(hints, "REPEATABLEREAD") || session.isolation_level == IsolationLevel::RepeatableRead { LockMode::Shared }
+            else { return Ok(None) };
+        Ok(Some(Self { tid, row, range, all, readpast }))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reserved_table(
+    engine: &Engine, session: &mut SessionState, meta: &TableMeta, alias: Option<&TableAlias>, predicate: Option<&Expr>,
+    ctes: &CteMap, outer: Option<&RowContext<'_>>, request: Reservation, queue: Option<QueueRead<'_>>, joined: bool,
+) -> CasResult<(RelTable, bool)> {
+    let alias_name = alias.map_or(meta.name.as_str(), |a| &a.name);
+    let bindings = meta.columns.iter().enumerate().map(|(i, c)| ColumnBinding {
+        table_alias: Some(alias_name.to_string()),
+        column_name: alias.and_then(|a| a.columns.get(i)).unwrap_or(&c.name).clone(),
+    }).collect::<Vec<_>>();
+    let mut filters = Vec::new();
+    if let Some(predicate) = predicate { and_parts(predicate, &mut filters); }
+    if joined {
+        filters.retain(|expr| qualified_filter(expr) && expr_side_only(expr, &bindings, &[]));
+    }
+    let table = LockResource::Table(meta.storage_key.clone());
+    let level = if session.isolation_level == IsolationLevel::ReadUncommitted { IsolationLevel::ReadCommitted } else { session.isolation_level };
+    let keys = if request.range && !request.all { reserve_keys(session, meta, &bindings, &filters, engine, ctes, outer) } else { Vec::new() };
+    if request.all || request.range && keys.is_empty() {
+        // ponytail: sem busca por chave exata, trava a tabela para cobrir fantasmas. Faixas exigem espera cancelável.
+        crate::lock_wait(engine, session, request.tid, table, request.row)?;
+        let previous = std::mem::replace(&mut session.isolation_level, level);
+        let rows = crate::committed_scan(engine, session, &meta.storage_key);
+        session.isolation_level = previous;
+        let rows = rows?;
+        return build_rel_table_from_raw(engine, session, meta, rows, alias, ctes, outer).map(|rel| (rel, false));
+    }
+    let intent = if request.row == LockMode::Shared { LockMode::IntentShared } else { LockMode::IntentExclusive };
+    crate::lock_wait(engine, session, request.tid, table, intent)?;
+    for key in keys { crate::lock_wait(engine, session, request.tid, key, request.row)?; }
+    if crate::sec::permissions_changed(engine, session, &meta.database) {
+        return Err(CasError::Sql { number: crate::STALE_TABLE, message: "As permissões mudaram enquanto a leitura esperava. Repita o comando.".into() });
+    }
+
+    let matching = |session: &mut SessionState, rows: crate::HeapRows| -> CasResult<(Vec<crate::DmlMatch>, bool)> {
+        let mut result = Vec::new();
+        for (rid, raw) in rows {
+            crate::ensure_not_interrupted(engine, session)?;
+            let mut values: Vec<SqlValue> = serde_json::from_slice(&raw)?;
+            values.resize(bindings.len(), SqlValue::Null);
+            let ctx = RowContext { columns: bindings.clone(), values, outer };
+            let mut matched = true;
+            for filter in &filters {
+                if !eval_bool(engine, session, filter, &ctx, ctes, None)? { matched = false; break; }
+            }
+            if matched { result.push((rid, raw, ctx.values, RowContext::empty())); }
+        }
+        Ok((result, false))
+    };
+    let rows = if request.readpast {
+        let rows = engine.catalog.lock().unwrap().storage_ref().scan_rows_with_ids(&meta.storage_key)?;
+        let (rows, _) = matching(session, rows)?;
+        let mut ordered = Vec::with_capacity(rows.len());
+        for (rid, raw, values, _) in rows {
+            let context = RowContext { columns: bindings.clone(), values, outer };
+            let mut keys = Vec::new();
+            if let Some(queue) = queue {
+                for order in queue.order_by { keys.push(eval_expr(engine, session, &order.expr, &context, ctes, None)?); }
+            }
+            ordered.push((keys, rid, raw));
+        }
+        if let Some(queue) = queue {
+            let order = order_dirs(queue.order_by, session.collation);
+            ordered.sort_by(|a, b| compare_order_keys(&a.0, &b.0, &order));
+        }
+        let lm = engine.txn.lock().unwrap().lock_manager().clone();
+        let mut fetched = Vec::new();
+        for (_, rid, _) in ordered {
+            if queue.is_some_and(|q| fetched.len() >= q.limit) { break; }
+            crate::ensure_not_interrupted(engine, session)?;
+            let lock = LockResource::Row(meta.storage_key.clone(), rid.page_id, rid.slot_id);
+            match lm.acquire_checked(request.tid, lock.clone(), request.row, 0, &|| crate::ensure_not_interrupted(engine, session)) {
+                Err(CasError::Sql { number: 1222, .. }) => continue,
+                acquired => acquired?,
+            };
+            let visible = engine.catalog.lock().unwrap().storage_ref().get_row(rid)?;
+            let (current, _) = matching(session, visible.into_iter().map(|raw| (rid, raw)).collect())?;
+            if let Some((_, raw, _, _)) = current.into_iter().next() { fetched.push(raw); }
+            else { lm.release(request.tid, &lock); }
+        }
+        fetched
+    } else {
+        let previous = std::mem::replace(&mut session.isolation_level, level);
+        let matches = crate::lock_matches(engine, session, request.tid, &meta.storage_key, None, true, request.row, matching);
+        session.isolation_level = previous;
+        matches?.into_iter().map(|(_, raw, _, _)| raw).collect()
+    };
+    if crate::sec::permissions_changed(engine, session, &meta.database) {
+        return Err(CasError::Sql { number: crate::STALE_TABLE, message: "As permissões mudaram enquanto a leitura esperava. Repita o comando.".into() });
+    }
+    build_rel_table_from_raw(engine, session, meta, rows, alias, ctes, outer).map(|rel| (rel, !joined))
+}
+
+fn qualified_filter(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(_) | Expr::Variable(_) | Expr::CompoundIdentifier(_) => true,
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::IsNull { expr, .. } => qualified_filter(expr),
+        Expr::Binary { left, right, .. } => qualified_filter(left) && qualified_filter(right),
+        _ => false,
+    }
+}
+
+fn reserve_keys(
+    session: &mut SessionState, meta: &TableMeta, bindings: &[ColumnBinding], filters: &[&Expr],
+    engine: &Engine, ctes: &CteMap, outer: Option<&RowContext<'_>>,
+) -> Vec<LockResource> {
+    let index_of = |expr: &Expr| match expr {
+        Expr::Identifier(n) => bindings.iter().position(|c| c.column_name.eq_ignore_ascii_case(n)),
+        Expr::CompoundIdentifier(parts) if parts.len() >= 2 => bindings.iter().position(|c|
+            c.column_name.eq_ignore_ascii_case(&parts[parts.len() - 1]) && c.table_alias.as_ref()
+                .is_some_and(|alias| alias.eq_ignore_ascii_case(&parts[parts.len() - 2]))),
+        _ => None,
+    };
+    let mut equal = HashMap::new();
+    for filter in filters {
+        let Expr::Binary { left, op: BinOp::Eq, right } = filter else { continue };
+        for (column, other) in [(left, right), (right, left)] {
+            let Some(i) = index_of(column) else { continue };
+            let value = match other.as_ref() {
+                Expr::Literal(lit) => lit.to_sql_value(),
+                Expr::Variable(n) if !n.starts_with("@@") => {
+                    let Some(value) = session.variables.get(&n.to_ascii_lowercase()) else { continue };
+                    value.clone()
+                }
+                Expr::CompoundIdentifier(_) if index_of(other).is_none() && outer.is_some() => {
+                    let ctx = RowContext::with_outer(outer.unwrap());
+                    let Ok(value) = eval_expr(engine, session, other, &ctx, ctes, None) else { continue };
+                    value
+                }
+                _ => continue,
+            };
+            let Ok(value) = cassql_types::implicit_convert(&value, &parse_sql_type_str(&meta.columns[i].type_name)) else { continue };
+            if !value.is_null() { equal.insert(i, value); }
+        }
+    }
+    let indexes = engine.catalog.lock().unwrap().storage_ref().list_table_indexes(&meta.storage_key);
+    let mut key_columns = Vec::new();
+    let standalone = crate::independent_unique_indexes(&engine.catalog.lock().unwrap(), meta);
+    for index in indexes {
+        if !index.is_unique() || index.filter_predicate.is_some()
+            || meta.indexes.iter().any(|i| i.filter_expr.is_some() && index.name.ends_with(&format!("::{}", i.name))) { continue; }
+        let standalone_index = standalone.iter().find(|i| i.storage.name == index.name);
+        if standalone_index.is_some_and(|index| index.filtered) { continue; }
+        let columns = index.column_indices;
+        if columns.is_empty() || columns.iter().any(|i| !equal.contains_key(i)) { continue; }
+        let collations = if standalone_index.is_some() { crate::index_collations(meta, &columns) } else { Vec::new() };
+        key_columns.push((columns, collations));
+    }
+    key_columns.sort_by(|(a, _), (b, _)| a.cmp(b));
+    key_columns.dedup();
+    key_columns.into_iter().map(|(columns, collations)| {
+        let mut values = vec![SqlValue::Null; meta.columns.len()];
+        for &i in &columns { values[i] = equal[&i].clone(); }
+        crate::key_lock_resource(&meta.storage_key, &columns, &values, &columns, session.collation, &collations)
+    }).collect()
 }
 
 fn build_rel_table_from_values(
@@ -2653,8 +2984,10 @@ fn query_live_dmv_or_security_view(
             if !conns.iter().any(|c| c.session_id == cur_spid) {
                 conns.push(ConnectionInfo {
                     session_id: cur_spid,
-                    client_net_address: "127.0.0.1".to_string(),
-                    local_tcp_port: 1433,
+                    client_net_address: String::new(),
+                    client_tcp_port: None,
+                    local_net_address: None,
+                    local_tcp_port: 0,
                     protocol_version: "7.4".to_string(),
                     encrypt_option: false,
                     connect_time: Utc::now(),
@@ -2708,10 +3041,10 @@ fn query_live_dmv_or_security_view(
                         SqlValue::datetime_micros(ts),
                         SqlValue::datetime_micros(ts),
                         SqlValue::I32(4096),
-                        SqlValue::String(c.client_net_address),
-                        SqlValue::I32(0),
-                        SqlValue::String("0.0.0.0".into()),
-                        SqlValue::I32(c.local_tcp_port as i32),
+                        if c.client_net_address.is_empty() { SqlValue::Null } else { SqlValue::String(c.client_net_address) },
+                        c.client_tcp_port.map_or(SqlValue::Null, |p| SqlValue::I32(p.into())),
+                        c.local_net_address.map_or(SqlValue::Null, SqlValue::String),
+                        if c.local_tcp_port == 0 { SqlValue::Null } else { SqlValue::I32(c.local_tcp_port.into()) },
                         SqlValue::Guid(deterministic_conn_guid(c.session_id)),
                         SqlValue::Null,
                         SqlValue::Null,
@@ -2790,6 +3123,7 @@ fn query_live_dmv_or_security_view(
                 TypedColumn { name: "open_transaction_count".into(), sql_type: SqlType::Int, nullable: false },
             ];
             let pid = std::process::id() as i32;
+            let priorities = engine.session_priorities.lock().unwrap().clone();
             let rows = sessions
                 .into_iter()
                 .map(|s| {
@@ -2842,7 +3176,9 @@ fn query_live_dmv_or_security_view(
                         SqlValue::Bool(true),
                         SqlValue::I16(iso),
                         SqlValue::I32(-1),
-                        SqlValue::I32(0),
+                        SqlValue::I32(i32::from(if is_cur { session.deadlock_priority } else {
+                            priorities.get(&(s.session_id as u16)).copied().unwrap_or(0)
+                        })),
                         SqlValue::I64(if is_cur { session.last_rowcount } else { 0 }),
                         SqlValue::I32(if is_cur { session.last_error } else { 0 }),
                         SqlValue::Bytes(sid),
@@ -3480,7 +3816,7 @@ fn query_live_dmv_or_security_view(
                 nv("cmd", 16),
                 nv("nt_domain", 128),
                 nv("nt_username", 128),
-                nv("net_address", 12),
+                nv("net_address", 48),
                 nv("net_library", 12),
                 nv("loginame", 128),
                 tc("context_info", SqlType::VarBinary { max: Some(128) }),
@@ -3539,7 +3875,9 @@ fn query_live_dmv_or_security_view(
                         SqlValue::String("AWAITING COMMAND".into()),
                         SqlValue::String(String::new()),
                         SqlValue::String(String::new()),
-                        SqlValue::String(s.client_addr.split(':').next().unwrap_or("").chars().take(12).collect()),
+                        engine.diag.connection(s.session_id).map_or(SqlValue::Null, |c| {
+                            if c.client_net_address.is_empty() { SqlValue::Null } else { SqlValue::String(c.client_net_address) }
+                        }),
                         SqlValue::String("TCP/IP".into()),
                         SqlValue::String(s.login_name),
                         SqlValue::Bytes(vec![0; 128]),
@@ -3641,13 +3979,24 @@ fn execute_select(
     order_by: &[OrderByExpr],
     offset_fetch: Option<&cassql_sql_parser::OffsetFetch>,
 ) -> CasResult<ResultSet> {
-    let base = eval_from_and_where(
+    let queue = match (&sel.top, sel.from.as_slice()) {
+        (Some(top), [from]) if !top.percent && !top.with_ties && from.joins.is_empty()
+            && matches!(&from.relation, TableFactor::Table { hints, .. } if has_hint(hints, "READPAST"))
+            && offset_fetch.is_none() && !sel.distinct && sel.group_by.is_empty() && sel.having.is_none()
+            && !sel.projection.iter().any(|item| matches!(item, SelectItem::Expr { expr, .. } if expr_contains_aggregate(expr)))
+            && session.current_txn.is_some() && !cassql_core::det::is_active() => {
+            crate::eval_top_limit(engine, session, Some(top), ctes)?.map(|limit| QueueRead { order_by, limit })
+        }
+        _ => None,
+    };
+    let base = eval_from_with_reservation(
         engine,
         session,
         &sel.from,
         sel.where_clause.as_ref(),
         ctes,
         outer_row,
+        queue,
     )?;
 
     // Determine whether aggregation is required

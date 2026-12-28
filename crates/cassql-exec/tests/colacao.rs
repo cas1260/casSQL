@@ -75,6 +75,35 @@ const INDICES: [&str; 5] = ["CREATE INDEX ix ON t(k)", "CREATE INDEX ix ON t(k) 
     "CREATE INDEX ix ON t(k, id)", "CREATE INDEX ix ON t(id, k)"];
 
 #[test]
+fn indice_nao_usa_coluna_de_fora_da_subconsulta() {
+    let b = Banco::novo("CREATE TABLE a(id int); INSERT a VALUES(5),(6); CREATE TABLE b(id int); INSERT b VALUES(9)");
+    let sql = "SELECT a.id FROM a WHERE EXISTS(SELECT 1 FROM b WHERE a.id=5) ORDER BY a.id";
+    assert_eq!(b.ver(sql), "5");
+    assert_eq!(b.ver("CREATE INDEX ix ON b(id)"), "");
+    assert_eq!(b.ver(sql), "5");
+}
+
+#[test]
+fn parametro_usa_o_indice() {
+    let b = Banco::novo("CREATE TABLE t(id int PRIMARY KEY, p varchar(4000))");
+    let linhas = (1..=80).map(|i| format!("({i},'{}')", "x".repeat(3000))).collect::<Vec<_>>().join(",");
+    assert_eq!(b.ver(&format!("INSERT t VALUES {linhas}")), "");
+    let pages = || {
+        let stats = b.engine.catalog.lock().unwrap().storage_ref().buffer_pool_stats();
+        stats.hits + stats.misses
+    };
+    let before = pages();
+    assert_eq!(b.ver("DECLARE @p smallint=40; SELECT id FROM t WHERE id=@p"), "40");
+    let seek = pages() - before;
+    let before = pages();
+    assert_eq!(b.ver("DECLARE @p smallint=40; SELECT id FROM t WHERE id+0=@p"), "40");
+    let scan = pages() - before;
+    assert!(seek < scan / 4, "índice: {seek}; varredura: {scan}");
+    assert_eq!(b.ver("EXEC sp_executesql N'SELECT id FROM t WHERE id=@p', N'@p bigint', @p=40"), "40");
+    assert_eq!(b.ver("DECLARE @p int; SELECT id FROM t WHERE id=@p"), "");
+}
+
+#[test]
 fn a_mesma_resposta_com_e_sem_indice() {
     let procurados = ["'AB'", "'AB '", "N'AB'", "'ab  '", "'ção'", "'ÇÃO '", "''", "' '"];
     let mut consultas: Vec<(bool, String)> = Vec::new();
@@ -95,6 +124,12 @@ fn a_mesma_resposta_com_e_sem_indice() {
                     }
                     let q = format!("SELECT id FROM t WHERE {w} ORDER BY id");
                     assert_eq!(com.ver(&q), sem.ver(&q), "{colacao} {tipo} {indice}: {w}");
+                }
+                if !DISTINGUEM.contains(colacao) || indice.contains(", ") {
+                    let q = "DECLARE @p nvarchar(9)=N'AB'; SELECT id FROM t WHERE k=@p ORDER BY id";
+                    assert_eq!(com.ver(q), sem.ver(q), "{colacao} {tipo} {indice}: parâmetro");
+                    let q = "EXEC sp_executesql N'SELECT id FROM t WHERE k=@p ORDER BY id', N'@p nvarchar(9)', @p=N'AB'";
+                    assert_eq!(com.ver(q), sem.ver(q), "{colacao} {tipo} {indice}: sp_executesql");
                 }
             }
         }
@@ -210,7 +245,9 @@ fn toda_forma_de_comando_acha_as_mesmas_linhas_com_e_sem_indice() {
         "DELETE t WHERE id IN (SELECT id FROM t WHERE k = 'AB')", "UPDATE t SET n = 9 WHERE EXISTS (SELECT 1 FROM t y WHERE y.k = 'AB' AND y.id = t.id)",
         "WITH c AS (SELECT * FROM t WHERE k = 'AB') UPDATE c SET n = 9", "WITH c AS (SELECT * FROM t WHERE k = 'AB') DELETE c",
         "UPDATE vw SET n = 9 WHERE k = 'AB'", "INSERT d SELECT id, n FROM t WHERE k = 'AB'",
-        "MERGE t USING (SELECT id FROM t WHERE k = 'AB') s ON t.id = s.id WHEN MATCHED THEN UPDATE SET n = 9;"];
+        "MERGE t USING (SELECT id FROM t WHERE k = 'AB') s ON t.id = s.id WHEN MATCHED THEN UPDATE SET n = 9;",
+        "DECLARE @p varchar(9)='AB'; UPDATE t SET n=9 WHERE k=@p",
+        "EXEC sp_executesql N'UPDATE t SET n=9 WHERE k=@p', N'@p varchar(9)', @p='AB'"];
     for tipo in TIPOS {
         for (chave, indice, linhas) in [("", "CREATE INDEX ix ON t(k)", "(1, 'AB', 0), (2, 'AB  ', 0), (3, 'ab', 0), (4, 'cd', 0)"),
             ("PRIMARY KEY", "", "(1, 'ab ', 0), (4, 'cd', 0)"), ("UNIQUE", "", "(1, 'AB ', 0), (4, 'cd', 0)")] {
@@ -370,7 +407,18 @@ fn alter_column_so_da_collation_com_a_coluna_em_uso() {
 #[test]
 fn busca_pelo_indice_trava_o_mesmo_que_a_varredura() {
     for nivel in ["READ COMMITTED", "SNAPSHOT", "READ UNCOMMITTED", "REPEATABLE READ", "SERIALIZABLE"] {
-        for dica in ["", "WITH (UPDLOCK, HOLDLOCK)", "WITH (XLOCK)", "WITH (READPAST)", "WITH (NOLOCK)"] {
+        for dica in ["", "WITH (UPDLOCK, HOLDLOCK)", "WITH (XLOCK)", "WITH (READPAST)", "WITH (NOLOCK)", "WITH (READCOMMITTED, READPAST)", "WITH (READCOMMITTEDLOCK, READPAST)"] {
+            if matches!(nivel, "READ UNCOMMITTED" | "SERIALIZABLE") && dica == "WITH (READPAST)" {
+                let b = Banco::novo("CREATE TABLE t(id int NOT NULL, k varchar(9) NOT NULL, n int NOT NULL); \
+                    CREATE INDEX ik ON t(k); INSERT t VALUES (1, 'AB', 10)");
+                let mut s = b.engine.new_session();
+                for filtro in ["k = 'AB'", "k + '' = 'AB'"] {
+                    let sql = format!("SET TRANSACTION ISOLATION LEVEL {nivel}; BEGIN TRAN; \
+                        SELECT id FROM t {dica} WHERE {filtro}; ROLLBACK");
+                    assert!(b.em(&mut s, &sql).starts_with("erro 650 "), "{nivel} {dica} {filtro}");
+                }
+                continue;
+            }
             let [texto, texto_varrendo, numero, numero_varrendo] = ["k = 'AB'", "k + '' = 'AB'", "n = 10", "n + 0 = 10"].map(|w| {
                 let b = Banco::novo("CREATE TABLE o(id int); INSERT o VALUES (1); CREATE TABLE t(id int NOT NULL, k varchar(9) NOT NULL, n int NOT NULL); \
                     CREATE INDEX ik ON t(k); CREATE INDEX jn ON t(n); INSERT t VALUES (1, 'AB', 10), (2, 'cd', 20)");
@@ -422,7 +470,7 @@ fn unicidade_e_mapa_depois_de_trocar_a_collation() {
             let distingue = collate.contains("CS_AS") || collate.contains("BIN");
             for b in [&b, &b.queda()] {
                 if !repetida.is_empty() { assert!(b.ver("INSERT t VALUES (9, 'AB')").starts_with(repetida), "{caso}"); }
-                if !chave.is_empty() {
+                if !chave.is_empty() || !distingue && indice.starts_with("CREATE UNIQUE") {
                     for k in ["ab", "AB  "] { assert!(b.ver(&format!("INSERT t VALUES (9, '{k}')")).starts_with(repetida), "{caso}: {k}"); }
                 }
                 let acha = |k: &str, id: &str| assert_eq!(b.ver(&format!("SELECT id FROM t WHERE k = '{k}'")), id, "{caso}: {k}");
@@ -439,6 +487,136 @@ fn unicidade_e_mapa_depois_de_trocar_a_collation() {
             }
         }
     }
+}
+
+#[test]
+fn indice_unico_segue_a_colacao() {
+    for (colacao, igual, diferencia) in [
+        ("Latin1_General_CI_AS", "a1", "á1"), ("Latin1_General_CI_AI", "á1", "b1"),
+        ("Latin1_General_CS_AS", "A1  ", "a1"), ("Latin1_General_CS_AI", "A1  ", "a1"),
+        ("Latin1_General_100_BIN2", "A1", "a1"),
+    ] {
+        let b = Banco::novo(&format!("CREATE TABLE t(id int PRIMARY KEY, k nvarchar(9) COLLATE {colacao}, grupo int, v int); \
+            CREATE UNIQUE INDEX ux ON t(k,grupo); INSERT t VALUES(1,N'A1',1,0),(2,N'{diferencia}',1,0),(3,N'A1',2,0)"));
+        for sql in [format!("INSERT t VALUES(4,N'{igual}',1,0)"), format!("UPDATE t SET k=N'{igual}' WHERE id=2"),
+            format!("MERGE t d USING (SELECT 2 AS id) s ON d.id=s.id WHEN MATCHED THEN UPDATE SET k=N'{igual}';")] {
+            assert!(b.ver(&sql).starts_with("erro 2601"), "{colacao}: {sql}");
+        }
+        assert_eq!(b.ver("UPDATE t SET v=8 WHERE id=1"), "");
+        assert!(b.queda().ver(&format!("INSERT t VALUES(4,N'{igual}',1,0)")).starts_with("erro 2601"), "{colacao}");
+        if colacao.ends_with("BIN2") {
+            assert_eq!(b.ver("INSERT t VALUES(4,N'A1  ',1,0)"), "");
+        }
+    }
+}
+
+#[test]
+fn create_unique_index_recusa_repetidas_por_caixa() {
+    let b = Banco::novo("CREATE TABLE t(k varchar(9) COLLATE Latin1_General_CI_AS); INSERT t VALUES ('A1'), ('a1')");
+    assert!(b.ver("CREATE UNIQUE INDEX ux ON t(k)").starts_with("erro 1505"));
+    assert_eq!(b.ver("SELECT COUNT(*) FROM sys.indexes WHERE name='ux'"), "0");
+    assert_eq!(b.ver("SELECT COUNT(*) FROM t"), "2");
+}
+
+#[test]
+fn indice_unico_com_colacao_sobrevive_a_restore_e_insercao_concorrente() {
+    let b = Banco::novo("CREATE DATABASE origem; CREATE TABLE origem.dbo.t(id int PRIMARY KEY, k nvarchar(20) COLLATE Latin1_General_CI_AI); \
+        CREATE UNIQUE INDEX ux ON origem.dbo.t(k); INSERT origem.dbo.t VALUES(1,N'José')");
+    let bak = b.dir.join("origem.bak").display().to_string();
+    assert_eq!(b.ver(&format!("BACKUP DATABASE origem TO DISK='{bak}'; RESTORE DATABASE copia FROM DISK='{bak}'")), "");
+    assert!(b.ver("INSERT copia.dbo.t VALUES(2,N'JOSE')").starts_with("erro 2601"));
+    let inicio = std::sync::Barrier::new(2);
+    let resultados = std::thread::scope(|scope| {
+        let (inicio, b) = (&inicio, &b);
+        let testes = ["INSERT copia.dbo.t VALUES(2,N'MARIA')", "INSERT copia.dbo.t VALUES(3,N'mária')"]
+            .map(|sql| scope.spawn(move || { inicio.wait(); b.ver(sql) }));
+        testes.map(|teste| teste.join().unwrap())
+    });
+    assert_eq!(resultados.iter().filter(|r| r.is_empty()).count(), 1, "{resultados:?}");
+    assert_eq!(resultados.iter().filter(|r| r.starts_with("erro 2601")).count(), 1, "{resultados:?}");
+}
+
+#[test]
+fn indice_unico_com_filtro() {
+    let b = Banco::novo("CREATE DATABASE origem; CREATE TABLE origem.dbo.t(id int PRIMARY KEY, k nvarchar(20) COLLATE Latin1_General_CI_AI, grupo int, d date); \
+        INSERT origem.dbo.t VALUES(1,N'José',NULL,'2026-01-01'),(2,N'JOSE',NULL,'2026-01-01'); \
+        CREATE UNIQUE INDEX ux ON origem.dbo.t(k,grupo) WHERE grupo IS NOT NULL AND d >= '2026-01-01'");
+    let mut s = b.engine.new_session();
+    assert_eq!(b.em(&mut s, "USE origem; INSERT t VALUES(3,N'josé',NULL,'2026-01-01'),(4,N'JOSE',1,'2026-01-01')"), "");
+    assert!(b.em(&mut s, "UPDATE t SET grupo=1 WHERE id=1").starts_with("erro 2601"));
+    assert_eq!(b.em(&mut s, "BEGIN TRAN; UPDATE t SET d='2025-12-31' WHERE id=4; UPDATE t SET grupo=1 WHERE id=1; ROLLBACK"), "");
+    assert!(b.em(&mut s, "MERGE t USING (SELECT 2 AS id) s ON t.id=s.id WHEN MATCHED THEN UPDATE SET grupo=1;").starts_with("erro 2601"));
+    assert_eq!(b.em(&mut s, "ALTER INDEX ux ON t REBUILD"), "");
+    assert_eq!(b.em(&mut s, "SELECT COUNT(*) FROM sys.indexes WHERE name='ux' AND is_unique=1"), "1");
+    let antiga = b.queda();
+    assert!(antiga.ver("INSERT origem.dbo.t VALUES(5,N'José',1,'2026-01-01')").starts_with("erro 2601"));
+    assert_eq!(antiga.ver("INSERT origem.dbo.t VALUES(5,N'José',NULL,'2026-01-01')"), "");
+    let bak = b.dir.join("filtrado.bak").display().to_string();
+    assert_eq!(b.em(&mut s, &format!("BACKUP DATABASE origem TO DISK='{bak}'; RESTORE DATABASE copia FROM DISK='{bak}'")), "");
+    assert!(b.ver("INSERT copia.dbo.t VALUES(5,N'José',1,'2026-01-01')").starts_with("erro 2601"));
+    let barreira = std::sync::Barrier::new(2);
+    let resultados = std::thread::scope(|scope| {
+        let (b, barreira) = (&b, &barreira);
+        ["INSERT copia.dbo.t VALUES(5,N'MARIA',2,'2026-01-01')", "INSERT copia.dbo.t VALUES(6,N'mária',2,'2026-01-01')"]
+            .map(|sql| scope.spawn(move || { barreira.wait(); b.ver(sql) }))
+            .map(|teste| teste.join().unwrap())
+    });
+    assert_eq!(resultados.iter().filter(|s| s.is_empty()).count(), 1, "{resultados:?}");
+    assert_eq!(resultados.iter().filter(|s| s.starts_with("erro 2601")).count(), 1, "{resultados:?}");
+}
+
+#[test]
+fn filtro_de_texto_segue_a_colacao() {
+    for (collation, viola) in [("Latin1_General_CI_AS", true), ("Latin1_General_CS_AS", false)] {
+        let b = Banco::novo(&format!("CREATE TABLE t(id int PRIMARY KEY, k int, s varchar(10) COLLATE {collation}); \
+            CREATE UNIQUE INDEX ux ON t(k) WHERE s IN ('A', 'B'); INSERT t VALUES(1,1,'A')"));
+        assert_eq!(b.ver("INSERT t VALUES(2,1,'a')").starts_with("erro 2601"), viola, "{collation}");
+    }
+}
+
+#[test]
+fn busca_acha_linha_fora_do_filtro() {
+    let b = Banco::novo("CREATE TABLE t(id int PRIMARY KEY, k int, status int); \
+        INSERT t VALUES (1,5,1),(2,5,0),(3,5,NULL)");
+    let sql = "SELECT id FROM t WHERE k=5 ORDER BY id";
+    let antes = b.ver(sql);
+    assert_eq!(b.ver("CREATE UNIQUE INDEX ux ON t(k) WHERE status=1"), "");
+    assert_eq!(b.ver(sql), antes);
+    assert!(b.ver("CREATE UNIQUE INDEX outra ON t(k) WHERE k>0").starts_with("erro 1505"));
+    let mudar = b.ver("EXEC sp_rename 't.status', 'ativo', 'COLUMN'");
+    if mudar.starts_with("erro ") {
+        assert_eq!(b.ver("SELECT COUNT(*) FROM t WHERE status=1"), "1");
+    } else {
+        assert!(b.ver("INSERT t VALUES(4,5,1)").starts_with("erro 2601"));
+    }
+}
+
+#[test]
+fn filtro_que_nao_se_aceita() {
+    let b = Banco::novo("CREATE TABLE t(k int, v int)");
+    for filter in ["k=v", "ABS(v)>1", "v=1 OR v=2"] {
+        assert!(b.ver(&format!("CREATE UNIQUE INDEX ux ON t(k) WHERE {filter}")).starts_with("erro 10735"), "{filter}");
+    }
+    assert_eq!(b.ver("SELECT COUNT(*) FROM sys.indexes WHERE name='ux'"), "0");
+}
+
+#[test]
+fn filtro_de_indice_antigo_reconstroi_sem_unicidade_fora_do_predicado() {
+    let b = Banco::novo("CREATE TABLE t(id int PRIMARY KEY, v int); CREATE UNIQUE INDEX ux ON t(v) WHERE v IS NOT NULL; \
+        INSERT t VALUES(1,NULL),(2,6)");
+    let mut cat = b.engine.catalog.lock().unwrap();
+    let table = cat.get_table_in_db("master", "dbo", "t").unwrap().clone();
+    let name = format!("{}::ux", table.storage_key);
+    cat.storage().drop_index(&name).unwrap();
+    cat.storage().create_index(cassql_storage::IndexMeta::new(&name, &table.storage_key,
+        vec!["v".into()], vec![1], cassql_storage::IndexKind::Unique)).unwrap();
+    cat.storage().rebuild_indexes_from_heap(None).unwrap();
+    cat.storage().commit_flush().unwrap();
+    drop(cat);
+    let reaberto = b.queda();
+    assert_eq!(reaberto.ver("INSERT t VALUES(3,NULL)"), "");
+    assert!(reaberto.ver("INSERT t VALUES(4,6)").starts_with("erro 2601"));
+    assert!(reaberto.ver("DBCC CHECKDB").ends_with(",OK"));
 }
 
 /// `İ` e `i` são letras diferentes no `=`, pelo índice e pela leitura da tabela.

@@ -15,6 +15,7 @@
 ## Sumário
 
 - [Situação atual](#situação-atual)
+- [O que mudou da 0.2.2 para a 0.2.3](#o-que-mudou-da-022-para-a-023)
 - [O que mudou da 0.2.1 para a 0.2.2](#o-que-mudou-da-021-para-a-022)
 - [O que mudou da 0.2.0 para a 0.2.1](#o-que-mudou-da-020-para-a-021)
 - [O que mudou da 0.1.1 para a 0.2.0](#o-que-mudou-da-011-para-a-020)
@@ -43,7 +44,10 @@
 
 | | |
 | :--- | :--- |
-| **Versão publicada** | [`v0.2.2`](https://github.com/cas1260/casSQL/releases/tag/v0.2.2), de 2026-12-25. Anterior: [`v0.2.1`](https://github.com/cas1260/casSQL/releases/tag/v0.2.1), de 2026-12-24 |
+| **Versão publicada** | [`v0.2.3`](https://github.com/cas1260/casSQL/releases/tag/v0.2.3), de 2026-12-27. Anterior: [`v0.2.2`](https://github.com/cas1260/casSQL/releases/tag/v0.2.2), de 2026-12-25 |
+| **Novo na `0.2.3`** | Versão de correções: `MERGE` e restrições, travas e índices únicos, TDS e reset do pool, DDL interrompido, permissões e pacote RPM. Veja [o que mudou e os limites](#o-que-mudou-da-022-para-a-023). |
+| **Testes da `0.2.3`** | Windows: 1.091 testes Rust aprovados, 0 falhas e 16 ignorados. Ubuntu 24.04: 1.041 aprovados, 0 falhas e 14 ignorados. 313 da interface; os três testes de cluster que exigem OpenSSL passaram à parte; Clippy sem erros nos dois; 400 cenários de queda sorteados no Ubuntu; SqlClient 8.0.0, ODBC 17 e 18, JDBC 13.6.3 e SMO 181.48.0 no Windows; pastas e backups da `0.2.0`, `0.2.1` e `0.2.2` conferidos com `DBCC CHECKDB`. Medido em 2026-12-27. |
+| **Não testado na `0.2.3`** | Pacotes do macOS num Mac real, interface gráfica do SSMS, corte físico de energia, execução do instalador `.exe` de ponta a ponta, o serviço em um Linux com systemd e a imagem Docker em servidor Linux real ou acessada de outro computador. |
 | **Novo na `0.2.2`** | Versão de correções: falha ao gravar o log, arquivo preso por outro programa, `ROLLBACK`, `sp_getapplock`, reset do pool, `RESTORE`, cluster e permissões. Acrescenta a opção `--listen-local-ips` para `localhost` no Windows. Veja [o que mudou e os limites](#o-que-mudou-da-021-para-a-022). |
 | **Testes da `0.2.2`** | 996 testes Rust aprovados, 0 falhas e 14 ignorados; 313 da interface; os três testes de cluster que exigem OpenSSL passaram à parte; Clippy sem erros no Windows. Medido em 2026-12-25. Imagem Docker testada em 2026-12-25, com Docker Desktop no Windows: 24 verificações, 0 falhas (subir do zero, manter dados ao recriar, queda com transação aberta, backup e `RESTORE`, `CHECKDB`, TLS e pasta da `0.2.0`). |
 | **Drivers externos na `0.2.2`** | SqlClient, ODBC 17 e 18, JDBC e as bibliotecas SMO do SSMS foram testados no Windows. |
@@ -62,6 +66,28 @@
 
 ---
 
+## O que mudou da 0.2.2 para a 0.2.3
+
+**Principais correções:**
+
+- `MERGE` executa os gatilhos e aceita tabelas temporárias e variáveis de tabela; `WITH CHECK` valida as linhas existentes.
+- Travas e concorrência: reservas de leitura, `READPAST`, isolamento, deadlocks e `DEADLOCK_PRIORITY`. Índices únicos seguem a colação e consultas parametrizadas podem usar o índice.
+- TDS descarta lote cancelado durante o envio, o reset do pool restaura banco e opções, e as DMVs mostram IP e porta reais.
+- O log protege DDL interrompido, e o pacote RPM pode ser atualizado e removido.
+- Segurança: LEDGER não implementado é recusado, o pool fecha a conexão sob `EXECUTE AS` sem `REVERT` e o `ROLLBACK` de permissões não as transfere a usuários ou papéis recriados.
+
+**Atenção ao atualizar:**
+
+- A espera por trava não tem prazo por padrão; configure `SET LOCK_TIMEOUT` quando necessário.
+- Erros como o 245 encerram o lote; com `XACT_ABORT ON`, faça `ROLLBACK` no `CATCH` antes de gravar.
+- `ADD CONSTRAINT` pode retornar 547 ou 2714, `MERGE` passa a executar gatilhos, `IDENTITY` pode saltar números após queda e `sp_executesql` e `EXEC(...)` deixam de ver variáveis do chamador.
+- `sp_executesql` retorna 8114 quando o valor não converte para o tipo do parâmetro; antes, usava o valor original sem aviso. `READPAST` com `HOLDLOCK` ou `SERIALIZABLE`, ou em sessão `SERIALIZABLE` ou `READ UNCOMMITTED`, retorna 650.
+- Quem tem o RPM da `0.2.2` precisa de um comando próprio para atualizar ou remover. O DEB passa a exigir `libc6` 2.39 ou mais nova.
+
+**Limites:** gatilhos ainda compartilham variáveis do chamador; dicas de tabela no alvo de `UPDATE` e `DELETE` são ignoradas; sem teste dos pacotes do macOS num Mac real, da interface gráfica do SSMS ou de corte físico de energia.
+
+A lista completa, com os comandos do RPM, está no [`CHANGELOG.md`](CHANGELOG.md).
+
 ## O que mudou da 0.2.1 para a 0.2.2
 
 Versão só de correções. Detalhes no [`CHANGELOG.md`](CHANGELOG.md).
@@ -78,25 +104,12 @@ Versão só de correções. Detalhes no [`CHANGELOG.md`](CHANGELOG.md).
 - **`localhost` no Windows:** nova opção `--listen-local-ips`, desligada de fábrica. Veja [localhost no Windows](#localhost-no-windows).
 - **Cluster:** nó que caía instalando um snapshot ou gravando o log volta a abrir, com três exceções: membro do grupo que ainda não tem snapshot próprio; pasta que já tem três gerações `engine-<uuid>`, quando a recuperação precisa criar outra; e aprendiz (nó novo que substitui outro) que cai instalando o primeiro snapshot, depois de trocar o motor e antes de gravar o novo estado. Veja [Cluster Raft experimental](#cluster-raft-experimental). Nó atrasado não para mais antes de alcançar o líder por prazo curto de gravação.
 
-**Limites conhecidos da `0.2.2`** (os da `0.2.1` não corrigidos acima continuam valendo):
+**Limites da `0.2.2`:** o [histórico da 0.2.2](CHANGELOG.md#022---2026-12-25) registra também os casos corrigidos na candidata. Entre os limites que continuam:
 
-- **`sp_getapplock @LockOwner = 'Session'` dentro de transação** vira trava da transação.
 - **Depois de uma falha ao gravar o log,** as gravações só voltam quando o servidor é reiniciado. Se o erro disser que o `COMMIT` teve resultado indeterminado, a transação pode ter sido confirmada: confira os dados depois de reiniciar, antes de repetir.
 - **`CREATE PROCEDURE`, `CREATE DATABASE` e comandos parecidos** recusados por causa de um arquivo preso ainda podem valer, e são gravados no próximo `COMMIT`.
-- **Arquivo da pasta de dados preso, ou falha ao gravar o log, seguido de queda do servidor.** Ao reabrir:
-  - um `CREATE TABLE` recusado dentro de transação, por falha do log, pode existir. Um `CREATE INDEX` interrompido ou desfeito pode voltar;
-  - uma procedure, view, função ou índice apagado e desfeito pode se perder. Um `DROP TABLE` feito por um gatilho que falha, dentro de transação, pode perder a tabela;
-  - um `DROP DATABASE` interrompido pode deixar o banco listado, com tabelas que não abrem.
-
-  Contorno: mantenha antivírus, backup e sincronização fora da pasta `data` com o servidor ligado.
-- **Usuário apagado e recriado com o mesmo nome** antes de outra sessão desfazer um `REVOKE` dele pode herdar a permissão antiga.
-- **Depois de uma queda,** um número `IDENTITY` usado só em transação desfeita pode ser reutilizado.
 - **Página danificada sem dono** continua aparecendo no `DBCC CHECKDB` depois do `RESTORE`.
 - **`localhost`:** a recusa a outro computador ainda não foi vista a partir de um segundo aparelho real.
-- **Reset do pool de conexões, fora do cluster:** não devolve o banco atual (depois de `USE`) nem opções `SET` como `DATEFORMAT`, `DATEFIRST`, `NOCOUNT`, `XACT_ABORT`, `ROWCOUNT` e o nível de isolamento. Também não desfaz `EXECUTE AS` sem `REVERT`, nem fecha chaves simétricas e cursores, nem apaga procedures `#temporárias`. Contorno: desfaça tudo antes de fechar a conexão, ou use `Pooling=false`.
-- **Lote cancelado durante o envio:** se o cliente cancela enquanto o lote ainda está sendo enviado em vários pacotes, o servidor pode executá-lo incompleto.
-- **`CREATE TABLE ... WITH (LEDGER = ON)`** é aceito, mas a opção é ignorada: a tabela é comum, sem proteção contra adulteração.
-- **Permissão retirada enquanto uma consulta ou gravação de linhas espera uma tabela:** se foi retirada em um terceiro banco, que não é o atual nem o da tabela esperada, só vale no comando seguinte.
 - **Cluster, réplica que sumiu da rede:** com um envio do log pendente para ela, a parada do nó pode demorar cerca de 2 s, ou até 34 s se o envio for muito grande. Um envio perto de 64 MiB em rede lenta pode ser repetido sem concluir.
 
 ---
@@ -292,14 +305,14 @@ Mudanças de 13/12/2026 no código da `0.2.0`, mais as de autenticação e login
 **1. Suba o servidor** com o Docker:
 
 ```bash
-docker run -d --name cassql --restart unless-stopped -p 127.0.0.1:1433:1433 -e CASSQL_SA_PASSWORD='MinhaSenhaForte!2026' -v cassql_data:/var/lib/cassql webfinan/cassql:0.2.2
+docker run -d --name cassql --restart unless-stopped -p 127.0.0.1:1433:1433 -e CASSQL_SA_PASSWORD='MinhaSenhaForte!2026' -v cassql_data:/var/lib/cassql webfinan/cassql:0.2.3
 ```
 
 Ou com o [pacote portável](#downloads):
 
 ```bash
 # Linux
-tar -xzf cassql-0.2.2-amd64-linux.tar.gz && cd cassql-0.2.2-amd64
+tar -xzf cassql-0.2.3-amd64-linux.tar.gz && cd cassql-0.2.3-amd64
 export CASSQL_SA_PASSWORD='MinhaSenhaForte!2026'
 ./cassql --data-dir ./data --log-dir ./logs
 ```
@@ -362,35 +375,35 @@ Os outros 21 crates em `crates/` são as bibliotecas do motor. Veja a [Estrutura
 
 ## Downloads
 
-Pacotes da **`0.2.2`** (página do release: [`v0.2.2`](https://github.com/cas1260/casSQL/releases/tag/v0.2.2)):
+Pacotes da **`0.2.3`** (página do release: [`v0.2.3`](https://github.com/cas1260/casSQL/releases/tag/v0.2.3)):
 
 | Sistema | Arquivo | Conteúdo |
 | :--- | :--- | :--- |
-| Windows x64 | [`casSQL-0.2.2-x86_64-setup.exe`](https://github.com/cas1260/casSQL/releases/download/v0.2.2/casSQL-0.2.2-x86_64-setup.exe) | Instalador gráfico (servidor, serviço, casStudio e ferramentas) |
-| Windows x64 | [`casSQL-0.2.2-x86_64.zip`](https://github.com/cas1260/casSQL/releases/download/v0.2.2/casSQL-0.2.2-x86_64.zip) | Pacote portátil, sem instalação (executáveis em `bin\`) |
-| macOS (Intel + Apple Silicon) | [`casSQL-0.2.2-universal.dmg`](https://github.com/cas1260/casSQL/releases/download/v0.2.2/casSQL-0.2.2-universal.dmg) | `casSQL Setup.app`, `cas Management Studio.app` e os binários |
-| macOS (Intel + Apple Silicon) | [`casSQL-0.2.2-universal.pkg`](https://github.com/cas1260/casSQL/releases/download/v0.2.2/casSQL-0.2.2-universal.pkg) | Instalador nativo da Apple (instala em `/usr/local/bin`) |
-| Debian / Ubuntu | [`cassql_0.2.2_amd64.deb`](https://github.com/cas1260/casSQL/releases/download/v0.2.2/cassql_0.2.2_amd64.deb) | Pacote `.deb` com unit systemd e usuário `cassql` |
-| Fedora / RHEL / openSUSE | [`cassql-0.2.2-1.x86_64.rpm`](https://github.com/cas1260/casSQL/releases/download/v0.2.2/cassql-0.2.2-1.x86_64.rpm) | Pacote `.rpm` com unit systemd e usuário `cassql` |
-| Linux x86-64 (glibc 2.39 ou mais nova) | [`cassql-0.2.2-amd64-linux.tar.gz`](https://github.com/cas1260/casSQL/releases/download/v0.2.2/cassql-0.2.2-amd64-linux.tar.gz) | Pacote portátil (pasta `cassql-0.2.2-amd64`) |
+| Windows x64 | [`casSQL-0.2.3-x86_64-setup.exe`](https://github.com/cas1260/casSQL/releases/download/v0.2.3/casSQL-0.2.3-x86_64-setup.exe) | Instalador gráfico (servidor, serviço, casStudio e ferramentas) |
+| Windows x64 | [`casSQL-0.2.3-x86_64.zip`](https://github.com/cas1260/casSQL/releases/download/v0.2.3/casSQL-0.2.3-x86_64.zip) | Pacote portátil, sem instalação (executáveis em `bin\`) |
+| macOS (Intel + Apple Silicon) | [`casSQL-0.2.3-universal.dmg`](https://github.com/cas1260/casSQL/releases/download/v0.2.3/casSQL-0.2.3-universal.dmg) | `casSQL Setup.app`, `cas Management Studio.app` e os binários |
+| macOS (Intel + Apple Silicon) | [`casSQL-0.2.3-universal.pkg`](https://github.com/cas1260/casSQL/releases/download/v0.2.3/casSQL-0.2.3-universal.pkg) | Instalador nativo da Apple (instala em `/usr/local/bin`) |
+| Debian / Ubuntu | [`cassql_0.2.3_amd64.deb`](https://github.com/cas1260/casSQL/releases/download/v0.2.3/cassql_0.2.3_amd64.deb) | Pacote `.deb` com unit systemd e usuário `cassql` |
+| Fedora / RHEL / openSUSE | [`cassql-0.2.3-1.x86_64.rpm`](https://github.com/cas1260/casSQL/releases/download/v0.2.3/cassql-0.2.3-1.x86_64.rpm) | Pacote `.rpm` com unit systemd e usuário `cassql` |
+| Linux x86-64 (glibc 2.39 ou mais nova) | [`cassql-0.2.3-amd64-linux.tar.gz`](https://github.com/cas1260/casSQL/releases/download/v0.2.3/cassql-0.2.3-amd64-linux.tar.gz) | Pacote portátil (pasta `cassql-0.2.3-amd64`) |
 
-Os binários Linux da `0.2.2` (`.deb`, `.rpm` e `.tar.gz`) exigem glibc 2.39 ou mais nova, como no Ubuntu 24.04. Os pacotes macOS não são assinados nem notarizados (veja [macOS](#macos)), e os da `0.2.2` ainda não foram testados num Mac real. O auxiliar do Microsoft Entra não vem nos pacotes (veja [Microsoft Entra (experimental)](#microsoft-entra-experimental)).
+Os binários Linux da `0.2.3` (`.deb`, `.rpm` e `.tar.gz`) exigem glibc 2.39 ou mais nova, como no Ubuntu 24.04. Os pacotes macOS não são assinados nem notarizados (veja [macOS](#macos)), e os da `0.2.3` ainda não foram testados num Mac real. O auxiliar do Microsoft Entra não vem nos pacotes (veja [Microsoft Entra (experimental)](#microsoft-entra-experimental)).
 
 Pacotes das versões anteriores: [Releases](https://github.com/cas1260/casSQL/releases).
 
 Os pacotes portáveis trazem `cassql`, `cassql-cli`, `cassql-installer`, `casstudio`, `LICENSE`, `config.example.json` e este README (como `README-casSQL.md`).
 
-**Verificar a integridade.** Toda release traz um `.sha256` por arquivo e o consolidado [`SHA256SUMS.txt`](https://github.com/cas1260/casSQL/releases/download/v0.2.2/SHA256SUMS.txt):
+**Verificar a integridade.** Toda release traz um `.sha256` por arquivo e o consolidado [`SHA256SUMS.txt`](https://github.com/cas1260/casSQL/releases/download/v0.2.3/SHA256SUMS.txt):
 
 ```bash
 sha256sum -c SHA256SUMS.txt --ignore-missing                # Linux
-shasum -a 256 -c casSQL-0.2.2-universal.dmg.sha256          # macOS
+shasum -a 256 -c casSQL-0.2.3-universal.dmg.sha256          # macOS
 ```
 
 ```powershell
 # Windows: compare com o conteúdo do .sha256
-(Get-FileHash .\casSQL-0.2.2-x86_64-setup.exe -Algorithm SHA256).Hash
-Get-Content .\casSQL-0.2.2-x86_64-setup.exe.sha256
+(Get-FileHash .\casSQL-0.2.3-x86_64-setup.exe -Algorithm SHA256).Hash
+Get-Content .\casSQL-0.2.3-x86_64-setup.exe.sha256
 ```
 
 ---
@@ -414,16 +427,16 @@ Pasta padrão: `C:\Program Files\casSQL`. A desinstalação para e remove o serv
 Instalação silenciosa:
 
 ```bat
-casSQL-0.2.2-x86_64-setup.exe /VERYSILENT /SAPASSWORD="SuaSenhaForte!2026"
-casSQL-0.2.2-x86_64-setup.exe /VERYSILENT /GENERATEPASSWORD
-casSQL-0.2.2-x86_64-setup.exe /VERYSILENT /SAPASSWORD="..." /PORT=1433 /LISTEN=127.0.0.1 ^
+casSQL-0.2.3-x86_64-setup.exe /VERYSILENT /SAPASSWORD="SuaSenhaForte!2026"
+casSQL-0.2.3-x86_64-setup.exe /VERYSILENT /GENERATEPASSWORD
+casSQL-0.2.3-x86_64-setup.exe /VERYSILENT /SAPASSWORD="..." /PORT=1433 /LISTEN=127.0.0.1 ^
     /DATADIR="D:\casSQL\data" /LOGDIR="D:\casSQL\logs"
 
 rem Aceitar também "localhost" nos drivers do Windows (só a partir da 0.2.2; veja "localhost no Windows"):
-casSQL-0.2.2-x86_64-setup.exe /VERYSILENT /SAPASSWORD="..." /MERGETASKS="localips"
+casSQL-0.2.3-x86_64-setup.exe /VERYSILENT /SAPASSWORD="..." /MERGETASKS="localips"
 
 rem Somente casStudio e ferramentas, sem serviço:
-casSQL-0.2.2-x86_64-setup.exe /VERYSILENT /TYPE=tools
+casSQL-0.2.3-x86_64-setup.exe /VERYSILENT /TYPE=tools
 ```
 
 Com `/GENERATEPASSWORD` em modo silencioso, a senha gerada fica em `<destino>\sa-password.txt`. **Guarde-a e apague o arquivo.**
@@ -437,7 +450,7 @@ Com `/GENERATEPASSWORD` em modo silencioso, a senha gerada fica em `<destino>\sa
 **Opção B, `.pkg`:**
 
 ```bash
-sudo installer -pkg casSQL-0.2.2-universal.pkg -target /
+sudo installer -pkg casSQL-0.2.3-universal.pkg -target /
 sudo cassql-installer install --generate-password --system-wide
 ```
 
@@ -449,9 +462,10 @@ O instalador grava o `plist` do launchd e imprime os comandos `launchctl` para v
 
 ```bash
 # Debian / Ubuntu
-sudo apt install ./cassql_0.2.2_amd64.deb
+sudo apt install ./cassql_0.2.3_amd64.deb
 # Fedora / RHEL / openSUSE
-sudo dnf install ./cassql-0.2.2-1.x86_64.rpm
+sudo dnf install ./cassql-0.2.3-1.x86_64.rpm
+# Quem tem o RPM da 0.2.2: o comando acima falha; use o comando de atualização que está no CHANGELOG.md.
 
 sudo cassql-installer install --generate-password   # ou --sa-password '<senha>'
 sudo systemctl enable --now cassql.service
@@ -486,7 +500,7 @@ docker compose logs -f cassql
 ```bash
 docker run -d --name cassql --restart unless-stopped \
   -p 127.0.0.1:1433:1433 -e CASSQL_SA_PASSWORD='UmaSenhaForteSua' \
-  -v cassql_data:/var/lib/cassql webfinan/cassql:0.2.2
+  -v cassql_data:/var/lib/cassql webfinan/cassql:0.2.3
 ```
 
 Conecte em `127.0.0.1,1433` com o login `sa`. Sem a senha, o contêiner recusa iniciar. A variável só vale na primeira vez; depois, troque com `ALTER LOGIN sa WITH PASSWORD = '...'`.
@@ -495,7 +509,7 @@ Conecte em `127.0.0.1,1433` com o login `sa`. Sem a senha, o contêiner recusa i
 
 | Para | Comando |
 | :--- | :--- |
-| Baixar a imagem | `docker pull webfinan/cassql:0.2.2` |
+| Baixar a imagem | `docker pull webfinan/cassql:0.2.3` |
 | Ver se está no ar e saudável | `docker ps --filter name=cassql` |
 | Ver o log | `docker logs --tail 50 cassql` |
 | Parar | `docker stop cassql` |
@@ -518,7 +532,7 @@ services:
 
 Depois ponha `CASSQL_BIND=0.0.0.0` no `.env` e rode `docker compose up -d`. Libere a porta no firewall só para os endereços que precisam dela: o Docker publica portas sem passar pelas regras do `ufw`.
 
-**Gerar a imagem a partir do código:** `docker build -t webfinan/cassql:0.2.2 .`
+**Gerar a imagem a partir do código:** `docker build -t webfinan/cassql:0.2.3 .`
 
 Detalhes do instalador: [`install/README.md`](install/README.md). Operação completa: [`docs/OPERACAO_E_RESTORE.md`](docs/OPERACAO_E_RESTORE.md).
 
@@ -845,7 +859,7 @@ Antes de cadastrar o primeiro login Windows, preserve uma cópia da pasta de dad
 
 ### Problemas conhecidos
 
-Os limites da `0.2.1` e da `0.2.2` estão no [`CHANGELOG.md`](CHANGELOG.md), em "Limites conhecidos".
+Os limites da `0.2.1` e da `0.2.2` estão no [`CHANGELOG.md`](CHANGELOG.md), em "Limites conhecidos"; os da `0.2.3`, na entrada dela, em "Limites".
 
 Os dois itens de `SET NOCOUNT` e metadados foram reproduzidos na `v0.1.0` e na `v0.1.1`.
 
@@ -879,10 +893,9 @@ Encontrados nos testes da `0.2.0` e ainda sem correção; quase todos anteriores
 - **`CONVERT(varchar, ..., 121 | 126 | 127)` de `datetime2(7)` e `datetimeoffset(7)` corta a fração em milissegundos:** `.1234567` sai `.123` (`CONVERT(VARCHAR(40), d7, 121)`, `CONVERT(VARCHAR(40), o7, 127)`); `CAST(d7 AS VARCHAR(40))` e o estilo 0 saem com as 7 casas certas. O valor não guarda a escala do tipo, então o formato com estilo usa 3 casas. Reproduz igual na `v0.1.1`.
 - **`time` ou `datetime2` unido a `datetime` mantém a fração completa onde o SQL Server arredonda para 1/300 s** (`time(7)` `10:11:12.3456789` com `datetime` dá `.3456789`; o SQL Server dá `.347`; reproduz igual na `v0.1.1`). **`vector` unido a número dá o erro 529** (`sql_variant` para `int`) onde o SQL Server dá 206 (a `v0.1.0` dava 245; a `v0.1.1` já dava 529), e **`vector` unido a `vector` é anunciado `nvarchar(max)`** (o SQL Server anuncia `vector(n)`); os valores chegam certos.
 - **`binário + binário` soma os bytes como número em vez de concatenar, e o valor errado é gravado:** `DECLARE @a varbinary(5) = 0xFF, @b varbinary(5) = 0xA5; SELECT @a + @b` devolve `420` (o SQL Server devolve `0xFFA5`), e `INSERT tb VALUES (0x01 + 0x02)` grava `0x00000003`. Contorno: use `||` (`@a || @b` dá `0xFFA5`) ou `CONCAT`. Reproduz igual na `v0.1.1`.
-- **Cursor `LOCAL` e variável de cursor não são desalocados no fim do lote** (nem depois de erro ou cancelamento, nem no `sp_reset_connection` do pool): o cursor continua visível no lote seguinte (`DECLARE` do mesmo nome dá 16915) e a memória cresce com cursores abertos sem `DEALLOCATE` (3000 lotes de `SET @c = CURSOR FOR SELECT TOP 1000 ...; OPEN @c` levaram o processo de 70 MB a 4 GB). O fim da conexão libera. Use `DEALLOCATE`. Reproduz igual na `v0.1.1`.
-- **O `sp_reset_connection` do pool não desfaz as opções `SET` da sessão anterior:** depois de `SET DATEFORMAT dmy` numa conexão do pool, a próxima conexão que pega a mesma sessão lê `'01/02/2026'` como 1º de fevereiro, sem erro (numa conexão nova é 2 de janeiro). Pelo código, o mesmo vale para `DATEFIRST`, `XACT_ABORT`, `NOCOUNT`, `TEXTSIZE` e o nível de isolamento. Contorno: definir as opções no início de cada uso da conexão, ou desligar o pool (`Pooling=false`). Reproduz igual na `v0.1.1`.
+- **Cursor `LOCAL` e variável de cursor não são desalocados no fim do lote** (nem depois de erro ou cancelamento): o cursor continua visível no lote seguinte (`DECLARE` do mesmo nome dá 16915) e a memória cresce com cursores abertos sem `DEALLOCATE` (3000 lotes de `SET @c = CURSOR FOR SELECT TOP 1000 ...; OPEN @c` levaram o processo de 70 MB a 4 GB). O fim da conexão libera; desde a `0.2.3`, o reset do pool também. Use `DEALLOCATE`. Reproduz igual na `v0.1.1`.
 - **`DECLARE @v tipo = <expressão que dá erro>` não declara a variável:** a instrução seguinte que usa `@v` dá 137 (o SQL Server declara `@v` com `NULL` e a seguinte segue). No SMO, ler `Server.Information.Properties` ou `Server.Properties` inteiro dá 2812, porque `xp_getnetname` não existe (`Server.NetName` sozinho funciona). Reproduzem igual na `v0.1.1`.
-- **Busca por chave com variável ou parâmetro não usa o índice:** `WHERE id = @id`, `sp_executesql` e `id = 54321 + 0` varrem a tabela (2,3 s, 1,3 s e 1 s em 100 mil linhas, contra 39 ms do literal); é o padrão dos ORMs. **Logins simultâneos atrasam as funções por linha de todas as sessões**, porque a verificação da senha segura um lock que elas também consultam (uma consulta com `UPPER` em 300 linhas foi de 73 para 376 ms com 68 logins/s). Reproduzem igual na `v0.1.1`.
+- **Logins simultâneos atrasam as funções por linha de todas as sessões**, porque a verificação da senha segura um lock que elas também consultam (uma consulta com `UPPER` em 300 linhas foi de 73 para 376 ms com 68 logins/s). Reproduzem igual na `v0.1.1`.
 - **Sintaxe aceita onde o SQL Server recusa:** `VECTOR` sem dimensão em `CREATE TABLE` (a coluna vira `varbinary`); `CREATE`/`ALTER FUNCTION` e `PROCEDURE` depois de outra instrução no mesmo lote (o SQL Server dá 111; aqui a definição gravada inclui a instrução anterior); atribuição a variável não declarada (`SET @nd = 1`, `SELECT @nd = 1`; o SQL Server dá 137). Uma expressão com mais de cerca de 256 operandos encadeados (`'a' + 'a' + ...`) dá 8631 na execução, embora o parser aceite até 2000. Reproduzem igual na `v0.1.1`.
 - **Literal inteiro acima de 2147483647 é `bigint`, não `decimal`:** `SELECT 2147483649 / 2` devolve `1073741824` (o SQL Server devolve `1073741824.500000`, porque o literal vira `decimal`), e `SQL_VARIANT_PROPERTY(2147483649, 'BaseType')` dá `bigint`. Num `VALUES` com decimal, a escala depende da ordem: `VALUES (12345678901), (0.1234...899)` reserva os 19 dígitos do `bigint` e dá escala 19; na ordem inversa dá 27 (o SQL Server dá `decimal(38,27)` nas duas); `VALUES (0.1234...890), (1)` dá `decimal(38,30)`, onde o SQL Server dá `(38,28)`. Os valores cabem. **Agregado dentro de agregado** (`SUM(SUM(x))`, `PRODUCT(PRODUCT(x))`) dá o erro 195 ("not a recognized built-in function name"), onde o SQL Server dá 130. Reproduzem igual na `v0.1.1`.
 - **`JSON_ARRAY` e `JSON_OBJECT` escapam um JSON aninhado como texto:** `JSON_ARRAY('a', JSON_OBJECT('n':'v'))` devolve `["a","{\"n\":\"v\"}"]` onde o SQL Server devolve `["a",{"n":"v"}]`. Os agregados `JSON_ARRAYAGG` e `JSON_OBJECTAGG` já embutem o JSON certo. Reproduz igual na `v0.1.1`.
@@ -960,9 +973,9 @@ Cada script compila os quatro binários, monta a árvore de instalação e grava
 
 | Sistema | Comando | Requisitos | Saída |
 | :--- | :--- | :--- | :--- |
-| Windows | `.\install\packaging\build-windows.ps1 -Version 0.2.2` | [Inno Setup 6](https://jrsoftware.org/isdl.php) (`winget install -e JRSoftware.InnoSetup`). Sem ele, gera um self-extractor simples. | `.exe`, `.zip` |
-| Linux | `install/packaging/build-linux.sh --version 0.2.2 --arch amd64` | `dpkg-deb`; `rpmbuild` opcional | `.deb`, `.rpm`, `.tar.gz` |
-| macOS | `install/packaging/build-macos.sh --version 0.2.2 --arch universal` | Xcode Command Line Tools (`hdiutil`, `pkgbuild`, `lipo`) | `.dmg`, `.pkg` |
+| Windows | `.\install\packaging\build-windows.ps1 -Version 0.2.3` | [Inno Setup 6](https://jrsoftware.org/isdl.php) (`winget install -e JRSoftware.InnoSetup`). Sem ele, gera um self-extractor simples. | `.exe`, `.zip` |
+| Linux | `install/packaging/build-linux.sh --version 0.2.3 --arch amd64` | `dpkg-deb`; `rpmbuild` opcional | `.deb`, `.rpm`, `.tar.gz` |
+| macOS | `install/packaging/build-macos.sh --version 0.2.3 --arch universal` | Xcode Command Line Tools (`hdiutil`, `pkgbuild`, `lipo`) | `.dmg`, `.pkg` |
 | `.dmg` fora do macOS | `install/packaging/build-dmg.sh --payload <pasta-com-binários-darwin>` | `xorriso` | `.dmg` (sem assinatura) |
 
 Detalhes, assinatura e notarização no macOS: [`install/packaging/README.md`](install/packaging/README.md).

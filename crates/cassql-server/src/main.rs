@@ -422,7 +422,7 @@ fn flush_engine_on_shutdown(engine: &Engine) -> CasResult<()> {
     let mut wal = engine.wal.lock().map_err(|_| CasError::Storage("WAL lock poisoned".into()))?;
     wal.flush()?;
     drop(wal);
-    cat.flush_pending()?;
+    cat.flush_identity_exact()?;
     cat.storage().checkpoint()?;
     engine.wal.lock().map_err(|_| CasError::Storage("WAL lock poisoned".into()))?.resolve_aborts()?;
     if engine.txn.lock().map_err(|_| CasError::Storage("txn lock poisoned".into()))?.active_txns().is_empty() {
@@ -460,7 +460,19 @@ fn service_exit_code(result: CasResult<()>) -> u32 {
 fn run() -> CasResult<()> {
     let cli = Cli::parse();
     let server_cfg = resolve_server_config(&cli)?;
+    if server_cfg.cluster.mode == cassql_core::ClusterMode::Raft {
+        install_raft_panic_hook();
+    }
     run_server(&cli, &server_cfg)
+}
+
+fn install_raft_panic_hook() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        report(info);
+        error!("Falha irrecuperável no nó Raft; processo encerrado para recuperação pelo PT-02.");
+        std::process::abort();
+    }));
 }
 
 fn run_server(cli: &Cli, server_cfg: &ServerConfig) -> CasResult<()> {
@@ -476,15 +488,6 @@ fn run_server(cli: &Cli, server_cfg: &ServerConfig) -> CasResult<()> {
         }
     }
     cluster::ensure_sharding_available(&server_cfg.cluster)?;
-    if server_cfg.cluster.mode == cassql_core::ClusterMode::Raft {
-        // Fail-stop: um panic em tarefa ou thread bloqueante não pode deixar o nó servindo com estado incerto.
-        let report = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            report(info);
-            error!("Falha irrecuperável no nó Raft; processo encerrado para recuperação pelo PT-02.");
-            std::process::abort();
-        }));
-    }
     // Antes da trava, que criaria um arquivo na pasta. No Raft o motor em uso pode estar na pasta de uma geração.
     let data_dir = &server_cfg.data_dir;
     let newer = cassql_core::version::refuse_newer_format(data_dir)
@@ -496,10 +499,7 @@ fn run_server(cli: &Cli, server_cfg: &ServerConfig) -> CasResult<()> {
     }
     // A trava sobrevive ao runtime, inclusive a tarefas bloqueantes ainda em execução.
     let directory = DataDirectory::lock(&server_cfg.data_dir)?;
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .thread_stack_size(16 * 1024 * 1024)
-        .build()?;
+    let rt = server_runtime(server_cfg)?;
     let result = rt.block_on(async_main(cli, server_cfg, &directory));
     if result.is_err() && server_cfg.cluster.mode == cassql_core::ClusterMode::Standalone {
         // Um comando que venceu o prazo da parada ainda usa a pasta: não esperar por ele, e só soltar a trava no fim do processo.
@@ -507,6 +507,14 @@ fn run_server(cli: &Cli, server_cfg: &ServerConfig) -> CasResult<()> {
         std::mem::forget(directory);
     }
     result
+}
+
+fn server_runtime(config: &ServerConfig) -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(16 * 1024 * 1024)
+        .max_blocking_threads(config.max_connections.saturating_add(64).max(512))
+        .build()
 }
 
 async fn async_main(cli: &Cli, server_cfg: &ServerConfig, directory: &DataDirectory) -> CasResult<()> {
@@ -655,6 +663,21 @@ async fn run_standalone(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panico_raft_encerra_so_o_subprocesso() {
+        const CHILD: &str = "CASSQL_TEST_RAFT_PANIC_HOOK";
+        if std::env::var_os(CHILD).is_some() {
+            install_raft_panic_hook();
+            let _ = std::thread::spawn(|| panic!("pânico Raft em outra thread")).join();
+            return;
+        }
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::panico_raft_encerra_so_o_subprocesso", "--nocapture"])
+            .env(CHILD, "1").output().unwrap();
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("pânico Raft em outra thread"));
+    }
     use uuid::Uuid;
 
     #[test]
@@ -782,6 +805,92 @@ mod tests {
         assert!(inicio.elapsed() >= SHUTDOWN_LIMIT);
         drop((engine, preso));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn commit_e_parada_com_sessoes_na_fila() {
+        async fn enviar(stream: &mut tokio::io::DuplexStream, sql: &str) {
+            let mut payload = 4u32.to_le_bytes().to_vec();
+            payload.extend(sql.encode_utf16().flat_map(u16::to_le_bytes));
+            cassql_tds::write_packet_async(stream, cassql_tds::PacketType::SqlBatch as u8, &payload).await.unwrap();
+        }
+
+        for (sessoes, parar) in [(600, false), (8, true)] {
+            let cfg = ServerConfig { max_connections: sessoes, ..Default::default() };
+            let dir = std::env::temp_dir().join(format!("cassql_srv_fila_{}", Uuid::new_v4()));
+            let rt = server_runtime(&cfg).unwrap();
+            rt.block_on(async {
+                let engine = Arc::new(Engine::open(dir.clone()).unwrap());
+                // O cancelamento vale para o processo inteiro, pelo spid: aqui, spids que nenhum outro teste alcança.
+                for _ in 0..4000 { engine.close_session(&mut engine.new_session()); }
+                let mut setup = engine.new_session();
+                engine.execute_in_session_strict(&mut setup, "CREATE TABLE t(id int PRIMARY KEY, v int); INSERT t VALUES(1,0)").unwrap();
+                engine.close_session(&mut setup);
+                let (stop, shutdown) = watch::channel(false);
+                let mut clientes = Vec::new();
+                let mut servidores = Vec::new();
+                for _ in 0..sessoes {
+                    let (cliente, mut servidor) = tokio::io::duplex(4096);
+                    let (engine, shutdown) = (engine.clone(), shutdown.clone());
+                    servidores.push(tokio::spawn(async move {
+                        let ctx = cassql_net::ConnectionContext { require_auth: false, ..Default::default() };
+                        cassql_net::handle_connection(&mut servidor, engine, ctx, shutdown).await
+                    }));
+                    clientes.push(cliente);
+                }
+                if parar {
+                    enviar(&mut clientes[0], "BEGIN TRAN; UPDATE t SET v = 1 WHERE id = 1; WAITFOR DELAY '00:00:30'").await;
+                    let lm = engine.txn.lock().unwrap().lock_manager().clone();
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        while !lm.active_locks().iter().any(|lock| lock.mode == cassql_txn::LockMode::Exclusive) {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    }).await.expect("a sessão dona não travou a linha");
+                } else {
+                    enviar(&mut clientes[0], "BEGIN TRAN; UPDATE t SET v = 1 WHERE id = 1").await;
+                    cassql_tds::read_packet_async(&mut clientes[0]).await.unwrap();
+                }
+                for cliente in &mut clientes[1..] {
+                    enviar(cliente, if parar { "BEGIN TRAN; UPDATE t SET v = 2 WHERE id = 1" } else {
+                        "BEGIN TRAN; SELECT v FROM t WITH (REPEATABLEREAD) WHERE id = 1; COMMIT"
+                    }).await;
+                }
+                let lm = engine.txn.lock().unwrap().lock_manager().clone();
+                let na_fila = tokio::time::timeout(Duration::from_secs(45), async {
+                    while lm.active_locks().iter().filter(|lock| lock.status != cassql_txn::LockStatus::Grant).count() != sessoes - 1 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }).await;
+                assert!(na_fila.is_ok(), "fila esperada: {}; fila real: {}; sessões: {}", sessoes - 1,
+                    lm.active_locks().iter().filter(|lock| lock.status != cassql_txn::LockStatus::Grant).count(),
+                    engine.diag.list_sessions().len());
+
+                let mut engine = if parar {
+                    stop.send_replace(true);
+                    let inicio = std::time::Instant::now();
+                    let engine = take_engine(engine).await.unwrap_or_else(|_| panic!("esperas impediram a parada"));
+                    assert!(inicio.elapsed() < SHUTDOWN_LIMIT);
+                    engine
+                } else {
+                    enviar(&mut clientes[0], "COMMIT").await;
+                    tokio::time::timeout(Duration::from_secs(45), async {
+                        for cliente in &mut clientes {
+                            let resposta = cassql_tds::read_packet_async(cliente).await.unwrap();
+                            let done = &resposta.data[resposta.data.len() - 13..];
+                            assert_eq!(done[0], cassql_tds::TOKEN_DONE);
+                            assert_eq!(u16::from_le_bytes([done[1], done[2]]) & cassql_tds::DONE_ERROR, 0);
+                        }
+                    }).await.expect("COMMIT não liberou a fila");
+                    stop.send_replace(true);
+                    take_engine(engine).await.unwrap_or_else(|_| panic!("sessões não encerraram"))
+                };
+                for servidor in servidores { servidor.await.unwrap().unwrap(); }
+                flush_engine_on_shutdown(&engine).unwrap();
+                assert_eq!(engine.execute("SELECT v FROM t").unwrap().rows, [[if parar { "0" } else { "1" }]]);
+                assert_eq!(engine.execute("DBCC CHECKDB").unwrap().rows.last().and_then(|r| r.last()).map(String::as_str), Some("OK"));
+            });
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

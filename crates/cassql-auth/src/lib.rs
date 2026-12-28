@@ -966,6 +966,8 @@ struct PermissionImage {
     class: PermClass,
     object: String,
     entries: Vec<PermissionEntry>,
+    #[serde(default)]
+    ids: Option<BTreeMap<String, i32>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1066,7 +1068,11 @@ impl DatabaseSecurity {
     }
 
     fn has_principal(&self, key: &str) -> bool {
-        self.users.contains_key(key) || self.roles.contains_key(key)
+        self.principal_id(key).is_some()
+    }
+
+    fn principal_id(&self, key: &str) -> Option<i32> {
+        self.users.get(key).map(|u| u.principal_id).or_else(|| self.roles.get(key).map(|r| r.principal_id))
     }
 }
 
@@ -2970,9 +2976,9 @@ impl AuthManager {
     }
 
     /// Algo que decide permissão no servidor ou num destes bancos mudou desde `seen`?
-    pub fn permissions_changed(&self, seen: &PermissionVersions, dbs: [&str; 2]) -> bool {
+    pub fn permissions_changed<'a>(&self, seen: &PermissionVersions, dbs: impl IntoIterator<Item = &'a str>) -> bool {
         let now = self.permission_versions();
-        ["", dbs[0], dbs[1]].map(normalize_ident).iter().any(|db| seen.get(db) != now.get(db))
+        std::iter::once("").chain(dbs).map(normalize_ident).any(|db| seen.get(&db) != now.get(&db))
     }
 
     /// Chamar com o estado preso, depois de mudá-lo. Tentativas de logon e senha ficam de fora: não mudam permissão.
@@ -3863,8 +3869,12 @@ impl AuthManager {
     /// Permissões do securável agora, para o ROLLBACK e a recuperação.
     pub fn permission_image(&self, db: &str, class: PermClass, object: &str) -> CasResult<String> {
         let guard = self.rd()?;
-        let entries = guard.db_view(&normalize_ident(db)).permissions.iter().filter(|p| p.is_on(class, object)).cloned().collect();
-        Ok(serde_json::to_string(&PermissionImage { db: db.to_string(), class, object: object.to_ascii_lowercase(), entries })?)
+        let db_key = normalize_ident(db);
+        let dbs = guard.db_view(&db_key);
+        let entries: Vec<_> = dbs.permissions.iter().filter(|p| p.is_on(class, object)).cloned().collect();
+        let ids = entries.iter().flat_map(|p| [&p.grantee, &p.grantor])
+            .filter_map(|name| dbs.principal_id(name).map(|id| (name.clone(), id))).collect();
+        Ok(serde_json::to_string(&PermissionImage { db: db.to_string(), class, object: object.to_ascii_lowercase(), entries, ids: Some(ids) })?)
     }
 
     /// Volta à imagem. Quem recebeu a permissão e foi removido do banco nesse meio tempo não volta.
@@ -3872,7 +3882,18 @@ impl AuthManager {
         let image: PermissionImage = serde_json::from_str(image)?;
         self.edit_permissions(&image.db, |dbs| {
             dbs.permissions.retain(|p| !p.is_on(image.class, &image.object));
-            let back: Vec<_> = image.entries.into_iter().filter(|p| p.grantee == "guest" || dbs.has_principal(&p.grantee)).collect();
+            let same_principal = |name: &str| {
+                name == "guest" || dbs.principal_id(name).is_some_and(|id| {
+                    image.ids.as_ref().is_none_or(|ids| ids.get(name) == Some(&id))
+                })
+            };
+            let back: Vec<_> = image.entries.into_iter().filter(|p| same_principal(&p.grantee)).map(|mut p| {
+                // Outro principal (ou um novo) com o nome de quem concedeu não assume a concessão.
+                if image.ids.as_ref().is_some_and(|ids| ids.get(&p.grantor).copied() != dbs.principal_id(&p.grantor)) {
+                    p.grantor.clear();
+                }
+                p
+            }).collect();
             dbs.permissions.extend(back);
             true
         })
@@ -4020,12 +4041,39 @@ impl AuthManager {
         verb: PermVerb,
         grantor_as: Option<&str>,
     ) -> CasResult<()> {
+        self.apply_permissions(caller, db, &[(grantee.to_string(), spec.clone())], verb, grantor_as)
+    }
+
+    pub fn apply_permissions(&self, caller: &Caller, db: &str, entries: &[(String, PermSpec)], verb: PermVerb, grantor_as: Option<&str>) -> CasResult<()> {
         let db_key = normalize_ident(db);
-        let grantee_key = normalize_ident(grantee);
         let mut guard = self.wr()?;
+        let mut next = guard.clone();
+        for (grantee, spec) in entries {
+            self.change_permission(&mut next, caller, &db_key, grantee, spec, (verb, grantor_as))?;
+        }
+        self.persist_state_locked(&mut next)?;
+        *guard = next;
+        drop(guard);
+        for (grantee, spec) in entries {
+            self.append_audit(&AuditEvent::PermissionChange {
+                timestamp: det::now_utc(), database: db_key.clone(), grantee: normalize_ident(grantee),
+                object: spec.object.clone(), permission: spec.permission,
+                action: match verb {
+                    PermVerb::Grant { .. } => "GRANT",
+                    PermVerb::Deny => "DENY",
+                    PermVerb::Revoke { .. } => "REVOKE",
+                }.into(),
+            })?;
+        }
+        Ok(())
+    }
+
+    fn change_permission(&self, guard: &mut AuthState, caller: &Caller, db_key: &str, grantee: &str, spec: &PermSpec,
+        (verb, grantor_as): (PermVerb, Option<&str>)) -> CasResult<()> {
+        let grantee_key = normalize_ident(grantee);
         // quem pode conceder?
-        if !self.can_grant(&guard, caller, &db_key, spec) {
-            let what = spec.object.clone().unwrap_or_else(|| db.to_string());
+        if !self.can_grant(guard, caller, db_key, spec) {
+            let what = spec.object.clone().unwrap_or_else(|| db_key.to_string());
             return Err(if spec.class == PermClass::Database {
                 sql_err(15247, "User does not have permission to perform this action.")
             } else {
@@ -4039,12 +4087,12 @@ impl AuthManager {
             });
         }
         let grantor = grantor_as.map(normalize_ident).unwrap_or_else(|| {
-            guard.resolve_ctx(caller, &db_key)
+            guard.resolve_ctx(caller, db_key)
                 .map(|ctx| ctx.user).unwrap_or_default()
         });
         let now = det::now_utc();
         // Recusa antes de criar o registro do banco em memória.
-        if !guard.db_view(&db_key).has_principal(&grantee_key) && grantee_key != "guest" {
+        if !guard.db_view(db_key).has_principal(&grantee_key) && grantee_key != "guest" {
             return Err(sql_err(
                 15151,
                 format!(
@@ -4053,7 +4101,7 @@ impl AuthManager {
                 ),
             ));
         }
-        let dbs = guard.databases.entry(db_key.clone()).or_insert_with(|| DatabaseSecurity::new_bootstrapped(now));
+        let dbs = guard.databases.entry(db_key.to_string()).or_insert_with(|| DatabaseSecurity::new_bootstrapped(now));
         dbs.ensure_builtin_roles(now);
         let cols: Vec<String> = spec.columns.iter().map(|c| c.to_ascii_lowercase()).collect();
         let same = |p: &PermissionEntry| {
@@ -4125,22 +4173,6 @@ impl AuthManager {
         }
         // entradas por coluna que ficaram sem nenhuma coluna somem
         dbs.permissions.retain(|p| !(p.col_scoped && p.columns.is_empty()));
-        self.persist_state_locked(&mut guard)?;
-        drop(guard);
-        let audit = self.append_audit(&AuditEvent::PermissionChange {
-            timestamp: det::now_utc(),
-            database: db_key,
-            grantee: grantee_key,
-            object: spec.object.clone(),
-            permission: spec.permission,
-            action: match verb {
-                PermVerb::Grant { .. } => "GRANT",
-                PermVerb::Deny => "DENY",
-                PermVerb::Revoke { .. } => "REVOKE",
-            }
-            .to_string(),
-        });
-        audit?;
         Ok(())
     }
 
@@ -4153,44 +4185,60 @@ impl AuthManager {
         object_login: Option<&str>,
         verb: PermVerb,
     ) -> CasResult<()> {
+        self.apply_server_permissions(caller, &[(grantee.to_string(), perm)], object_login, verb)
+    }
+
+    /// Como `apply_server_permission`, para várias concessões: todos os beneficiários são conferidos antes de gravar.
+    pub fn apply_server_permissions(
+        &self,
+        caller: &Caller,
+        entries: &[(String, Permission)],
+        object_login: Option<&str>,
+        verb: PermVerb,
+    ) -> CasResult<()> {
         if !self.has_server_permission(caller, Permission::ControlServer) {
             return Err(sql_err(15247, "User does not have permission to perform this action."));
         }
-        let grantee_key = normalize_ident(grantee);
         let mut guard = self.wr()?;
-        if !guard.logins.contains_key(&grantee_key) && !guard.server_roles.contains_key(&grantee_key) {
-            return Err(sql_err(
-                15151,
-                format!(
-                    "Cannot find the server principal '{}', because it does not exist or you do not have permission.",
-                    grantee
-                ),
-            ));
+        for (grantee, _) in entries {
+            let grantee_key = normalize_ident(grantee);
+            if !guard.logins.contains_key(&grantee_key) && !guard.server_roles.contains_key(&grantee_key) {
+                return Err(sql_err(
+                    15151,
+                    format!(
+                        "Cannot find the server principal '{}', because it does not exist or you do not have permission.",
+                        grantee
+                    ),
+                ));
+            }
         }
         let obj = object_login.map(normalize_ident);
-        guard
-            .server_permissions
-            .retain(|e| !(e.grantee == grantee_key && e.permission == perm && e.object == obj));
-        match verb {
-            PermVerb::Grant { with_grant_option } => guard.server_permissions.push(ServerPermissionEntry {
-                grantee: grantee_key,
-                permission: perm,
-                state: if with_grant_option {
-                    PermissionState::GrantWithGrantOption
-                } else {
-                    PermissionState::Grant
-                },
-                grantor: "sa".to_string(),
-                object: obj,
-            }),
-            PermVerb::Deny => guard.server_permissions.push(ServerPermissionEntry {
-                grantee: grantee_key,
-                permission: perm,
-                state: PermissionState::Deny,
-                grantor: "sa".to_string(),
-                object: obj,
-            }),
-            PermVerb::Revoke { .. } => {}
+        for (grantee, perm) in entries {
+            let (grantee_key, perm, obj) = (normalize_ident(grantee), *perm, obj.clone());
+            guard
+                .server_permissions
+                .retain(|e| !(e.grantee == grantee_key && e.permission == perm && e.object == obj));
+            match verb {
+                PermVerb::Grant { with_grant_option } => guard.server_permissions.push(ServerPermissionEntry {
+                    grantee: grantee_key,
+                    permission: perm,
+                    state: if with_grant_option {
+                        PermissionState::GrantWithGrantOption
+                    } else {
+                        PermissionState::Grant
+                    },
+                    grantor: "sa".to_string(),
+                    object: obj,
+                }),
+                PermVerb::Deny => guard.server_permissions.push(ServerPermissionEntry {
+                    grantee: grantee_key,
+                    permission: perm,
+                    state: PermissionState::Deny,
+                    grantor: "sa".to_string(),
+                    object: obj,
+                }),
+                PermVerb::Revoke { .. } => {}
+            }
         }
         self.persist_state_locked(&mut guard)
     }
@@ -4979,11 +5027,7 @@ impl AuthManager {
         let g = self.rd().ok()?;
         let dbs = g.db_view(&normalize_ident(db));
         let k = normalize_ident(name);
-        dbs.users
-            .get(&k)
-            .map(|u| u.principal_id)
-            .or_else(|| dbs.roles.get(&k).map(|r| r.principal_id))
-            .or(match k.as_str() {
+        dbs.principal_id(&k).or(match k.as_str() {
                 "guest" => Some(2),
                 "dbo" => Some(1),
                 _ => None,
@@ -4993,13 +5037,7 @@ impl AuthManager {
     pub fn database_permission_rows(&self, db: &str) -> Vec<PermRow> {
         let Ok(g) = self.rd() else { return Vec::new() };
         let dbs = g.db_view(&normalize_ident(db));
-        let id_of = |k: &str| -> i32 {
-            dbs.users
-                .get(k)
-                .map(|u| u.principal_id)
-                .or_else(|| dbs.roles.get(k).map(|r| r.principal_id))
-                .unwrap_or(1)
-        };
+        let id_of = |k: &str| dbs.principal_id(k).unwrap_or(1);
         let mut rows = Vec::new();
         for u in dbs.users.values() {
             rows.push(PermRow {

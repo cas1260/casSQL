@@ -9,6 +9,8 @@ pub enum CasError {
     Storage(String),
     #[error("sql error {number}: {message}")]
     Sql { number: i32, message: String },
+    #[error("sql error 8114: {0}")]
+    ProcedureParameterConversion(String),
     #[error("protocol error: {0}")]
     Protocol(String),
     #[error("not implemented: {0}")]

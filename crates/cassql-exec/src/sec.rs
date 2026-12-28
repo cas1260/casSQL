@@ -197,6 +197,7 @@ fn authorize(
     perm: Permission,
     cols: &[String],
 ) -> CasResult<()> {
+    session.permission_databases.lock().unwrap().insert(db.to_string());
     if session.chain_db.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(db)) {
         return Ok(());
     }
@@ -682,7 +683,8 @@ fn caller_to_check(engine: &Engine, session: &SessionState) -> Option<Caller> {
 
 /// Alguma permissão que alcança o comando em execução mudou desde que ele conferiu as dele? Nunca para quem não é conferido.
 pub(crate) fn permissions_changed(engine: &Engine, session: &SessionState, table_db: &str) -> bool {
-    caller_to_check(engine, session).is_some() && engine.auth.permissions_changed(&session.permissions_seen, [&session.current_db, table_db])
+    caller_to_check(engine, session).is_some() && engine.auth.permissions_changed(&session.permissions_seen,
+        [session.current_db.as_str(), table_db].into_iter().chain(session.permission_databases.lock().unwrap().iter().map(String::as_str)))
 }
 
 /// O DDL esperou uma trava: algo mudou nas permissões desde que ele as conferiu? Sem mudança, não há o que conferir de novo.
@@ -701,8 +703,15 @@ fn scoped<T>(engine: &Engine, session: &mut SessionState, module_db: Option<&str
     let chain = std::mem::replace(&mut session.chain_db, module_db.map(str::to_string));
     let names_db = session.names_db.take();
     let seen = session.permissions_seen.clone();
+    let databases = session.permission_databases.clone();
     let result = run(session);
     session.permissions_seen = seen;
+    if !std::sync::Arc::ptr_eq(&session.permission_databases, &databases) {
+        let current = session.permission_databases.lock().unwrap();
+        databases.lock().unwrap().extend(current.iter().cloned());
+        drop(current);
+        session.permission_databases = databases;
+    }
     session.names_db = names_db;
     session.chain_db = chain;
     restore_db(engine, session, db);
@@ -1437,7 +1446,7 @@ pub(crate) fn check_stmt(engine: &Engine, session: &SessionState, stmt: &Stateme
             for a in actions {
                 match a {
                     AlterTableAction::AddColumn(col) => no_subquery_in_def(std::slice::from_ref(col), &[])?,
-                    AlterTableAction::AddConstraint(tc) => no_subquery_in_def(&[], std::slice::from_ref(tc))?,
+                    AlterTableAction::AddConstraint { constraint, .. } => no_subquery_in_def(&[], std::slice::from_ref(constraint))?,
                     _ => {}
                 }
             }
@@ -1599,7 +1608,7 @@ pub(crate) fn check_stmt(engine: &Engine, session: &SessionState, stmt: &Stateme
                 for a in actions {
                     match a {
                         AlterTableAction::AddColumn(col) => table_def_exprs(std::slice::from_ref(col), &[], &mut exprs),
-                        AlterTableAction::AddConstraint(tc) => table_def_exprs(&[], std::slice::from_ref(tc), &mut exprs),
+                        AlterTableAction::AddConstraint { constraint, .. } => table_def_exprs(&[], std::slice::from_ref(constraint), &mut exprs),
                         _ => {}
                     }
                 }
@@ -2351,17 +2360,21 @@ fn exec_permission(
         PermissionAction::Deny => PermVerb::Deny,
         PermissionAction::Revoke => PermVerb::Revoke { cascade },
     };
-    for p_str in permissions {
-        let perm = Permission::from_str(p_str)?;
+    let perms = permissions.iter().map(|p| Permission::from_str(p)).collect::<CasResult<Vec<_>>>()?;
+    // escopo de servidor: permissao exclusiva de servidor, ou ON LOGIN::x / SERVER ROLE::x
+    let server_target = matches!(class, Some("LOGIN") | Some("SERVER"));
+    let server_scope = |perm: &Permission| (on_object.is_none() && perm.is_server_level()) || server_target;
+    // os dois escopos são gravados em separado: a mistura é recusada antes de gravar qualquer um
+    if perms.iter().any(server_scope) && !perms.iter().all(server_scope) {
+        return Err(sql_err(4620, "All permissions in a grant/deny/revoke statement should be at the same scope (e.g., server or database)"));
+    }
+    let mut entries = Vec::new();
+    let mut server_entries = Vec::new();
+    for perm in perms {
         for grantee in principals {
             let grantee = clean(grantee);
-            // escopo de servidor: permissao exclusiva de servidor, ou ON LOGIN::x / SERVER ROLE::x
-            let server_target = matches!(class, Some("LOGIN") | Some("SERVER"));
-            if (on_object.is_none() && perm.is_server_level()) || server_target {
-                let obj = on_object.map(|o| clean(o.name()));
-                engine
-                    .auth
-                    .apply_server_permission(c, &grantee, perm, obj.as_deref(), verb)?;
+            if server_scope(&perm) {
+                server_entries.push((grantee, perm));
                 continue;
             }
             let (pclass, object) = perm_spec_object(engine, session, class, on_object)?;
@@ -2371,19 +2384,25 @@ fn exec_permission(
                 columns: columns.to_vec(),
                 permission: perm,
             };
-            // Trava o nome do objeto: o ROLLBACK de quem o mudou devolve as permissões dele, e apagaria este GRANT. Só trava quem
-            // pode conceder. ponytail: no schema e no banco não há trava, e o ROLLBACK não desfaz o GRANT.
-            let mut _locks = None;
-            if let (PermClass::Object, Some(object), true) = (spec.class, &spec.object, engine.auth.may_grant(c, db, &spec)) {
-                let (schema, name) = object.split_once('.').unwrap_or(("dbo", object));
-                _locks = Some(crate::lock_objects(engine, session, &[(db.to_string(), schema.to_string(), name.to_string())], |_| Vec::new())?);
-                perm_spec_object(engine, session, class, on_object)?; // pode ter sido apagado durante a espera
-                crate::log_permissions(engine, session.current_txn, db, PermClass::Object, object)?;
-            }
-            engine
-                .auth
-                .apply_permission(c, db, &grantee, &spec, verb, as_principal)?;
+            entries.push((grantee, spec));
         }
+    }
+    if !server_entries.is_empty() {
+        let obj = on_object.map(|o| clean(o.name()));
+        engine.auth.apply_server_permissions(c, &server_entries, obj.as_deref(), verb)?;
+    }
+    if !entries.is_empty() {
+        let mut _locks = None;
+        let object = entries.iter().find_map(|(_, spec)| {
+            (spec.class == PermClass::Object && engine.auth.may_grant(c, db, spec)).then_some(spec.object.as_deref()).flatten()
+        });
+        if let Some(object) = object {
+            let (schema, name) = object.split_once('.').unwrap_or(("dbo", object));
+            _locks = Some(crate::lock_objects(engine, session, &[(db.to_string(), schema.to_string(), name.to_string())], |_| Vec::new())?);
+            perm_spec_object(engine, session, class, on_object)?;
+            crate::log_permissions(engine, session.current_txn, db, PermClass::Object, object)?;
+        }
+        engine.auth.apply_permissions(c, db, &entries, verb, as_principal)?;
     }
     out.message = format!("{:?} permission(s) updated.", action);
     Ok(())
@@ -3075,7 +3094,7 @@ pub(crate) fn exec_crypto(
         return Err(no_perm());
     }
     if matches!(verb, "CREATE" | "ALTER" | "DROP") {
-        cassql_core::det::ensure_writable()?;
+        crate::ensure_session_can_write(engine, session)?;
     }
     let k = keys(engine)?;
     let open_err = || sql_err(15313, "The key is not encrypted using the specified decryptor.");
@@ -3371,8 +3390,11 @@ pub(crate) fn system_proc(
         // Usuário e papel ficam no banco atual; login e papel de servidor, não.
         if matches!(short, "sp_addrolemember" | "sp_droprolemember" | "sp_addrole" | "sp_droprole" | "sp_adduser" | "sp_grantdbaccess" | "sp_revokedbaccess" | "sp_dropuser") {
             crate::check_writable(engine, session, &db)?;
-            crate::settle_aborts(engine, &mut engine.catalog.lock().unwrap())?;
         }
+        let writable_db = || {
+            crate::ensure_session_can_write(engine, session)?;
+            crate::settle_aborts(engine, &mut engine.catalog.lock().unwrap())
+        };
         match short {
             "sp_configure" => {
                 if !engine.auth.has_server_permission(&c, Permission::AlterSettings)
@@ -3385,6 +3407,7 @@ pub(crate) fn system_proc(
             "sp_addsrvrolemember" | "sp_dropsrvrolemember" => {
                 let login = need(get(0, &["loginame"]), "loginame")?;
                 let role = need(get(1, &["rolename"]), "rolename")?;
+                crate::ensure_session_can_write(engine, session)?;
                 engine
                     .auth
                     .add_server_role_member_ex(&c, &role, &login, short == "sp_addsrvrolemember")?;
@@ -3394,6 +3417,7 @@ pub(crate) fn system_proc(
                 let role = need(get(0, &["rolename"]), "rolename")?;
                 let member = need(get(1, &["membername"]), "membername")?;
                 check_alter_role(engine, session, &c, &db, &role, true)?;
+                writable_db()?;
                 if short == "sp_addrolemember" {
                     engine.auth.add_role_member_ex(&db, &role, &member)?;
                 } else {
@@ -3403,6 +3427,7 @@ pub(crate) fn system_proc(
             }
             "sp_changedbowner" => {
                 let login = need(get(0, &["loginame"]), "loginame")?;
+                crate::ensure_session_can_write(engine, session)?;
                 change_database_owner(engine, session, &c, &db, &login)?;
                 Ok(ok_status())
             }
@@ -3411,12 +3436,14 @@ pub(crate) fn system_proc(
                 if !engine.auth.can_manage_principals(&c, &db, false) {
                     return Err(no_perm());
                 }
+                writable_db()?;
                 engine.auth.create_role(&db, &role)?;
                 Ok(ok_status())
             }
             "sp_droprole" => {
                 let role = need(get(0, &["rolename"]), "rolename")?;
                 check_drop_role(engine, session, &c, &db, &role)?;
+                writable_db()?;
                 engine.auth.drop_role_ex(&db, &role)?;
                 Ok(ok_status())
             }
@@ -3430,6 +3457,7 @@ pub(crate) fn system_proc(
                 if let Some(g) = &role {
                     check_alter_role(engine, session, &c, &db, g, true).map_err(|_| no_perm())?;
                 }
+                writable_db()?;
                 engine.auth.create_user_ex(&db, &user, &login, None)?;
                 if let Some(g) = role {
                     engine.auth.add_role_member_ex(&db, &g, &user)?;
@@ -3439,6 +3467,7 @@ pub(crate) fn system_proc(
             "sp_revokedbaccess" | "sp_dropuser" => {
                 let user = need(get(0, &["name_in_db", "name_in_db "]), "name_in_db")?;
                 check_user(engine, session, &c, &db, &user, "drop", true)?;
+                writable_db()?;
                 engine.auth.drop_user_ex(&db, &user)?;
                 Ok(ok_status())
             }
@@ -3449,6 +3478,7 @@ pub(crate) fn system_proc(
                 let login = need(get(0, &["loginame"]), "loginame")?;
                 let pw = param(params, 1, &["passwd"]).map(s).unwrap_or_default();
                 let defdb = get(2, &["defdb"]);
+                crate::ensure_session_can_write(engine, session)?;
                 engine.auth.create_login_ex(&login, &pw, defdb.as_deref(), false, false, false)?;
                 Ok(ok_status())
             }
@@ -3458,6 +3488,7 @@ pub(crate) fn system_proc(
                     return Err(sql_err(15151, cannot_find("login", &login, "drop")));
                 }
                 ensure_not_logged_in(engine, &login)?;
+                crate::ensure_session_can_write(engine, session)?;
                 engine.auth.drop_login_ex(&login)?;
                 Ok(ok_status())
             }
@@ -3468,6 +3499,7 @@ pub(crate) fn system_proc(
                     return Err(sql_err(15151, cannot_find("login", &login, "alter")));
                 }
                 let o = LoginOpts { default_db: Some(defdb), ..Default::default() };
+                crate::ensure_session_can_write(engine, session)?;
                 engine.auth.alter_login(&login, &o, false)?;
                 Ok(ok_status())
             }
@@ -3480,6 +3512,7 @@ pub(crate) fn system_proc(
                     return Err(sql_err(15151, cannot_find("login", &login, "alter")));
                 }
                 let o = LoginOpts { password: Some(new), old_password: old, ..Default::default() };
+                crate::ensure_session_can_write(engine, session)?;
                 engine.auth.alter_login(&login, &o, !manage)?;
                 Ok(ok_status())
             }
@@ -3493,7 +3526,7 @@ pub(crate) fn system_proc(
                         if !engine.auth.is_dbo(&c, &db) {
                             return Err(no_perm());
                         }
-                        cassql_core::det::ensure_writable()?;
+                        crate::ensure_session_can_write(engine, session)?;
                         crate::check_writable(engine, session, &db)?;
                         let user = need(user, "UserNamePattern")?;
                         let login = login.unwrap_or_else(|| user.clone());
@@ -3652,6 +3685,31 @@ pub(crate) fn system_proc(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn deny_no_terceiro_banco_vale_depois_da_espera() {
+        let e = Engine::open(dir("deny_terceiro_banco")).unwrap();
+        let mut sa = sess(&e, "sa", "master");
+        for sql in ["CREATE LOGIN leitor3 WITH PASSWORD='Abc12345', CHECK_POLICY=OFF", "CREATE DATABASE b2", "CREATE DATABASE b3"] {
+            run(&e, &mut sa, sql).unwrap();
+        }
+        let mut b2 = sess(&e, "sa", "b2");
+        run(&e, &mut b2, "CREATE USER leitor3 FOR LOGIN leitor3; CREATE TABLE t(id int); INSERT t VALUES(1); GRANT SELECT ON t TO leitor3").unwrap();
+        let mut b3 = sess(&e, "sa", "b3");
+        run(&e, &mut b3, "CREATE USER leitor3 FOR LOGIN leitor3; CREATE TABLE t(id int); INSERT t VALUES(1); GRANT SELECT ON t TO leitor3").unwrap();
+        run(&e, &mut sa, "CREATE USER leitor3 FOR LOGIN leitor3").unwrap();
+        run(&e, &mut b2, "BEGIN TRAN; ALTER TABLE t ADD v int").unwrap();
+        std::thread::scope(|scope| {
+            let consulta = scope.spawn(|| {
+                run(&e, &mut sess(&e, "leitor3", "master"), "SET LOCK_TIMEOUT 5000; SELECT b.id FROM b2.dbo.t b JOIN b3.dbo.t c ON b.id=c.id")
+            });
+            let esperou = crate::tests::entrou_na_fila(&e, || consulta.is_finished());
+            run(&e, &mut b3, "DENY SELECT ON t TO leitor3").unwrap();
+            run(&e, &mut b2, "COMMIT").unwrap();
+            assert!(esperou);
+            assert_eq!(consulta.join().unwrap().unwrap_err().0, 229);
+        });
+    }
+
     use super::*;
     use crate::{Engine, SessionState};
 
@@ -4834,7 +4892,7 @@ mod tests {
             ("UPDATE s.u SET v = 99 WHERE id = 1", "1,99//1/1"),
             ("DELETE s.u WHERE id = 1", "//1/1"),
             ("INSERT s.u(id, v) VALUES (5, 99)", "1,7|5,99/1/1/1"),
-            ("MERGE s.u AS t USING (SELECT 1 AS id) x ON t.id = x.id WHEN MATCHED THEN UPDATE SET v = 99;", "1,99//1/0"),
+            ("MERGE s.u AS t USING (SELECT 1 AS id) x ON t.id = x.id WHEN MATCHED THEN UPDATE SET v = 99;", "1,99//1/1"),
             // Espera pela tabela só depois de já ter alterado outra.
             ("UPDATE s.w SET v = 99 OUTPUT 5, inserted.v INTO s.u(id, v)", "1,7|5,99/1/99/1"),
         ];

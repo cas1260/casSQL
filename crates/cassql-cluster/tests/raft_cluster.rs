@@ -107,9 +107,9 @@ async fn eleicao_replicacao_failover_e_reinicio() {
     let applied: [_; 3] = std::array::from_fn(|_| Arc::new(Applied::default()));
     let [a, b, c] = &applied;
     let (node1, node2, node3) = tokio::join!(
-        ClusterNode::start(dir.options(17600, 3, 1), a.clone()),
-        ClusterNode::start(dir.options(17600, 3, 2), b.clone()),
-        ClusterNode::start(dir.options(17600, 3, 3), c.clone()),
+        ClusterNode::start(dir.options(17900, 3, 1), a.clone()),
+        ClusterNode::start(dir.options(17900, 3, 2), b.clone()),
+        ClusterNode::start(dir.options(17900, 3, 3), c.clone()),
     );
     let mut nodes = [Some(node1.unwrap()), Some(node2.unwrap()), Some(node3.unwrap())];
     let first = leader(&nodes).await;
@@ -148,7 +148,7 @@ async fn eleicao_replicacao_failover_e_reinicio() {
     wait_for(|| live.clone().all(|(_, node)| node.entries().len() == expected.len())).await;
     assert!(live.clone().all(|(_, node)| node.entries() == expected));
 
-    nodes[first] = Some(ClusterNode::start(dir.options(17600, 3, id), applied[first].clone()).await.unwrap());
+    nodes[first] = Some(ClusterNode::start(dir.options(17900, 3, id), applied[first].clone()).await.unwrap());
     wait_for(|| applied[first].entries().len() == expected.len()).await;
     assert_eq!(applied[first].entries(), expected);
     for node in nodes.into_iter().flatten() {
@@ -162,11 +162,11 @@ async fn no_com_segredo_errado_nao_participa() {
     let a = Arc::new(Applied::default());
     let b = Arc::new(Applied::default());
     let c = Arc::new(Applied::default());
-    let mut wrong = dir.options(17610, 3, 3);
+    let mut wrong = dir.options(17910, 3, 3);
     wrong.secret.reverse();
     let (node1, node2, node3) = tokio::join!(
-        ClusterNode::start(dir.options(17610, 3, 1), a.clone()),
-        ClusterNode::start(dir.options(17610, 3, 2), b.clone()),
+        ClusterNode::start(dir.options(17910, 3, 1), a.clone()),
+        ClusterNode::start(dir.options(17910, 3, 2), b.clone()),
         ClusterNode::start(wrong, c.clone()),
     );
     let healthy = [Some(node1.unwrap()), Some(node2.unwrap())];

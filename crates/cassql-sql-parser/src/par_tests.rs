@@ -865,6 +865,25 @@ fn par_round2_ast_shapes() {
     assert!(matches!(&parse_sql("ALTER SERVER ROLE sysadmin ADD MEMBER l").unwrap()[0], Statement::AlterServerRole { .. }));
 }
 
+#[test]
+fn ledger_ligado_e_recusado() {
+    for sql in [
+        "CREATE TABLE t (id int) WITH (LEDGER = ON)",
+        "CREATE TABLE t (id int) WITH (LEDGER = ON (APPEND_ONLY = ON))",
+        "CREATE TABLE t (id int) WITH (SYSTEM_VERSIONING = ON, LEDGER = ON)",
+        "CREATE TABLE t (id int) WITH LEDGER = ON",
+        "CREATE DATABASE d WITH LEDGER = ON",
+    ] {
+        let statements = parse_sql(sql).unwrap();
+        assert!(matches!(&statements[0], Statement::Throw {
+            error_number: Some(Expr::Literal(Literal::Int(40000))),
+            message: Some(Expr::Literal(Literal::String(message))), ..
+        } if message.contains("LEDGER = ON")), "{sql}: {statements:?}");
+    }
+    assert!(matches!(&parse_sql("CREATE TABLE ledger (ledger int) WITH (LEDGER = OFF)").unwrap()[0], Statement::CreateTable { .. }));
+    assert!(matches!(&parse_sql("CREATE DATABASE ledger WITH LEDGER = OFF").unwrap()[0], Statement::CreateDatabase { .. }));
+}
+
 /// A linha do erro de sintaxe é por thread: duas threads com erros em linhas diferentes não se misturam.
 #[test]
 fn par_error_line_is_thread_local() {

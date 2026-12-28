@@ -119,7 +119,8 @@ impl TdsServerConfig {
 #[derive(Debug, Clone)]
 pub struct ConnectionContext {
     pub peer_addr: String,
-    pub local_port: u16,
+    pub client_socket: Option<SocketAddr>,
+    pub local_socket: Option<SocketAddr>,
     pub require_auth: bool,
     pub tls_enabled: bool,
     pub tls_supported: bool,
@@ -134,7 +135,8 @@ impl Default for ConnectionContext {
     fn default() -> Self {
         Self {
             peer_addr: "127.0.0.1:0".to_string(),
-            local_port: 1433,
+            client_socket: None,
+            local_socket: None,
             require_auth: true,
             tls_enabled: false,
             tls_supported: false,
@@ -538,7 +540,8 @@ impl TdsServer {
                             let tls_acceptor = self.tls_acceptor.clone();
                             let conn_ctx = ConnectionContext {
                                 peer_addr: peer_addr.to_string(),
-                                local_port: self.local_addr.port(),
+                                client_socket: Some(peer_addr),
+                                local_socket: stream.local_addr().ok(),
                                 require_auth: self.config.require_auth,
                                 tls_enabled: false,
                                 tls_supported: tls_acceptor.is_some(),
@@ -907,8 +910,10 @@ struct ConnState {
     entra_session: Option<(String, i32, i64)>,
     cluster: Option<ClusterTds>,
     reset_tokens: Vec<u8>,
+    initial_db: String,
     cluster_connection: Arc<Uuid>,
     cluster_indeterminate: bool,
+    execution_panicked: bool,
 }
 
 impl ConnState {
@@ -926,8 +931,10 @@ impl ConnState {
             entra_session: None,
             cluster: None,
             reset_tokens: Vec::new(),
+            initial_db: "master".into(),
             cluster_connection: Arc::new(Uuid::nil()),
             cluster_indeterminate: false,
+            execution_panicked: false,
         }
     }
 
@@ -1133,7 +1140,7 @@ where
         if (pkt.reset_connection() || pkt.reset_connection_skip_tran()) && (request || state.cluster.is_some()) {
             if !request
                 || (pkt.reset_connection() && pkt.reset_connection_skip_tran()) // o MS-TDS proíbe os dois juntos
-                || (state.cluster.is_some() && pkt.status & cassql_tds::STATUS_IGNORE != 0)
+                || (state.cluster.is_some() && pkt.is_ignore())
             {
                 let message = if state.cluster.is_some() { "Flags de reset incompatíveis no modo Raft." } else { "Flags de reset incompatíveis." };
                 reject_cluster_packet(stream, engine, state, message, rpc).await?;
@@ -1151,9 +1158,13 @@ where
                 reset_cluster_session(state, mode).await
             } else {
                 let session = state.session.as_mut().expect("session checked");
-                reset_session_for_pool(engine, session, pkt.reset_connection_skip_tran()).map(|()| {
+                let previous_db = session.current_db.clone();
+                engine.reset_session(session, pkt.reset_connection_skip_tran(), &state.initial_db).map(|()| {
                     if session.current_txn.is_none() && state.txn_descriptor != [0; 8] {
                         state.reset_tokens.extend_from_slice(&encode_envchange_rollback_tran(std::mem::take(&mut state.txn_descriptor)));
+                    }
+                    if session.current_db != previous_db {
+                        state.reset_tokens.extend_from_slice(&encode_envchange_database(&session.current_db, &previous_db));
                     }
                     state.reset_tokens.extend_from_slice(&ENVCHANGE_RESET_ACK);
                 })
@@ -1169,6 +1180,21 @@ where
                 write_tabular_response(stream, engine, state, &tokens).await?;
                 return Ok(());
             }
+        }
+
+        if pkt.is_ignore() {
+            if request && !ensure_authenticated(stream, engine, ctx, state).await? {
+                return Ok(());
+            }
+            let inxact = if state.session.as_ref().is_some_and(|sess| sess.current_txn.is_some()) {
+                DONE_INXACT
+            } else {
+                0
+            };
+            let done = encode_done_with_status(DONE_ERROR | inxact, 0, 0);
+            write_tabular_response(stream, engine, state, &done).await?;
+            state.reset_tokens.clear();
+            continue;
         }
 
         match pkt.ptype {
@@ -1233,7 +1259,7 @@ where
             }
         }
         state.reset_tokens.clear();
-        if state.cluster_indeterminate {
+        if state.cluster_indeterminate || state.execution_panicked {
             return Ok(());
         }
     }
@@ -1308,8 +1334,10 @@ where
         let now = engine.diag.health_snapshot().captured_at;
         engine.diag.register_connection(ConnectionInfo {
             session_id: sess.session_id as i32,
-            client_net_address: ctx.peer_addr.clone(),
-            local_tcp_port: ctx.local_port,
+            client_net_address: ctx.client_socket.map_or_else(String::new, |a| a.ip().to_canonical().to_string()),
+            client_tcp_port: ctx.client_socket.map(|a| a.port()),
+            local_net_address: ctx.local_socket.map(|a| a.ip().to_canonical().to_string()),
+            local_tcp_port: ctx.local_socket.map_or(0, |a| a.port()),
             protocol_version: format_tds_version(state.negotiated_tds_version),
             encrypt_option: ctx.tls_enabled,
             connect_time: now,
@@ -1763,12 +1791,14 @@ where
         reads: 0,
         writes: 0,
         cpu_time_ms: 0,
-        client_addr: ctx.peer_addr.clone(),
+        client_addr: ctx.client_socket.map_or_else(String::new, |a| a.ip().to_canonical().to_string()),
     });
     engine.diag.register_connection(ConnectionInfo {
         session_id: session.session_id as i32,
-        client_net_address: ctx.peer_addr.clone(),
-        local_tcp_port: ctx.local_port,
+        client_net_address: ctx.client_socket.map_or_else(String::new, |a| a.ip().to_canonical().to_string()),
+        client_tcp_port: ctx.client_socket.map(|a| a.port()),
+        local_net_address: ctx.local_socket.map(|a| a.ip().to_canonical().to_string()),
+        local_tcp_port: ctx.local_socket.map_or(0, |a| a.port()),
         protocol_version: format_tds_version(negotiated_ver),
         encrypt_option: ctx.tls_enabled,
         connect_time: now,
@@ -1811,6 +1841,7 @@ where
 
     state.negotiated_tds_version = negotiated_ver;
     state.authenticated = true;
+    state.initial_db = session.current_db.clone();
     state.session = Some(session);
 
     // Send LOGIN7 reply using the pre-negotiation packet size, then switch to negotiated size.
@@ -1834,14 +1865,14 @@ where
 
 /// TYP: roda o lote fora do worker do tokio e continua lendo o socket; um ATTENTION (botao Cancelar do
 /// SSMS / SqlCommand.Cancel) marca o spid em `cassql_types::cancel`, que WAITFOR e laÃ§os longos consultam.
-/// Devolve a sessao, o resultado e se houve ATTENTION. ponytail: a leitura do pacote pode ser descartada se o
+/// Devolve a sessão, o resultado e os indicadores de ATTENTION e pânico. ponytail: a leitura do pacote pode ser descartada se o
 /// lote terminar antes; so e seguro porque o cliente nao envia nada alem de ATTENTION durante a execucao.
 async fn run_cancelable<S>(
     stream: &mut S,
     engine: &Arc<Engine>,
     mut sess: SessionState,
     job: impl FnOnce(&Engine, &mut SessionState) -> CasResult<ExecResult> + Send + 'static,
-) -> CasResult<(SessionState, CasResult<ExecResult>, bool)>
+) -> CasResult<(SessionState, CasResult<ExecResult>, bool, bool)>
 where
     S: AsyncRead + Unpin,
 {
@@ -1849,7 +1880,7 @@ where
     cassql_types::cancel::clear(spid);
     let eng = engine.clone();
     let mut handle = tokio::task::spawn_blocking(move || {
-        let r = job(&eng, &mut sess);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&eng, &mut sess)));
         (sess, r)
     });
     let (mut attn, mut killed) = (false, false);
@@ -1874,13 +1905,24 @@ where
         }
     };
     cassql_types::cancel::clear(spid);
-    let (sess, mut res) = joined.map_err(|e| CasError::Invalid(format!("execution task failed: {}", e)))?;
+    let (sess, result) = joined.map_err(|e| CasError::Invalid(format!("execution task failed: {}", e)))?;
+    let mut res = match result {
+        Ok(res) => res,
+        Err(_) => {
+            if engine.catalog.is_poisoned() || engine.wal.is_poisoned() || engine.txn.is_poisoned() {
+                tracing::error!(spid, "Pânico durante comando com estado global comprometido; encerrando o servidor para recuperar pelo log");
+                std::process::abort();
+            }
+            tracing::error!(spid, "Pânico durante comando; encerrando a sessão");
+            return Ok((sess, Err(CasError::Sql { number: 50000, message: "Falha interna na execução do comando.".into() }), false, true));
+        }
+    };
     if killed && res.is_err() {
         res = Err(CasError::Sql {
             number: 596, message: "Cannot continue the execution because the session is in the kill state.".into(),
         });
     }
-    Ok((sess, res, attn))
+    Ok((sess, res, attn, false))
 }
 
 /// Lote ou RPC cancelado pelo cliente: sem resultado nem erro, como o SQL Server. Só o aviso da transação que começou ou acabou e o
@@ -1939,9 +1981,10 @@ where
         let sess = state.session.take().expect("session checked");
         let prev_db = sess.current_db.clone();
         let prev_txn = sess.current_txn;
-        let (sess, res, attn) =
+        let (sess, res, attn, panicked) =
             run_cancelable(stream, engine, sess, move |e, s| e.execute_in_session(s, &sql)).await?;
         state.session = Some(sess);
+        state.execution_panicked = panicked;
         (prev_db, prev_txn, res, attn)
     };
 
@@ -2555,9 +2598,10 @@ where
         let prev_db = sess.current_db.clone();
         let prev_txn = sess.current_txn;
         let pn = proc_name.clone();
-        let (sess, res, attn) =
+        let (sess, res, attn, panicked) =
             run_cancelable(stream, engine, sess, move |e, s| e.execute_rpc(s, &pn, &exec_params)).await?;
         state.session = Some(sess);
+        state.execution_panicked = panicked;
         (prev_db, prev_txn, res, attn)
     };
 
@@ -2723,10 +2767,11 @@ where
     };
 
     let mut tokens = Vec::new();
-    let tm_result: CasResult<()> = {
+    let tm_result = (|| -> CasResult<()> {
         let sess = state.session.as_mut().expect("session checked");
         match tm.request_type {
             TmRequestType::BeginXact => {
+                engine.wal.lock().unwrap().ensure_writable()?;
                 if let Some(iso) = tm.isolation_level {
                     sess.isolation_level = iso;
                 }
@@ -2821,7 +2866,7 @@ where
             | TmRequestType::PropagateXact
             | TmRequestType::PromoteXact => Ok(()),
         }
-    };
+    })();
 
     let in_txn = state
         .session
@@ -2835,6 +2880,9 @@ where
             tokens.extend_from_slice(&encode_done_with_status(DONE_FINAL | inxact_flag, 0, 0));
         }
         Err(err) => {
+            if !in_txn && state.txn_descriptor != [0; 8] {
+                tokens.extend_from_slice(&encode_envchange_rollback_tran(std::mem::take(&mut state.txn_descriptor)));
+            }
             let (number, err_state, severity, message) = map_cas_error_to_sql(&err);
             tokens.extend_from_slice(&encode_error_full(
                 number,
@@ -2896,23 +2944,6 @@ fn allocate_txn_descriptor(txn_id: Option<cassql_core::TxnId>, next_seq: &mut u6
     let val = *next_seq;
     *next_seq = next_seq.wrapping_add(1).max(1);
     val.to_le_bytes()
-}
-
-/// Com erro no ROLLBACK a transação continua aberta: quem chama tem de fechar a conexão.
-fn reset_session_for_pool(engine: &Engine, sess: &mut SessionState, skip_tran: bool) -> CasResult<()> {
-    if !skip_tran && sess.current_txn.is_some() {
-        engine.execute_in_session_strict(sess, "ROLLBACK TRANSACTION")?;
-    }
-    // sp_reset_connection solta a trava de sessão com os dois bits; a de transação só sem o skip.
-    engine.txn.lock().unwrap().lock_manager().release_all(cassql_exec::procedural::session_applock_owner(sess.session_id));
-    sess.variables.clear();
-    sess.temp_tables.clear();
-    sess.identity_insert_table = None;
-    sess.lock_timeout = -1;
-    sess.last_rowcount = 0;
-    sess.last_error = 0;
-    sess.catch_error = None;
-    Ok(())
 }
 
 async fn reset_cluster_session(state: &mut ConnState, mode: ClusterResetMode) -> CasResult<()> {
@@ -3130,6 +3161,53 @@ impl AsyncWrite for TdsPreloginTlsStream {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn panico_no_comando_solta_a_transacao() {
+        let dir = TempDataDir::new("panico-comando");
+        let engine = Arc::new(Engine::open(dir.0.clone()).unwrap());
+        let mut sess = engine.new_session();
+        engine.execute_in_session_strict(&mut sess, "CREATE TABLE r(id int PRIMARY KEY); BEGIN TRAN; INSERT r VALUES(1)").unwrap();
+        let (mut servidor, _cliente) = tokio::io::duplex(128);
+        let (mut sess, r, attn, panicked) = run_cancelable(&mut servidor, &engine, sess,
+            |_, _| panic!("pânico de teste sem trava global")).await.unwrap();
+        assert!(panicked && !attn && r.is_err());
+        engine.close_session(&mut sess);
+        let mut verifica = engine.new_session();
+        let linhas = engine.execute_in_session_strict(&mut verifica, "SET LOCK_TIMEOUT 0; INSERT r VALUES(1); SELECT id FROM r").unwrap();
+        assert_eq!(linhas.rows, [["1"]]);
+        engine.close_session(&mut verifica);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn panico_com_catalogo_preso_encerra_e_recupera() {
+        const CHILD_DIR: &str = "CASSQL_TEST_PT10_PANIC_DIR";
+        if let Some(dir) = std::env::var_os(CHILD_DIR) {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                let engine = Arc::new(Engine::open(PathBuf::from(dir)).unwrap());
+                let mut sess = engine.new_session();
+                engine.execute_in_session_strict(&mut sess, "CREATE TABLE r(id int PRIMARY KEY); INSERT r VALUES(1); BEGIN TRAN; INSERT r VALUES(2)").unwrap();
+                let (mut servidor, _cliente) = tokio::io::duplex(128);
+                let _ = run_cancelable(&mut servidor, &engine, sess, |engine, _| {
+                    let _catalogo = engine.catalog.lock().unwrap();
+                    eprintln!("pânico com catálogo adquirido");
+                    panic!("pânico de teste com trava global");
+                }).await;
+            });
+            return;
+        }
+
+        let dir = TempDataDir::new("panico-catalogo");
+        let filho = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "server::tests::panico_com_catalogo_preso_encerra_e_recupera", "--nocapture"])
+            .env(CHILD_DIR, &dir.0).output().unwrap();
+        assert!(!filho.status.success());
+        assert!(String::from_utf8_lossy(&filho.stderr).contains("pânico com catálogo adquirido"));
+        let mut engine = Engine::open(dir.0.clone()).unwrap();
+        assert_eq!(engine.execute("SELECT id FROM r").unwrap().rows, [["1"]]);
+        assert_eq!(engine.execute("DBCC CHECKDB").unwrap().rows.last().and_then(|r| r.last()).map(String::as_str), Some("OK"));
+    }
+
     /// ChangeCipherSpec e Finished são duas escritas do mesmo voo. Em dois pacotes TDS que chegam juntos, como atrás do gateway,
     /// o SqlClient lê só o primeiro e recusa o handshake.
     #[tokio::test]
@@ -3335,6 +3413,40 @@ mod tests {
         assert_eq!(session.trancount, 1);
         assert_eq!(state.txn_descriptor, 12u64.to_le_bytes());
         assert!(session.prepared_stmts.is_empty());
+
+        // O laço já teria enviado os avisos dos resets acima.
+        state.reset_tokens.clear();
+        let dir = TempDataDir::new("raft-ignore");
+        let engine = Arc::new(Engine::open(dir.0.clone()).unwrap());
+        let mut session = engine.new_session();
+        session.current_txn = Some(cassql_core::TxnId(12));
+        session.trancount = 1;
+        state.authenticated = true;
+        state.session = Some(session);
+        let ctx = ConnectionContext::default();
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (mut server, mut client) = tokio::io::duplex(4096);
+        let mut pending = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut batch = lote("INSERT INTO r VALUES (1)");
+        batch[..22].copy_from_slice(&encode_all_headers(state.txn_descriptor, 1));
+        let (served, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                run_packet_loop(&mut server, &engine, &ctx, &mut shutdown_rx, &mut state, &mut pending, deadline),
+                async move {
+                    let (batch_type, ignore) = (PacketType::SqlBatch, cassql_tds::STATUS_IGNORE);
+                    enviar_dois_pacotes(&mut client, batch_type, 0, &batch, batch_type, ignore).await;
+                    let reply = read_packet_async(&mut client).await.unwrap();
+                    assert_eq!(reply.data, encode_done_with_status(DONE_ERROR | DONE_INXACT, 0, 0));
+
+                    enviar_dois_pacotes(&mut client, batch_type, cassql_tds::STATUS_RESET_CONNECTION, &batch, batch_type, ignore).await;
+                    let tokens = scan_tokens(&read_packet_async(&mut client).await.unwrap().data);
+                    assert!(tokens.iter().any(|t| matches!(t, DecodedToken::Error { number: 40510, .. })), "{tokens:?}");
+                }
+            )
+        }).await.unwrap();
+        served.unwrap();
+        assert_eq!(state.session.as_ref().unwrap().current_txn, Some(cassql_core::TxnId(12)));
     }
 
     #[test]
@@ -3433,7 +3545,7 @@ mod tests {
             let mut session = engine.new_session();
             let mut shown = |sql: &str| engine.execute_in_session_strict(&mut session, sql).unwrap().rows;
             assert_eq!(shown("SET LOCK_TIMEOUT 0; SELECT @@LOCK_TIMEOUT"), [["0"]]);
-            reset_session_for_pool(&engine, &mut session, skip_tran).unwrap();
+            engine.reset_session(&mut session, skip_tran, "master").unwrap();
             assert_eq!(session.lock_timeout, -1, "skip_tran {skip_tran}");
         }
     }
@@ -3455,7 +3567,7 @@ mod tests {
         for skip_tran in [false, true] {
             let mut session = engine.new_session();
             engine.execute_in_session_strict(&mut session, "EXEC sp_getapplock 'pool', 'Exclusive', 'Session'").unwrap();
-            reset_session_for_pool(&engine, &mut session, skip_tran).unwrap();
+            engine.reset_session(&mut session, skip_tran, "master").unwrap();
             assert_eq!(codigo(&engine, "pool"), 0, "skip_tran {skip_tran}: a trava de sessão sobreviveu ao reset");
             engine.close_session(&mut session);
         }
@@ -3481,22 +3593,22 @@ mod tests {
             assert!(!espera.is_finished() && std::time::Instant::now() < limite, "ninguém entrou na fila");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        reset_session_for_pool(&engine, &mut session, true).unwrap();
+        engine.reset_session(&mut session, true, "master").unwrap();
         let (devolvido, durou) = espera.join().unwrap();
-        assert_eq!(devolvido, 0);
+        assert_eq!(devolvido, 1);
         assert!(durou.as_secs() < 3, "o reset não acordou quem esperava: {durou:?}");
 
         let mut session = engine.new_session();
         engine.execute_in_session_strict(&mut session,
             "EXEC sp_getapplock 'junto', 'Exclusive', 'Session'; BEGIN TRAN; EXEC sp_getapplock 'tran', 'Exclusive', 'Transaction'").unwrap();
-        reset_session_for_pool(&engine, &mut session, true).unwrap();
+        engine.reset_session(&mut session, true, "master").unwrap();
         assert_eq!(codigo(&engine, "junto"), 0, "com transação mantida, a trava de sessão tem de sair");
         let sql = "DECLARE @r int; EXEC @r = sp_getapplock 'tran', 'Exclusive', 'Transaction', 0; SELECT @r";
         let mut outra = engine.new_session();
         let bloqueada = engine.execute_in_session_strict(&mut outra, sql).unwrap().typed_rows[0][0].to_i64().unwrap();
         engine.close_session(&mut outra);
         assert_eq!(bloqueada, -1, "skip_tran soltou a trava da transação");
-        reset_session_for_pool(&engine, &mut session, false).unwrap();
+        engine.reset_session(&mut session, false, "master").unwrap();
         let mut outra = engine.new_session();
         let livre = engine.execute_in_session_strict(&mut outra, sql).unwrap().typed_rows[0][0].to_i64().unwrap();
         engine.close_session(&mut outra);
@@ -3512,6 +3624,29 @@ mod tests {
         wire.extend_from_slice(data);
         stream.write_all(&wire).await.unwrap();
         scan_tokens(&read_packet_async(stream).await.unwrap().data)
+    }
+
+    async fn enviar_dois_pacotes(
+        stream: &mut (impl AsyncWrite + Unpin),
+        primeiro_tipo: PacketType,
+        primeiro_status: u8,
+        data: &[u8],
+        ultimo_tipo: PacketType,
+        ultimo_status: u8,
+    ) {
+        use tokio::io::AsyncWriteExt;
+
+        let mut wire = cassql_tds::PacketHeader {
+            ptype: primeiro_tipo as u8, status: primeiro_status,
+            length: u16::try_from(PACKET_HEADER_SIZE + data.len()).unwrap(),
+            spid: 0, packet_id: 1, window: 0,
+        }.encode().to_vec();
+        wire.extend_from_slice(data);
+        wire.extend_from_slice(&cassql_tds::PacketHeader {
+            ptype: ultimo_tipo as u8, status: STATUS_EOM | ultimo_status,
+            length: PACKET_HEADER_SIZE as u16, spid: 0, packet_id: 2, window: 0,
+        }.encode());
+        stream.write_all(&wire).await.unwrap();
     }
 
     fn lote(sql: &str) -> Vec<u8> {
@@ -3568,8 +3703,211 @@ mod tests {
         res.result_sets[0].rows.iter().map(|r| r[0].clone()).collect()
     }
 
+    #[tokio::test]
+    async fn lote_cancelado_no_envio_nao_executa() {
+        let senha = cassql_auth::AuthManager::generate_random_sa_password();
+        let (_dir, engine, addr, shutdown_tx, handle) = spawn_test_server("lote-ignore", &senha).await;
+        let mut sem_login = TcpStream::connect(addr).await.unwrap();
+        do_prelogin(&mut sem_login).await;
+        let batch = PacketType::SqlBatch;
+        enviar_dois_pacotes(&mut sem_login, batch, 0, &lote("SELECT 1"), batch, cassql_tds::STATUS_IGNORE).await;
+        let tokens = scan_tokens(&read_packet_async(&mut sem_login).await.unwrap().data);
+        assert!(tokens.iter().any(|t| matches!(t, DecodedToken::Error { number: 18456, .. })), "{tokens:?}");
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        do_prelogin(&mut stream).await;
+        do_login7(&mut stream, "sa", &senha, "master").await;
+        let setup = send_sql_batch(&mut stream, "CREATE TABLE r (id INT PRIMARY KEY)").await;
+        assert!(sem_erro(&scan_tokens(&setup.data)));
+        let insert = "INSERT INTO r VALUES (1); ";
+        let rpc = encode_rpc_request(&RpcRequest {
+            headers: AllHeaders { outstanding_request_count: 1, ..Default::default() },
+            proc: RpcProc::Special(SpecialProcId::SpExecuteSql),
+            option_flags: 0,
+            params: vec![RpcParam {
+                name: String::new(), status_flags: 0, sql_type: SqlType::NVarChar { max: Some(4000) },
+                value: SqlValue::String(insert.into()),
+            }],
+        });
+        for (ptype, data) in [(PacketType::SqlBatch, lote(insert)), (PacketType::Rpc, rpc)] {
+            enviar_dois_pacotes(&mut stream, ptype, 0, &data, ptype, cassql_tds::STATUS_IGNORE).await;
+            let reply = read_packet_async(&mut stream).await.unwrap();
+            assert_eq!(reply.data, encode_done_with_status(DONE_ERROR, 0, 0), "{ptype:?}: {:?}", scan_tokens(&reply.data));
+            assert!(linhas(&engine).is_empty(), "{ptype:?}");
+        }
+        let tm = PacketType::TransactionManager;
+        let begin = pedir(&mut stream, tm, 0, &pedido_tm(TmRequestType::BeginXact)).await;
+        assert_eq!(avisos(&begin), [ENVCHANGE_BEGIN_TRAN]);
+        let commit = pedido_tm(TmRequestType::CommitXact);
+        enviar_dois_pacotes(&mut stream, tm, 0, &commit, tm, cassql_tds::STATUS_IGNORE).await;
+        let reply = read_packet_async(&mut stream).await.unwrap();
+        assert_eq!(reply.data, encode_done_with_status(DONE_ERROR | DONE_INXACT, 0, 0));
+        let done = pedir(&mut stream, tm, 0, &commit).await;
+        assert!(sem_erro(&done) && avisos(&done) == [ENVCHANGE_COMMIT_TRAN], "{done:?}");
+        drop(stream);
+        shutdown_tx.send(true).unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn lote_cancelado_no_envio_ainda_faz_o_reset() {
+        let (_dir, engine, addr, shutdown_tx, handle) = spawn_test_server("reset-ignore", "PoolPass!123").await;
+        let mut stream = conexao_usada(addr).await;
+        assert!(!trava_livre(&engine));
+        let batch = PacketType::SqlBatch;
+        enviar_dois_pacotes(&mut stream, batch, cassql_tds::STATUS_RESET_CONNECTION,
+            &lote("INSERT INTO r VALUES (2); "), batch, cassql_tds::STATUS_IGNORE).await;
+        let reply = read_packet_async(&mut stream).await.unwrap();
+        let tokens = scan_tokens(&reply.data);
+        assert_eq!(avisos(&tokens), [ENVCHANGE_ROLLBACK_TRAN, 18]);
+        let done = encode_done_with_status(DONE_ERROR, 0, 0);
+        assert!(reply.data.ends_with(&done) && sem_erro(&tokens), "{tokens:?}");
+        assert!(trava_livre(&engine));
+        assert!(linhas(&engine).is_empty());
+        let next = send_sql_batch(&mut stream, "SELECT 1").await;
+        let tokens = scan_tokens(&next.data);
+        assert!(sem_erro(&tokens) && avisos(&tokens).is_empty(), "{tokens:?}");
+        drop(stream);
+        shutdown_tx.send(true).unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn tipo_de_pacote_que_muda_no_meio_fecha_a_conexao() {
+        let senha = cassql_auth::AuthManager::generate_random_sa_password();
+        let (_dir, engine, addr, shutdown_tx, handle) = spawn_test_server("tipo-pacote", &senha).await;
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        do_prelogin(&mut stream).await;
+        do_login7(&mut stream, "sa", &senha, "master").await;
+        let setup = send_sql_batch(&mut stream, "CREATE TABLE r (id INT PRIMARY KEY)").await;
+        assert!(sem_erro(&scan_tokens(&setup.data)));
+        enviar_dois_pacotes(&mut stream, PacketType::SqlBatch, 0,
+            &lote("INSERT INTO r VALUES (1); "), PacketType::Attention, 0).await;
+        let reply = tokio::time::timeout(Duration::from_secs(5), read_packet_async(&mut stream)).await.unwrap();
+        assert!(reply.is_err(), "{reply:?}");
+        assert!(linhas(&engine).is_empty());
+        shutdown_tx.send(true).unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
     async fn temporaria_sumiu(stream: &mut TcpStream) -> bool {
         !sem_erro(&scan_tokens(&send_sql_batch(stream, "SELECT * FROM #t").await.data))
+    }
+
+    #[tokio::test]
+    async fn reset_do_pool_volta_ao_estado_do_logon() {
+        let senha = cassql_auth::AuthManager::generate_random_sa_password();
+        let (_dir, engine, addr, shutdown_tx, handle) = spawn_test_server("reset-estado", &senha).await;
+        let mut setup = engine.new_session();
+        let chave = cassql_auth::AuthManager::generate_random_sa_password();
+        for sql in ["CREATE DATABASE InicioPool", "CREATE DATABASE OutroPool", "USE OutroPool",
+            "CREATE TABLE numerada (id INT IDENTITY PRIMARY KEY, v INT)"] {
+            engine.execute_in_session_strict(&mut setup, sql).unwrap();
+        }
+        let senha_chave = chave.replace('\'', "''");
+        engine.execute_in_session_strict(&mut setup, &format!(
+            "CREATE MASTER KEY ENCRYPTION BY PASSWORD = '{senha_chave}'; \
+            CREATE SYMMETRIC KEY k WITH ALGORITHM = AES_256 ENCRYPTION BY PASSWORD = '{senha_chave}'",
+        )).unwrap();
+        engine.close_session(&mut setup);
+
+        let batch = PacketType::SqlBatch;
+        let estado = "SELECT DB_NAME(), @@DATEFIRST, CONVERT(date, '01/02/2026'), \
+            CURSOR_STATUS('global','cur_pool'), SCOPE_IDENTITY(), @@IDENTITY; DBCC USEROPTIONS";
+        for bit in [cassql_tds::STATUS_RESET_CONNECTION, cassql_tds::STATUS_RESET_CONNECTION_SKIP_TRAN] {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            do_prelogin(&mut stream).await;
+            let login = do_login7(&mut stream, "sa", &senha, "iniciopool").await;
+            assert!(scan_tokens(&login.data).iter().any(|t| matches!(t, DecodedToken::LoginAck)));
+            let baseline = send_sql_batch(&mut stream, estado).await.data;
+            assert!(sem_erro(&scan_tokens(&baseline)));
+            let sujar = format!("USE OutroPool; INSERT INTO numerada (v) VALUES (1); \
+                OPEN SYMMETRIC KEY k DECRYPTION BY PASSWORD = '{senha_chave}'; \
+                DECLARE cur_pool CURSOR GLOBAL FOR SELECT id FROM numerada; OPEN cur_pool; \
+                SET LANGUAGE british; SET DATEFORMAT dmy; SET DATEFIRST 2; SET NOCOUNT ON; \
+                SET XACT_ABORT ON; SET ROWCOUNT 1; SET TEXTSIZE 8192; SET LOCK_TIMEOUT 5");
+            for sql in [&sujar, "CREATE PROCEDURE #p AS SELECT 42",
+                "DECLARE @h int; EXEC sp_prepare @h OUTPUT, NULL, N'SELECT 42'; IF @h <> 1 THROW 50000, 'handle inicial inválido', 1",
+                "IF ENCRYPTBYKEY(KEY_GUID('k'), 'x') IS NULL THROW 50000, 'chave não abriu', 1; SET IMPLICIT_TRANSACTIONS ON"] {
+                let response = send_sql_batch(&mut stream, sql).await;
+                assert!(sem_erro(&scan_tokens(&response.data)), "falha ao preparar estado do pool");
+            }
+            let reset = pedir(&mut stream, batch, bit, &lote("SELECT 1")).await;
+            assert!(sem_erro(&reset) && avisos(&reset).contains(&18), "{reset:?}");
+            let current = send_sql_batch(&mut stream, estado).await.data;
+            assert_eq!(current, baseline, "banco, identidade, cursor, data ou opções mudaram; bit {bit:#x}");
+            let check = send_sql_batch(&mut stream, "USE OutroPool; IF ENCRYPTBYKEY(KEY_GUID('k'), 'x') IS NOT NULL THROW 50000, 'chave sobreviveu', 1").await;
+            assert!(sem_erro(&scan_tokens(&check.data)));
+            for (sql, numero) in [("EXEC #p", 2812), ("EXEC sp_execute 1", 8179)] {
+                let response = send_sql_batch(&mut stream, sql).await;
+                assert!(scan_tokens(&response.data).iter().any(|t| matches!(t, DecodedToken::Error { number, .. } if *number == numero)), "{sql}");
+            }
+            let prepared = send_sql_batch(&mut stream,
+                "DECLARE @h int; EXEC sp_prepare @h OUTPUT, NULL, N'SELECT 43'; IF @h <> 2 THROW 50000, 'handle foi reutilizado', 1").await;
+            assert!(sem_erro(&scan_tokens(&prepared.data)));
+        }
+        shutdown_tx.send(true).unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn reset_do_pool_mantem_isolamento_e_transacao() {
+        let (_dir, engine, addr, shutdown_tx, handle) = spawn_test_server("reset-isolamento", "PoolPass!123").await;
+        let mut stream = conexao_usada(addr).await;
+        let estado = "DBCC USEROPTIONS; SELECT @@TRANCOUNT";
+        let isol = send_sql_batch(&mut stream, "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE").await;
+        assert!(sem_erro(&scan_tokens(&isol.data)));
+        let baseline = send_sql_batch(&mut stream, estado).await;
+        let sujo = send_sql_batch(&mut stream, "SET XACT_ABORT ON; SET NOCOUNT ON; SET DATEFIRST 1").await;
+        assert!(sem_erro(&scan_tokens(&sujo.data)));
+        let reset = pedir(&mut stream, PacketType::SqlBatch, cassql_tds::STATUS_RESET_CONNECTION_SKIP_TRAN, &lote("SELECT 1")).await;
+        assert!(sem_erro(&reset) && avisos(&reset) == [18]);
+        let atual = send_sql_batch(&mut stream, estado).await;
+        assert_eq!(atual.data, baseline.data, "opções ou transação não voltaram ao estado esperado");
+        let done = pedir(&mut stream, PacketType::TransactionManager, 0, &pedido_tm(TmRequestType::CommitXact)).await;
+        assert!(sem_erro(&done) && avisos(&done) == [ENVCHANGE_COMMIT_TRAN], "{done:?}");
+        assert_eq!(linhas(&engine), [SqlValue::I32(1)]);
+        shutdown_tx.send(true).unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn reset_do_pool_com_execute_as_fecha_a_conexao() {
+        let (_dir, engine, addr, shutdown_tx, handle) = spawn_test_server("reset-execute-as", "PoolPass!123").await;
+        let mut stream = conexao_usada(addr).await;
+        let setup = send_sql_batch(&mut stream, "EXECUTE AS USER = 'dbo'").await;
+        assert!(sem_erro(&scan_tokens(&setup.data)));
+        let tokens = pedir(&mut stream, PacketType::SqlBatch, cassql_tds::STATUS_RESET_CONNECTION,
+            &lote("INSERT INTO r VALUES (2)")).await;
+        assert!(matches!(tokens.first(), Some(DecodedToken::Error { number: 18059, .. })), "{tokens:?}");
+        assert!(avisos(&tokens).is_empty());
+        assert!(read_packet_async(&mut stream).await.is_err());
+        assert!(linhas(&engine).is_empty());
+        shutdown_tx.send(true).unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn reset_do_pool_com_banco_apagado_fecha_a_conexao() {
+        let senha = cassql_auth::AuthManager::generate_random_sa_password();
+        let (_dir, engine, addr, shutdown_tx, handle) = spawn_test_server("reset-banco-apagado", &senha).await;
+        let mut admin = engine.new_session();
+        engine.execute_in_session_strict(&mut admin, "CREATE DATABASE InicioPool").unwrap();
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        do_prelogin(&mut stream).await;
+        let login = do_login7(&mut stream, "sa", &senha, "InicioPool").await;
+        assert!(scan_tokens(&login.data).iter().any(|t| matches!(t, DecodedToken::LoginAck)));
+        let mudou = send_sql_batch(&mut stream, "USE master; CREATE TABLE r (id INT PRIMARY KEY)").await;
+        assert!(sem_erro(&scan_tokens(&mudou.data)));
+        engine.execute_in_session_strict(&mut admin, "DROP DATABASE InicioPool").unwrap();
+        let tokens = pedir(&mut stream, PacketType::SqlBatch, cassql_tds::STATUS_RESET_CONNECTION,
+            &lote("INSERT INTO r VALUES (2)")).await;
+        assert!(!sem_erro(&tokens) && avisos(&tokens).is_empty(), "{tokens:?}");
+        assert!(read_packet_async(&mut stream).await.is_err());
+        assert!(linhas(&engine).is_empty());
+        engine.close_session(&mut admin);
+        shutdown_tx.send(true).unwrap();
+        handle.await.unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -3661,24 +3999,92 @@ mod tests {
 
     /// Com o log de transações suspenso não há como desfazer: a conexão fecha, e ninguém herda a transação.
     #[tokio::test]
+    async fn erro_em_transaction_manager_tem_resposta() {
+        let (_dir, _, addr, shutdown, handle) = spawn_test_server("tm-erro", "PoolPass!123").await;
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        do_prelogin(&mut stream).await;
+        do_login7(&mut stream, "sa", "PoolPass!123", "master").await;
+        for (tipo, codigo) in [(TmRequestType::CommitXact, 3902), (TmRequestType::SaveXact, 102)] {
+            let resposta = pedir(&mut stream, PacketType::TransactionManager, 0, &pedido_tm(tipo)).await;
+            assert!(resposta.iter().any(|t| matches!(t, DecodedToken::Error { number, .. } if *number == codigo)), "{resposta:?}");
+            assert!(sem_erro(&scan_tokens(&send_sql_batch(&mut stream, "SELECT 1").await.data)));
+        }
+        shutdown.send_replace(true);
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn endereco_da_conexao_e_o_real() {
+        for (escuta, cliente, ip) in [("0.0.0.0", "127.0.0.1", "127.0.0.1"), ("::", "::1", "::1")] {
+            let dir = TempDataDir::new("endereco-tds");
+            let engine = Arc::new(Engine::open(dir.0.clone()).unwrap());
+            engine.auth.alter_login_password("sa", "PoolPass!123").unwrap();
+            let (server, bound) = TdsServer::bind(engine.clone(), TdsServerConfig {
+                listen_addr: escuta.into(), port: 0, ..Default::default()
+            }).await.unwrap();
+            let (stop, shutdown) = watch::channel(false);
+            let handle = tokio::spawn(async move { server.run_until_shutdown(shutdown).await });
+            let dst = SocketAddr::new(cliente.parse().unwrap(), bound.port());
+            let mut stream = TcpStream::connect(dst).await.unwrap();
+            let client_port = stream.local_addr().unwrap().port();
+            do_prelogin(&mut stream).await;
+            do_login7(&mut stream, "sa", "PoolPass!123", "master").await;
+            let conns = engine.diag.list_connections();
+            assert_eq!(conns.len(), 1);
+            assert_eq!(conns[0].client_net_address, ip);
+            assert_eq!(conns[0].local_net_address.as_deref(), Some(ip));
+            assert_eq!(conns[0].client_tcp_port, Some(client_port));
+            assert_eq!(conns[0].local_tcp_port, bound.port());
+            let sql = format!("IF NOT EXISTS (SELECT 1 FROM sys.dm_exec_connections WHERE session_id=@@SPID \
+                AND client_net_address='{ip}' AND local_net_address='{ip}' AND client_tcp_port={client_port} AND local_tcp_port={} \
+                AND client_net_address=CONNECTIONPROPERTY('client_net_address') AND client_tcp_port=CONNECTIONPROPERTY('client_tcp_port') \
+                AND local_net_address=CONNECTIONPROPERTY('local_net_address') AND local_tcp_port=CONNECTIONPROPERTY('local_tcp_port')) \
+                THROW 50000, 'conexão divergente', 1; \
+                IF NOT EXISTS (SELECT 1 FROM sys.sysprocesses WHERE spid=@@SPID AND net_address='{ip}') THROW 50000, 'endereço divergente', 1;", bound.port());
+            let got = scan_tokens(&send_sql_batch(&mut stream, &sql).await.data);
+            assert!(sem_erro(&got), "{got:?}");
+            stop.send_replace(true);
+            handle.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
     #[cfg(windows)]
     async fn reset_do_pool_pelo_tds_com_log_suspenso_fecha_a_conexao() {
-        let (dir, engine, addr, shutdown_tx, handle) = spawn_test_server("pool-log", "PoolPass!123").await;
-        let mut stream = conexao_usada(addr).await;
-        let mut outra = engine.new_session();
-        engine.execute_in_session_strict(&mut outra, "CREATE TABLE y (id INT)").unwrap();
-        let preso = std::fs::OpenOptions::new().write(true).open(dir.0.join("caswal.log")).unwrap();
-        preso.try_lock().unwrap();
-        assert!(engine.execute_in_session_strict(&mut outra, "INSERT INTO y VALUES (1)").is_err());
-        drop(preso);
-        engine.close_session(&mut outra);
+        let rpc = encode_rpc_request(&RpcRequest {
+            headers: AllHeaders { transaction_descriptor: [0; 8], outstanding_request_count: 1, total_length: 22 },
+            proc: RpcProc::Special(SpecialProcId::SpExecuteSql), option_flags: 0,
+            params: vec![RpcParam { name: String::new(), status_flags: 0, sql_type: SqlType::NVarChar { max: Some(4000) },
+                value: SqlValue::String("INSERT INTO r VALUES (2)".into()) }],
+        });
+        for (tipo, data) in [(PacketType::SqlBatch, lote("INSERT INTO r VALUES (2)")), (PacketType::Rpc, rpc),
+            (PacketType::TransactionManager, pedido_tm(TmRequestType::BeginXact)),
+            (PacketType::TransactionManager, pedido_tm(TmRequestType::CommitXact))]
+        {
+            for bit in [cassql_tds::STATUS_RESET_CONNECTION, cassql_tds::STATUS_RESET_CONNECTION_SKIP_TRAN] {
+                let (dir, engine, addr, shutdown, handle) = spawn_test_server("pool-log", "PoolPass!123").await;
+                let mut stream = conexao_usada(addr).await;
+                let mut outra = engine.new_session();
+                engine.execute_in_session_strict(&mut outra, "CREATE TABLE y (id INT)").unwrap();
+                let preso = std::fs::OpenOptions::new().write(true).open(dir.0.join("caswal.log")).unwrap();
+                preso.try_lock().unwrap();
+                assert!(engine.execute_in_session_strict(&mut outra, "INSERT INTO y VALUES (1)").is_err());
+                drop(preso);
+                engine.close_session(&mut outra);
 
-        let tokens = pedir(&mut stream, PacketType::SqlBatch, cassql_tds::STATUS_RESET_CONNECTION, &lote("SELECT id FROM r")).await;
-        assert!(!sem_erro(&tokens) && avisos(&tokens).is_empty(), "o reset que falhou não pode ser confirmado: {tokens:?}");
-        assert!(read_packet_async(&mut stream).await.is_err(), "a conexão tinha de fechar");
-        assert!(linhas(&engine).is_empty(), "linha não confirmada ficou visível");
-        let _ = shutdown_tx.send(true);
-        handle.await.unwrap().unwrap();
+                let tokens = pedir(&mut stream, tipo, bit, &data).await;
+                if bit == cassql_tds::STATUS_RESET_CONNECTION {
+                    assert!(!sem_erro(&tokens) && avisos(&tokens).is_empty(), "{tipo:?}: {tokens:?}");
+                    assert!(read_packet_async(&mut stream).await.is_err(), "{tipo:?}: a conexão deveria fechar");
+                } else {
+                    assert!(!sem_erro(&tokens) && avisos(&tokens) == [18], "{tipo:?}: {tokens:?}");
+                    assert!(sem_erro(&scan_tokens(&send_sql_batch(&mut stream, "SELECT 1").await.data)));
+                }
+                assert!(linhas(&engine).is_empty(), "linha não confirmada ficou visível");
+                shutdown.send_replace(true);
+                handle.await.unwrap().unwrap();
+            }
+        }
     }
 
     async fn spawn_test_server(

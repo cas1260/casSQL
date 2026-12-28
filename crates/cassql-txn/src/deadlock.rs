@@ -130,14 +130,22 @@ impl WaitForGraph {
     /// Detects a directed cycle reachable from `start`.
     /// Returns `(cycle_nodes, closing_resource)` where `cycle_nodes` is ordered along the wait chain.
     pub fn find_cycle_from(&self, start: TxnId) -> Option<(Vec<TxnId>, String)> {
+        self.find_cycle_from_owner(start, &|txn| txn)
+    }
+
+    fn find_cycle_from_owner(&self, start: TxnId, owner: &impl Fn(TxnId) -> TxnId) -> Option<(Vec<TxnId>, String)> {
         let mut path: Vec<TxnId> = Vec::new();
         let mut on_stack: HashMap<TxnId, usize> = HashMap::new();
         let mut visited: HashSet<TxnId> = HashSet::new();
-        self.dfs(start, &mut path, &mut on_stack, &mut visited)
+        self.dfs(start, &mut path, &mut on_stack, &mut visited, owner)
     }
 
     /// Detects any directed cycle anywhere in the wait-for graph.
     pub fn detect_any_cycle(&self) -> Option<(Vec<TxnId>, String)> {
+        self.detect_any_cycle_with_owner(&|txn| txn)
+    }
+
+    fn detect_any_cycle_with_owner(&self, owner: &impl Fn(TxnId) -> TxnId) -> Option<(Vec<TxnId>, String)> {
         let mut visited: HashSet<TxnId> = HashSet::new();
         let mut nodes: Vec<TxnId> = self.edges.keys().copied().collect();
         nodes.sort_by_key(|t| t.0);
@@ -147,7 +155,7 @@ impl WaitForGraph {
             }
             let mut path = Vec::new();
             let mut on_stack = HashMap::new();
-            if let Some(found) = self.dfs(start, &mut path, &mut on_stack, &mut visited) {
+            if let Some(found) = self.dfs(start, &mut path, &mut on_stack, &mut visited, owner) {
                 return Some(found);
             }
         }
@@ -160,6 +168,7 @@ impl WaitForGraph {
         path: &mut Vec<TxnId>,
         on_stack: &mut HashMap<TxnId, usize>,
         visited: &mut HashSet<TxnId>,
+        owner: &impl Fn(TxnId) -> TxnId,
     ) -> Option<(Vec<TxnId>, String)> {
         let idx = path.len();
         path.push(node);
@@ -172,12 +181,13 @@ impl WaitForGraph {
             ordered.sort_by_key(|(h, _)| h.0);
 
             for (next, res) in ordered {
+                let next = owner(next);
                 if let Some(&cycle_start) = on_stack.get(&next) {
                     let cycle = path[cycle_start..].to_vec();
                     return Some((cycle, res.clone()));
                 }
                 if !visited.contains(&next) {
-                    if let Some(found) = self.dfs(next, path, on_stack, visited) {
+                    if let Some(found) = self.dfs(next, path, on_stack, visited, owner) {
                         return Some(found);
                     }
                 }
@@ -196,6 +206,8 @@ impl WaitForGraph {
 pub struct DeadlockDetector {
     graph: WaitForGraph,
     txn_info: HashMap<TxnId, TxnDeadlockInfo>,
+    owners: HashMap<TxnId, u16>,
+    session_waiters: HashMap<u16, TxnId>,
     reports: Vec<DeadlockReport>,
 }
 
@@ -220,6 +232,12 @@ impl DeadlockDetector {
         self.register_txn(txn_id, priority);
     }
 
+    pub fn register_session(&mut self, txn_id: TxnId, spid: u16) {
+        if spid != 0 {
+            self.owners.insert(txn_id, spid);
+        }
+    }
+
     pub fn record_log_work(&mut self, txn_id: TxnId, delta: u64) {
         let entry = self
             .txn_info
@@ -229,21 +247,31 @@ impl DeadlockDetector {
     }
 
     pub fn unregister_txn(&mut self, txn_id: TxnId) {
-        self.graph.remove_txn(txn_id);
+        self.remove_edges(txn_id);
         self.txn_info.remove(&txn_id);
+        self.owners.remove(&txn_id);
     }
 
     pub fn add_wait(&mut self, waiter: TxnId, holders: &[TxnId], resource: impl Into<String>) {
+        if let Some(&spid) = self.owners.get(&waiter) {
+            self.session_waiters.insert(spid, waiter);
+        }
         self.graph
             .set_waits(waiter, holders.iter().copied(), resource);
     }
 
     pub fn remove_waiter(&mut self, waiter: TxnId) {
+        if let Some(spid) = self.owners.get(&waiter) {
+            if self.session_waiters.get(spid) == Some(&waiter) {
+                self.session_waiters.remove(spid);
+            }
+        }
         self.graph.remove_waiter(waiter);
     }
 
     /// Removes the edges from and to `txn_id`, which stays registered.
     pub fn remove_edges(&mut self, txn_id: TxnId) {
+        self.remove_waiter(txn_id);
         self.graph.remove_txn(txn_id);
     }
 
@@ -274,14 +302,19 @@ impl DeadlockDetector {
     /// Checks for a deadlock cycle involving `waiter`. If detected, chooses the victim,
     /// records a `DeadlockReport`, and returns it.
     pub fn detect_for(&mut self, waiter: TxnId) -> Option<DeadlockReport> {
-        let (cycle, resource) = self.graph.find_cycle_from(waiter)?;
+        let (cycle, resource) = self.graph.find_cycle_from_owner(waiter, &|holder| self.waiting_owner(holder))?;
         Some(self.build_and_record_report(cycle, resource))
     }
 
     /// Scans the entire wait-for graph for any deadlock cycle.
     pub fn detect(&mut self) -> Option<DeadlockReport> {
-        let (cycle, resource) = self.graph.detect_any_cycle()?;
+        let (cycle, resource) = self.graph.detect_any_cycle_with_owner(&|holder| self.waiting_owner(holder))?;
         Some(self.build_and_record_report(cycle, resource))
+    }
+
+    /// A sessão executa um comando por vez. Siga o dono que espera, mesmo quando outro dono da sessão tem a trava.
+    fn waiting_owner(&self, holder: TxnId) -> TxnId {
+        self.owners.get(&holder).and_then(|spid| self.session_waiters.get(spid)).copied().unwrap_or(holder)
     }
 
     fn build_and_record_report(&mut self, cycle: Vec<TxnId>, resource: String) -> DeadlockReport {
