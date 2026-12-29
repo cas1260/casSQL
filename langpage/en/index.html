@@ -38,7 +38,7 @@ if(c?c==='en':!(navigator.languages||[navigator.language]).some(l=>/^pt/i.test(l
 <meta name="twitter:card" content="summary_large_image">
 <script type="application/ld+json">
 {"@context":"https://schema.org","@graph":[
-{"@type":"SoftwareApplication","name":"casSQL","url":"https://cassql.pages.dev/en/","image":"https://cassql.pages.dev/og.png","description":"Open source relational database written in Rust, compatible with the MS-TDS protocol and the T-SQL language of Microsoft SQL Server.","applicationCategory":"DeveloperApplication","applicationSubCategory":"Database","operatingSystem":"Windows, macOS, Linux","softwareVersion":"0.2.3","license":"https://opensource.org/licenses/MIT","downloadUrl":"https://github.com/cas1260/casSQL/releases/latest","offers":{"@type":"Offer","price":"0","priceCurrency":"BRL"},"author":{"@id":"#autor"},"sameAs":["https://github.com/cas1260/casSQL"]},
+{"@type":"SoftwareApplication","name":"casSQL","url":"https://cassql.pages.dev/en/","image":"https://cassql.pages.dev/og.png","description":"Open source relational database written in Rust, compatible with the MS-TDS protocol and the T-SQL language of Microsoft SQL Server.","applicationCategory":"DeveloperApplication","applicationSubCategory":"Database","operatingSystem":"Windows, macOS, Linux","softwareVersion":"0.2.4","license":"https://opensource.org/licenses/MIT","downloadUrl":"https://github.com/cas1260/casSQL/releases/latest","offers":{"@type":"Offer","price":"0","priceCurrency":"BRL"},"author":{"@id":"#autor"},"sameAs":["https://github.com/cas1260/casSQL"]},
 {"@type":"Person","@id":"#autor","name":"Cleber Almeida Soares","email":"mailto:cas1260@gmail.com","url":"https://github.com/cas1260"},
 {"@type":"FAQPage","inLanguage":"en","mainEntity":[
 {"@type":"Question","name":"What is casSQL?","acceptedAnswer":{"@type":"Answer","text":"An open source relational database, written in Rust, that implements the MS-TDS protocol and the T-SQL language of Microsoft SQL Server. To tools and drivers, it presents itself as SQL Server 2025."}},
@@ -389,7 +389,7 @@ footer a:hover{text-decoration:underline;color:#262626}
     </details>
   </div>
 </header>
-<p class="news"><strong>casSQL 0.2.3 is out.</strong> Fixes for <code>MERGE</code>, locking, connections, recovery, permissions and Linux packages. <a href="https://github.com/cas1260/casSQL/blob/main/README.en.md#what-changed-from-022-to-023" rel="noopener">See what changed</a></p>
+<p class="news"><strong>casSQL 0.2.4 is out.</strong> Service Broker, C# on the server (CLR) and Ledger. <a href="#novidades">See what changed</a></p>
 
 <main id="conteudo">
 <section class="hero" aria-labelledby="titulo">
@@ -398,7 +398,7 @@ footer a:hover{text-decoration:underline;color:#262626}
     <h1 id="titulo">casSQL</h1>
     <p class="lead">The open source relational database, written in Rust, that speaks SQL Server's MS-TDS protocol and T-SQL language. Your tools, drivers and scripts connect to it with no changes.</p>
     <div class="ctas">
-      <a class="btn pri" href="#download"><svg aria-hidden="true"><use href="#down"/></svg>Download v0.2.3</a>
+      <a class="btn pri" href="#download"><svg aria-hidden="true"><use href="#down"/></svg>Download v0.2.4</a>
       <a class="btn sec" href="https://github.com/cas1260/casSQL" rel="noopener"><svg aria-hidden="true"><use href="#gh"/></svg>View on GitHub</a>
     </div>
     <div class="glass">
@@ -681,10 +681,90 @@ Bruno    <span class="n"> 80.00</span>  <span class="n">2</span>
 <section id="novidades" aria-labelledby="t-nov">
   <div class="wrap">
     <div class="head">
+      <span class="eyebrow">What's new in 0.2.4</span>
+      <h2 id="t-nov">Service Broker, C# on the server and Ledger</h2>
+      <p class="lead">Message queues, C# code and tamper-evident tables, straight from T-SQL. Plus fixes to types, temporary tables, permissions and the cluster.</p>
+      <nav class="lead" style="margin-top:16px" aria-label="What's new by version">Versions: <a href="#novidades">0.2.4</a> · <a href="#novidades-023">0.2.3</a> · <a href="#novidades-022">0.2.2</a> · <a href="#novidades-021">0.2.1</a> · <a href="#novidades-020">0.2.0</a> · <a href="#novidades-011">0.1.1</a> · <a href="#novidades-010">0.1.0</a></nav>
+    </div>
+    <div class="nov">
+        <article class="card">
+          <h3>Service Broker</h3>
+          <ul class="ck">
+            <li>Queues, services and conversations with <code>SEND</code>, <code>RECEIVE</code> and <code>WAITFOR</code></li>
+            <li>Within a database, between databases and between casSQL servers, with mutual TLS</li>
+            <li>The message is part of the transaction: <code>ROLLBACK</code> returns it to the queue</li>
+            <li>Internal activation: the queue calls your procedure</li>
+            <li><a href="https://github.com/cas1260/casSQL/blob/main/docs/SERVICE_BROKER.md" rel="noopener">Service Broker guide (in Portuguese)</a></li>
+          </ul>
+        </article>
+        <article class="card">
+          <h3>C# on the server (CLR)</h3>
+          <ul class="ck">
+            <li>Functions, procedures, aggregates, triggers and column types in C#</li>
+            <li>The code runs in a separate, isolated process with no network access</li>
+            <li>Only assemblies an administrator marked as trusted can run</li>
+            <li>Uses the .NET 10 Runtime, installed separately on the server</li>
+            <li><a href="https://github.com/cas1260/casSQL/blob/main/docs/CLR.md" rel="noopener">CLR guide (in Portuguese)</a></li>
+          </ul>
+        </article>
+        <article class="card">
+          <h3>Ledger</h3>
+          <ul class="ck">
+            <li>Every row written joins a chain of SHA-256 hashes</li>
+            <li>Append-only or updatable tables, with history and a view</li>
+            <li>Verification shows whether the data was tampered with</li>
+            <li>Keep the digest outside the server to compare later</li>
+            <li><a href="https://github.com/cas1260/casSQL/blob/main/docs/LEDGER.md" rel="noopener">Ledger guide (in Portuguese)</a></li>
+          </ul>
+        </article>
+        <article class="card">
+          <h3>Permissions and auditing</h3>
+          <ul class="ck">
+            <li>Database <code>GRANT</code>, <code>DENY</code> and <code>REVOKE</code> write the permission and its audit event together</li>
+            <li>Dedicated permissions for Service Broker, CLR and Ledger</li>
+            <li><code>ROLLBACK</code> also restores users, roles and permissions</li>
+            <li><code>sys.dm_exec_query_stats</code> requires <code>VIEW SERVER STATE</code></li>
+          </ul>
+        </article>
+        <article class="card">
+          <h3>Cluster and casStudio</h3>
+          <ul class="ck">
+            <li>Raft cluster with Service Broker, CLR and Ledger commands; in a cluster, C# runs once, on the leader</li>
+            <li>A node recovered from a crash shuts down normally again</li>
+            <li>casStudio with folders for Service Broker and ledger tables</li>
+            <li>casStudio with an assembly menu, digest and Ledger verification</li>
+          </ul>
+        </article>
+        <article class="card">
+          <h3>T-SQL fixes</h3>
+          <ul class="ck">
+            <li>A computed column has the type of its expression</li>
+            <li><code>SET @x</code> and <code>SELECT @x</code> convert to the type of the variable</li>
+            <li><code>#temp</code> tables check keys on <code>UPDATE</code> and follow <code>ROLLBACK</code></li>
+            <li><code>CAST</code> and <code>CONVERT</code> between text and binary use the SQL Server encoding</li>
+            <li><code>ALTER INDEX ... DISABLE</code> on tables outside a cluster</li>
+          </ul>
+        </article>
+        <article class="card">
+          <h3>When you upgrade</h3>
+          <ul class="ck">
+            <li>Stop the server and copy the data folder before installing</li>
+            <li>A folder that uses Service Broker, CLR, Ledger or the new permissions cannot go back to 0.2.3</li>
+            <li>In a cluster, upgrade every node before using a new feature</li>
+            <li>Existing databases start with Service Broker turned off</li>
+            <li><a href="https://github.com/cas1260/casSQL/blob/main/CHANGELOG.md" rel="noopener">Read the changelog before upgrading (in Portuguese)</a></li>
+          </ul>
+        </article>
+    </div>
+  </div>
+</section>
+
+<section id="novidades-023" aria-labelledby="t-nov23">
+  <div class="wrap">
+    <div class="head">
       <span class="eyebrow">What's new in 0.2.3</span>
-      <h2 id="t-nov">MERGE with triggers, locking and package fixes</h2>
+      <h2 id="t-nov23">MERGE with triggers, locking and package fixes</h2>
       <p class="lead">A bug-fix release: <code>MERGE</code>, constraints, locking, connections, recovery, permissions and Linux packages.</p>
-      <nav class="lead" style="margin-top:16px" aria-label="What's new by version">Versions: <a href="#novidades">0.2.3</a> · <a href="#novidades-022">0.2.2</a> · <a href="#novidades-021">0.2.1</a> · <a href="#novidades-020">0.2.0</a> · <a href="#novidades-011">0.1.1</a> · <a href="#novidades-010">0.1.0</a></nav>
     </div>
     <div class="nov">
         <article class="card">
@@ -1000,7 +1080,7 @@ Bruno    <span class="n"> 80.00</span>  <span class="n">2</span>
 <section id="download" aria-labelledby="t-dl">
   <div class="wrap">
     <div class="head">
-      <span class="eyebrow">Download · v0.2.3</span>
+      <span class="eyebrow">Download · v0.2.4</span>
       <h2 id="t-dl">Get started with casSQL today</h2>
       <p class="lead">Native installers with a system service, portable packages and SHA-256 checksums in every release.</p>
     </div>
@@ -1008,26 +1088,26 @@ Bruno    <span class="n"> 80.00</span>  <span class="n">2</span>
       <div class="card">
         <h3>Windows x64</h3>
         <p>Graphical installer with a native service and casStudio.</p>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.3/casSQL-0.2.3-x86_64-setup.exe">Installer <small>.exe</small></a>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.3/casSQL-0.2.3-x86_64.zip">Portable <small>.zip</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.4/casSQL-0.2.4-x86_64-setup.exe">Installer <small>.exe</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.4/casSQL-0.2.4-x86_64.zip">Portable <small>.zip</small></a>
       </div>
       <div class="card">
         <h3>macOS</h3>
         <p>Universal: Intel and Apple Silicon. Not signed by Apple: open it with right-click → Open.</p>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.3/casSQL-0.2.3-universal.dmg">Disk image <small>.dmg</small></a>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.3/casSQL-0.2.3-universal.pkg">Apple installer <small>.pkg</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.4/casSQL-0.2.4-universal.dmg">Disk image <small>.dmg</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.4/casSQL-0.2.4-universal.pkg">Apple installer <small>.pkg</small></a>
       </div>
       <div class="card">
         <h3>Linux</h3>
         <p>x86-64 with glibc 2.39 or newer (Ubuntu 24.04+). systemd unit and a dedicated user.</p>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.3/cassql_0.2.3_amd64.deb">Debian and Ubuntu <small>.deb</small></a>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.3/cassql-0.2.3-1.x86_64.rpm">Fedora, RHEL and openSUSE <small>.rpm</small></a>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.3/cassql-0.2.3-amd64-linux.tar.gz">Portable <small>.tar.gz</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.4/cassql_0.2.4_amd64.deb">Debian and Ubuntu <small>.deb</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.4/cassql-0.2.4-1.x86_64.rpm">Fedora, RHEL and openSUSE <small>.rpm</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.4/cassql-0.2.4-amd64-linux.tar.gz">Portable <small>.tar.gz</small></a>
       </div>
       <div class="card">
         <h3>Docker</h3>
         <p>Ready-made image on <a href="https://hub.docker.com/r/webfinan/cassql" rel="noopener">Docker Hub</a>, for 64-bit Intel/AMD: only the engine and the command line. Change the password.</p>
-<pre>docker run -d --name cassql -p 127.0.0.1:1433:1433 -e CASSQL_SA_PASSWORD='MyStrongPassword!2026' -v cassql_data:/var/lib/cassql webfinan/cassql:0.2.3</pre>
+<pre>docker run -d --name cassql -p 127.0.0.1:1433:1433 -e CASSQL_SA_PASSWORD='MyStrongPassword!2026' -v cassql_data:/var/lib/cassql webfinan/cassql:0.2.4</pre>
         <a class="f" href="https://github.com/cas1260/casSQL/blob/main/README.en.md#docker" rel="noopener">Docker guide <small>Compose and TLS</small></a>
       </div>
     </div>
