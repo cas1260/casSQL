@@ -389,7 +389,7 @@ pub fn parse_script(sql: &str, line_offset: usize) -> Vec<Value> {
 // ------------------------------------------------------------------ roteador
 
 fn fail(e: impl std::fmt::Display) -> Value {
-    json!({"ok": false, "error": e.to_string()})
+    json!({"ok": false, "error": crate::i18n::tr(&e.to_string())})
 }
 
 fn merge(v: Value) -> Value {

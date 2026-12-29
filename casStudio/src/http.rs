@@ -28,7 +28,7 @@ pub struct Resp {
 
 impl Resp {
     pub fn text(status: u16, t: &str) -> Resp {
-        Resp { status, ctype: "text/plain; charset=utf-8", body: t.as_bytes().to_vec() }
+        Resp { status, ctype: "text/plain; charset=utf-8", body: crate::i18n::tr(t).into_bytes() }
     }
     pub fn json(v: &serde_json::Value) -> Resp {
         Resp { status: 200, ctype: "application/json; charset=utf-8", body: serde_json::to_vec(v).unwrap_or_else(|_| b"{\"ok\":false,\"error\":\"erro interno\"}".to_vec()) }
@@ -194,7 +194,7 @@ impl Server {
             }
             let ok = if rest == "bye" { tok_ok(query_param(&req.query, "t").as_deref()) } else { tok_ok(req.headers.get("x-studio-token").map(String::as_str)) };
             if !ok {
-                return Resp::json(&serde_json::json!({"ok": false, "error": "Token de sessão inválido."})).with_status(403);
+                return Resp::json(&serde_json::json!({"ok": false, "error": crate::i18n::tr("Token de sessão inválido.")})).with_status(403);
             }
             return h(req).await;
         }

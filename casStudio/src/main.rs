@@ -7,6 +7,7 @@ mod assets;
 mod batches;
 mod exec;
 mod http;
+mod i18n;
 #[cfg(test)]
 mod itest;
 #[allow(dead_code)]
@@ -86,10 +87,11 @@ fn parse_server(s: &str) -> (String, u16) {
 }
 
 fn say(s: &str) {
-    let _ = writeln!(std::io::stdout(), "{s}");
+    let _ = writeln!(std::io::stdout(), "{}", i18n::tr(s));
 }
 
 fn fatal(dir: &std::path::Path, msg: &str) -> ! {
+    let msg = &i18n::tr(msg);
     let _ = writeln!(std::io::stderr(), "casstudio: {msg}");
     let _ = store::write_atomic(&dir.join("last-error.txt"), msg.as_bytes());
     std::process::exit(1);

@@ -307,7 +307,7 @@ export const functionsChildren = () => [F('functions-table', 'Funções com Valo
 export const typesChildren = () => [F('types-system', 'Tipos de Dados do Sistema'), F('types-udt', 'Tipos de Dados Definidos pelo Usuário'),
   F('types-table', 'Tipos de Tabela Definidos pelo Usuário'), F('types-clr', 'Tipos Definidos pelo Usuário'), F('xml-schemas', 'Coleções de Esquemas XML')];
 export const storageChildren = () => [F('fulltext', 'Catálogos de Texto Completo'), F('partition-schemes', 'Esquemas de Partição'), F('partition-functions', 'Funções de Partição')];
-export const dbSecurityChildren = () => [F('users', 'Usuários'), F('roles', 'Funções'), F('schemas', 'Esquemas'), F('asym-keys', 'Chaves Assimétricas'),
+export const dbSecurityChildren = () => [F('users', 'Usuários'), F('roles', 'Fun\u00e7\u00f5es'), F('schemas', 'Esquemas'), F('asym-keys', 'Chaves Assimétricas'),
   F('certificates', 'Certificados'), F('sym-keys', 'Chaves Simétricas'), WARN('Chaves de Criptografia de Banco de Dados'),
   F('db-audit-specs', 'Especificações de Auditoria do Banco de Dados'), F('security-policies', 'Políticas de Segurança')];
 export const rolesChildren = () => [F('db-roles', 'Funções de Banco de Dados'), F('app-roles', 'Funções de Aplicativo')];

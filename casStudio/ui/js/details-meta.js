@@ -11,7 +11,7 @@ export function fmtDate(v) {
 export function fmtKb(kb) {
   if (kb == null || kb === '' || isNaN(Number(kb))) return '';
   const n = Number(kb);
-  return n >= 1024 ? (n / 1024).toFixed(2).replace('.', ',') + ' MB' : n + ' KB';
+  return n >= 1024 ? (n / 1024).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2, useGrouping: false }) + ' MB' : n + ' KB';
 }
 
 const OBJECT_ITEMS = new Set(['table', 'view', 'synonym', 'procedure', 'function', 'sequence', 'rule', 'default']);

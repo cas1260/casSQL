@@ -22,7 +22,8 @@ pub fn get(path: &str) -> Option<Vec<u8>> {
             return std::fs::read(std::path::Path::new(&dir).join(&rel)).ok();
         }
     }
-    ASSETS.iter().find(|(p, _)| *p == rel).map(|(_, b)| b.to_vec())
+    let en: &[(&str, &[u8])] = if crate::i18n::english() { ASSETS_EN } else { &[] };
+    en.iter().chain(ASSETS).find(|(p, _)| *p == rel).map(|(_, b)| b.to_vec())
 }
 
 pub fn mime(path: &str) -> &'static str {

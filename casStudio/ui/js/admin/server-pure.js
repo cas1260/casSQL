@@ -291,7 +291,7 @@ export function fmtLogSize(bytes) {
   if (bytes == null || bytes === '') return '';
   let n = Number(bytes), i = 0;
   while (n >= 1024 && i < 3) { n /= 1024; i++; }
-  return `${i ? n.toFixed(1).replace('.', ',') : n} ${['B', 'KB', 'MB', 'GB'][i]}`;
+  return `${i ? n.toLocaleString('pt-BR', { minimumFractionDigits: 1, maximumFractionDigits: 1, useGrouping: false }) : n} ${['B', 'KB', 'MB', 'GB'][i]}`;
 }
 
 /** f = {archive, date ('MM/DD/AAAA  hh:mm'), size (bytes)}; data e tamanho são opcionais. */

@@ -87,7 +87,7 @@ function pieNode(sec) {
     p.setAttribute('fill', col); p.setAttribute('stroke', 'var(--bg)'); p.setAttribute('stroke-width', '1');
     const t = document.createElementNS('http://www.w3.org/2000/svg', 'title'); t.textContent = `${it.label}: ${fmtKb(it.value)}`; p.append(t);
     svg.append(p);
-    legend.append(h('div', { class: 'adm-pie-row' }, h('span', { class: 'adm-sw', style: `background:${col}` }), h('span', null, `${it.label}: ${fmtKb(it.value)} (${(sl[i].frac * 100).toFixed(1).replace('.', ',')}%)`)));
+    legend.append(h('div', { class: 'adm-pie-row' }, h('span', { class: 'adm-sw', style: `background:${col}` }), h('span', null, `${it.label}: ${fmtKb(it.value)} (${(sl[i].frac * 100).toLocaleString('pt-BR', { minimumFractionDigits: 1, maximumFractionDigits: 1 })}%)`)));
   });
   el.append(svg, legend);
   return el;

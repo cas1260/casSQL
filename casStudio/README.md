@@ -15,6 +15,11 @@ Instalação: vem no instalador completo do casSQL e, desde a `0.2.5`, num insta
 
 Desenvolvimento: `CASSTUDIO_UI_DIR=casStudio/ui cargo run -p casstudio` serve a UI direto do disco.
 
+**Idioma:** português ou inglês, nesta ordem: variável `CASSTUDIO_LANG`, `language.txt` na pasta de configuração e
+`language.txt` ao lado do executável, gravado pelo instalador do Windows. O fonte é em português. Na compilação, o
+`build.rs` troca os literais dos `.js` pelos de `en.tsv` (formato no início de `i18n_build.rs`), e os textos do backend
+ficam em `src/i18n.rs`. Texto sem tradução aparece em português. `CASSTUDIO_UI_DIR` serve sempre o fonte.
+
 ---
 
 ## Layout e donos

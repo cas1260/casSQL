@@ -144,16 +144,12 @@ fn msg_json(kind: &str, m: &ServerMsg, batch: u32, abs_line: i64) -> Value {
 }
 
 fn local_msg(kind: &str, text: &str, number: i64, severity: u8, batch: u32) -> Value {
-    json!({"kind": kind, "text": text, "number": number, "severity": severity, "state": 0,
+    json!({"kind": kind, "text": crate::i18n::tr(text), "number": number, "severity": severity, "state": 0,
         "line": 0, "abs_line": 0, "proc": "", "server": "", "batch": batch})
 }
 
 fn rows_text(n: u64) -> String {
-    if n == 1 {
-        "(1 linha afetada)".to_string()
-    } else {
-        format!("({n} linhas afetadas)")
-    }
+    crate::i18n::tr(&if n == 1 { "(1 linha afetada)".to_string() } else { format!("({n} linhas afetadas)") })
 }
 
 #[derive(Default)]
@@ -300,7 +296,7 @@ fn fail(conn: &Conn, sess: &mut Session, job: &Job, c: &mut Ctx, text: &str, hel
     }
     match held {
         Some(mut m) => {
-            m["text"] = json!(t);
+            m["text"] = json!(crate::i18n::tr(&t));
             job.push_msg(m);
         }
         None => job.push_msg(local_msg("error", &t, 0, 20, c.batch_no)),

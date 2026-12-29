@@ -300,7 +300,7 @@ export const dirName = (p) => { const m = /^(.*)[\\/][^\\/]*$/.exec(String(p || 
 const APP_NAME = 'cas Management Studio - Consulta';
 const { h, icon, clear } = UI || {};
 const MSG_DONE = 'Consulta executada com êxito.';
-const reConnLost = /conex[ãa]o|connection|conn\b|n[ãa]o encontrad|unknown|encerrad|closed/i;
+const reConnLost = /conex[ãa]o|connection|conn\b|n[ãa]o encontrad|not found|unknown|encerrad|closed/i;
 
 /** Opções da consulta com todos os campos preenchidos (os SET ausentes em `q` assumem o padrão da conexão). */
 export function ensureDefaults(q) {

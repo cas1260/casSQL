@@ -79,6 +79,7 @@
 - **Logs de erros reais:** `sp_readerrorlog` e `xp_readerrorlog` leem o log do servidor e o do Agent, com filtro de texto, período e ordem. `sp_enumerrorlogs` lista os arquivos, e `sp_cycle_errorlog` e `sp_cycle_agent_errorlog` começam outro.
 - **Instalador só do casStudio:** para Windows, macOS e Linux, sem servidor nem serviço. Veja [Só o casStudio](#só-o-casstudio).
 - **casStudio:** relatórios de maior consumo e de consultas em regressão, Repositório de Consultas nas propriedades do banco e logs arquivados.
+- **Idioma:** no Windows, o idioma escolhido no instalador, português ou inglês, vale também no casStudio e no configurador do serviço. Veja [Idioma do casStudio](#idioma-do-casstudio).
 
 **Correções:**
 
@@ -485,6 +486,8 @@ casSQL-0.2.5-x86_64-setup.exe /VERYSILENT /TYPE=tools
 
 Com `/GENERATEPASSWORD` em modo silencioso, a senha gerada fica em `<destino>\sa-password.txt`. **Guarde-a e apague o arquivo.**
 
+Em modo silencioso, `/LANG=english` ou `/LANG=brazilianportuguese` define o idioma do instalador e do casStudio.
+
 > **Serviço sem wrapper.** Desde a `v0.1.1`, o `cassql.exe` implementa o protocolo de serviço do Windows: `sc.exe create` e `sc.exe start` funcionam direto, sem WinSW. Com o `cassql.exe` da `v0.1.0` isso falha com o erro 1053. `cassql-cli service-config --os windows` imprime os comandos `sc.exe` prontos; o passo a passo está em [`docs/OPERACAO_E_RESTORE.md`](docs/OPERACAO_E_RESTORE.md). O instalador continua usando o WinSW.
 
 ### macOS
@@ -531,6 +534,18 @@ Desde a `0.2.5`, toda versão tem também um instalador só do cas Management St
 | Fedora / RHEL / openSUSE | `casstudio-<versão>-1.x86_64.rpm` |
 
 O instalador completo já traz o casStudio como opção: não é preciso instalar os dois.
+
+### Idioma do casStudio
+
+No Windows, vale o idioma escolhido ao abrir o instalador, no completo e no só do casStudio. Os pacotes do macOS e do Linux não perguntam o idioma e abrem em português. Para mudar em qualquer sistema, grave `en` ou `pt-BR` no arquivo `language.txt` da sua pasta de configuração e abra o casStudio de novo:
+
+| Sistema | Arquivo |
+| :--- | :--- |
+| Windows | `%APPDATA%\casStudio\language.txt` |
+| macOS | `~/Library/Application Support/casStudio/language.txt` |
+| Linux | `~/.config/casstudio/language.txt` |
+
+Esse arquivo vale mais que a escolha do instalador, e a variável `CASSTUDIO_LANG` vale mais que os dois. O idioma muda só a interface: o servidor continua com `us_english`, e parte das mensagens próprias dele segue em português.
 
 ### Pacote portável
 

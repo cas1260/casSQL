@@ -57,7 +57,7 @@ export const api = {
       try {
         p = await api.poll(job, cursor, 400);
       } catch (e) {
-        if (/n[ãa]o encontrad|unknown job/i.test(e.message)) throw e;
+        if (/n[ãa]o encontrad|not found|unknown job/i.test(e.message)) throw e;
         await sleep(300);
         continue;
       }

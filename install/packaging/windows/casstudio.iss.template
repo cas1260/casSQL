@@ -32,7 +32,7 @@ OutputDir=@OUTDIR@
 OutputBaseFilename=@OUTNAME@
 SetupIconFile=@ASSETS@\studio.ico
 WizardStyle=modern
-ShowLanguageDialog=auto
+ShowLanguageDialog=yes
 Compression=lzma2/max
 SolidCompression=yes
 ArchitecturesAllowed=x64compatible
@@ -58,6 +58,10 @@ english.DesktopTask=Create a desktop shortcut
 english.SqlTask=Open .sql files with cas Management Studio
 english.OpenStudio=Open cas Management Studio
 english.LinkComment=casSQL administration and queries
+brazilianportuguese.SqlType=Script SQL (cas Management Studio)
+english.SqlType=SQL script (cas Management Studio)
+brazilianportuguese.LangCode=pt-BR
+english.LangCode=en
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:DesktopTask}"
@@ -72,7 +76,7 @@ Source: "@ASSETS@\studio.ico";       DestDir: "{app}"; Flags: ignoreversion
 ; Identificador diferente do "casStudio.sql" do instalador completo: desinstalar um
 ; não tira a associação do outro.
 Root: HKA; Subkey: "Software\Classes\.sql\OpenWithProgids"; ValueType: string; ValueName: "casStudioApp.sql"; ValueData: ""; Flags: uninsdeletevalue; Tasks: sqlassoc
-Root: HKA; Subkey: "Software\Classes\casStudioApp.sql"; ValueType: string; ValueName: ""; ValueData: "Script SQL (cas Management Studio)"; Flags: uninsdeletekey; Tasks: sqlassoc
+Root: HKA; Subkey: "Software\Classes\casStudioApp.sql"; ValueType: string; ValueName: ""; ValueData: "{cm:SqlType}"; Flags: uninsdeletekey; Tasks: sqlassoc
 Root: HKA; Subkey: "Software\Classes\casStudioApp.sql\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\studio.ico"; Tasks: sqlassoc
 Root: HKA; Subkey: "Software\Classes\casStudioApp.sql\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\casstudio.exe"" ""%1"""; Tasks: sqlassoc
 
@@ -81,6 +85,7 @@ Filename: "{app}\casstudio.exe"; Description: "{cm:OpenStudio}"; Flags: postinst
 
 ; Sem [Icons], como em cassql.iss.template: ele pode travar em "Criando atalhos...".
 [UninstallDelete]
+Type: files; Name: "{app}\language.txt"
 Type: files; Name: "{autoprograms}\{#MyAppName}.lnk"
 Type: files; Name: "{autodesktop}\{#MyAppName}.lnk"; Tasks: desktopicon; Check: DesktopLinkIsOurs
 
@@ -118,6 +123,9 @@ begin
     DesktopFree := not FileExists(DesktopLink());
   if CurStep = ssPostInstall then
   begin
+    { O casStudio lê o idioma daqui. }
+    if not SaveStringToFile(ExpandConstant('{app}\language.txt'), CustomMessage('LangCode'), False) then
+      Log('casStudio: não foi possível gravar language.txt.');
     AddShortcut(ExpandConstant('{autoprograms}\{#MyAppName}.lnk'));
     if WizardIsTaskSelected('desktopicon') and DesktopFree then
       AddShortcut(DesktopLink());

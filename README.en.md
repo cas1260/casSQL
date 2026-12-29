@@ -10,7 +10,7 @@
 
 > **Alpha / Beta.** Today it is suited to development, staging, automation and light workloads. **Do not use it as the only home of data you cannot afford to lose:** recovery has been tested with process crashes, but not with a physical power cut, and there are still known limits. Read the [Known limitations](#known-limitations) before deciding.
 
-The linked documents (changelog, compatibility matrix, operations guide) are in Portuguese, and so are the casStudio interface and some server messages.
+The linked documents (changelog, compatibility matrix, operations guide) are in Portuguese, and so are some server messages.
 
 ---
 
@@ -81,6 +81,7 @@ The linked documents (changelog, compatibility matrix, operations guide) are in 
 - **Real error logs:** `sp_readerrorlog` and `xp_readerrorlog` read the server and Agent logs, filtered by text, period and order. `sp_enumerrorlogs` lists the files, and `sp_cycle_errorlog` and `sp_cycle_agent_errorlog` start a new one.
 - **casStudio-only installer:** for Windows, macOS and Linux, with no server and no service.
 - **casStudio:** reports of top consumers and regressed queries, Query Store in the database properties, and archived logs.
+- **Language:** on Windows, the language chosen in the installer, English or Portuguese, now also applies to casStudio and to the service configurator. See [casStudio language](#casstudio-language).
 
 **Fixes:**
 
@@ -489,6 +490,8 @@ casSQL-0.2.5-x86_64-setup.exe /VERYSILENT /TYPE=tools
 
 With `/GENERATEPASSWORD` in silent mode, the generated password is stored in `<destination>\sa-password.txt`. **Save it and delete the file.**
 
+In silent mode, `/LANG=english` or `/LANG=brazilianportuguese` sets the language of the installer and of casStudio.
+
 > **Service without a wrapper.** Since `v0.1.1`, `cassql.exe` implements the Windows service protocol: `sc.exe create` and `sc.exe start` work directly, without WinSW. With the `cassql.exe` from `v0.1.0` this fails with error 1053. `cassql-cli service-config --os windows` prints the ready-made `sc.exe` commands; the step-by-step guide is in [`docs/OPERACAO_E_RESTORE.md`](docs/OPERACAO_E_RESTORE.md). The installer still uses WinSW.
 
 ### macOS
@@ -535,6 +538,18 @@ Since `0.2.5`, every version also has an installer with only cas Management Stud
 | Fedora / RHEL / openSUSE | `casstudio-<version>-1.x86_64.rpm` |
 
 The full installer already offers casStudio as an option: you do not need both.
+
+### casStudio language
+
+On Windows, casStudio uses the language chosen when the installer opens, in both the full and the casStudio-only installers. The macOS and Linux packages do not ask for a language and start in Portuguese. To change it on any system, write `en` or `pt-BR` to the `language.txt` file in your configuration folder and open casStudio again:
+
+| System | File |
+| :--- | :--- |
+| Windows | `%APPDATA%\casStudio\language.txt` |
+| macOS | `~/Library/Application Support/casStudio/language.txt` |
+| Linux | `~/.config/casstudio/language.txt` |
+
+This file overrides the installer choice, and the `CASSTUDIO_LANG` variable overrides both. The language only changes the interface: the server still uses `us_english`, and some of its own messages remain in Portuguese.
 
 ### Portable package
 
@@ -881,9 +896,9 @@ Since the authentication change of 2026-12-17, the server refuses a `LOGIN7` who
 
 ### Windows authentication
 
-In casStudio for Windows, choose **Windows Authentication** (*Autenticação do Windows*). The client uses the account of the current session and requires TDS 8.0 Strict with a validated TLS certificate. Configure `--tls-cert` and `--tls-key` on the casSQL server for Windows and point casStudio to the trusted CA in **Opções → Certificado CA** (Options → CA certificate). The name used to connect must appear in the certificate. The local account was validated; domain Kerberos still needs certification with the SPN `MSSQLSvc/<FQDN>:<port>` registered for the service account.
+In casStudio for Windows, choose **Windows Authentication**. The client uses the account of the current session and requires TDS 8.0 Strict with a validated TLS certificate. Configure `--tls-cert` and `--tls-key` on the casSQL server for Windows and point casStudio to the trusted CA in **Options → CA certificate**. The name used to connect must appear in the certificate. The local account was validated; domain Kerberos still needs certification with the SPN `MSSQLSvc/<FQDN>:<port>` registered for the service account.
 
-An administrator registers the individual account with `CREATE LOGIN [DOMAIN\user] FROM WINDOWS` and links the login to the databases and permissions it needs. In **Segurança → Logons → Novo** (Security → Logins → New), casStudio generates the same command. The link uses the SID, and the login has no SQL password. Windows groups are not accepted as logins. `sys.dm_exec_connections.auth_scheme` and `CONNECTIONPROPERTY('auth_scheme')` report `NTLM` or `KERBEROS` in these sessions, and failed Windows logons are kept in the audit trail.
+An administrator registers the individual account with `CREATE LOGIN [DOMAIN\user] FROM WINDOWS` and links the login to the databases and permissions it needs. In **Security → Logins → New**, casStudio generates the same command. The link uses the SID, and the login has no SQL password. Windows groups are not accepted as logins. `sys.dm_exec_connections.auth_scheme` and `CONNECTIONPROPERTY('auth_scheme')` report `NTLM` or `KERBEROS` in these sessions, and failed Windows logons are kept in the audit trail.
 
 As in SQL Server, `DROP LOGIN` refuses with error 15434 a login that has an open session, and `ALTER USER ... WITH LOGIN` requires `CONTROL` on the database and does not change the user type (33016/33017).
 

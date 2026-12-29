@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use anyhow::{anyhow, bail, Context, Result};
 use cassql_platform::PlatformInfo;
 
+use crate::i18n::tr;
 use crate::plan::{self, InstallRequest, TargetOs};
 
 const MAX_BODY: usize = 64 * 1024;
@@ -106,7 +107,7 @@ fn handle(stream: &mut TcpStream, token: &str) -> Result<Flow> {
     }
 
     match (method.as_str(), route) {
-        ("GET", "/") => respond(stream, 200, "text/html; charset=utf-8", HTML)?,
+        ("GET", "/") => respond(stream, 200, "text/html; charset=utf-8", &tr(HTML))?,
         ("GET", "/defaults") => {
             let payload = defaults_json();
             respond(stream, 200, "application/json", &payload)?
@@ -186,7 +187,7 @@ fn install_from_json(json: &serde_json::Value) -> Result<String> {
         "written_files": result.written_files,
         "install_commands": result.install_commands,
         "uninstall_commands": result.uninstall_commands,
-        "notes": result.notes,
+        "notes": result.notes.iter().map(|n| tr(n)).collect::<Vec<_>>(),
         // Só é devolvida quando o próprio instalador a gerou: senha digitada
         // pelo usuário nunca volta pela resposta.
         "generated_sa_password": if generated { Some(&req.sa_password) } else { None },
@@ -254,7 +255,7 @@ fn default_binary_path(target: TargetOs) -> String {
 }
 
 fn error_json(e: &anyhow::Error) -> String {
-    serde_json::to_string(&serde_json::json!({ "ok": false, "error": e.to_string() }))
+    serde_json::to_string(&serde_json::json!({ "ok": false, "error": tr(&e.to_string()) }))
         .unwrap_or_else(|_| r#"{"ok":false,"error":"erro interno"}"#.to_string())
 }
 

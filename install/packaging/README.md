@@ -106,6 +106,11 @@ pasta nova na raiz de um disco (como `C:\casSQL`) e retira dela a escrita de usu
 roda como LocalSystem. As pastas de dados e de logs novas ficam restritas a SYSTEM e Administradores; uma pasta
 que já tenha outros arquivos mantém as permissões, e o servidor avisa no log se usuários comuns tiverem acesso.
 
+**Idioma:** o instalador pergunta português ou inglês e grava a escolha em `<destino>\bin\language.txt` (`pt-BR` ou `en`), lido
+pelo `casstudio.exe` e pelo `cassql-installer.exe`. No só do casStudio, o arquivo fica em `<destino>\language.txt`. Em modo
+silencioso, use `/LANG=english` ou `/LANG=brazilianportuguese`. Texto novo nas telas do instalador completo entra com
+`Tx('português', 'inglês')`, no código, ou em `[CustomMessages]`.
+
 O `cassql-service.exe` é o WinSW, baixado por `windows\Get-WinSW.ps1` e aceito só se o
 SHA256 bater com o valor fixado no script. `cassql.exe` já é um serviço nativo do Windows
 (`sc.exe start` funciona direto); o instalador ainda usa o wrapper para registrar o serviço.

@@ -2,6 +2,7 @@
 //! a senha do login `sa`. Dois modos: `gui` (interface no navegador) e `install` (linha de comando).
 
 mod gui;
+mod i18n;
 mod plan;
 
 use std::io::{IsTerminal, Write};

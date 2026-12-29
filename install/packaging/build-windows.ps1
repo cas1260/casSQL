@@ -89,6 +89,7 @@ Copy-Item (Join-Path $RepoRoot "config.example.json") (Join-Path $Stage "config.
 # Os dois README tem o mesmo nome de arquivo; copiar com destino explicito evita
 # que o do instalador sobrescreva o principal.
 Copy-Item (Join-Path $RepoRoot "README.md") (Join-Path $Stage "README-casSQL.md")
+Copy-Item (Join-Path $RepoRoot "README.en.md") (Join-Path $Stage "README-casSQL.en.md")
 Copy-Item (Join-Path $RepoRoot "install\README.md") (Join-Path $Stage "README-installer.md")
 
 # Atalho pos-instalacao: abre a interface grafica do instalador de servico.

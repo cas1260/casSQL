@@ -28,9 +28,9 @@
 
 ; Nomes dos atalhos, usados na criacao (CreateShortcuts) e no [UninstallDelete].
 #define LnkStudio "cas Management Studio"
-#define LnkConfig "Configurar serviço casSQL"
-#define LnkConsole "Console do casSQL (cassql-cli)"
-#define LnkDocs "Documentação"
+#define LnkConfig "{cm:LnkConfig}"
+#define LnkConsole "{cm:LnkConsole}"
+#define LnkDocs "{cm:LnkDocs}"
 
 [Setup]
 AppId={#MyAppIdSetup}
@@ -108,24 +108,60 @@ english.ListenLabel=&Listen address:
 english.DataLabel=&Data folder:
 english.LogLabel=&Log folder:
 english.ListenWarning=Listening on 0.0.0.0 exposes the server to the network. Keep 127.0.0.1 until TLS and firewall are configured.
+brazilianportuguese.LnkConfig=Configurar serviço casSQL
+brazilianportuguese.LnkConsole=Console do casSQL (cassql-cli)
+brazilianportuguese.LnkDocs=Documentação
+brazilianportuguese.TypeFull=Completa: servidor, serviço, casStudio e ferramentas
+brazilianportuguese.TypeTools=Somente ferramentas (casStudio e linha de comando)
+brazilianportuguese.TypeCustom=Personalizada
+brazilianportuguese.CompServer=Servidor casSQL (cassql.exe)
+brazilianportuguese.CompTools=CLI administrativa e configurador (cassql-cli, cassql-installer)
+brazilianportuguese.CompService=Registrar e iniciar como serviço do Windows
+brazilianportuguese.TaskGroup=Integração:
+brazilianportuguese.TaskPath=Adicionar a pasta bin ao PATH do sistema
+brazilianportuguese.TaskFirewall=Liberar a porta do casSQL no Firewall do Windows
+brazilianportuguese.TaskLocalIps=Aceitar "localhost" nos drivers do Windows (abre a porta nos IPs desta máquina e recusa os outros computadores)
+brazilianportuguese.TaskIcon=Atalho do cas Management Studio na área de trabalho
+brazilianportuguese.TaskSql=Abrir arquivos .sql com o cas Management Studio
+brazilianportuguese.RunStudio=Abrir o cas Management Studio
+brazilianportuguese.RunConfig=Abrir o configurador do serviço
+brazilianportuguese.SqlType=Script SQL (cas Management Studio)
+english.LnkConfig=Configure casSQL service
+english.LnkConsole=casSQL console (cassql-cli)
+english.LnkDocs=Documentation
+english.TypeFull=Full: server, service, casStudio and tools
+english.TypeTools=Tools only (casStudio and command line)
+english.TypeCustom=Custom
+english.CompServer=casSQL server (cassql.exe)
+english.CompTools=Administrative CLI and configurator (cassql-cli, cassql-installer)
+english.CompService=Register and start as a Windows service
+english.TaskGroup=Integration:
+english.TaskPath=Add the bin folder to the system PATH
+english.TaskFirewall=Allow the casSQL port in Windows Firewall
+english.TaskLocalIps=Accept "localhost" in Windows drivers (opens the port on this computer's IPs and refuses other computers)
+english.TaskIcon=cas Management Studio desktop shortcut
+english.TaskSql=Open .sql files with cas Management Studio
+english.RunStudio=Open cas Management Studio
+english.RunConfig=Open the service configurator
+english.SqlType=SQL script (cas Management Studio)
 
 [Types]
-Name: "full"; Description: "Completa: servidor, serviço, casStudio e ferramentas"
-Name: "tools"; Description: "Somente ferramentas (casStudio e linha de comando)"
-Name: "custom"; Description: "Personalizada"; Flags: iscustom
+Name: "full"; Description: "{cm:TypeFull}"
+Name: "tools"; Description: "{cm:TypeTools}"
+Name: "custom"; Description: "{cm:TypeCustom}"; Flags: iscustom
 
 [Components]
-Name: "server"; Description: "Servidor casSQL (cassql.exe)"; Types: full custom; Flags: fixed
-Name: "tools";  Description: "CLI administrativa e configurador (cassql-cli, cassql-installer)"; Types: full tools custom; Flags: fixed
+Name: "server"; Description: "{cm:CompServer}"; Types: full custom; Flags: fixed
+Name: "tools";  Description: "{cm:CompTools}"; Types: full tools custom; Flags: fixed
 Name: "studio"; Description: "cas Management Studio (casStudio)"; Types: full tools custom
-Name: "service"; Description: "Registrar e iniciar como serviço do Windows"; Types: full custom
+Name: "service"; Description: "{cm:CompService}"; Types: full custom
 
 [Tasks]
-Name: "addtopath"; Description: "Adicionar a pasta bin ao PATH do sistema"; GroupDescription: "Integração:"
-Name: "firewall"; Description: "Liberar a porta do casSQL no Firewall do Windows"; GroupDescription: "Integração:"; Components: service; Flags: unchecked
-Name: "localips"; Description: "Aceitar ""localhost"" nos drivers do Windows (abre a porta nos IPs desta máquina e recusa os outros computadores)"; GroupDescription: "Integração:"; Components: service; Flags: unchecked
-Name: "studioicon"; Description: "Atalho do cas Management Studio na área de trabalho"; GroupDescription: "Integração:"; Components: studio
-Name: "sqlassoc"; Description: "Abrir arquivos .sql com o cas Management Studio"; GroupDescription: "Integração:"; Components: studio; Flags: unchecked
+Name: "addtopath"; Description: "{cm:TaskPath}"; GroupDescription: "{cm:TaskGroup}"
+Name: "firewall"; Description: "{cm:TaskFirewall}"; GroupDescription: "{cm:TaskGroup}"; Components: service; Flags: unchecked
+Name: "localips"; Description: "{cm:TaskLocalIps}"; GroupDescription: "{cm:TaskGroup}"; Components: service; Flags: unchecked
+Name: "studioicon"; Description: "{cm:TaskIcon}"; GroupDescription: "{cm:TaskGroup}"; Components: studio
+Name: "sqlassoc"; Description: "{cm:TaskSql}"; GroupDescription: "{cm:TaskGroup}"; Components: studio; Flags: unchecked
 
 [Files]
 Source: "@STAGE@\bin\cassql.exe";           DestDir: "{app}\bin"; Flags: ignoreversion; Components: server
@@ -135,7 +171,8 @@ Source: "@STAGE@\bin\cassql-installer.exe"; DestDir: "{app}\bin"; Flags: ignorev
 Source: "@STAGE@\bin\casstudio.exe";        DestDir: "{app}\bin"; Flags: ignoreversion; Components: studio
 Source: "@VENDOR@\WinSW.NET462.exe";        DestDir: "{app}\bin"; DestName: "cassql-service.exe"; Flags: ignoreversion; Components: service
 Source: "@STAGE@\LICENSE";                  DestDir: "{app}"; Flags: ignoreversion
-Source: "@STAGE@\README-casSQL.md";         DestDir: "{app}"; Flags: ignoreversion
+Source: "@STAGE@\README-casSQL.md";         DestDir: "{app}"; Flags: ignoreversion; Languages: brazilianportuguese
+Source: "@STAGE@\README-casSQL.en.md";      DestDir: "{app}"; DestName: "README-casSQL.md"; Flags: ignoreversion; Languages: english
 Source: "@STAGE@\README-installer.md";      DestDir: "{app}"; Flags: ignoreversion
 Source: "@STAGE@\config.example.json";      DestDir: "{app}"; Flags: ignoreversion
 Source: "@ASSETS@\icon.ico";                DestDir: "{app}"; Flags: ignoreversion
@@ -187,7 +224,7 @@ Root: HKLM; Subkey: "{#EnvKey}"; \
     ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}\bin"; \
     Tasks: addtopath; Check: NeedsAddPath(ExpandConstant('{app}\bin'))
 Root: HKA; Subkey: "Software\Classes\.sql\OpenWithProgids"; ValueType: string; ValueName: "casStudio.sql"; ValueData: ""; Flags: uninsdeletevalue; Tasks: sqlassoc
-Root: HKA; Subkey: "Software\Classes\casStudio.sql"; ValueType: string; ValueName: ""; ValueData: "Script SQL (cas Management Studio)"; Flags: uninsdeletekey; Tasks: sqlassoc
+Root: HKA; Subkey: "Software\Classes\casStudio.sql"; ValueType: string; ValueName: ""; ValueData: "{cm:SqlType}"; Flags: uninsdeletekey; Tasks: sqlassoc
 Root: HKA; Subkey: "Software\Classes\casStudio.sql\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\studio.ico"; Tasks: sqlassoc
 Root: HKA; Subkey: "Software\Classes\casStudio.sql\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\bin\casstudio.exe"" ""%1"""; Tasks: sqlassoc
 
@@ -196,10 +233,10 @@ Root: HKA; Subkey: "Software\Classes\casStudio.sql\shell\open\command"; ValueTyp
 ; CurStepChanged(ssPostInstall): as entradas [Run] executam ANTES de ssPostInstall,
 ; logo o servico subiria sem a senha configurada se estivessem aqui.
 Filename: "{app}\bin\casstudio.exe"; \
-    Description: "Abrir o cas Management Studio"; \
+    Description: "{cm:RunStudio}"; \
     Flags: postinstall nowait skipifsilent; Components: studio
 Filename: "{app}\bin\cassql-installer.exe"; Parameters: "gui"; \
-    Description: "Abrir o configurador do serviço"; \
+    Description: "{cm:RunConfig}"; \
     Flags: postinstall nowait skipifsilent unchecked
 
 ; Sem [UninstallRun]: o servico e removido em CurUninstallStepChanged. O Check de
@@ -224,6 +261,7 @@ Type: files; Name: "{app}\bin\cassql-service.out.log"
 Type: files; Name: "{app}\bin\cassql-service.err.log"
 Type: files; Name: "{app}\bin\cassql-service.wrapper.log"
 Type: files; Name: "{app}\bin\config.json"
+Type: files; Name: "{app}\bin\language.txt"
 
 
 [Code]
@@ -460,9 +498,9 @@ begin
      and (ComparePackedVersion(installedVer, newVer) > 0) then
   begin
     Log('casSQL: versao instalada ' + PrevVersion + ' e mais nova que {#MyAppVersion}.');
-    SuppressibleMsgBox('O casSQL ' + PrevVersion + ' já está instalado em ' + PrevDir
-      + ' e é mais novo que esta versão ({#MyAppVersion}).' + #13#10#13#10
-      + 'Para não arriscar os bancos de dados, a instalação foi cancelada.',
+    SuppressibleMsgBox(Tx('O casSQL ', 'casSQL ') + PrevVersion + Tx(' já está instalado em ', ' is already installed in ') + PrevDir
+      + Tx(' e é mais novo que esta versão ({#MyAppVersion}).', ' and is newer than this version ({#MyAppVersion}).') + #13#10#13#10
+      + Tx('Para não arriscar os bancos de dados, a instalação foi cancelada.', 'To avoid putting your databases at risk, the installation was canceled.'),
       mbError, MB_OK, IDOK);
     Result := False;
   end;
@@ -531,8 +569,8 @@ begin
       Log('casSQL: AVISO: ' + Dir + ' depende das permissoes das pastas acima dela. Prefira Program Files.');
       exit;
     end;
-    Result := 'Escolha uma pasta dentro de ' + ExpandConstant('{commonpf64}')
-      + ' ou diretamente na raiz de um disco local, como C:\casSQL.';
+    Result := Tx('Escolha uma pasta dentro de ', 'Choose a folder inside ') + ExpandConstant('{commonpf64}')
+      + Tx(' ou diretamente na raiz de um disco local, como C:\casSQL.', ' or directly in the root of a local disk, such as C:\casSQL.');
     exit;
   end;
 
@@ -540,7 +578,7 @@ begin
   try
     if (rec.Attributes and FILE_ATTRIBUTE_REPARSE_POINT) <> 0 then
     begin
-      Result := 'A pasta ' + Dir + ' é um atalho (junção) para outro local. Escolha uma pasta comum.';
+      Result := Tx('A pasta ', 'The folder ') + Dir + Tx(' é um atalho (junção) para outro local. Escolha uma pasta comum.', ' is a link (junction) to another location. Choose a regular folder.');
       exit;
     end;
   finally
@@ -556,7 +594,7 @@ begin
       if (name <> '.') and (name <> '..') and (name <> 'data') and (name <> 'logs')
          and (name <> 'sa-password.txt') then
       begin
-        Result := 'A pasta ' + Dir + ' já contém outros arquivos. Escolha uma pasta nova ou vazia.';
+        Result := Tx('A pasta ', 'The folder ') + Dir + Tx(' já contém outros arquivos. Escolha uma pasta nova ou vazia.', ' already contains other files. Choose a new or empty folder.');
         exit;
       end;
     until not FindNext(rec);
@@ -637,34 +675,34 @@ begin
     if not (ForceDirectories(app)
         and RestrictPath(app, '(OI)(CI)', ' *S-1-5-32-545:(OI)(CI)RX')) then
     begin
-      Result := 'Não foi possível proteger a pasta ' + app + ' contra alteração por usuários comuns.';
+      Result := Tx('Não foi possível proteger a pasta ', 'Could not protect the folder ') + app + Tx(' contra alteração por usuários comuns.', ' against changes by standard users.');
       exit;
     end;
   { Arquivos ja existentes podem ter permissao ou dono proprios, que a pasta nao muda. }
   if UpgradeMode and not InProgramFiles(app) and DirExists(app + '\bin') then
     if not (Icacls(app + '\bin', '/setowner *S-1-5-32-544 /T /L') and Icacls(app + '\bin', '/reset /T /L')) then
     begin
-      Result := 'Não foi possível proteger os programas em ' + app + '\bin.';
+      Result := Tx('Não foi possível proteger os programas em ', 'Could not protect the programs in ') + app + '\bin.';
       exit;
     end;
   if IsComponentSelected('server') and
      not (ForceDirectories(app + '\bin\clr') and Icacls(app + '\bin\clr', '/grant:r *S-1-15-2-1:(OI)(CI)RX')) then
   begin
-    Result := 'Não foi possível permitir a leitura do auxiliar CLR.';
+    Result := Tx('Não foi possível permitir a leitura do auxiliar CLR.', 'Could not allow reading of the CLR helper.');
     exit;
   end;
   if UpgradeMode then
   begin
     if FileExists(app + '\sa-password.txt') and not RestrictPath(app + '\sa-password.txt', '', '') then
-      Result := 'Não foi possível proteger o arquivo ' + app + '\sa-password.txt.';
+      Result := Tx('Não foi possível proteger o arquivo ', 'Could not protect the file ') + app + '\sa-password.txt.';
     { Pastas em outro local: o servidor protege security.json e as chaves e avisa no log. }
     if not (CloseToUsers(app + '\data', 'security.json') and CloseToUsers(app + '\logs', 'cassql.log')) then
-      Result := 'Não foi possível restringir o acesso às pastas de dados e de logs.';
+      Result := Tx('Não foi possível restringir o acesso às pastas de dados e de logs.', 'Could not restrict access to the data and log folders.');
     exit;
   end;
   if not IsComponentSelected('service') then exit;
   if not (RestrictDataDir(GetDataDir(''), 'security.json') and RestrictDataDir(GetLogDir(''), 'cassql.log')) then
-    Result := 'Não foi possível restringir o acesso às pastas de dados e de logs.';
+    Result := Tx('Não foi possível restringir o acesso às pastas de dados e de logs.', 'Could not restrict access to the data and log folders.');
 end;
 
 { Mesmo cabeçalho e limite de refuse_newer_format, em cassql-core. }
@@ -696,9 +734,9 @@ begin
   if NewerFormat(path) then
   begin
     Log('casSQL: pasta de dados de versao mais nova: ' + path);
-    Result := 'A pasta de dados foi gravada por uma versão mais nova do casSQL: abra-a com essa versão.' + #13#10
+    Result := Tx('A pasta de dados foi gravada por uma versão mais nova do casSQL: abra-a com essa versão.', 'The data folder was written by a newer version of casSQL: open it with that version.') + #13#10
       + '    ' + path + #13#10#13#10
-      + 'Nada foi alterado; não restaure nem apague arquivos.';
+      + Tx('Nada foi alterado; não restaure nem apague arquivos.', 'Nothing was changed; do not restore or delete files.');
     exit;
   end;
   if not IsComponentSelected('service') then
@@ -712,9 +750,9 @@ begin
   if WizardSilent() and (not UpgradeMode) and (CmdSaPassword = '') and (not CmdGenerate) then
   begin
     Log('casSQL: instalacao silenciosa com servico sem /SAPASSWORD nem /GENERATEPASSWORD.');
-    Result := 'A instalação silenciosa com o serviço exige a senha do login sa.' + #13#10#13#10
-      + 'Use /SAPASSWORD="SuaSenhaForte!2026" ou /GENERATEPASSWORD,' + #13#10
-      + 'ou instale só as ferramentas com /COMPONENTS="server,tools,studio".';
+    Result := Tx('A instalação silenciosa com o serviço exige a senha do login sa.', 'A silent installation with the service requires the sa login password.') + #13#10#13#10
+      + Tx('Use /SAPASSWORD="SuaSenhaForte!2026" ou /GENERATEPASSWORD,', 'Use /SAPASSWORD="YourStrongPassword!2026" or /GENERATEPASSWORD,') + #13#10
+      + Tx('ou instale só as ferramentas com /COMPONENTS="server,tools,studio".', 'or install only the tools with /COMPONENTS="server,tools,studio".');
     exit;
   end;
 
@@ -727,11 +765,11 @@ begin
   if not ServiceIsOurs() then
   begin
     Log('casSQL: servico de outra instalacao encontrado: ' + path);
-    Result := 'Já existe um serviço "casSQL" registrado por outra instalação:' + #13#10
+    Result := Tx('Já existe um serviço "casSQL" registrado por outra instalação:', 'A "casSQL" service is already registered by another installation:') + #13#10
       + '    ' + path + #13#10#13#10
-      + 'Para não interromper esse servidor, a instalação foi cancelada. Remova o '
-      + 'serviço existente ou desmarque o componente "Registrar e iniciar como '
-      + 'serviço do Windows".';
+      + Tx('Para não interromper esse servidor, a instalação foi cancelada. Remova o ', 'To avoid interrupting that server, the installation was canceled. Remove the ')
+      + Tx('serviço existente ou desmarque o componente "Registrar e iniciar como ', 'existing service or clear the component "Register and start as a ')
+      + Tx('serviço do Windows".', 'Windows service".');
     exit;
   end;
 
@@ -790,8 +828,8 @@ begin
   HashNoteLabel.Width := SaPage.Edits[1].Width;
   HashNoteLabel.Top := GenerateCheck.Top + GenerateCheck.Height + ScaleY(14);
   HashNoteLabel.WordWrap := True;
-  HashNoteLabel.Caption := 'A senha é gravada como hash PBKDF2-HMAC-SHA256 (100.000 iterações). ' +
-                           'Guarde-a: o valor original não pode ser recuperado depois.';
+  HashNoteLabel.Caption := Tx('A senha é gravada como hash PBKDF2-HMAC-SHA256 (100.000 iterações). ', 'The password is stored as a PBKDF2-HMAC-SHA256 hash (100,000 iterations). ') +
+                           Tx('Guarde-a: o valor original não pode ser recuperado depois.', 'Keep it: the original value cannot be recovered later.');
   HashNoteLabel.AdjustHeight;
 
   { ---------------- Pagina de rede e pastas ---------------- }
@@ -823,23 +861,23 @@ begin
     continuar...") e generico e nao cita o casStudio. }
   if UpgradeMode then
     WizardForm.WelcomeLabel2.Caption :=
-      'O casSQL ' + PrevVersion + ' já está instalado em ' + PrevDir + '.' + #13#10#13#10
-      + 'A atualização substitui só os programas. Continuam como estão:' + #13#10#13#10
-      + '•  os bancos de dados e os logs;' + #13#10
-      + '•  a senha do login sa e os demais logins;' + #13#10
-      + '•  a porta, o endereço de escuta e as pastas do serviço;' + #13#10
-      + '•  os atalhos e as opções escolhidas na instalação.' + #13#10#13#10
-      + 'O serviço casSQL fica parado durante a cópia dos arquivos e é iniciado '
-      + 'de novo ao final.' + #13#10#13#10
-      + 'Clique em Atualizar para continuar.'
+      Tx('O casSQL ', 'casSQL ') + PrevVersion + Tx(' já está instalado em ', ' is already installed in ') + PrevDir + '.' + #13#10#13#10
+      + Tx('A atualização substitui só os programas. Continuam como estão:', 'The upgrade replaces only the programs. These stay as they are:') + #13#10#13#10
+      + Tx('•  os bancos de dados e os logs;', '•  the databases and logs;') + #13#10
+      + Tx('•  a senha do login sa e os demais logins;', '•  the sa login password and the other logins;') + #13#10
+      + Tx('•  a porta, o endereço de escuta e as pastas do serviço;', '•  the port, the listen address and the service folders;') + #13#10
+      + Tx('•  os atalhos e as opções escolhidas na instalação.', '•  the shortcuts and the options chosen during installation.') + #13#10#13#10
+      + Tx('O serviço casSQL fica parado durante a cópia dos arquivos e é iniciado ', 'The casSQL service is stopped while the files are copied and is started ')
+      + Tx('de novo ao final.', 'again at the end.') + #13#10#13#10
+      + Tx('Clique em Atualizar para continuar.', 'Click Upgrade to continue.')
   else
     WizardForm.WelcomeLabel2.Caption :=
-      'Este assistente instala o casSQL {#MyAppVersion} neste computador:' + #13#10#13#10
-      + '•  o servidor casSQL, compatível com o protocolo TDS e com T-SQL;' + #13#10
-      + '•  o serviço do Windows, com a senha do login sa definida por você;' + #13#10
-      + '•  o cas Management Studio, para administrar o servidor e executar consultas;' + #13#10
-      + '•  as ferramentas de linha de comando cassql-cli e cassql-installer.' + #13#10#13#10
-      + 'Feche outros programas antes de continuar. Clique em Avançar para começar.';
+      Tx('Este assistente instala o casSQL {#MyAppVersion} neste computador:', 'This wizard installs casSQL {#MyAppVersion} on this computer:') + #13#10#13#10
+      + Tx('•  o servidor casSQL, compatível com o protocolo TDS e com T-SQL;', '•  the casSQL server, compatible with the TDS protocol and T-SQL;') + #13#10
+      + Tx('•  o serviço do Windows, com a senha do login sa definida por você;', '•  the Windows service, with the sa login password you choose;') + #13#10
+      + Tx('•  o cas Management Studio, para administrar o servidor e executar consultas;', '•  cas Management Studio, to manage the server and run queries;') + #13#10
+      + Tx('•  as ferramentas de linha de comando cassql-cli e cassql-installer.', '•  the command-line tools cassql-cli and cassql-installer.') + #13#10#13#10
+      + Tx('Feche outros programas antes de continuar. Clique em Avançar para começar.', 'Close other programs before continuing. Click Next to begin.');
 
   { Aplica o visual por ultimo: ele reparenta os controles do assistente, entao
     todas as paginas precisam existir antes. }
@@ -920,13 +958,13 @@ begin
 
   if (CurPageID = wpSelectTasks) and WizardIsTaskSelected('localips') then
   begin
-    Result := MsgBox('Aceitar "localhost" abre a porta do casSQL nos IPs desta máquina, só em redes que o Windows '
-      + 'classifica como Privada ou de Domínio.' + #13#10#13#10
-      + 'Outros computadores dessas redes veem a porta aberta, mas são recusados antes do logon. Ao trocar de rede, '
-      + 'a porta pode levar cerca de 1 minuto para fechar. Se um Wi-Fi público estiver marcado como Privado no '
-      + 'Windows, a porta também abre nele.' + #13#10#13#10
-      + 'Sem esta opção, use 127.0.0.1 no lugar de localhost.' + #13#10#13#10
-      + 'Manter a opção marcada?', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
+    Result := MsgBox(Tx('Aceitar "localhost" abre a porta do casSQL nos IPs desta máquina, só em redes que o Windows ', 'Accepting "localhost" opens the casSQL port on this computer''s IP addresses, only on networks that Windows ')
+      + Tx('classifica como Privada ou de Domínio.', 'classifies as Private or Domain.') + #13#10#13#10
+      + Tx('Outros computadores dessas redes veem a porta aberta, mas são recusados antes do logon. Ao trocar de rede, ', 'Other computers on those networks see the port open but are refused before login. When you change networks, ')
+      + Tx('a porta pode levar cerca de 1 minuto para fechar. Se um Wi-Fi público estiver marcado como Privado no ', 'the port may take about 1 minute to close. If a public Wi-Fi is marked as Private in ')
+      + Tx('Windows, a porta também abre nele.', 'Windows, the port also opens on it.') + #13#10#13#10
+      + Tx('Sem esta opção, use 127.0.0.1 no lugar de localhost.', 'Without this option, use 127.0.0.1 instead of localhost.') + #13#10#13#10
+      + Tx('Manter a opção marcada?', 'Keep this option selected?'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
     exit;
   end;
 
@@ -942,7 +980,7 @@ begin
     end;
     if SaPage.Values[0] <> SaPage.Values[1] then
     begin
-      MsgBox('As senhas digitadas nao conferem.', mbError, MB_OK);
+      MsgBox(Tx('As senhas digitadas nao conferem.', 'The passwords you typed do not match.'), mbError, MB_OK);
       WizardForm.ActiveControl := SaPage.Edits[1];
       Result := False;
       exit;
@@ -953,28 +991,28 @@ begin
   begin
     if not ValidatePort(NetPage.Values[0]) then
     begin
-      MsgBox('Porta TCP invalida. Informe um numero entre 1 e 65535.', mbError, MB_OK);
+      MsgBox(Tx('Porta TCP invalida. Informe um numero entre 1 e 65535.', 'Invalid TCP port. Enter a number between 1 and 65535.'), mbError, MB_OK);
       WizardForm.ActiveControl := NetPage.Edits[0];
       Result := False;
       exit;
     end;
     if Trim(NetPage.Values[1]) = '' then
     begin
-      MsgBox('Informe um endereco de escuta (por exemplo, 127.0.0.1).', mbError, MB_OK);
+      MsgBox(Tx('Informe um endereco de escuta (por exemplo, 127.0.0.1).', 'Enter a listen address (for example, 127.0.0.1).'), mbError, MB_OK);
       WizardForm.ActiveControl := NetPage.Edits[1];
       Result := False;
       exit;
     end;
     if Trim(NetPage.Values[2]) = '' then
     begin
-      MsgBox('Informe a pasta de dados.', mbError, MB_OK);
+      MsgBox(Tx('Informe a pasta de dados.', 'Enter the data folder.'), mbError, MB_OK);
       WizardForm.ActiveControl := NetPage.Edits[2];
       Result := False;
       exit;
     end;
     if Trim(NetPage.Values[3]) = '' then
     begin
-      MsgBox('Informe a pasta de logs.', mbError, MB_OK);
+      MsgBox(Tx('Informe a pasta de logs.', 'Enter the log folder.'), mbError, MB_OK);
       WizardForm.ActiveControl := NetPage.Edits[3];
       Result := False;
       exit;
@@ -1076,7 +1114,7 @@ begin
                 ewWaitUntilTerminated, resultCode) then
     begin
       Log('casSQL: falha ao executar cassql-installer.');
-      SuppressibleMsgBox('Nao foi possivel executar o configurador do casSQL.',
+      SuppressibleMsgBox(Tx('Nao foi possivel executar o configurador do casSQL.', 'Could not run the casSQL configurator.'),
         mbError, MB_OK, IDOK);
       exit;
     end;
@@ -1093,7 +1131,7 @@ begin
   if resultCode <> 0 then
   begin
     Log('casSQL: cassql-installer retornou ' + IntToStr(resultCode) + '. Saida: ' + json);
-    SuppressibleMsgBox('A configuracao da senha do login `sa` falhou (codigo '
+    SuppressibleMsgBox(Tx('A configuracao da senha do login `sa` falhou (codigo ', 'Setting the `sa` login password failed (code ')
       + IntToStr(resultCode) + ').' + #13#10#13#10 + json, mbError, MB_OK, IDOK);
     exit;
   end;
@@ -1104,7 +1142,7 @@ begin
     if GeneratedPassword = '' then
     begin
       Log('casSQL: nao foi possivel ler generated_sa_password do JSON.');
-      SuppressibleMsgBox('A senha gerada nao pode ser lida da saida do configurador.',
+      SuppressibleMsgBox(Tx('A senha gerada nao pode ser lida da saida do configurador.', 'The generated password could not be read from the configurator output.'),
         mbError, MB_OK, IDOK);
       exit;
     end;
@@ -1121,13 +1159,13 @@ begin
         and RestrictPath(ExpandConstant('{app}\sa-password.txt'), '', '')) then
     begin
       Log('casSQL: nao foi possivel proteger sa-password.txt; a senha nao foi gravada.');
-      SuppressibleMsgBox('Não foi possível proteger o arquivo da senha gerada, então ela não foi '
-        + 'gravada. Repita a instalação com /SAPASSWORD.', mbError, MB_OK, IDOK);
+      SuppressibleMsgBox(Tx('Não foi possível proteger o arquivo da senha gerada, então ela não foi ', 'Could not protect the generated password file, so the password was not ')
+        + Tx('gravada. Repita a instalação com /SAPASSWORD.', 'saved. Run the installation again with /SAPASSWORD.'), mbError, MB_OK, IDOK);
       exit;
     end;
     SaveStringToFile(ExpandConstant('{app}\sa-password.txt'),
-      'Senha gerada para o login `sa` do casSQL.' + #13#10
-      + 'Guarde-a e apague este arquivo.' + #13#10#13#10
+      Tx('Senha gerada para o login `sa` do casSQL.', 'Password generated for the casSQL `sa` login.') + #13#10
+      + Tx('Guarde-a e apague este arquivo.', 'Save it and delete this file.') + #13#10#13#10
       + GeneratedPassword + #13#10, True);
   end;
 
@@ -1149,7 +1187,7 @@ begin
     xml.Add('<service>');
     xml.Add('    <id>{#MyServiceName}</id>');
     xml.Add('    <name>casSQL Database Engine</name>');
-    xml.Add('    <description>Motor de banco de dados casSQL, compativel com Microsoft SQL Server (MS-TDS 7.4/8.0).</description>');
+    xml.Add(Tx('    <description>Motor de banco de dados casSQL, compativel com Microsoft SQL Server (MS-TDS 7.4/8.0).</description>', '    <description>casSQL database engine, compatible with Microsoft SQL Server (MS-TDS 7.4/8.0).</description>'));
     xml.Add('    <executable>' + appDir + '\bin\cassql.exe</executable>');
     xml.Add('    <arguments>--data-dir "' + GetDataDir('') + '" --log-dir "' + GetLogDir('')
             + '" --listen ' + GetListen('') + ' --port ' + GetPort('') + LocalIpsArgument() + '</arguments>');
@@ -1195,7 +1233,7 @@ begin
               ewWaitUntilTerminated, resultCode) or (resultCode <> 0) then
   begin
     Log('casSQL: WinSW install retornou ' + IntToStr(resultCode));
-    SuppressibleMsgBox('Nao foi possivel registrar o servico do Windows (codigo '
+    SuppressibleMsgBox(Tx('Nao foi possivel registrar o servico do Windows (codigo ', 'Could not register the Windows service (code ')
       + IntToStr(resultCode) + ').', mbError, MB_OK, IDOK);
     exit;
   end;
@@ -1224,9 +1262,9 @@ begin
               ewWaitUntilTerminated, resultCode) or (resultCode <> 0) then
   begin
     Log('casSQL: WinSW start retornou ' + IntToStr(resultCode));
-    SuppressibleMsgBox('O servico foi registrado, mas nao iniciou (codigo '
+    SuppressibleMsgBox(Tx('O servico foi registrado, mas nao iniciou (codigo ', 'The service was registered but did not start (code ')
       + IntToStr(resultCode) + ').' + #13#10
-      + 'Verifique os logs em ' + GetLogDir('') + '.', mbError, MB_OK, IDOK);
+      + Tx('Verifique os logs em ', 'Check the logs in ') + GetLogDir('') + '.', mbError, MB_OK, IDOK);
     exit;
   end;
 
@@ -1247,17 +1285,17 @@ begin
     Result := True;
     exit;
   end;
-  WizardForm.StatusLabel.Caption := 'Iniciando o serviço casSQL...';
+  WizardForm.StatusLabel.Caption := Tx('Iniciando o serviço casSQL...', 'Starting the casSQL service...');
   { PrepareToInstall parou o servico, entao qualquer codigo diferente de 0 e falha. }
   Exec(ExpandConstant('{sys}\net.exe'), 'start {#MyServiceName}', '', SW_HIDE,
     ewWaitUntilTerminated, rc);
   if rc <> 0 then
   begin
     Log('casSQL: net start retornou ' + IntToStr(rc));
-    SuppressibleMsgBox('Os arquivos foram atualizados, mas o serviço casSQL não iniciou '
-      + '(código ' + IntToStr(rc) + ').' + #13#10#13#10
-      + 'Os bancos de dados não foram alterados. Veja o motivo no log do serviço, na '
-      + 'pasta de logs do casSQL.', mbError, MB_OK, IDOK);
+    SuppressibleMsgBox(Tx('Os arquivos foram atualizados, mas o serviço casSQL não iniciou ', 'The files were upgraded, but the casSQL service did not start ')
+      + Tx('(código ', '(code ') + IntToStr(rc) + ').' + #13#10#13#10
+      + Tx('Os bancos de dados não foram alterados. Veja o motivo no log do serviço, na ', 'The databases were not changed. See the reason in the service log, in the ')
+      + Tx('pasta de logs do casSQL.', 'casSQL log folder.'), mbError, MB_OK, IDOK);
     exit;
   end;
   Result := True;
@@ -1285,25 +1323,31 @@ var
   grp, app, bin: String;
 begin
   if WizardNoIcons then exit;
-  WizardForm.StatusLabel.Caption := 'Criando atalhos...';
+  WizardForm.StatusLabel.Caption := Tx('Criando atalhos...', 'Creating shortcuts...');
   grp := ExpandConstant('{group}');
   app := ExpandConstant('{app}');
   bin := app + '\bin';
 
+  { Atualizacao com outro idioma: tira os atalhos do idioma anterior. }
+  DeleteFile(grp + Tx('\Configure casSQL service.lnk', '\Configurar serviço casSQL.lnk'));
+  DeleteFile(grp + Tx('\casSQL console (cassql-cli).lnk', '\Console do casSQL (cassql-cli).lnk'));
+  DeleteFile(grp + Tx('\Documentation.lnk', '\Documentação.lnk'));
+  DeleteFile(grp + Tx('\Uninstall casSQL.lnk', '\Desinstalar o casSQL.lnk'));
+
   if IsComponentSelected('studio') then
   begin
     AddShortcut(grp + '\{#LnkStudio}.lnk', bin + '\casstudio.exe', '', bin,
-      app + '\studio.ico', 'Administração e consultas do casSQL');
+      app + '\studio.ico', Tx('Administração e consultas do casSQL', 'casSQL administration and queries'));
     if WizardIsTaskSelected('studioicon') then
       AddShortcut(ExpandConstant('{autodesktop}') + '\{#LnkStudio}.lnk',
         bin + '\casstudio.exe', '', bin, app + '\studio.ico',
-        'Administração e consultas do casSQL');
+        Tx('Administração e consultas do casSQL', 'casSQL administration and queries'));
   end;
-  AddShortcut(grp + '\{#LnkConfig}.lnk', bin + '\cassql-installer.exe', 'gui', bin,
-    app + '\icon.ico', 'Abre a interface gráfica de configuração do serviço');
-  AddShortcut(grp + '\{#LnkConsole}.lnk', ExpandConstant('{cmd}'),
-    '/K "cd /d ' + bin + '"', bin, app + '\icon.ico', 'Prompt na pasta das ferramentas');
-  AddShortcut(grp + '\{#LnkDocs}.lnk', app + '\README-casSQL.md', '', app, '', '');
+  AddShortcut(grp + ExpandConstant('\{#LnkConfig}.lnk'), bin + '\cassql-installer.exe', 'gui', bin,
+    app + '\icon.ico', Tx('Abre a interface gráfica de configuração do serviço', 'Opens the graphical service configurator'));
+  AddShortcut(grp + ExpandConstant('\{#LnkConsole}.lnk'), ExpandConstant('{cmd}'),
+    '/K "cd /d ' + bin + '"', bin, app + '\icon.ico', Tx('Prompt na pasta das ferramentas', 'Command prompt in the tools folder'));
+  AddShortcut(grp + ExpandConstant('\{#LnkDocs}.lnk'), app + '\README-casSQL.md', '', app, '', '');
   AddShortcut(grp + '\' + ExpandConstant('{cm:UninstallProgram,{#MyAppName}}') + '.lnk',
     ExpandConstant('{uninstallexe}'), '', app, '', '');
 end;
@@ -1311,6 +1355,9 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep <> ssPostInstall then exit;
+  { O casStudio e o configurador leem o idioma daqui. }
+  if not SaveStringToFile(ExpandConstant('{app}\bin\language.txt'), Tx('pt-BR', 'en'), False) then
+    Log('casSQL: nao foi possivel gravar language.txt.');
   CreateShortcuts();
   if not IsComponentSelected('service') then exit;
 
@@ -1341,25 +1388,25 @@ begin
     if CurPageID = wpWelcome then
     begin
       UiHighlightStep(1);
-      UiSetCardHeader('Atualizar o casSQL',
-        'Versão instalada: ' + PrevVersion + '. Nova versão: {#MyAppVersion}.');
-      UiSetHint('Nada é perguntado de novo: pasta, senha, porta e pastas de dados '
-        + 'continuam as da instalação atual.');
-      WizardForm.NextButton.Caption := 'Atualizar';
+      UiSetCardHeader(Tx('Atualizar o casSQL', 'Upgrade casSQL'),
+        Tx('Versão instalada: ', 'Installed version: ') + PrevVersion + Tx('. Nova versão: {#MyAppVersion}.', '. New version: {#MyAppVersion}.'));
+      UiSetHint(Tx('Nada é perguntado de novo: pasta, senha, porta e pastas de dados ', 'Nothing is asked again: folder, password, port and data folders ')
+        + Tx('continuam as da instalação atual.', 'stay as in the current installation.'));
+      WizardForm.NextButton.Caption := Tx('Atualizar', 'Upgrade');
     end
     else if CurPageID = wpFinished then
     begin
       UiHighlightStep(3);
-      UiSetCardHeader('Atualização concluída',
-        'O casSQL {#MyAppVersion} substituiu a versão ' + PrevVersion + '.');
-      UiSetHint('Os bancos de dados e os logins não foram alterados.');
+      UiSetCardHeader(Tx('Atualização concluída', 'Upgrade complete'),
+        Tx('O casSQL {#MyAppVersion} substituiu a versão ', 'casSQL {#MyAppVersion} replaced version ') + PrevVersion + '.');
+      UiSetHint(Tx('Os bancos de dados e os logins não foram alterados.', 'The databases and logins were not changed.'));
     end
     else
     begin
       UiHighlightStep(2);
-      UiSetCardHeader('Atualizando o casSQL',
-        'Parando o serviço, trocando os programas e iniciando o serviço de novo.');
-      UiSetHint('Os bancos de dados e os logs não são tocados.');
+      UiSetCardHeader(Tx('Atualizando o casSQL', 'Upgrading casSQL'),
+        Tx('Parando o serviço, trocando os programas e iniciando o serviço de novo.', 'Stopping the service, replacing the programs and starting the service again.'));
+      UiSetHint(Tx('Os bancos de dados e os logs não são tocados.', 'The databases and logs are not touched.'));
     end;
     exit;
   end;
@@ -1367,67 +1414,67 @@ begin
   if CurPageID = wpWelcome then
   begin
     UiHighlightStep(1);
-    UiSetCardHeader('Bem-vindo ao casSQL',
-      'Servidor de banco de dados compatível com o Microsoft SQL Server.');
-    UiSetHint('Este assistente instala o casSQL e configura o serviço do Windows.');
+    UiSetCardHeader(Tx('Bem-vindo ao casSQL', 'Welcome to casSQL'),
+      Tx('Servidor de banco de dados compatível com o Microsoft SQL Server.', 'Database server compatible with Microsoft SQL Server.'));
+    UiSetHint(Tx('Este assistente instala o casSQL e configura o serviço do Windows.', 'This wizard installs casSQL and configures the Windows service.'));
   end
   else if CurPageID = wpLicense then
   begin
     UiHighlightStep(2);
-    UiSetCardHeader('Contrato de licença',
-      'Leia e aceite os termos para continuar.');
-    UiSetHint('O casSQL é distribuído sob a licença MIT.');
+    UiSetCardHeader(Tx('Contrato de licença', 'License agreement'),
+      Tx('Leia e aceite os termos para continuar.', 'Read and accept the terms to continue.'));
+    UiSetHint(Tx('O casSQL é distribuído sob a licença MIT.', 'casSQL is distributed under the MIT license.'));
   end
   else if CurPageID = wpSelectDir then
   begin
     UiHighlightStep(3);
-    UiSetCardHeader('Local de instalação',
-      'Escolha a pasta onde os arquivos do programa serão gravados.');
-    UiSetHint('Os bancos de dados e os logs ficam dentro desta pasta, em data e '
-      + 'logs. Você pode trocá-las mais adiante.');
+    UiSetCardHeader(Tx('Local de instalação', 'Install location'),
+      Tx('Escolha a pasta onde os arquivos do programa serão gravados.', 'Choose the folder where the program files will be stored.'));
+    UiSetHint(Tx('Os bancos de dados e os logs ficam dentro desta pasta, em data e ', 'The databases and logs are kept inside this folder, in data and ')
+      + Tx('logs. Você pode trocá-las mais adiante.', 'logs. You can change them later.'));
   end
   else if (CurPageID = wpSelectComponents) or (CurPageID = wpSelectTasks) then
   begin
     UiHighlightStep(4);
-    UiSetCardHeader('Componentes e integração',
-      'Selecione o que será instalado e como o casSQL se integra ao sistema.');
-    UiSetHint('O cas Management Studio administra o servidor e executa consultas. '
-      + 'Mantenha o serviço marcado para o casSQL iniciar com o Windows.');
+    UiSetCardHeader(Tx('Componentes e integração', 'Components and integration'),
+      Tx('Selecione o que será instalado e como o casSQL se integra ao sistema.', 'Select what will be installed and how casSQL integrates with the system.'));
+    UiSetHint(Tx('O cas Management Studio administra o servidor e executa consultas. ', 'cas Management Studio manages the server and runs queries. ')
+      + Tx('Mantenha o serviço marcado para o casSQL iniciar com o Windows.', 'Keep the service selected so that casSQL starts with Windows.'));
   end
   else if CurPageID = SaPage.ID then
   begin
     UiHighlightStep(5);
-    UiSetCardHeader('Senha do administrador',
-      'Defina a senha do login sa, a conta administrativa do servidor.');
-    UiSetHint('A senha é gravada como hash PBKDF2 e não pode ser recuperada depois. Guarde-a em local seguro.');
+    UiSetCardHeader(Tx('Senha do administrador', 'Administrator password'),
+      Tx('Defina a senha do login sa, a conta administrativa do servidor.', 'Set the password of the sa login, the server''s administrative account.'));
+    UiSetHint(Tx('A senha é gravada como hash PBKDF2 e não pode ser recuperada depois. Guarde-a em local seguro.', 'The password is stored as a PBKDF2 hash and cannot be recovered later. Keep it in a safe place.'));
   end
   else if CurPageID = NetPage.ID then
   begin
     UiHighlightStep(5);
-    UiSetCardHeader('Rede e armazenamento',
-      'Escolha a porta, o endereço de escuta e as pastas de dados e de log.');
-    UiSetHint('Mantenha 127.0.0.1 enquanto o TLS e o firewall não estiverem configurados.');
+    UiSetCardHeader(Tx('Rede e armazenamento', 'Network and storage'),
+      Tx('Escolha a porta, o endereço de escuta e as pastas de dados e de log.', 'Choose the port, the listen address and the data and log folders.'));
+    UiSetHint(Tx('Mantenha 127.0.0.1 enquanto o TLS e o firewall não estiverem configurados.', 'Keep 127.0.0.1 until TLS and the firewall are configured.'));
   end
   else if CurPageID = wpReady then
   begin
     UiHighlightStep(5);
-    UiSetCardHeader('Pronto para instalar',
-      'Revise as opções antes de gravar qualquer arquivo no disco.');
-    UiSetHint('Nada foi gravado ainda. Use Voltar para ajustar qualquer escolha.');
+    UiSetCardHeader(Tx('Pronto para instalar', 'Ready to install'),
+      Tx('Revise as opções antes de gravar qualquer arquivo no disco.', 'Review the options before writing any file to disk.'));
+    UiSetHint(Tx('Nada foi gravado ainda. Use Voltar para ajustar qualquer escolha.', 'Nothing has been written yet. Use Back to change any choice.'));
   end
   else if (CurPageID = wpPreparing) or (CurPageID = wpInstalling) then
   begin
     UiHighlightStep(5);
-    UiSetCardHeader('Instalando o casSQL',
-      'Copiando arquivos e registrando o serviço do Windows.');
-    UiSetHint('Isso costuma levar poucos segundos.');
+    UiSetCardHeader(Tx('Instalando o casSQL', 'Installing casSQL'),
+      Tx('Copiando arquivos e registrando o serviço do Windows.', 'Copying files and registering the Windows service.'));
+    UiSetHint(Tx('Isso costuma levar poucos segundos.', 'This usually takes a few seconds.'));
   end
   else if CurPageID = wpFinished then
   begin
     UiHighlightStep(6);
-    UiSetCardHeader('Instalação concluída',
-      'O casSQL está instalado e pronto para receber conexões.');
-    UiSetHint('Use o atalho no menu Iniciar para abrir o configurador quando precisar.');
+    UiSetCardHeader(Tx('Instalação concluída', 'Installation complete'),
+      Tx('O casSQL está instalado e pronto para receber conexões.', 'casSQL is installed and ready to accept connections.'));
+    UiSetHint(Tx('Use o atalho no menu Iniciar para abrir o configurador quando precisar.', 'Use the Start menu shortcut to open the configurator when you need it.'));
   end;
 end;
 
@@ -1435,54 +1482,54 @@ end;
   atualizacao nao os le, so mantem o que esta configurado. }
 function UpgradeFinishedText(): String;
 begin
-  Result := 'O casSQL foi atualizado em ' + PrevDir + '.' + #13#10#13#10
-    + 'Os bancos de dados, os logs, a senha do login sa e a configuração do serviço '
-    + 'foram mantidos.';
+  Result := Tx('O casSQL foi atualizado em ', 'casSQL was upgraded in ') + PrevDir + '.' + #13#10#13#10
+    + Tx('Os bancos de dados, os logs, a senha do login sa e a configuração do serviço ', 'The databases, the logs, the sa login password and the service configuration ')
+    + Tx('foram mantidos.', 'were kept.');
   if not IsComponentSelected('service') then exit;
   if not ServiceIsOurs() then
     Result := Result + #13#10#13#10
-      + 'Não há serviço do Windows registrado para esta pasta. Para registrá-lo, abra '
-      + '"Configurar serviço casSQL" no menu Iniciar.'
+      + Tx('Não há serviço do Windows registrado para esta pasta. Para registrá-lo, abra ', 'No Windows service is registered for this folder. To register it, open ')
+      + Tx('"Configurar serviço casSQL" no menu Iniciar.', '"Configure casSQL service" in the Start menu.')
   else if ConfigureFailed then
     Result := Result + #13#10#13#10
-      + 'O serviço casSQL não iniciou depois da atualização. Abra "Serviços" do Windows '
-      + 'para iniciá-lo; o motivo fica no log do serviço, na pasta de logs do casSQL.'
+      + Tx('O serviço casSQL não iniciou depois da atualização. Abra "Serviços" do Windows ', 'The casSQL service did not start after the upgrade. Open Windows "Services" ')
+      + Tx('para iniciá-lo; o motivo fica no log do serviço, na pasta de logs do casSQL.', 'to start it; the reason is in the service log, in the casSQL log folder.')
   else
-    Result := Result + #13#10#13#10 + 'O serviço casSQL foi iniciado de novo.';
+    Result := Result + #13#10#13#10 + Tx('O serviço casSQL foi iniciado de novo.', 'The casSQL service was started again.');
 end;
 
 function InstallFinishedText(): String;
 begin
   if not IsComponentSelected('service') then
   begin
-    Result := 'Os arquivos do casSQL foram instalados. O serviço do Windows não foi registrado.'
+    Result := Tx('Os arquivos do casSQL foram instalados. O serviço do Windows não foi registrado.', 'The casSQL files were installed. The Windows service was not registered.')
       + #13#10#13#10
-      + 'Para registrar o serviço depois, abra "Configurar serviço casSQL" no menu Iniciar.';
+      + Tx('Para registrar o serviço depois, abra "Configurar serviço casSQL" no menu Iniciar.', 'To register the service later, open "Configure casSQL service" in the Start menu.');
     if IsComponentSelected('studio') then
       Result := Result + #13#10#13#10
-        + 'O cas Management Studio está no menu Iniciar e conecta a qualquer servidor casSQL '
-        + 'ou SQL Server.';
+        + Tx('O cas Management Studio está no menu Iniciar e conecta a qualquer servidor casSQL ', 'cas Management Studio is in the Start menu and connects to any casSQL ')
+        + Tx('ou SQL Server.', 'or SQL Server instance.');
     exit;
   end;
 
   if ConfigureFailed then
   begin
-    Result := 'Os arquivos foram instalados, mas a configuração do serviço falhou.' + #13#10#13#10
-      + 'Abra "Configurar serviço casSQL" no menu Iniciar para concluir a configuração. '
-      + 'O log da instalação traz o motivo da falha.';
+    Result := Tx('Os arquivos foram instalados, mas a configuração do serviço falhou.', 'The files were installed, but the service configuration failed.') + #13#10#13#10
+      + Tx('Abra "Configurar serviço casSQL" no menu Iniciar para concluir a configuração. ', 'Open "Configure casSQL service" in the Start menu to finish the configuration. ')
+      + Tx('O log da instalação traz o motivo da falha.', 'The installation log shows the reason for the failure.');
     exit;
   end;
 
-  Result := 'O serviço casSQL está em execução em ' + GetListen('') + ':' + GetPort('') + '.'
+  Result := Tx('O serviço casSQL está em execução em ', 'The casSQL service is running on ') + GetListen('') + ':' + GetPort('') + '.'
           + #13#10#13#10;
   if GeneratedPassword <> '' then
-    Result := Result + 'Senha gerada para o login sa. Guarde agora: ela não será exibida de novo.'
+    Result := Result + Tx('Senha gerada para o login sa. Guarde agora: ela não será exibida de novo.', 'Password generated for the sa login. Save it now: it will not be shown again.')
             + #13#10 + '    ' + GeneratedPassword + #13#10#13#10;
   if IsComponentSelected('studio') then
-    Result := Result + 'Para administrar o servidor e executar consultas, abra o cas Management '
-            + 'Studio e conecte em ' + GetListen('') + ',' + GetPort('') + ' com o login sa.'
+    Result := Result + Tx('Para administrar o servidor e executar consultas, abra o cas Management ', 'To manage the server and run queries, open cas Management ')
+            + Tx('Studio e conecte em ', 'Studio and connect to ') + GetListen('') + ',' + GetPort('') + Tx(' com o login sa.', ' with the sa login.')
   else
-    Result := Result + 'Para conectar pela linha de comando:' + #13#10
+    Result := Result + Tx('Para conectar pela linha de comando:', 'To connect from the command line:') + #13#10
             + '    cassql-cli query --host ' + GetListen('')
             + ' --port ' + GetPort('') + ' --user sa --sql "SELECT @@VERSION"';
 end;

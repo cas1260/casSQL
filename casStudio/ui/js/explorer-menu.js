@@ -39,7 +39,7 @@ function scriptItems(sel, actions, label) {
 }
 
 const SCRIPT_LABEL = { table: 'da Tabela', view: 'da Exibição', procedure: 'do Procedimento Armazenado', function: 'da Função', trigger: 'do Gatilho', synonym: 'do Sinônimo', sequence: 'da Sequência', type: 'do Tipo',
-  index: 'do Índice', key: 'da Chave', constraint: 'da Restrição', statistic: 'da Estatística', user: 'do Usuário', role: 'da Função', schema: 'do Esquema', login: 'do Logon', job: 'do Trabalho',
+  index: 'do Índice', key: 'da Chave', constraint: 'da Restrição', statistic: 'da Estatística', user: 'do Usuário', role: 'da Fun\u00e7\u00e3o', schema: 'do Esquema', login: 'do Logon', job: 'do Trabalho',
   database: 'do Banco de Dados', column: 'da Coluna', 'server-role': 'da Função de Servidor', credential: 'da Credencial', 'linked-server': 'do Servidor Vinculado',
   assembly: 'do Assembly', 'message-type': 'do Tipo de Mensagem', contract: 'do Contrato', queue: 'da Fila', service: 'do Serviço' };
 const scriptMenu = (sel, actions) => scriptItems(sel, actions, `Gerar Script ${SCRIPT_LABEL[sel.kind] || 'do Objeto'} como`);

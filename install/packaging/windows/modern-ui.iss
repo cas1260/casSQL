@@ -55,16 +55,22 @@ var
   UiCardSub: TLabel;
   UiActiveStep: Integer;
 
+{ Texto no idioma escolhido no inicio do instalador. }
+function Tx(const Pt, En: String): String;
+begin
+  if ActiveLanguage = 'english' then Result := En else Result := Pt;
+end;
+
 { Titulo curto de cada etapa. Uma linha: no Fluent a lista respira. }
 function UiStepText(Index: Integer): String;
 begin
   case Index of
-    1: Result := 'Boas-vindas';
-    2: Result := 'Licença';
-    3: Result := 'Local de instalação';
-    4: Result := 'Componentes';
-    5: Result := 'Senha e rede';
-    6: Result := 'Concluir';
+    1: Result := Tx('Boas-vindas', 'Welcome');
+    2: Result := Tx('Licença', 'License');
+    3: Result := Tx('Local de instalação', 'Install location');
+    4: Result := Tx('Componentes', 'Components');
+    5: Result := Tx('Senha e rede', 'Password and network');
+    6: Result := Tx('Concluir', 'Finish');
   else
     Result := '';
   end;
@@ -454,9 +460,9 @@ procedure UiUseUpgradeSteps();
 var
   i, shift: Integer;
 begin
-  UiStepTitle[1].Caption := 'Atualização';
-  UiStepTitle[2].Caption := 'Atualizando';
-  UiStepTitle[3].Caption := 'Concluir';
+  UiStepTitle[1].Caption := Tx('Atualização', 'Upgrade');
+  UiStepTitle[2].Caption := Tx('Atualizando', 'Upgrading');
+  UiStepTitle[3].Caption := Tx('Concluir', 'Finish');
   for i := 4 to UI_STEPS do
   begin
     UiStepMark[i].Visible := False;

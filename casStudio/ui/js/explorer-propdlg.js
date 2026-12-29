@@ -135,7 +135,7 @@ async function sequencePage(c, dlg, sel) {
 async function indexColumnsPage(c, sel) {
   const rows = await studio.query(sel.server, M.sqlIndexColumns(sel.schema, sel.parentName, sel.name), { db: sel.db });
   c.append(h('div', { class: 'oe-pg' }, simpleTable([
-    { title: 'Coluna', render: (r) => r.name }, { title: 'Função', width: 110, render: (r) => (M.isTrue(r.is_included_column) ? 'Incluída' : 'Chave') },
+    { title: 'Coluna', render: (r) => r.name }, { title: 'Fun\u00e7\u00e3o', width: 110, render: (r) => (M.isTrue(r.is_included_column) ? 'Incluída' : 'Chave') },
     { title: 'Ordem', width: 110, render: (r) => (M.isTrue(r.is_included_column) ? '' : M.isTrue(r.is_descending_key) ? 'Decrescente' : 'Crescente') }], rows, { height: 280 })));
 }
 

@@ -516,7 +516,7 @@ impl Node {
             "ordered": self.need_order || (self.seek.is_some() && !matches!(self.op.as_str(), "Key Lookup" | "RID Lookup")),
             "scan_direction": if self.backward { "BACKWARD" } else { "FORWARD" },
             "args": self.args,
-            "warnings": self.warnings,
+            "warnings": self.warnings.iter().map(|w| crate::i18n::tr(w)).collect::<Vec<_>>(),
             "children": self.children.iter().map(|c| c.to_json()).collect::<Vec<_>>(),
         });
         let m = v.as_object_mut().unwrap();
@@ -647,6 +647,7 @@ fn xml_relop(n: &Node, out: &mut String) {
     if !n.warnings.is_empty() {
         out.push_str("<Warnings>");
         for w in &n.warnings {
+            let w = &crate::i18n::tr(w);
             out.push_str(&format!("<PlanAffectingConvert ConvertIssue=\"Mensagem\" Expression=\"{}\"/>", xe(w)));
         }
         out.push_str("</Warnings>");

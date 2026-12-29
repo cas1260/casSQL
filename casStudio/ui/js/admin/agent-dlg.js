@@ -181,7 +181,7 @@ export function scheduleDialog({ form, names = [], isNew = true, today }) {
       field('Ocorre:', freqSel), h('div', { class: 'asec-inline' }, h('span', null, 'Repetir a cada'), every, everyLbl), weekBox, monthBox),
     h('fieldset', { class: 'group' }, h('legend', null, 'Frequência diária'),
       h('div', { class: 'asec-inline' }, h('label', { class: 'chk' }, dOnce, h('span', null, 'Ocorre uma vez às')), at),
-      h('div', { class: 'asec-inline' }, h('label', { class: 'chk' }, dRep, h('span', null, 'Ocorre a cada')), subEvery, subUnit, h('span', null, 'entre'), from, h('span', null, 'e'), to)),
+      h('div', { class: 'asec-inline' }, h('label', { class: 'chk' }, dRep, h('span', null, 'Ocorre a cada')), subEvery, subUnit, h('span', null, 'entre'), from, h('span', null, '\u0065'), to)),
     h('fieldset', { class: 'group' }, h('legend', null, 'Duração'),
       h('div', { class: 'asec-inline' }, field('Data de início:', start), h('label', { class: 'chk' }, noEnd, h('span', null, 'Sem data de término')), h('label', { class: 'chk' }, hasEnd, h('span', null, 'Data de término:')), end)),
     h('fieldset', { class: 'group' }, h('legend', null, 'Resumo'), summary));

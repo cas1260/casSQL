@@ -479,7 +479,7 @@ fn tls_config(trust: bool, ca: &str) -> Result<Arc<rustls::ClientConfig>> {
 // ------------------------------------------------------------------ conexao
 
 pub fn fmt_server_error(m: &crate::tdsdata::ServerMsg) -> String {
-    format!("Msg {}, Nível {}, Estado {}: {}", m.number, m.severity, m.state, m.text)
+    crate::i18n::tr(&format!("Msg {}, Nível {}, Estado {}: {}", m.number, m.severity, m.state, m.text))
 }
 
 struct Handshake {

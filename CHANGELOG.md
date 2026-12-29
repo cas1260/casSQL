@@ -17,6 +17,8 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o 
 - Repositório de Consultas (Query Store): `ALTER DATABASE ... SET QUERY_STORE`, `sys.database_query_store_options`, as cinco views `sys.query_store_*` de texto, consulta, plano, estatística e intervalo, e seis procedures `sp_query_store_*`. Guarda texto, plano, duração, linhas e execuções por intervalo, e o histórico continua depois de reiniciar.
 - `sp_query_store_force_plan` força a varredura ou a busca por índice e registra a falha quando o plano não pode ser usado.
 - casStudio: Repositório de Consultas nas propriedades do banco, e relatórios de maior consumo e de consultas em regressão, com opção de forçar plano.
+- casStudio em inglês. No Windows, o idioma escolhido no instalador, completo ou só do casStudio, vale também no casStudio e no configurador do serviço. Em qualquer sistema, `language.txt` na pasta de configuração do usuário ou a variável `CASSTUDIO_LANG` muda o idioma.
+- Instalador completo do Windows com todas as telas em inglês. Antes, só parte delas era traduzida.
 
 ### Alterado
 
@@ -47,6 +49,7 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o 
 - O Repositório de Consultas usa até 32 MB para todos os bancos, mesmo com `MAX_STORAGE_SIZE_MB` maior. Não vai no backup.
 - Com o Repositório de Consultas ligado, consultas muito curtas ficam mais lentas: 2 mil buscas por chave passaram de 120 para 165 ms na nossa medição, com `QUERY_CAPTURE_MODE = ALL`.
 - Função ainda pode gravar ao chamar uma procedure ou `sp_executesql`, ou ao citar uma tabela criada depois dela. O SQL Server recusa isso ao executar (557 ou 443).
+- O idioma muda só a interface. O servidor continua com `us_english`, parte das mensagens próprias dele segue em português, e a linha de comando também. Os pacotes do macOS e do Linux não perguntam o idioma e abrem em português.
 
 ## [0.2.4] - 2026-12-28
 

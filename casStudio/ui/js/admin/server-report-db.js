@@ -104,7 +104,7 @@ async function usersRoles(ctx) {
   const m = await tryQ(ctx, `SELECT r.name AS role_name, m.name AS member_name FROM ${qn(ctx.db)}.sys.database_role_members rm JOIN ${qn(ctx.db)}.sys.database_principals r ON r.principal_id = rm.role_principal_id JOIN ${qn(ctx.db)}.sys.database_principals m ON m.principal_id = rm.member_principal_id ORDER BY r.name, m.name`);
   const sc = await tryQ(ctx, `SELECT s.name AS schema_name, p.name AS owner FROM ${qn(ctx.db)}.sys.schemas s JOIN ${qn(ctx.db)}.sys.database_principals p ON p.principal_id = s.principal_id ORDER BY s.name`);
   return [ok(u) ? { kind: 'table', title: 'Usuários', columns: [C('name', 'Nome'), C('type_desc', 'Tipo'), C('create_date', 'Criado em', 'date')], rows: u, empty: 'Sem usuários.' } : empty('Usuários'),
-    ok(m) ? { kind: 'table', title: 'Associações de funções e usuários', columns: [C('role_name', 'Função'), C('member_name', 'Membro')], rows: m, empty: 'Nenhuma associação.' } : empty('Associações'),
+    ok(m) ? { kind: 'table', title: 'Associações de funções e usuários', columns: [C('role_name', 'Fun\u00e7\u00e3o'), C('member_name', 'Membro')], rows: m, empty: 'Nenhuma associação.' } : empty('Associações'),
     ok(sc) ? { kind: 'table', title: 'Esquemas', columns: [C('schema_name', 'Esquema'), C('owner', 'Proprietário')], rows: sc, empty: 'Sem esquemas.' } : empty('Esquemas')];
 }
 async function schemaChanges(ctx) {
