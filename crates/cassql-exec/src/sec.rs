@@ -8,6 +8,7 @@ use crate::{Engine, ExecResult, ResultSet, SessionState, TypedColumn};
 use cassql_auth::{
     Caller, LoginOpts, PermClass, PermSpec, PermVerb, Permission, PermissionState, Verdict,
 };
+use cassql_catalog::TableMeta;
 use cassql_core::{CasError, CasResult};
 use cassql_sql_parser::{
     AlterRoleAction, AlterTableAction, AssignOp, ColumnConstraint, ColumnDef, Cte, ExecuteAsKind, Expr, FunctionArg, GroupByExpr,
@@ -27,7 +28,8 @@ fn sql_err(number: i32, message: impl Into<String>) -> CasError {
     }
 }
 
-fn caller(engine: &Engine, s: &SessionState) -> Caller {
+pub(crate) fn caller(engine: &Engine, s: &SessionState) -> Caller {
+    if let Some(identity) = &s.broker_identity { return identity.caller(); }
     if s.cluster_principal_id.is_some() {
         Caller::login(&s.login_name)
     } else {
@@ -83,6 +85,7 @@ struct Resolved {
     schema: String,
     name: String,
     cols: Vec<String>,
+    udt_cols: Vec<String>,
 }
 
 fn is_special(name: &str) -> bool {
@@ -104,6 +107,7 @@ fn resolve_table_or_view(engine: &Engine, session: &SessionState, name: &ObjectN
             schema: t.schema.clone(),
             name: t.name.clone(),
             cols: t.columns.iter().map(|c| c.name.to_ascii_lowercase()).collect(),
+            udt_cols: t.columns.iter().filter(|c| c.clr_type.is_some()).map(|c| c.name.to_ascii_lowercase()).collect(),
         });
     }
     if let Some(v) = cat.get_view_in_db(&db, &schema, &obj) {
@@ -112,6 +116,7 @@ fn resolve_table_or_view(engine: &Engine, session: &SessionState, name: &ObjectN
             schema: v.schema.clone(),
             name: v.name.clone(),
             cols: Vec::new(),
+            udt_cols: v.columns.iter().filter(|c| c.clr_type.is_some()).map(|c| c.name.to_ascii_lowercase()).collect(),
         });
     }
     None
@@ -198,10 +203,22 @@ fn authorize(
     cols: &[String],
 ) -> CasResult<()> {
     session.permission_databases.lock().unwrap().insert(db.to_string());
-    if session.chain_db.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(db)) {
+    if session.broker_identity.is_none() && session.chain_db.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(db)) {
         return Ok(());
     }
     engine.auth.authorize_object(c, db, schema, name, perm, cols)
+}
+
+/// `DECLARE @t schema.tipo_tabela` pede EXECUTE no tipo; no módulo vale a cadeia de propriedade, como em `authorize`.
+pub(crate) fn check_table_type(engine: &Engine, session: &SessionState, ty: &cassql_catalog::UserTypeMeta) -> CasResult<()> {
+    if caller_to_check(engine, session).is_none() {
+        return Ok(());
+    }
+    session.permission_databases.lock().unwrap().insert(ty.database.clone());
+    if session.broker_identity.is_none() && session.chain_db.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(&ty.database)) {
+        return Ok(());
+    }
+    crate::clr::authorize_type_name(engine, session, &engine.catalog.lock().unwrap(), (&ty.database, &ty.schema, &ty.name))
 }
 
 /// SELECT/INSERT/... sobre tabela ou view; `cols` vazio = objeto inteiro, `[""]` = "alguma coluna". `custom` é o erro do DDL.
@@ -237,6 +254,7 @@ fn check_obj(
 struct Refs<'a> {
     /// `(qualificador, coluna)`; qualificador vazio = coluna sem prefixo.
     cols: Vec<(String, String)>,
+    udt_cols: Vec<(String, String)>,
     star: bool,
     qstars: Vec<String>,
     subs: Vec<&'a Query>,
@@ -269,9 +287,10 @@ impl OuterTable {
 fn expr_refs<'a>(e: &'a Expr, r: &mut Refs<'a>) {
     match e {
         Expr::Identifier(n) => r.cols.push((String::new(), n.to_ascii_lowercase())),
-        Expr::CompoundIdentifier(p) if p.len() >= 2 => r
-            .cols
-            .push((p[p.len() - 2].to_ascii_lowercase(), p[p.len() - 1].to_ascii_lowercase())),
+        Expr::CompoundIdentifier(p) if p.len() >= 2 => {
+            r.cols.push((p[p.len() - 2].to_ascii_lowercase(), p[p.len() - 1].to_ascii_lowercase()));
+            udt_receiver_refs(&p[..p.len() - 1], r);
+        }
         Expr::Unary { expr, .. } | Expr::Collate { expr, .. } | Expr::IsNull { expr, .. } => expr_refs(expr, r),
         Expr::Cast { expr, .. } => expr_refs(expr, r),
         // o estilo do CONVERT também é avaliado: `CONVERT(t, x, (SELECT ..))` devolvia o valor na mensagem do erro 245
@@ -309,7 +328,8 @@ fn expr_refs<'a>(e: &'a Expr, r: &mut Refs<'a>) {
                 expr_refs(x, r);
             }
         }
-        Expr::Exists { subquery, .. } | Expr::Subquery(subquery) => r.subs.push(subquery),
+        Expr::Exists { subquery, .. } => r.subs.push(subquery),
+        Expr::Subquery(subquery) => r.subs.push(subquery),
         Expr::Case { operand, when_clauses, else_result } => {
             if let Some(o) = operand {
                 expr_refs(o, r);
@@ -324,6 +344,9 @@ fn expr_refs<'a>(e: &'a Expr, r: &mut Refs<'a>) {
         }
         Expr::Function { name, args, over, within_group, .. } => {
             r.funcs.push(name);
+            if name.parts.len() >= 2 && !name.parts[0].starts_with('\u{1}') {
+                udt_receiver_refs(&name.parts[..name.parts.len() - 1], r);
+            }
             if let (true, [FunctionArg::Expr(Expr::Literal(Literal::String(seq)))]) = (name.name().eq_ignore_ascii_case("NEXT_VALUE_FOR"), &args[..]) {
                 r.seqs.push(seq);
             }
@@ -356,6 +379,35 @@ fn expr_refs<'a>(e: &'a Expr, r: &mut Refs<'a>) {
         }
         // sem coluna, subconsulta nem função dentro: listadas uma a uma de propósito
         Expr::CompoundIdentifier(_) | Expr::Literal(_) | Expr::Variable(_) | Expr::Star | Expr::QualifiedStar(_) | Expr::Default => {}
+    }
+}
+
+pub(crate) fn check_ledger_constraint_expr(table: &TableMeta, expr: &Expr, default: bool) -> CasResult<()> {
+    let mut refs = Refs::default();
+    expr_refs(expr, &mut refs);
+    if refs.star || default && !refs.cols.is_empty() {
+        return Err(sql_err(128, "A expressão da restrição Ledger não pode referenciar essas colunas."));
+    }
+    for (qualifier, name) in refs.cols {
+        if !qualifier.is_empty() {
+            return Err(sql_err(37532, "Uma restrição CHECK de tabela Ledger não aceita identificadores de coluna com várias partes."));
+        }
+        if !table.columns.iter().any(|col| col.name.eq_ignore_ascii_case(&name)) || table.ledger_column_dropped(&name) {
+            return Err(sql_err(207, format!("Coluna inválida: '{name}'.")));
+        }
+        if table.ledger_generated(&name).is_some() {
+            return Err(sql_err(37512, format!("A restrição não pode referenciar a coluna gerada '{name}'.")));
+        }
+    }
+    Ok(())
+}
+
+fn udt_receiver_refs(parts: &[String], refs: &mut Refs<'_>) {
+    for (index, column) in parts.iter().enumerate() {
+        if !column.starts_with('@') {
+            let table = index.checked_sub(1).map_or_else(String::new, |index| parts[index].to_ascii_lowercase());
+            refs.udt_cols.push((table, column.to_ascii_lowercase()));
+        }
     }
 }
 
@@ -480,7 +532,12 @@ fn check_user_funcs(engine: &Engine, session: &SessionState, c: &Caller, refs: &
         };
         refs.funcs
             .iter()
-            .filter_map(|n| busca(n).map(|f| (f, Permission::Execute)))
+            .filter_map(|n| {
+                let db = n.database().unwrap_or(&session.current_db);
+                let schema = n.schema().unwrap_or("dbo");
+                busca(n).or_else(|| cat.get_clr_aggregate(db, schema, n.name()).map(|a| (db.into(), a.schema.clone(), a.name.clone())))
+                    .map(|f| (f, Permission::Execute))
+            })
             .chain(refs.tvfs.iter().filter_map(|n| busca(n).map(|f| (f, Permission::Select))))
             .chain(refs.seqs.iter().filter_map(|n| sequencia(n).map(|s| (s, Permission::Update))))
             .collect()
@@ -587,6 +644,8 @@ fn check_set_expr<'a>(
                         cols.insert(col.clone());
                     }
                 }
+                cols.extend(refs.udt_cols.iter().filter(|(q, col)| (q.is_empty() || qual_ok(q)) && r.udt_cols.contains(col))
+                    .map(|(_, col)| col.clone()));
                 let cols: Vec<String> = if cols.is_empty() {
                     if r.cols.is_empty() { Vec::new() } else { vec![String::new()] }
                 } else {
@@ -609,6 +668,15 @@ fn check_set_expr<'a>(
                     continue;
                 }
                 if let Some(t) = outer.iter().rev().find(|t| (q.is_empty() || t.qual_ok(q)) && t.r.cols.contains(col)) {
+                    match &t.read {
+                        Some(read) => drop(read.borrow_mut().insert(col.clone())),
+                        None => c_authorize(engine, session, c, &t.r, Permission::Select, std::slice::from_ref(col))?,
+                    }
+                }
+            }
+            for (q, col) in &refs.udt_cols {
+                if scope.iter().any(|t| (q.is_empty() || t.qual_ok(q)) && t.r.udt_cols.contains(col)) { continue; }
+                if let Some(t) = outer.iter().rev().find(|t| (q.is_empty() || t.qual_ok(q)) && t.r.udt_cols.contains(col)) {
                     match &t.read {
                         Some(read) => drop(read.borrow_mut().insert(col.clone())),
                         None => c_authorize(engine, session, c, &t.r, Permission::Select, std::slice::from_ref(col))?,
@@ -643,6 +711,7 @@ fn check_output(engine: &Engine, session: &SessionState, c: &Caller, target: &Ob
             .cols
             .iter()
             .filter(|(q, col)| (q.is_empty() || q == "inserted" || q == "deleted") && r.cols.contains(col))
+            .chain(refs.udt_cols.iter().filter(|(q, col)| (q.is_empty() || q == "inserted" || q == "deleted") && r.udt_cols.contains(col)))
             .map(|(_, col)| col.clone())
             .collect();
         if refs.star {
@@ -775,7 +844,24 @@ pub(crate) fn in_module<T>(
     run: impl FnOnce(&mut SessionState) -> CasResult<T>,
 ) -> CasResult<T> {
     let user = module_user(definition);
+    if session.broker_identity.is_some() && user.is_some() {
+        return Err(sql_err(15151, "Um módulo de ativação não pode trocar de identidade."));
+    }
     with_context(engine, session, user.as_deref().map(|user| (db, user)), |s| scoped(engine, s, Some(db), run))
+}
+
+pub(crate) fn in_broker_activation<T>(engine: &Engine, session: &mut SessionState, identity: crate::broker::ActivationIdentity,
+    run: impl FnOnce(&mut SessionState) -> CasResult<T>) -> CasResult<T> {
+    let db = identity.database.clone();
+    let user = identity.user.clone();
+    with_context(engine, session, Some((&db, &user)), |session| {
+        session.login_name.clear();
+        session.user_name.clone_from(&user);
+        session.broker_identity = Some(identity);
+        let result = scoped(engine, session, Some(&db), run);
+        session.broker_identity = None;
+        result
+    })
 }
 
 /// SQL dinâmico e `#p`: sem cadeia de propriedade. `own_context`: o EXECUTE AS e o REVERT de dentro acabam com ele, como no
@@ -805,6 +891,11 @@ pub(crate) fn in_database<T>(engine: &Engine, session: &mut SessionState, db: &s
 /// Usuário do `WITH EXECUTE AS` no cabeçalho do módulo; OWNER é o dbo, dono de tudo aqui.
 /// ponytail: SELF roda como quem chama, porque o catálogo não guarda quem criou o módulo; nunca dá acesso a mais.
 fn module_user(definition: &str) -> Option<String> {
+    module_execution_context(definition).map(|user| user.unwrap_or_else(|| "dbo".into()))
+}
+
+/// `Some(None)` representa OWNER, cujo principal de catálogo é -2.
+pub(super) fn module_execution_context(definition: &str) -> Option<Option<String>> {
     use cassql_sql_lexer::Token;
     if !definition.to_ascii_lowercase().contains("exec") {
         return None;
@@ -820,8 +911,8 @@ fn module_user(definition: &str) -> Option<String> {
                     return None; // o AS que abre o corpo
                 }
                 return match toks.get(i + 1)? {
-                    Token::StringLit(user) | Token::NStringLit(user) => Some(user.clone()),
-                    Token::Ident(w) if w.eq_ignore_ascii_case("owner") => Some("dbo".into()),
+                    Token::StringLit(user) | Token::NStringLit(user) => Some(Some(user.clone())),
+                    Token::Ident(w) if w.eq_ignore_ascii_case("owner") => Some(None),
                     _ => None,
                 };
             }
@@ -855,6 +946,10 @@ pub(crate) fn check_foreign_object(engine: &Engine, session: &SessionState, obj:
         return Ok(());
     }
     caller_to_check(engine, session).map_or(Ok(()), |c| authorize(engine, session, &c, obj, perm, &[]))
+}
+
+pub(super) fn authorize_clr_call(engine: &Engine, session: &SessionState, object: (&str, &str, &str), permission: Permission) -> CasResult<()> {
+    caller_to_check(engine, session).map_or(Ok(()), |caller| authorize(engine, session, &caller, object, permission, &[]))
 }
 
 /// ALTER na tabela, para o que não é um comando de DDL (`SET IDENTITY_INSERT`).
@@ -959,6 +1054,7 @@ fn check_dml_reads<'a>(
                 .cols
                 .iter()
                 .filter(|(q, col)| (q.is_empty() || q == alias || q.as_str() == nome) && r.cols.contains(col))
+                .chain(refs.udt_cols.iter().filter(|(q, col)| (q.is_empty() || q == alias || q.as_str() == nome) && r.udt_cols.contains(col)))
                 .map(|(_, col)| col.clone())
                 .collect();
             cols.into_iter().collect()
@@ -1166,6 +1262,24 @@ fn sees_object(engine: &Engine, c: &Caller, db: &str, schema: &str, name: &str) 
         || engine.auth.can(c, db, Some(schema), Some(name), Permission::Select, &[String::new()]) == Verdict::Allowed
 }
 
+/// Tipo do usuário visível: qualquer permissão nele, herdada também do schema e do banco.
+fn sees_type(engine: &Engine, c: &Caller, cat: &cassql_catalog::CatalogManager, db: &str, ty: &cassql_catalog::UserTypeMeta) -> bool {
+    let name = format!("{}.{}", ty.schema, ty.name);
+    let owner = permission_owner_id(cat, db, PermClass::Type, &name);
+    [Permission::Control, Permission::Execute, Permission::References, Permission::ViewDefinition]
+        .into_iter().any(|permission| engine.auth.authorize_owned(c, db, PermClass::Type, &name, permission, Some(owner)).is_ok())
+}
+
+/// `TYPE_ID` de tipo do usuário: `None` se não existe ou a sessão não o vê.
+pub(crate) fn user_type_id(engine: &Engine, session: &SessionState, name: &str) -> Option<i32> {
+    let plain = name.trim().replace(['[', ']'], "");
+    let (schema, name) = plain.rsplit_once('.').map_or((None, plain.as_str()), |(s, n)| (Some(s), n));
+    let cat = engine.catalog.lock().unwrap();
+    let db = &session.current_db;
+    let ty = cat.find_user_type(db, schema, name)?;
+    caller_to_check(engine, session).is_none_or(|c| sees_type(engine, &c, &cat, db, ty)).then_some(ty.object_id)
+}
+
 /// O objeto `db.schema.name` é visível para a sessão (`OBJECT_DEFINITION`, `sp_helptext`).
 pub(crate) fn metadata_visible(engine: &Engine, session: &SessionState, db: &str, schema: &str, name: &str) -> bool {
     caller_to_check(engine, session).is_none_or(|c| sees_object(engine, &c, db, schema, name))
@@ -1174,6 +1288,65 @@ pub(crate) fn metadata_visible(engine: &Engine, session: &SessionState, db: &str
 /// A sessão vê as outras sessões (`sys.dm_exec_sessions`, `requests`, `connections`, `sysprocesses`, `sp_who`).
 pub(crate) fn sees_all_sessions(engine: &Engine, session: &SessionState) -> bool {
     caller_to_check(engine, session).is_none_or(|c| view_server_state(engine, &c))
+}
+
+fn filter_broker_metadata(engine: &Engine, caller: &Caller, cat: &cassql_catalog::CatalogManager, db: &str,
+    view: &str, rows: &mut Vec<Vec<SqlValue>>,
+) -> bool {
+    if !matches!(view, "services" | "service_queues" | "service_contracts" | "service_message_types" | "routes" | "remote_service_bindings"
+        | "service_contract_usages" | "service_queue_usages" | "service_contract_message_usages") { return false; }
+    if engine.auth.authorize_database(caller, db, Permission::ViewDefinition).is_ok() { return true; }
+    let mut owners = engine.auth.db_roles_of(caller, db);
+    owners.extend(engine.auth.current_db_user(caller, db));
+    let owners: BTreeSet<_> = owners.iter().filter_map(|name| engine.auth.db_principal_id(db, name)).collect();
+    if matches!(view, "routes" | "remote_service_bindings") {
+        let permission = if view == "routes" { Permission::AlterAnyRoute } else { Permission::AlterAnyRemoteServiceBinding };
+        if engine.auth.authorize_database(caller, db, permission).is_err() {
+            rows.retain(|row| matches!(row.get(2), Some(SqlValue::I32(id)) if owners.contains(id)));
+        }
+        return true;
+    }
+    let broker = cat.get_database(db).and_then(|database| database.broker.as_deref());
+    let visible_broker = |class: PermClass, name: &str, owner| owners.contains(&owner)
+        || [Permission::References, Permission::Control, Permission::Alter, Permission::TakeOwnership, Permission::ViewDefinition]
+            .into_iter().any(|perm| engine.auth.authorize_securable(caller, db, class, name, perm).is_ok());
+    let services = || -> BTreeSet<i32> {
+        broker.into_iter().flat_map(|broker| &broker.services).filter(|service| {
+            owners.contains(&service.principal_id)
+                || [Permission::Send, Permission::Control, Permission::Alter, Permission::TakeOwnership, Permission::ViewDefinition]
+                    .into_iter().any(|perm| engine.auth.authorize_securable(caller, db, PermClass::Service, &service.name, perm).is_ok())
+        }).map(|service| service.id).collect()
+    };
+    let queues = || -> BTreeSet<i32> {
+        cat.all_tables_in_db(db).filter(|table| table.queue.is_some()).filter(|table| {
+            cat.get_schema(db, &table.schema).is_some_and(|schema| owners.contains(&schema.principal_id))
+                || sees_object(engine, caller, db, &table.schema, &table.name)
+                || engine.auth.can(caller, db, Some(&table.schema), Some(&table.name), Permission::Receive, &[]) == Verdict::Allowed
+        }).map(|table| table.object_id).collect()
+    };
+    let contracts = || -> BTreeSet<i32> {
+        std::iter::once(cassql_catalog::broker_default_contract().id).chain(broker.into_iter()
+            .flat_map(|broker| &broker.contracts).filter(|item| visible_broker(PermClass::Contract, &item.name, item.principal_id)).map(|item| item.id)).collect()
+    };
+    let messages = || -> BTreeSet<i32> {
+        cassql_catalog::broker_system_message_types().map(|item| item.id).chain(broker.into_iter()
+            .flat_map(|broker| &broker.message_types).filter(|item| visible_broker(PermClass::MessageType, &item.name, item.principal_id)).map(|item| item.id)).collect()
+    };
+    let (id_column, ids, related) = match view {
+        "services" => (1, services(), None),
+        "service_queues" => (1, queues(), None),
+        "service_contracts" => (1, contracts(), None),
+        "service_message_types" => (1, messages(), None),
+        "service_contract_usages" => (0, services(), Some(contracts())),
+        "service_queue_usages" => (0, services(), Some(queues())),
+        "service_contract_message_usages" => (0, contracts(), Some(messages())),
+        _ => unreachable!(),
+    };
+    rows.retain(|row| {
+        let contains = |column: usize, ids: &BTreeSet<i32>| matches!(row.get(column), Some(SqlValue::I32(id)) if ids.contains(id));
+        contains(id_column, &ids) && related.as_ref().is_none_or(|ids| contains(1, ids))
+    });
+    true
 }
 
 /// Tira das linhas de uma view de catálogo (`sys.*`, `INFORMATION_SCHEMA.*`) os objetos que a sessão não vê. A linha de
@@ -1192,6 +1365,12 @@ pub(crate) fn filter_metadata_rows(
 ) {
     let Some(c) = caller_to_check(engine, session) else { return };
     let pos = |n: &str| cols.iter().position(|x| x.eq_ignore_ascii_case(n));
+    if view_schema.eq_ignore_ascii_case("sys") && matches!(view.to_ascii_lowercase().as_str(), "service_broker_endpoints" | "endpoints" | "tcp_endpoints")
+        && !engine.auth.has_server_permission(&c, Permission::ViewServerSecurityState) {
+        if let Some(column) = pos("type_desc") {
+            rows.retain(|row| !matches!(row.get(column), Some(SqlValue::String(kind)) if kind == "SERVICE_BROKER"));
+        }
+    }
     // o usuário assumido perde o VIEW ANY DATABASE do login: vê o banco atual, o master e o tempdb
     if c.as_user.is_some() && ["databases", "sysdatabases"].iter().any(|v| v.eq_ignore_ascii_case(view)) {
         let Some(i) = pos("name") else { return };
@@ -1219,9 +1398,21 @@ pub(crate) fn filter_metadata_rows(
         }
         return;
     }
+    if view_schema.eq_ignore_ascii_case("sys") && filter_broker_metadata(engine, &c, cat, db, &view.to_ascii_lowercase(), rows) {
+        return;
+    }
+    if view_schema.eq_ignore_ascii_case("sys") && ["types", "table_types", "assembly_types"].iter().any(|v| view.eq_ignore_ascii_case(v)) {
+        let Some(id) = pos("user_type_id") else { return };
+        let hidden: std::collections::HashSet<_> = cat.list_user_types_in_db(db).iter()
+            .filter(|ty| !sees_type(engine, &c, cat, db, ty)).map(|ty| i64::from(ty.object_id)).collect();
+        rows.retain(|row| row.get(id).and_then(|id| id.to_i64().ok()).is_none_or(|id| !hidden.contains(&id)));
+        return;
+    }
     let Some(oi) = pos("object_id").or_else(|| pos("id")) else { return };
     let pi = pos("parent_object_id").or_else(|| pos("parent_id")).or_else(|| pos("parent_obj"));
-    let mut by_id: std::collections::HashMap<i64, bool> = std::collections::HashMap::new();
+    // Colunas, restrições e o objeto `TT_` de um tipo de tabela seguem a visibilidade do tipo.
+    let mut by_id: std::collections::HashMap<i64, bool> = cat.list_user_types_in_db(db).iter()
+        .filter(|ty| ty.is_table_type && !sees_type(engine, &c, cat, db, ty)).map(|ty| (i64::from(ty.table_object_id), false)).collect();
     rows.retain(|r| {
         let num = |i: usize| r.get(i).and_then(|v| v.to_i64().ok());
         let Some(id) = pi.and_then(num).filter(|v| *v > 0).or_else(|| num(oi)) else { return true };
@@ -1380,6 +1571,10 @@ pub(crate) fn check_dbcc_command(
 fn no_subquery_in_def(columns: &[ColumnDef], constraints: &[TableConstraint]) -> CasResult<()> {
     let mut exprs: Vec<&Expr> = Vec::new();
     table_def_exprs(columns, constraints, &mut exprs);
+    no_subqueries(exprs)
+}
+
+pub(crate) fn no_subqueries<'a>(exprs: impl IntoIterator<Item = &'a Expr>) -> CasResult<()> {
     let mut refs = Refs::default();
     exprs.into_iter().for_each(|e| expr_refs(e, &mut refs));
     if refs.subs.is_empty() {
@@ -1419,6 +1614,9 @@ fn check_stmt_ctes(engine: &Engine, session: &SessionState, c: &Caller, ctes: &[
 
 /// Gancho do executor: chamado antes de cada statement. sysadmin (sem EXECUTE AS USER) passa direto.
 pub(crate) fn check_stmt(engine: &Engine, session: &SessionState, stmt: &Statement) -> CasResult<()> {
+    if let Statement::Clr(stmt) = stmt {
+        return crate::clr::authorize_ddl(engine, session, stmt);
+    }
     // View e função temporárias não existem no SQL Server (4103 e 1074), para qualquer login, sysadmin inclusive. O casSQL as
     // criava, e o corpo lia a tabela sem conferir o SELECT de quem criou (NEO3A r17). Procedure `#p` existe e segue permitida.
     match stmt {
@@ -1445,7 +1643,7 @@ pub(crate) fn check_stmt(engine: &Engine, session: &SessionState, stmt: &Stateme
         Statement::AlterTable { actions, .. } => {
             for a in actions {
                 match a {
-                    AlterTableAction::AddColumn(col) => no_subquery_in_def(std::slice::from_ref(col), &[])?,
+                    AlterTableAction::AddColumn { column: col, .. } => no_subquery_in_def(std::slice::from_ref(col), &[])?,
                     AlterTableAction::AddConstraint { constraint, .. } => no_subquery_in_def(&[], std::slice::from_ref(constraint))?,
                     _ => {}
                 }
@@ -1486,7 +1684,12 @@ pub(crate) fn check_stmt(engine: &Engine, session: &SessionState, stmt: &Stateme
             let names = check_stmt_ctes(engine, session, &c, ctes)?;
             let (target, alias) = crate::dml_target(engine, session, ctes, target, from)?;
             let alias = alias.as_deref().unwrap_or(target.name()).to_ascii_lowercase();
-            let cols: Vec<String> = assignments.iter().map(|a| a.target.name().to_ascii_lowercase()).collect();
+            let cols: Vec<String> = {
+                let (db, schema) = db_schema_of(session, &target);
+                let cat = engine.catalog.lock().unwrap();
+                let meta = cat.get_table_in_db(&db, &schema, target.name());
+                assignments.iter().map(|a| meta.map_or_else(|| a.target.name(), |meta| crate::update_column_name(meta, &a.target)).to_ascii_lowercase()).collect()
+            };
             check_obj(engine, session, &c, &target, Permission::Update, &cols, None)?;
             // SELECT nas colunas que o SET e o WHERE leem (Learn, UPDATE, Permissions). Antes bastava "alguma coluna" e só com WHERE
             // ou FROM: `UPDATE t SET id = CASE WHEN seg LIKE 'S%' THEN 1/0 ELSE 1 END` lia `seg` sem SELECT (NEO4A r18)
@@ -1569,7 +1772,7 @@ pub(crate) fn check_stmt(engine: &Engine, session: &SessionState, stmt: &Stateme
             engine, session, &c, table, Permission::Alter, &[],
             Some((4701, obj_not_found("{}"))),
         ),
-        Statement::CreateTable { name, columns, constraints } => {
+        Statement::CreateTable { name, columns, constraints, .. } => {
             create_check(engine, session, &c, name, Permission::CreateTable)?;
             // só `#temp`: a tabela é de quem a cria e a cadeia de propriedade com a função (de `dbo`) não vale. Na tabela
             // permanente o dono dela e o da função são o mesmo, e a função roda encadeada, como no SQL Server
@@ -1583,13 +1786,25 @@ pub(crate) fn check_stmt(engine: &Engine, session: &SessionState, stmt: &Stateme
         Statement::CreateProcedure { name, .. } => create_check(engine, session, &c, name, Permission::CreateProcedure),
         Statement::CreateFunction { name, .. } => create_check(engine, session, &c, name, Permission::CreateFunction),
         Statement::CreateSchema { .. } => engine.auth.authorize_database(&c, db, Permission::CreateSchema),
-        Statement::AlterSchema { name, transfer } => {
+        Statement::AlterSchema { name, transfer, is_type } => {
             // qualquer objeto, e no banco dele: só a tabela e a view eram conferidas, e o schema era o do banco atual
             let (d, sc) = db_schema_of(session, transfer);
-            if engine.auth.can(&c, &d, Some(&sc), Some(transfer.name()), Permission::Control, &[]) != Verdict::Allowed {
-                return Err(sql_err(15151, cannot_find("object", transfer.name(), "transfer")));
-            }
+            // o destino é conferido antes do objeto, como no SQL Server
             engine.auth.authorize_schema_alter(&c, &d, name)
+                .map_err(|_| sql_err(15151, cannot_find("schema", name, "alter")))?;
+            // tipo: CONTROL no schema de origem ou no próprio tipo
+            let (kind, object) = if *is_type { ("type", "") } else { ("object", transfer.name()) };
+            if engine.auth.can(&c, &d, Some(&sc), Some(object), Permission::Control, &[]) != Verdict::Allowed
+                && !(*is_type && engine.auth.authorize_securable(&c, &d, PermClass::Type, &format!("{sc}.{}", transfer.name()), Permission::Control).is_ok())
+            {
+                let exists = {
+                    let cat = engine.catalog.lock().unwrap();
+                    if *is_type { cat.get_user_type_in_db(&d, &sc, transfer.name()).is_some() } else { cat.get_object_id(&d, &sc, transfer.name()).is_some() }
+                };
+                let verb = if exists { "transfer" } else { "find" };
+                return Err(sql_err(15151, cannot_find(kind, transfer.name(), verb)));
+            }
+            Ok(())
         }
         Statement::DropSchema { name, .. } => {
             let can = |schema, name, perm| engine.auth.can(&c, db, schema, name, perm, &[]) == Verdict::Allowed;
@@ -1607,7 +1822,7 @@ pub(crate) fn check_stmt(engine: &Engine, session: &SessionState, stmt: &Stateme
             if is_special(name.name()) {
                 for a in actions {
                     match a {
-                        AlterTableAction::AddColumn(col) => table_def_exprs(std::slice::from_ref(col), &[], &mut exprs),
+                        AlterTableAction::AddColumn { column: col, .. } => table_def_exprs(std::slice::from_ref(col), &[], &mut exprs),
                         AlterTableAction::AddConstraint { constraint, .. } => table_def_exprs(&[], std::slice::from_ref(constraint), &mut exprs),
                         _ => {}
                     }
@@ -1997,6 +2212,36 @@ fn perm_spec_object(
         "USER" => Ok((PermClass::User, Some(clean(on.name()).to_ascii_lowercase()))),
         "ROLE" => Ok((PermClass::Role, Some(clean(on.name()).to_ascii_lowercase()))),
         "DATABASE" => Ok((PermClass::Database, None)),
+        "TYPE" => {
+            let schema = on.schema().unwrap_or("dbo");
+            let cat = engine.catalog.lock().unwrap();
+            if on.parts.len() <= 2 && cat.get_user_type_in_db(&session.current_db, schema, on.name()).is_some() {
+                Ok((PermClass::Type, Some(format!("{schema}.{}", on.name()).to_ascii_lowercase())))
+            } else {
+                Err(sql_err(15151, cannot_find("type", &on.full_name(), "change permissions on")))
+            }
+        }
+        class @ ("SERVICE" | "ASSEMBLY" | "CONTRACT" | "MESSAGE TYPE") => {
+            let cat = engine.catalog.lock().unwrap();
+            let class = match class {
+                "SERVICE" => PermClass::Service,
+                "ASSEMBLY" => PermClass::Assembly,
+                "CONTRACT" => PermClass::Contract,
+                _ => PermClass::MessageType,
+            };
+            if on.parts.len() == 1 && crate::securable_id(&cat, &session.current_db, class, on.name()).is_some() {
+                let name = if class == PermClass::Service { on.name().to_string() } else { on.name().to_ascii_lowercase() };
+                Ok((class, Some(name)))
+            } else {
+                Err(sql_err(
+                    15151,
+                    format!(
+                        "Cannot find the object '{}', because it does not exist or you do not have permission.",
+                        on.full_name()
+                    ),
+                ))
+            }
+        }
         _ => {
             if let Some(r) = resolve_table_or_view(engine, session, on) {
                 return Ok((PermClass::Object, Some(format!("{}.{}", r.schema, r.name).to_ascii_lowercase())));
@@ -2065,13 +2310,181 @@ fn check_user(engine: &Engine, session: &SessionState, c: &Caller, db: &str, use
     Ok(())
 }
 
+fn check_principal_ownership(engine: &Engine, session: &SessionState, db: &str, id: i32) -> CasResult<()> {
+    let cat = engine.catalog.lock().unwrap();
+    if cat.get_database(db).is_some_and(|d| d.schemas.iter().any(|s| s.principal_id == id)) {
+        return Err(sql_err(15138, "The database principal owns a schema in the database, and cannot be dropped."));
+    }
+    let owns_object = || sql_err(15138, "O principal possui securáveis e não pode ser removido.");
+    if cat.get_database(db).is_some_and(|d| cassql_catalog::principal_owns_clr_or_broker(&d.assemblies, d.broker.as_deref(), id)) {
+        return Err(owns_object());
+    }
+    // A remoção do principal é imediata; um rollback ainda pode devolver o objeto ao dono.
+    if let Some(tid) = session.current_txn {
+        let undo_log = engine.txn.lock().unwrap().undo_since(tid, 0);
+        for undo in undo_log {
+            if let crate::UndoEntry::Ddl { snaps, .. } = undo {
+                for snap in snaps {
+                    if cassql_catalog::CatalogManager::ddl_snapshot_has_owner(&snap, db, id)? {
+                        return Err(owns_object());
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn lock_db_principals<'a>(engine: &'a Engine, session: &SessionState, db: &str) -> CasResult<crate::ObjectLocks<'a>> {
+    crate::lock_objects(engine, session, &[(db.into(), String::new(), String::new())], |_| Vec::new())
+}
+
+fn log_db_principals(engine: &Engine, session: &SessionState, db: &str) -> CasResult<()> {
+    let Some(tid) = session.current_txn.filter(|_| !cassql_core::det::is_active()) else { return Ok(()) };
+    crate::log_security_image(engine, tid, engine.auth.principal_image(db)?, true)
+}
+
+/// Trava o escopo de servidor até o fim da transação e guarda a imagem. O logon não passa por ela.
+/// ponytail: uma trava para todos os logins e papéis; uma por principal exige desfazer por principal.
+fn lock_server<'a>(engine: &'a Engine, session: &SessionState, secret: Option<&str>, owner_db: Option<&str>) -> CasResult<crate::ObjectLocks<'a>> {
+    let mut names = vec![(String::new(), "server::".into(), String::new())];
+    names.extend(owner_db.map(|db| (db.into(), String::new(), String::new())));
+    let locks = crate::lock_objects(engine, session, &names, |_| Vec::new())?;
+    if let Some(tid) = session.current_txn.filter(|_| !cassql_core::det::is_active()) {
+        crate::log_security_image(engine, tid, engine.auth.server_image(secret, owner_db)?, true)?;
+    }
+    Ok(locks)
+}
+
+/// Membros e permissões de servidor: quem não tem como mudá-los recebe o erro sem prender a trava.
+fn lock_server_if_authorized<'a>(engine: &'a Engine, session: &SessionState, c: &Caller) -> CasResult<Option<crate::ObjectLocks<'a>>> {
+    (session.auth_disabled || engine.auth.has_server_authority(c)).then(|| lock_server(engine, session, None, None)).transpose()
+}
+
+fn permission_lock(db: &str, class: PermClass, object: &str) -> (String, String, String) {
+    let (schema, name) = match class {
+        PermClass::Contract | PermClass::MessageType | PermClass::Database | PermClass::User | PermClass::Role => ("", ""),
+        PermClass::Service => ("service::", object),
+        PermClass::Assembly => ("assembly::", object),
+        PermClass::Schema => (object, ""),
+        _ => object.split_once('.').unwrap_or(("dbo", object)),
+    };
+    (db.into(), schema.into(), name.into())
+}
+
+fn log_principal_drop(engine: &Engine, session: &SessionState, db: &str, class: PermClass, name: &str) -> CasResult<Option<Vec<(PermClass, String)>>> {
+    let Some(tid) = session.current_txn.filter(|_| !cassql_core::det::is_active()) else { return Ok(None) };
+    // O desfazer físico segura o catálogo até voltar ao estado anterior. Leia estado e undo depois dele.
+    let cat = engine.catalog.lock().unwrap();
+    let mut targets = engine.auth.principal_permission_targets(db, class, name)?;
+    let id = engine.auth.db_principal_id(db, name);
+    let outros = engine.txn.lock().unwrap().other_active_undo(Some(tid));
+    targets.extend(outros.iter().filter_map(|undo| match undo {
+        crate::UndoEntry::Permissions(image) => cassql_auth::AuthManager::principal_permission_undo_target(image, db, class, name, id),
+        _ => None,
+    }));
+    drop(cat);
+    let names: Vec<_> = targets.iter().map(|(class, object)| permission_lock(db, *class, object)).collect();
+    let _locks = crate::lock_objects(engine, session, &names, |_| Vec::new())?;
+    // As imagens saem na ordem inversa do desfazer: as permissões conferem o ID do principal já restaurado.
+    for (class, object) in &targets {
+        crate::log_security_image(engine, tid, engine.auth.permission_image(db, *class, object)?, true)?;
+    }
+    log_db_principals(engine, session, db)?;
+    Ok(Some(targets.into_iter().collect()))
+}
+
+fn drop_role(engine: &Engine, session: &SessionState, c: &Caller, db: &str, role: &str, if_exists: bool) -> CasResult<()> {
+    let names = [(db.into(), String::new(), String::new()), (db.into(), crate::clr::FEATURE_LOCK.into(), String::new())];
+    let _locks = crate::lock_objects(engine, session, &names, |_| Vec::new())?;
+    check_drop_role(engine, session, c, db, role)?;
+    if let Some(principal) = engine.auth.sys_database_principals(db).into_iter()
+        .find(|row| row.principal_type == "R" && row.name.eq_ignore_ascii_case(role)) {
+        check_principal_ownership(engine, session, db, principal.principal_id)?;
+    }
+    let targets = log_principal_drop(engine, session, db, PermClass::Role, role)?;
+    if targets.is_some() { check_drop_role(engine, session, c, db, role)?; }
+    match engine.auth.drop_role_with_targets(db, role, targets.as_deref()) {
+        Err(CasError::Sql { number: 15151, .. }) if if_exists => Ok(()),
+        result => result,
+    }
+}
+
+fn drop_user(engine: &Engine, session: &SessionState, c: &Caller, db: &str, user: &str, if_exists: bool) -> CasResult<()> {
+    let names = [(db.into(), String::new(), String::new()), (db.into(), crate::clr::FEATURE_LOCK.into(), String::new())];
+    let _locks = crate::lock_objects(engine, session, &names, |_| Vec::new())?;
+    check_user(engine, session, c, db, user, "drop", true)?;
+    let name = clean(user);
+    if let Some(principal) = engine.auth.sys_database_principals(db).into_iter()
+        .find(|row| row.principal_type != "R" && row.principal_id > 2 && clean(&row.name).eq_ignore_ascii_case(&name)) {
+        check_principal_ownership(engine, session, db, principal.principal_id)?;
+    }
+    let targets = log_principal_drop(engine, session, db, PermClass::User, user)?;
+    if targets.is_some() { check_user(engine, session, c, db, user, "drop", true)?; }
+    match engine.auth.drop_user_with_targets(db, user, targets.as_deref()) {
+        Err(CasError::Sql { number: 15151, .. }) if if_exists => Ok(()),
+        result => result,
+    }
+}
+
 fn change_database_owner(engine: &Engine, session: &SessionState, c: &Caller, db: &str, owner: &str) -> CasResult<()> {
     if !engine.catalog.lock().unwrap().database_exists(db) {
         return Err(sql_err(15151, format!("Cannot find the database '{db}', because it does not exist or you do not have permission.")));
     }
     // sem autenticação (`--no-auth`) não há login a conferir
     let sa = Caller::login("sa");
+    let _locks = (session.auth_disabled || engine.auth.authorize_database(c, db, Permission::TakeOwnership).is_ok())
+        .then(|| lock_server(engine, session, None, Some(db))).transpose()?;
     engine.auth.change_database_owner(if session.auth_disabled { &sa } else { c }, db, owner)
+}
+
+/// `ALTER AUTHORIZATION ON SCHEMA`: exige ser dono do schema ou ter TAKE OWNERSHIP nele, e poder representar o novo dono. Como
+/// no SQL Server, as permissões explícitas do schema e dos objetos dele saem, antes da troca: uma queda no meio não deixa
+/// permissão a mais. Com o mesmo dono, nada muda.
+fn change_schema_owner(engine: &Engine, session: &SessionState, c: &Caller, schema: &str, owner: &str) -> CasResult<()> {
+    let db = session.current_db.as_str();
+    if matches!(schema.to_ascii_lowercase().as_str(), "sys" | "information_schema" | "dbo" | "guest") {
+        return Err(sql_err(15150, format!("Cannot alter the schema '{schema}'.")));
+    }
+    let missing = |kind: &str, name: &str| sql_err(15151, format!("Cannot find the {kind} '{name}', because it does not exist or you do not have permission."));
+    let in_schema = |class: PermClass, object: &str| match class {
+        PermClass::Schema => object.eq_ignore_ascii_case(schema),
+        PermClass::Object | PermClass::Type => object.split_once('.').is_some_and(|(s, _)| s.eq_ignore_ascii_case(schema)),
+        _ => false,
+    };
+    // ponytail: não espera o GRANT concorrente num objeto ainda sem permissão; travar todos os objetos do schema resolve.
+    let mut names = vec![(db.to_string(), String::new(), String::new()), (db.to_string(), schema.to_string(), String::new())];
+    names.extend(engine.auth.permission_names(db).into_iter()
+        .filter(|(class, object)| matches!(class, PermClass::Object | PermClass::Type) && in_schema(*class, object))
+        .filter_map(|(_, object)| object.split_once('.').map(|(s, n)| (db.to_string(), s.to_string(), n.to_string()))));
+    let _locks = crate::lock_objects(engine, session, &names, |_| Vec::new())?;
+    let current = engine.catalog.lock().unwrap().get_schema(db, schema).map(|s| s.principal_id);
+    let Some(current) = current.filter(|&current| {
+        let owns = || {
+            engine.auth.current_db_user(c, db).and_then(|user| engine.auth.db_principal_id(db, &user)) == Some(current)
+                || engine.auth.db_roles_of(c, db).iter().any(|role| engine.auth.db_principal_id(db, role) == Some(current))
+        };
+        session.auth_disabled || owns() || engine.auth.can_take_schema(c, db, schema)
+    }) else {
+        return Err(missing("schema", schema));
+    };
+    let id = engine.auth.db_principal_id(db, owner).ok_or_else(|| missing("user", owner))?;
+    if !(session.auth_disabled || engine.auth.is_dbo(c, db) || engine.auth.can_impersonate(c, db, owner)
+        || engine.auth.is_db_role_member(c, db, owner, None) == Some(true))
+    {
+        return Err(missing("principal", owner));
+    }
+    if id == current {
+        return Ok(());
+    }
+    for (class, object) in engine.auth.permission_names(db) {
+        if in_schema(class, &object) {
+            crate::drop_permissions(engine, session.current_txn, db, class, &object)?;
+        }
+    }
+    let mut cat = engine.catalog.lock().unwrap();
+    crate::with_catalog_undo(engine, session.current_txn, &mut cat, |cat| vec![cat.ddl_capture_schemas(db)],
+        |cat| cat.set_schema_owner(db, schema, id))
 }
 
 /// `owner_sid` de `sys.databases` e `sid` de `sysdatabases`, que o catálogo não conhece: o SID do login dono, o mesmo de
@@ -2111,18 +2524,17 @@ pub fn exec_security(
         };
         if privileged_target { return Err(no_perm()); }
     }
-    // A imagem das permissões guarda nomes: o usuário recriado receberia as do antigo, e o papel renomeado perderia as dele.
-    if matches!(stmt, Statement::CreateUser { .. } | Statement::AlterUser { .. } | Statement::DropUser { .. } | Statement::CreateRole { .. }
-        | Statement::AlterRole { .. } | Statement::DropRole { .. } | Statement::Permission { .. })
-    {
+    // Inclui a via de servidor, que não passa pela trava dos securáveis do banco.
+    if matches!(stmt, Statement::Permission { .. }) {
         crate::settle_aborts(engine, &mut engine.catalog.lock().unwrap())?;
     }
     match stmt {
         Statement::CreateLogin { name, password, options } => {
-            if !engine.auth.can_manage_logins(&c) {
-                return Err(no_perm());
-            }
+            let check = || engine.auth.can_manage_logins(&c).then_some(()).ok_or_else(no_perm);
+            check()?;
             let default_db = opt(options, "DEFAULT_DATABASE");
+            let _locks = lock_server(engine, session, None, None)?;
+            check()?;
             match opt(options, "FROM").map(str::to_ascii_uppercase).as_deref() {
                 Some("WINDOWS") => {
                     if password.is_some() || options.iter().any(|(key, _)| !matches!(key.to_ascii_uppercase().as_str(), "FROM" | "DEFAULT_DATABASE" | "DEFAULT_LANGUAGE")) {
@@ -2162,14 +2574,18 @@ pub fn exec_security(
         }
         Statement::AlterLogin { name, password, enable, unlock, options } => {
             let self_login = is_own_login(&c, name);
-            let manage = engine.auth.can_manage_logins(&c);
-            if !manage && !self_login {
-                return Err(sql_err(15151, cannot_find("login", name, "alter")));
-            }
-            if !manage && (enable.is_some() || *unlock || opt(options, "CHECK_POLICY").is_some()
-                || (cassql_core::det::is_active() && options.iter().any(|(key, _)| !key.eq_ignore_ascii_case("OLD_PASSWORD")))) {
-                return Err(no_perm());
-            }
+            let check = || {
+                let manage = engine.auth.can_manage_logins(&c);
+                if !manage && !self_login {
+                    return Err(sql_err(15151, cannot_find("login", name, "alter")));
+                }
+                if !manage && (enable.is_some() || *unlock || opt(options, "CHECK_POLICY").is_some()
+                    || (cassql_core::det::is_active() && options.iter().any(|(key, _)| !key.eq_ignore_ascii_case("OLD_PASSWORD")))) {
+                    return Err(no_perm());
+                }
+                Ok(manage)
+            };
+            check()?;
             let o = LoginOpts {
                 password: password.clone(),
                 old_password: opt(options, "OLD_PASSWORD").map(str::to_string),
@@ -2181,18 +2597,27 @@ pub fn exec_security(
                 unlock: *unlock,
                 new_name: opt(options, "NAME").map(clean),
             };
+            let _locks = lock_server(engine, session, Some(name), None)?;
+            let manage = check()?;
             engine.auth.alter_login(name, &o, !manage)?;
             out.message = format!("Login '{}' altered.", name);
         }
         Statement::DropLogin { name } => {
-            if !engine.auth.can_manage_logins(&c) {
-                return Err(sql_err(15151, cannot_find("login", name, "drop")));
-            }
-            if !cassql_core::det::is_active() { ensure_not_logged_in(engine, name)?; }
+            let check = || {
+                if !engine.auth.can_manage_logins(&c) {
+                    return Err(sql_err(15151, cannot_find("login", name, "drop")));
+                }
+                if !cassql_core::det::is_active() { ensure_not_logged_in(engine, name)?; }
+                Ok(())
+            };
+            check()?;
+            let _locks = lock_server(engine, session, Some(name), None)?;
+            check()?;
             engine.auth.drop_login_ex(name)?;
             out.message = format!("Login '{}' dropped.", name);
         }
         Statement::CreateUser { name, for_login, default_schema, without_login } => {
+            let _locks = lock_db_principals(engine, session, &db)?;
             if !engine.auth.can_manage_principals(&c, &db, true) {
                 return Err(no_perm());
             }
@@ -2200,10 +2625,12 @@ pub fn exec_security(
             if cassql_core::det::is_active() && engine.auth.get_login(login).is_some_and(|account| account.windows_login || account.entra_login) {
                 return Err(no_perm());
             }
+            log_db_principals(engine, session, &db)?;
             engine.auth.create_user_ex(&db, name, login, default_schema.as_deref())?;
             out.message = format!("User '{}' created.", name);
         }
         Statement::AlterUser { name, default_schema, new_name, login } => {
+            let _locks = lock_db_principals(engine, session, &db)?;
             // trocar só o login não passa pelo DENY: quem tem CONTROL no banco pode
             check_user(engine, session, &c, &db, name, "alter", new_name.is_some() || default_schema.is_some())?;
             // remapear o login exige CONTROL no banco (Learn, ALTER USER, Permissions)
@@ -2215,36 +2642,42 @@ pub fn exec_security(
             {
                 return Err(no_perm());
             }
+            // Serializa a troca de nome com a conferência de identidade no DROP USER e no CLR.
+            let _cat = engine.catalog.lock().unwrap();
+            log_db_principals(engine, session, &db)?;
             engine
                 .auth
                 .alter_user(&db, name, new_name.as_deref(), login.as_deref(), default_schema.as_deref())?;
             out.message = format!("User '{}' altered.", name);
         }
         Statement::DropUser { if_exists, name } => {
-            check_user(engine, session, &c, &db, name, "drop", true)?;
-            if let Err(e) = engine.auth.drop_user_ex(&db, name) {
-                if !*if_exists || (cassql_core::det::is_active() && !matches!(e, CasError::Sql { number: 15151, .. })) {
-                    return Err(e);
-                }
-            }
+            drop_user(engine, session, &c, &db, name, *if_exists)?;
             out.message = format!("User '{}' dropped.", name);
         }
-        Statement::AlterAuthorization { database: Some(name), owner } => {
+        Statement::AlterAuthorization { database: Some(name), owner, .. } => {
             change_database_owner(engine, session, &c, name, owner)?;
             out.message = format!("Database '{name}' owner changed.");
         }
-        Statement::AlterAuthorization { database: None, .. } => {
-            out.push_info("ALTER AUTHORIZATION had no effect: casSQL stores an owner only for databases.".into());
+        Statement::AlterAuthorization { schema: Some(name), owner, .. } => {
+            change_schema_owner(engine, session, &c, name, owner)?;
+            out.message = format!("Schema '{name}' owner changed.");
+        }
+        Statement::AlterAuthorization { .. } => {
+            out.push_info("ALTER AUTHORIZATION had no effect: casSQL only changes the owner of databases and schemas.".into());
         }
         Statement::CreateRole { name, .. } => {
+            let _locks = lock_db_principals(engine, session, &db)?;
             if !engine.auth.can_manage_principals(&c, &db, false) {
                 return Err(no_perm());
             }
+            log_db_principals(engine, session, &db)?;
             engine.auth.create_role(&db, name)?;
             out.message = format!("Role '{}' created.", name);
         }
         Statement::AlterRole { name, action } => {
+            let _locks = lock_db_principals(engine, session, &db)?;
             check_alter_role(engine, session, &c, &db, name, !matches!(action, AlterRoleAction::NewName(_)))?;
+            log_db_principals(engine, session, &db)?;
             match action {
                 AlterRoleAction::AddMember(m) => engine.auth.add_role_member_ex(&db, name, m)?,
                 AlterRoleAction::DropMember(m) => engine.auth.drop_role_member_ex(&db, name, m)?,
@@ -2253,18 +2686,18 @@ pub fn exec_security(
             out.message = format!("Role '{}' altered.", name);
         }
         Statement::CreateServerRole { name, authorization } => {
-            if !engine.auth.can_manage_server_roles(&c) {
-                return Err(sql_err(
-                    262,
-                    "CREATE SERVER ROLE permission denied in database 'master'.",
-                ));
-            }
+            let check = || engine.auth.can_manage_server_roles(&c).then_some(())
+                .ok_or_else(|| sql_err(262, "CREATE SERVER ROLE permission denied in database 'master'."));
+            check()?;
+            let _locks = lock_server(engine, session, None, None)?;
+            check()?;
             engine
                 .auth
                 .create_server_role(name, authorization.as_deref())?;
             out.message = format!("Server role '{}' created.", name);
         }
         Statement::AlterServerRole { name, action } => {
+            let _locks = lock_server_if_authorized(engine, session, &c)?;
             match action {
                 AlterRoleAction::AddMember(m) => engine.auth.add_server_role_member_ex(&c, name, m, true)?,
                 AlterRoleAction::DropMember(m) => engine.auth.add_server_role_member_ex(&c, name, m, false)?,
@@ -2278,19 +2711,16 @@ pub fn exec_security(
             out.message = format!("Server role '{}' altered.", name);
         }
         Statement::DropServerRole { name } => {
-            if !engine.auth.can_manage_server_roles(&c) {
-                return Err(sql_err(15151, cannot_find("server role", name, "drop")));
-            }
+            let check = || engine.auth.can_manage_server_roles(&c).then_some(())
+                .ok_or_else(|| sql_err(15151, cannot_find("server role", name, "drop")));
+            check()?;
+            let _locks = lock_server(engine, session, None, None)?;
+            check()?;
             engine.auth.drop_server_role(name)?;
             out.message = format!("Server role '{}' dropped.", name);
         }
         Statement::DropRole { if_exists, name } => {
-            check_drop_role(engine, session, &c, &db, name)?;
-            if let Err(e) = engine.auth.drop_role_ex(&db, name) {
-                if !*if_exists || (cassql_core::det::is_active() && !matches!(e, CasError::Sql { number: 15151, .. })) {
-                    return Err(e);
-                }
-            }
+            drop_role(engine, session, &c, &db, name, *if_exists)?;
             out.message = format!("Role '{}' dropped.", name);
         }
         Statement::Permission {
@@ -2299,16 +2729,17 @@ pub fn exec_security(
             on_object,
             principals,
             with_grant_option,
+            grant_option_for,
             cascade,
             columns,
             class,
             as_principal,
-            ..
         } => exec_permission(
             engine, session, &c, *action, permissions, on_object.as_ref(), principals,
-            *with_grant_option, *cascade, columns, class.as_deref(), as_principal.as_deref(), out,
+            (*with_grant_option, *grant_option_for, *cascade), columns, class.as_deref(), as_principal.as_deref(), out,
         )?,
         Statement::ExecuteAs { kind, principal, no_revert } => {
+            if session.broker_identity.is_some() { return Err(sql_err(15151, "A ativação não pode trocar de identidade.")); }
             match kind {
                 ExecuteAsKind::User | ExecuteAsKind::Login => {
                     let target = resolve_principal(session, principal.as_deref().unwrap_or(""));
@@ -2338,6 +2769,114 @@ pub fn exec_security(
     Ok(())
 }
 
+/// Só as permissões e classes novas são conferidas; as combinações que já existiam continuam como estavam.
+fn check_compatible(engine: &Engine, db: &str, spec: &PermSpec) -> CasResult<()> {
+    use Permission::*;
+    let new_class = spec.class.securable_prefix().is_some();
+    let fits = match spec.class {
+        PermClass::Service => matches!(spec.permission, Send | Control | Alter | TakeOwnership | ViewDefinition),
+        PermClass::Assembly | PermClass::Contract | PermClass::MessageType => matches!(spec.permission, Control | Alter | TakeOwnership | ViewDefinition | References),
+        PermClass::Type => matches!(spec.permission, Control | Execute | TakeOwnership | ViewDefinition | References),
+        PermClass::Object if spec.permission == Receive => {
+            let object = spec.object.as_deref().unwrap_or_default();
+            let (schema, name) = object.split_once('.').unwrap_or(("dbo", object));
+            engine.catalog.lock().unwrap().get_table_in_db(db, schema, name).is_some_and(|t| t.queue.is_some())
+        }
+        PermClass::Database => !matches!(spec.permission, Receive | Send),
+        _ => !spec.permission.is_new_in_024(),
+    };
+    if fits && (spec.columns.is_empty() || !(new_class || spec.permission.is_new_in_024())) {
+        Ok(())
+    } else {
+        Err(not_compatible(spec.permission))
+    }
+}
+
+fn not_compatible(perm: Permission) -> CasError {
+    sql_err(4606, format!("Granted or revoked privilege {perm} is not compatible with object."))
+}
+
+pub(crate) fn check_broker_reference(engine: &Engine, caller: &Caller, db: &str, class: PermClass, name: &str, owner: i32) -> CasResult<()> {
+    let principal = engine.auth.current_db_user(caller, db).and_then(|user| engine.auth.db_principal_id(db, &user));
+    if principal == Some(owner) || engine.auth.db_roles_of(caller, db).iter().any(|role| engine.auth.db_principal_id(db, role) == Some(owner)) {
+        return Ok(());
+    }
+    engine.auth.authorize_securable(caller, db, class, name, Permission::References)
+}
+
+fn permission_owner(engine: &Engine, db: &str, spec: &PermSpec) -> i32 {
+    let cat = engine.catalog.lock().unwrap();
+    permission_owner_id(&cat, db, spec.class, spec.object.as_deref().unwrap_or_default())
+}
+
+pub(crate) fn permission_owner_id(cat: &cassql_catalog::CatalogManager, db: &str, class: PermClass, name: &str) -> i32 {
+    let broker = || cat.get_database(db)?.broker.as_deref();
+    match class {
+        PermClass::Object | PermClass::Type => name.split_once('.').and_then(|(schema, _)| cat.get_schema(db, schema)).map(|s| s.principal_id),
+        PermClass::Schema => cat.get_schema(db, name).map(|s| s.principal_id),
+        PermClass::Assembly => cat.get_database(db).and_then(|d| d.assemblies.iter().find(|a| a.name.eq_ignore_ascii_case(name))).map(|a| a.principal_id),
+        PermClass::Service => broker().and_then(|b| b.services.iter().find(|s| s.name == name)).map(|s| s.principal_id),
+        PermClass::Contract => broker().and_then(|b| b.contracts.iter().find(|c| c.name.eq_ignore_ascii_case(name))).map(|c| c.principal_id),
+        PermClass::MessageType => broker().and_then(|b| b.message_types.iter().find(|m| m.name.eq_ignore_ascii_case(name))).map(|m| m.principal_id),
+        _ => None,
+    }.unwrap_or(1)
+}
+
+/// Destinatários que o SQL Server 2025 não grava: `dbo`, `sys`, `INFORMATION_SCHEMA`, o dono do objeto, `sa` e quem executa
+/// saem da lista só com um aviso; papel fixo é o erro 4617. Quem não pode conceder fica na lista e recebe a recusa de sempre.
+#[allow(clippy::too_many_arguments)]
+fn skip_reserved_grantees(
+    engine: &Engine,
+    c: &Caller,
+    db: &str,
+    deny: bool,
+    entries: &mut Vec<(String, PermSpec)>,
+    server_entries: &mut Vec<(String, Permission)>,
+    on_object: Option<&ObjectName>,
+    out: &mut ExecResult,
+) -> CasResult<()> {
+    let special = || sql_err(4617, "Cannot grant, deny or revoke permissions to or from special roles.");
+    let is = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+    let total = entries.len() + server_entries.len();
+    let user = engine.auth.current_db_user(c, db);
+    let mut kept = Vec::with_capacity(entries.len());
+    for (grantee, spec) in entries.drain(..) {
+        let owner = permission_owner(engine, db, &spec);
+        if engine.auth.may_grant_on(c, db, &spec, owner) {
+            // `public` é papel fixo e `guest` pode ser quem executa: os dois continuam recebendo.
+            if !is(&grantee, "public") && engine.auth.is_fixed_role(db, &grantee) {
+                return Err(special());
+            }
+            if ["dbo", "sys", "information_schema"].iter().any(|n| is(&grantee, n))
+                || (!is(&grantee, "guest") && user.as_deref().is_some_and(|u| is(&grantee, u)))
+                || engine.auth.db_principal_id(db, &grantee) == Some(owner)
+            {
+                continue;
+            }
+        }
+        kept.push((grantee, spec));
+    }
+    *entries = kept;
+    let object = on_object.map(|o| clean(o.name()));
+    let mut kept = Vec::with_capacity(server_entries.len());
+    for (grantee, perm) in server_entries.drain(..) {
+        if engine.auth.may_grant_server(c, perm, object.as_deref(), deny) {
+            if is(&grantee, "sysadmin") {
+                return Err(special());
+            }
+            if is(&grantee, "sa") || is(&grantee, &c.login) {
+                continue;
+            }
+        }
+        kept.push((grantee, perm));
+    }
+    *server_entries = kept;
+    if entries.len() + server_entries.len() < total {
+        out.push_info("Cannot grant, deny, or revoke permissions to sa, dbo, entity owner, information_schema, sys, or yourself.".into());
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn exec_permission(
     engine: &Engine,
@@ -2347,8 +2886,7 @@ fn exec_permission(
     permissions: &[String],
     on_object: Option<&ObjectName>,
     principals: &[String],
-    with_grant_option: bool,
-    cascade: bool,
+    (with_grant_option, grant_option_for, cascade): (bool, bool, bool),
     columns: &[String],
     class: Option<&str>,
     as_principal: Option<&str>,
@@ -2357,8 +2895,8 @@ fn exec_permission(
     let db = session.current_db.as_str();
     let verb = match action {
         PermissionAction::Grant => PermVerb::Grant { with_grant_option },
-        PermissionAction::Deny => PermVerb::Deny,
-        PermissionAction::Revoke => PermVerb::Revoke { cascade },
+        PermissionAction::Deny => PermVerb::Deny { cascade },
+        PermissionAction::Revoke => PermVerb::Revoke { cascade, grant_option_for },
     };
     let perms = permissions.iter().map(|p| Permission::from_str(p)).collect::<CasResult<Vec<_>>>()?;
     // escopo de servidor: permissao exclusiva de servidor, ou ON LOGIN::x / SERVER ROLE::x
@@ -2374,6 +2912,9 @@ fn exec_permission(
         for grantee in principals {
             let grantee = clean(grantee);
             if server_scope(&perm) {
+                if perm.is_new_in_024() {
+                    return Err(not_compatible(perm));
+                }
                 server_entries.push((grantee, perm));
                 continue;
             }
@@ -2384,25 +2925,48 @@ fn exec_permission(
                 columns: columns.to_vec(),
                 permission: perm,
             };
+            check_compatible(engine, db, &spec)?;
             entries.push((grantee, spec));
         }
     }
+    // ponytail: com `AS principal` nada muda, porque a medida não cobre a cláusula.
+    // No formato antigo do Raft, um nó 0.2.3 aplica a mesma entrada e grava a permissão: a regra nova divergiria os nós.
+    if as_principal.is_none() && (!cassql_core::det::is_active() || cassql_core::det::is_raft_sql_v2()) {
+        let deny = matches!(action, PermissionAction::Deny);
+        skip_reserved_grantees(engine, c, db, deny, &mut entries, &mut server_entries, on_object, out)?;
+    }
     if !server_entries.is_empty() {
         let obj = on_object.map(|o| clean(o.name()));
-        engine.auth.apply_server_permissions(c, &server_entries, obj.as_deref(), verb)?;
+        let _locks = lock_server_if_authorized(engine, session, c)?;
+        engine.auth.apply_server_permissions(c, &server_entries, obj.as_deref(), verb, as_principal)?;
     }
     if !entries.is_empty() {
-        let mut _locks = None;
-        let object = entries.iter().find_map(|(_, spec)| {
-            (spec.class == PermClass::Object && engine.auth.may_grant(c, db, spec)).then_some(spec.object.as_deref()).flatten()
-        });
-        if let Some(object) = object {
-            let (schema, name) = object.split_once('.').unwrap_or(("dbo", object));
-            _locks = Some(crate::lock_objects(engine, session, &[(db.to_string(), schema.to_string(), name.to_string())], |_| Vec::new())?);
-            perm_spec_object(engine, session, class, on_object)?;
-            crate::log_permissions(engine, session.current_txn, db, PermClass::Object, object)?;
+        let owner = permission_owner(engine, db, &entries[0].1);
+        // A 0.2.3 não lê o `security.json` com estas entradas: a marca vai antes da gravação e nunca é retirada.
+        // Só para quem pode conceder, senão um usuário sem direito marcaria a pasta.
+        let new_entry = |spec: &PermSpec| spec.permission.is_new_in_024() || spec.class.securable_prefix().is_some();
+        if !matches!(action, PermissionAction::Revoke)
+            && entries.iter().any(|(_, spec)| new_entry(spec))
+            && entries.iter().all(|(_, spec)| engine.auth.may_grant_on(c, db, spec, owner))
+        {
+            engine.catalog.lock().unwrap().set_server_feature("permissions", true)?;
         }
-        engine.auth.apply_permissions(c, db, &entries, verb, as_principal)?;
+        let _locks = if entries.iter().any(|(_, spec)| engine.auth.may_grant_on(c, db, spec, owner)) {
+            let spec = &entries[0].1;
+            let object = spec.object.as_deref().unwrap_or_default();
+            let locks = crate::lock_objects(engine, session, &[permission_lock(db, spec.class, object)], |_| Vec::new())?;
+            let (class, object_after_wait) = perm_spec_object(engine, session, class, on_object)?;
+            if class != spec.class || object_after_wait != spec.object {
+                return Err(sql_err(1222, "O alvo da permissão mudou durante a espera. Repita o comando."));
+            }
+            crate::log_permissions(engine, session.current_txn, db, spec.class, object)?;
+            Some(locks)
+        } else if !cassql_core::det::is_active() {
+            // Sem trava não se aplica uma permissão que só passou a ser autorizada depois da conferência.
+            return Err(cassql_auth::AuthManager::grant_denied(db, &entries[0].1));
+        } else { None };
+        let owner = permission_owner(engine, db, &entries[0].1);
+        engine.auth.apply_permissions_on(c, db, &entries, verb, as_principal, owner)?;
     }
     out.message = format!("{:?} permission(s) updated.", action);
     Ok(())
@@ -2567,33 +3131,51 @@ pub(crate) fn fn_my_permissions(
         .map(|v| s(v).to_ascii_uppercase())
         .unwrap_or_else(|| "SERVER".to_string());
     let mut rows: Vec<Vec<SqlValue>> = Vec::new();
-    let mut push = |ent: &str, p: &Permission| {
+    let mut push = |ent: &str, sub: &str, permission: String| {
         rows.push(vec![
             SqlValue::String(ent.to_string()),
-            SqlValue::String(String::new()),
-            SqlValue::String(p.to_string()),
+            SqlValue::String(sub.to_string()),
+            SqlValue::String(permission),
         ]);
     };
     match class.as_str() {
         "DATABASE" => {
             let d = secur.as_deref().map(clean).unwrap_or_else(|| session.current_db.clone());
             for p in engine.auth.effective_permissions(&c, &d, None, None) {
-                push("database", &p);
+                push("database", "", p.to_string());
+            }
+        }
+        "SCHEMA" => {
+            let schema = secur.as_deref().map(clean).unwrap_or_default();
+            let db = &session.current_db;
+            if engine.catalog.lock().unwrap().schema_exists(db, &schema) {
+                for p in engine.auth.effective_permissions(&c, db, Some(&schema), None) {
+                    push(&schema, "", p.to_string());
+                    if p == Permission::Alter {
+                        push(&schema, "", "CREATE SEQUENCE".into());
+                    }
+                }
             }
         }
         "OBJECT" => {
             let sec = secur.unwrap_or_default();
             let on = ObjectName::from_parts(sec.split('.').map(clean).collect());
-            if let Some(r) = resolve_table_or_view(engine, session, &on) {
+            if let Some((r, _)) = resolve_dml(engine, session, &on) {
+                let entity = format!("{}.{}", r.schema, r.name);
                 for p in engine.auth.effective_permissions(&c, &r.db, Some(&r.schema), Some(&r.name)) {
-                    push(&format!("{}.{}", r.schema, r.name), &p);
+                    push(&entity, "", p.to_string());
+                }
+                for p in [Permission::Select, Permission::Insert, Permission::Update, Permission::References] {
+                    for column in engine.auth.permitted_columns(&c, (&r.db, &r.schema, &r.name), p, &r.cols) {
+                        push(&entity, column, p.to_string());
+                    }
                 }
             }
         }
         _ => {
             for (p, _, _) in Permission::server_permissions() {
                 if engine.auth.has_server_permission(&c, p) {
-                    push("server", &p);
+                    push("server", "", p.to_string());
                 }
             }
         }
@@ -2647,6 +3229,7 @@ fn state_cols(st: PermissionState) -> (&'static str, &'static str) {
         PermissionState::Grant => ("G", "GRANT"),
         PermissionState::GrantWithGrantOption => ("W", "GRANT_WITH_GRANT_OPTION"),
         PermissionState::Deny => ("D", "DENY"),
+        PermissionState::Revoke => ("R", "REVOKE"),
     }
 }
 
@@ -2681,6 +3264,7 @@ pub(crate) fn view(engine: &Engine, session: &SessionState, db: &str, name: &str
                         cat.get_table_in_db(db, schema, name).is_none_or(|t| t.columns.iter().any(|c| c.name.eq_ignore_ascii_case(column)))
                     }),
                     PermClass::Schema => cat.schema_exists(db, object),
+                    class if class.securable_prefix().is_some() => crate::securable_id(&cat, db, class, object).is_some(),
                     _ => true,
                 }
             };
@@ -2688,6 +3272,11 @@ pub(crate) fn view(engine: &Engine, session: &SessionState, db: &str, name: &str
                 .into_iter()
                 .filter(|p| server || exists(p.class, p.object.as_deref().unwrap_or_default(), p.column.as_ref()))
                 .map(|p| {
+                    let grantor = if p.grantor_is_owner {
+                        permission_owner_id(&cat, db, p.class, p.object.as_deref().unwrap_or_default())
+                    } else {
+                        p.grantor_id
+                    };
                     let (class, cdesc, major, minor): (i8, &str, i32, i32) = if server {
                         match &p.object {
                             Some(o) => {
@@ -2731,6 +3320,10 @@ pub(crate) fn view(engine: &Engine, session: &SessionState, db: &str, name: &str
                                     .unwrap_or(0);
                                 (4, "DATABASE_PRINCIPAL", id, 0)
                             }
+                            PermClass::Service | PermClass::Assembly | PermClass::Contract | PermClass::MessageType | PermClass::Type => {
+                                let id = crate::securable_id(&cat, db, p.class, p.object.as_deref().unwrap_or_default());
+                                (p.class.code() as i8, p.class.desc(), id.unwrap_or(0), 0)
+                            }
                         }
                     };
                     let (st, std) = state_cols(p.state);
@@ -2740,7 +3333,7 @@ pub(crate) fn view(engine: &Engine, session: &SessionState, db: &str, name: &str
                         SqlValue::I32(major),
                         SqlValue::I32(minor),
                         SqlValue::I32(p.grantee_id),
-                        SqlValue::I32(p.grantor_id),
+                        SqlValue::I32(grantor),
                         text(p.permission.type_code(server)),
                         text(&p.permission.to_string()),
                         text(st),
@@ -3408,6 +4001,7 @@ pub(crate) fn system_proc(
                 let login = need(get(0, &["loginame"]), "loginame")?;
                 let role = need(get(1, &["rolename"]), "rolename")?;
                 crate::ensure_session_can_write(engine, session)?;
+                let _locks = lock_server_if_authorized(engine, session, &c)?;
                 engine
                     .auth
                     .add_server_role_member_ex(&c, &role, &login, short == "sp_addsrvrolemember")?;
@@ -3416,8 +4010,10 @@ pub(crate) fn system_proc(
             "sp_addrolemember" | "sp_droprolemember" => {
                 let role = need(get(0, &["rolename"]), "rolename")?;
                 let member = need(get(1, &["membername"]), "membername")?;
+                let _locks = lock_db_principals(engine, session, &db)?;
                 check_alter_role(engine, session, &c, &db, &role, true)?;
-                writable_db()?;
+                crate::ensure_session_can_write(engine, session)?;
+                log_db_principals(engine, session, &db)?;
                 if short == "sp_addrolemember" {
                     engine.auth.add_role_member_ex(&db, &role, &member)?;
                 } else {
@@ -3433,23 +4029,25 @@ pub(crate) fn system_proc(
             }
             "sp_addrole" => {
                 let role = need(get(0, &["rolename"]), "rolename")?;
+                let _locks = lock_db_principals(engine, session, &db)?;
                 if !engine.auth.can_manage_principals(&c, &db, false) {
                     return Err(no_perm());
                 }
-                writable_db()?;
+                crate::ensure_session_can_write(engine, session)?;
+                log_db_principals(engine, session, &db)?;
                 engine.auth.create_role(&db, &role)?;
                 Ok(ok_status())
             }
             "sp_droprole" => {
                 let role = need(get(0, &["rolename"]), "rolename")?;
-                check_drop_role(engine, session, &c, &db, &role)?;
                 writable_db()?;
-                engine.auth.drop_role_ex(&db, &role)?;
+                drop_role(engine, session, &c, &db, &role, false)?;
                 Ok(ok_status())
             }
             "sp_adduser" | "sp_grantdbaccess" => {
                 let login = need(get(0, &["loginame"]), "loginame")?;
                 let user = get(1, &["name_in_db"]).unwrap_or_else(|| login.clone());
+                let _locks = lock_db_principals(engine, session, &db)?;
                 if !engine.auth.can_manage_principals(&c, &db, true) {
                     return Err(no_perm());
                 }
@@ -3457,7 +4055,8 @@ pub(crate) fn system_proc(
                 if let Some(g) = &role {
                     check_alter_role(engine, session, &c, &db, g, true).map_err(|_| no_perm())?;
                 }
-                writable_db()?;
+                crate::ensure_session_can_write(engine, session)?;
+                log_db_principals(engine, session, &db)?;
                 engine.auth.create_user_ex(&db, &user, &login, None)?;
                 if let Some(g) = role {
                     engine.auth.add_role_member_ex(&db, &g, &user)?;
@@ -3466,40 +4065,47 @@ pub(crate) fn system_proc(
             }
             "sp_revokedbaccess" | "sp_dropuser" => {
                 let user = need(get(0, &["name_in_db", "name_in_db "]), "name_in_db")?;
-                check_user(engine, session, &c, &db, &user, "drop", true)?;
                 writable_db()?;
-                engine.auth.drop_user_ex(&db, &user)?;
+                drop_user(engine, session, &c, &db, &user, false)?;
                 Ok(ok_status())
             }
             "sp_addlogin" => {
-                if !engine.auth.can_manage_logins(&c) {
-                    return Err(no_perm());
-                }
+                let check = || engine.auth.can_manage_logins(&c).then_some(()).ok_or_else(no_perm);
+                check()?;
                 let login = need(get(0, &["loginame"]), "loginame")?;
                 let pw = param(params, 1, &["passwd"]).map(s).unwrap_or_default();
                 let defdb = get(2, &["defdb"]);
                 crate::ensure_session_can_write(engine, session)?;
+                let _locks = lock_server(engine, session, None, None)?;
+                check()?;
                 engine.auth.create_login_ex(&login, &pw, defdb.as_deref(), false, false, false)?;
                 Ok(ok_status())
             }
             "sp_droplogin" => {
                 let login = need(get(0, &["loginame"]), "loginame")?;
-                if !engine.auth.can_manage_logins(&c) {
-                    return Err(sql_err(15151, cannot_find("login", &login, "drop")));
-                }
-                ensure_not_logged_in(engine, &login)?;
+                let check = || {
+                    if !engine.auth.can_manage_logins(&c) {
+                        return Err(sql_err(15151, cannot_find("login", &login, "drop")));
+                    }
+                    ensure_not_logged_in(engine, &login)
+                };
+                check()?;
                 crate::ensure_session_can_write(engine, session)?;
+                let _locks = lock_server(engine, session, Some(&login), None)?;
+                check()?;
                 engine.auth.drop_login_ex(&login)?;
                 Ok(ok_status())
             }
             "sp_defaultdb" => {
                 let login = need(get(0, &["loginame"]), "loginame")?;
                 let defdb = need(get(1, &["defdb"]), "defdb")?;
-                if !engine.auth.can_manage_logins(&c) && !is_own_login(&c, &login) {
-                    return Err(sql_err(15151, cannot_find("login", &login, "alter")));
-                }
+                let check = || (engine.auth.can_manage_logins(&c) || is_own_login(&c, &login)).then_some(())
+                    .ok_or_else(|| sql_err(15151, cannot_find("login", &login, "alter")));
+                check()?;
                 let o = LoginOpts { default_db: Some(defdb), ..Default::default() };
                 crate::ensure_session_can_write(engine, session)?;
+                let _locks = lock_server(engine, session, Some(&login), None)?;
+                check()?;
                 engine.auth.alter_login(&login, &o, false)?;
                 Ok(ok_status())
             }
@@ -3507,12 +4113,18 @@ pub(crate) fn system_proc(
                 let old = param(params, 0, &["old"]).filter(|v| !v.is_null()).map(s);
                 let new = need(param(params, 1, &["new"]).filter(|v| !v.is_null()).map(s), "new")?;
                 let login = get(2, &["loginame"]).unwrap_or_else(|| c.login.clone());
-                let manage = engine.auth.can_manage_logins(&c);
-                if !manage && !is_own_login(&c, &login) {
-                    return Err(sql_err(15151, cannot_find("login", &login, "alter")));
-                }
+                let check = || {
+                    let manage = engine.auth.can_manage_logins(&c);
+                    if !manage && !is_own_login(&c, &login) {
+                        return Err(sql_err(15151, cannot_find("login", &login, "alter")));
+                    }
+                    Ok(manage)
+                };
+                check()?;
                 let o = LoginOpts { password: Some(new), old_password: old, ..Default::default() };
                 crate::ensure_session_can_write(engine, session)?;
+                let _locks = lock_server(engine, session, Some(&login), None)?;
+                let manage = check()?;
                 engine.auth.alter_login(&login, &o, !manage)?;
                 Ok(ok_status())
             }
@@ -3522,6 +4134,7 @@ pub(crate) fn system_proc(
                 let login = get(2, &["loginname"]);
                 match action.as_str() {
                     "update_one" | "auto_fix" => {
+                        let _locks = lock_db_principals(engine, session, &db)?;
                         // db_owner (Learn, sp_change_users_login, Permissions): db_accessadmin entregaria a outro login um usuário db_owner
                         if !engine.auth.is_dbo(&c, &db) {
                             return Err(no_perm());
@@ -3530,6 +4143,8 @@ pub(crate) fn system_proc(
                         crate::check_writable(engine, session, &db)?;
                         let user = need(user, "UserNamePattern")?;
                         let login = login.unwrap_or_else(|| user.clone());
+                        let _cat = engine.catalog.lock().unwrap();
+                        log_db_principals(engine, session, &db)?;
                         engine.auth.alter_user(&db, &user, None, Some(&login), None)?;
                         Ok(ok_status())
                     }
@@ -4513,7 +5128,7 @@ mod tests {
         // 6. DDL: CREATE TABLE sem permissao -> 262
         assert_eq!(run(&e, &mut a, "CREATE TABLE dbo.x(i int)").unwrap_err().0, 262);
         // R15-C2: o caminho procedural não conferia permissão. Sem SELECT em `seg`, cursor e subconsulta em DECLARE/SET/IF/
-        // WHILE/PRINT/RETURN liam a tabela; ALTER DATABASE e RECONFIGURE rodavam para qualquer login (e deixavam o banco OFFLINE)
+        // WHILE/RETURN liam a tabela; ALTER DATABASE e RECONFIGURE rodavam para qualquer login (e deixavam o banco OFFLINE)
         // cursor: o OPEN dá 229 e o FETCH seguinte não lê nada (cursor fechado, 16917)
         run(&e, &mut a, "DECLARE c CURSOR FOR SELECT seg FROM dbo.seg").unwrap();
         assert_eq!(run(&e, &mut a, "OPEN c").map_err(|x| x.0), Err(229));
@@ -4524,9 +5139,12 @@ mod tests {
             "DECLARE @v varchar(10); SET @v = (SELECT TOP 1 seg FROM dbo.seg)",
             "IF EXISTS (SELECT 1 FROM dbo.seg WHERE seg LIKE 's%') SELECT 'vazou'",
             "WHILE EXISTS (SELECT 1 FROM dbo.seg) BEGIN SELECT 'vazou'; BREAK; END",
-            "PRINT (SELECT TOP 1 seg FROM dbo.seg)",
         ] {
             assert_eq!(run(&e, &mut a, q).map_err(|x| x.0), Err(229), "{q}");
+        }
+        for session in [&mut a, &mut sa] {
+            let err = run(&e, session, "PRINT CONCAT('n=', (SELECT COUNT(*) FROM dbo.seg))").unwrap_err();
+            assert_eq!(err, (1046, "Subqueries are not allowed in this context. Only scalar expressions are allowed.".into()));
         }
         assert_eq!(run(&e, &mut a, "ALTER DATABASE t_sec SET OFFLINE").unwrap_err().0, 5011);
         assert_eq!(run(&e, &mut a, "ALTER DATABASE t_sec SET RECOVERY SIMPLE").unwrap_err().0, 5011);
@@ -4753,6 +5371,368 @@ mod tests {
         assert_eq!(r[0][0], "segredo");
         e.close_session(&mut a);
         e.close_session(&mut sa);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn revoke_grant_option_preserva_permissoes_ao_reabrir() {
+        let d = dir("revoke_grant_option");
+        let e = Engine::open(d.clone()).unwrap();
+        let mut sa = sess(&e, "sa", "master");
+        run(&e, &mut sa, "CREATE LOGIN rev_login WITH PASSWORD='Abc12345', CHECK_POLICY=OFF; CREATE USER rev_user WITHOUT LOGIN").unwrap();
+        for sql in ["CREATE SCHEMA rev_schema", "CREATE TABLE rev_schema.t(a int, b int)",
+            "CREATE QUEUE dbo.rev_q", "CREATE SERVICE [revService] ON QUEUE dbo.rev_q"] {
+            run(&e, &mut sa, sql).unwrap();
+        }
+        for (grant, revoke) in [
+            ("CREATE TABLE", "CREATE TABLE"),
+            ("UPDATE ON rev_schema.t", "UPDATE ON rev_schema.t"),
+            ("SELECT (a,b) ON rev_schema.t", "SELECT (a) ON rev_schema.t"),
+            ("SELECT ON SCHEMA::rev_schema", "SELECT ON SCHEMA::rev_schema"),
+            ("SEND ON SERVICE::[revService]", "SEND ON SERVICE::[revService]"),
+        ] {
+            run(&e, &mut sa, &format!("GRANT {grant} TO rev_user WITH GRANT OPTION")).unwrap();
+            assert_eq!(run(&e, &mut sa, &format!("REVOKE GRANT OPTION FOR {revoke} FROM rev_user")).unwrap_err().0, 4611);
+            assert_eq!(run(&e, &mut sa, &format!("DENY {revoke} TO rev_user")).unwrap_err().0, 4611);
+            run(&e, &mut sa, &format!("REVOKE GRANT OPTION FOR {revoke} FROM rev_user CASCADE")).unwrap();
+        }
+        run(&e, &mut sa, "GRANT VIEW SERVER STATE TO rev_login WITH GRANT OPTION").unwrap();
+        assert_eq!(run(&e, &mut sa, "REVOKE GRANT OPTION FOR VIEW SERVER STATE FROM rev_login").unwrap_err().0, 4611);
+        run(&e, &mut sa, "REVOKE GRANT OPTION FOR VIEW SERVER STATE FROM rev_login CASCADE").unwrap();
+        e.close_session(&mut sa);
+        drop(e);
+        let e = Engine::open(d.clone()).unwrap();
+        let mut sa = sess(&e, "sa", "master");
+        let rows = run(&e, &mut sa, "SELECT p.state FROM sys.database_permissions p JOIN sys.database_principals u \
+            ON p.grantee_principal_id=u.principal_id WHERE u.name='rev_user' AND p.permission_name <> 'CONNECT' ORDER BY 1").unwrap();
+        assert_eq!(rows.concat(), ["G", "G", "G", "G", "G", "W"]);
+        let rows = run(&e, &mut sa, "SELECT p.state FROM sys.server_permissions p JOIN sys.server_principals s \
+            ON p.grantee_principal_id=s.principal_id WHERE s.name='rev_login' AND p.permission_name='VIEW SERVER STATE'").unwrap();
+        assert_eq!(rows.concat(), ["G"]);
+        assert!(std::fs::read_to_string(d.join("security_audit.log")).unwrap().contains("REVOKE GRANT OPTION FOR"));
+        run(&e, &mut sa, "REVOKE GRANT OPTION FOR CREATE TABLE FROM rev_user; \
+            REVOKE GRANT OPTION FOR SELECT (a) ON rev_schema.t FROM rev_user; \
+            REVOKE GRANT OPTION FOR VIEW SERVER STATE FROM rev_login").unwrap();
+        let events = e.auth.read_audit_log().unwrap();
+        for permission in [Permission::CreateTable, Permission::Select, Permission::ViewServerState] {
+            assert!(events.iter().any(|e| matches!(e, cassql_auth::AuditEvent::PermissionChange { action, permission: p, .. }
+                if action == "REVOKE" && *p == permission)));
+        }
+        assert!(!e.auth.database_permission_rows("master").iter().any(|p| p.permission == Permission::CreateTable
+            || p.permission == Permission::Select && p.column.as_deref() == Some("a")));
+        assert!(!e.auth.server_permission_rows().iter().any(|p| p.permission == Permission::ViewServerState));
+        e.close_session(&mut sa);
+        drop(e);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn administrador_concede_em_nome_do_dono_do_securavel() {
+        let d = dir("concedente_dono");
+        let e = Engine::open(d.clone()).unwrap();
+        let mut sa = sess(&e, "sa", "master");
+        run(&e, &mut sa, "CREATE LOGIN adm WITH PASSWORD='Abc12345', CHECK_POLICY=OFF; CREATE USER adm FOR LOGIN adm; \
+            ALTER ROLE db_owner ADD MEMBER adm; CREATE USER titular WITHOUT LOGIN; CREATE USER leitor WITHOUT LOGIN").unwrap();
+        run(&e, &mut sa, "CREATE SCHEMA privado AUTHORIZATION titular").unwrap();
+        run(&e, &mut sa, "CREATE TABLE privado.t(a int); CREATE TABLE dbo.t(a int)").unwrap();
+        let mut adm = sess(&e, "adm", "master");
+        run(&e, &mut adm, "GRANT SELECT ON privado.t TO leitor; GRANT SELECT ON dbo.t TO leitor; DENY UPDATE ON dbo.t TO leitor; DENY DELETE ON dbo.t TO leitor").unwrap();
+        let query = "SELECT OBJECT_NAME(p.major_id), p.permission_name, g.name FROM sys.database_permissions p \
+            JOIN sys.database_principals g ON p.grantor_principal_id=g.principal_id WHERE p.class=1 ORDER BY 2,3";
+        assert_eq!(run(&e, &mut sa, query).unwrap().concat(), ["t", "DELETE", "dbo", "t", "SELECT", "dbo", "t", "SELECT", "titular", "t", "UPDATE", "dbo"]);
+        run(&e, &mut sa, "REVOKE SELECT ON privado.t FROM leitor; REVOKE SELECT, UPDATE ON dbo.t FROM leitor; GRANT DELETE ON dbo.t TO leitor").unwrap();
+        assert_eq!(run(&e, &mut sa, query).unwrap().concat(), ["t", "DELETE", "dbo"]);
+        assert!(e.auth.database_permission_rows("master").iter().any(|p| p.permission == Permission::Delete && p.state == PermissionState::Grant));
+        e.close_session(&mut adm);
+        e.close_session(&mut sa);
+        drop(e);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn destinatarios_reservados_so_avisam() {
+        let d = dir("perm_reservados");
+        let e = Engine::open(d.clone()).unwrap();
+        let mut sa = sess(&e, "sa", "master");
+        run(&e, &mut sa, "CREATE USER u WITHOUT LOGIN; CREATE USER v WITHOUT LOGIN; CREATE USER titular WITHOUT LOGIN; CREATE ROLE r; \
+            ALTER ROLE r ADD MEMBER u; CREATE TABLE dbo.t(a int)").unwrap();
+        run(&e, &mut sa, "CREATE SCHEMA s AUTHORIZATION titular").unwrap();
+        run(&e, &mut sa, "CREATE TABLE s.t(a int)").unwrap();
+        run(&e, &mut sa, "GRANT SELECT ON dbo.t TO u WITH GRANT OPTION").unwrap();
+        let avisos = |s: &mut SessionState, sql: &str| e.execute_in_session(s, sql).unwrap().info_messages
+            .iter().filter(|m| m.ends_with("sys, or yourself.")).count();
+        for sql in ["GRANT SELECT ON dbo.t TO dbo", "DENY SELECT ON dbo.t TO sys", "REVOKE SELECT ON dbo.t FROM INFORMATION_SCHEMA",
+            "GRANT CREATE TABLE TO dbo", "GRANT SELECT ON s.t TO titular", "GRANT VIEW SERVER STATE TO sa"] {
+            assert_eq!(avisos(&mut sa, sql), 1, "{sql}");
+        }
+        for sql in ["GRANT SELECT ON dbo.t TO db_owner", "GRANT SELECT ON dbo.t TO v, db_datareader", "GRANT VIEW SERVER STATE TO sysadmin"] {
+            assert_eq!(run(&e, &mut sa, sql).unwrap_err().0, 4617, "{sql}");
+        }
+        assert_eq!(avisos(&mut sa, "GRANT SELECT ON dbo.t TO v, dbo"), 1);
+        assert_eq!(avisos(&mut sa, "GRANT SELECT ON dbo.t TO public"), 0);
+        run(&e, &mut sa, "EXECUTE AS USER='u'").unwrap();
+        for sql in ["GRANT SELECT ON dbo.t TO u", "DENY SELECT ON dbo.t TO u", "REVOKE SELECT ON dbo.t FROM u"] {
+            assert_eq!(avisos(&mut sa, sql), 1, "{sql}");
+        }
+        assert_eq!(avisos(&mut sa, "GRANT SELECT ON dbo.t TO r"), 0);
+        run(&e, &mut sa, "REVERT; EXECUTE AS USER='v'").unwrap();
+        assert_eq!(run(&e, &mut sa, "GRANT SELECT ON dbo.t TO dbo").unwrap_err().0, 15151);
+        assert_eq!(run(&e, &mut sa, "GRANT CREATE TABLE TO v").unwrap_err().0, 15247);
+        run(&e, &mut sa, "REVERT").unwrap();
+        let rows = run(&e, &mut sa, "SELECT USER_NAME(grantee_principal_id) FROM sys.database_permissions \
+            WHERE major_id=OBJECT_ID('dbo.t') ORDER BY 1").unwrap().concat();
+        assert_eq!(rows, ["public", "r", "u", "v"]);
+        e.close_session(&mut sa);
+        drop(e);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn destinatarios_reservados_no_formato_antigo_do_raft_gravam_como_antes() {
+        use cassql_core::det;
+        let d = dir("perm_reservados_raft");
+        let e = Engine::open(d.clone()).unwrap();
+        let mut sa = sess(&e, "sa", "master");
+        run(&e, &mut sa, "CREATE TABLE dbo.t(a int)").unwrap();
+        for sql in ["GRANT SELECT ON dbo.t TO dbo", "GRANT SELECT ON dbo.t TO db_datareader"] {
+            det::scope(det::DetSeed::fresh(), || run(&e, &mut sa, sql)).unwrap();
+        }
+        let rows = run(&e, &mut sa, "SELECT USER_NAME(grantee_principal_id) FROM sys.database_permissions \
+            WHERE major_id=OBJECT_ID('dbo.t') ORDER BY 1").unwrap().concat();
+        assert_eq!(rows, ["db_datareader", "dbo"]);
+        let mut v2 = |sql: &str| det::raft_sql_v2_scope(1, || det::scope(det::DetSeed::fresh(), || e.execute_in_session(&mut sa, sql)));
+        assert!(v2("GRANT SELECT ON dbo.t TO dbo").unwrap().info_messages.iter().any(|m| m.ends_with("sys, or yourself.")));
+        assert!(matches!(v2("GRANT SELECT ON dbo.t TO db_datareader"), Err(CasError::Sql { number: 4617, .. })));
+        e.close_session(&mut sa);
+        drop(e);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn permissao_da_tabela_substitui_colunas_so_do_mesmo_concedente() {
+        let d = dir("perm_tabela_colunas");
+        let e = Engine::open(d.clone()).unwrap();
+        let mut sa = sess(&e, "sa", "master");
+        run(&e, &mut sa, "CREATE TABLE t(a int,z int); CREATE USER u WITHOUT LOGIN; CREATE USER b WITHOUT LOGIN; \
+            GRANT SELECT ON t TO b WITH GRANT OPTION; GRANT SELECT(a) ON t TO u AS b").unwrap();
+        let query = "SELECT g.name, p.minor_id, p.state FROM sys.database_permissions p JOIN sys.database_principals g \
+            ON g.principal_id=p.grantor_principal_id WHERE p.major_id=OBJECT_ID('dbo.t') \
+            AND p.grantee_principal_id=USER_ID('u') ORDER BY 1,2";
+        for (setup, sql, expected) in [
+            ("GRANT SELECT(z) ON t TO u", "REVOKE SELECT ON t FROM u", &[["b", "1", "G"]][..]),
+            ("DENY SELECT(z) ON t TO u", "GRANT SELECT ON t TO u", &[["b", "1", "G"], ["dbo", "0", "G"]]),
+            ("GRANT SELECT(z) ON t TO u", "DENY SELECT ON t TO u", &[["b", "1", "G"], ["dbo", "0", "D"]]),
+        ] {
+            run(&e, &mut sa, setup).unwrap();
+            run(&e, &mut sa, sql).unwrap();
+            assert_eq!(run(&e, &mut sa, query).unwrap(), expected, "{sql}");
+        }
+        run(&e, &mut sa, "REVOKE SELECT ON t FROM u; GRANT SELECT(z) ON t TO u WITH GRANT OPTION").unwrap();
+        assert_eq!(run(&e, &mut sa, "REVOKE SELECT ON t FROM u").unwrap_err().0, 4611);
+        assert_eq!(run(&e, &mut sa, query).unwrap(), [["b", "1", "G"], ["dbo", "2", "W"]]);
+        run(&e, &mut sa, "REVOKE GRANT OPTION FOR SELECT ON t FROM u CASCADE").unwrap();
+        assert_eq!(run(&e, &mut sa, query).unwrap(), [["b", "1", "G"], ["dbo", "2", "G"]]);
+        e.close_session(&mut sa);
+        drop(e);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn revoke_na_coluna_suprime_so_a_concessao_da_tabela_correspondente() {
+        let d = dir("perm_revoke_coluna");
+        let e = Engine::open(d.clone()).unwrap();
+        let mut sa = sess(&e, "sa", "master");
+        run(&e, &mut sa, "CREATE TABLE t(a int,z int); INSERT t VALUES(1,2); CREATE USER u WITHOUT LOGIN; \
+            GRANT SELECT ON t TO u; REVOKE SELECT(a) ON t FROM u").unwrap();
+        let query = "SELECT minor_id,state,state_desc FROM sys.database_permissions WHERE major_id=OBJECT_ID('dbo.t') \
+            AND grantee_principal_id=USER_ID('u') AND permission_name='SELECT' ORDER BY minor_id";
+        assert_eq!(run(&e, &mut sa, query).unwrap(), [["0", "G", "GRANT"], ["1", "R", "REVOKE"]]);
+        let mut u = sess(&e, "sa", "master");
+        run(&e, &mut u, "EXECUTE AS USER='u'").unwrap();
+        for sql in ["SELECT a FROM t", "SELECT * FROM t"] {
+            assert_eq!(run(&e, &mut u, sql).unwrap_err().0, 230, "{sql}");
+        }
+        assert_eq!(run(&e, &mut u, "SELECT z FROM t").unwrap(), [["2"]]);
+        let has = "SELECT HAS_PERMS_BY_NAME('dbo.t','OBJECT','SELECT'), \
+            HAS_PERMS_BY_NAME('dbo.t','OBJECT','SELECT','a','COLUMN'), HAS_PERMS_BY_NAME('dbo.t','OBJECT','SELECT','z','COLUMN')";
+        assert_eq!(run(&e, &mut u, has).unwrap(), [["0", "0", "1"]]);
+        assert_eq!(run(&e, &mut u, "SELECT subentity_name FROM sys.fn_my_permissions('dbo.t','OBJECT') WHERE permission_name='SELECT'").unwrap(), [["z"]]);
+        run(&e, &mut sa, "GRANT SELECT ON t TO public").unwrap();
+        assert_eq!(run(&e, &mut u, "SELECT a FROM t").unwrap(), [["1"]]);
+        assert_eq!(run(&e, &mut u, has).unwrap(), [["1", "1", "1"]]);
+        run(&e, &mut sa, "REVOKE SELECT ON t FROM public; GRANT SELECT(a) ON t TO u").unwrap();
+        assert_eq!(run(&e, &mut sa, query).unwrap(), [["0", "G", "GRANT"]]);
+        run(&e, &mut sa, "REVOKE SELECT(a) ON t FROM u; GRANT SELECT ON t TO u").unwrap();
+        assert_eq!(run(&e, &mut sa, query).unwrap(), [["0", "G", "GRANT"]]);
+        run(&e, &mut sa, "REVOKE SELECT(a) ON t FROM u; REVOKE SELECT ON t FROM u; \
+            GRANT SELECT(a) ON t TO u; REVOKE SELECT(a) ON t FROM u").unwrap();
+        assert!(run(&e, &mut sa, query).unwrap().is_empty());
+        run(&e, &mut sa, "DENY SELECT ON t TO u; REVOKE SELECT(a) ON t FROM u").unwrap();
+        assert_eq!(run(&e, &mut sa, query).unwrap(), [["0", "D", "DENY"], ["1", "R", "REVOKE"]]);
+        assert_eq!(run(&e, &mut u, "SELECT a FROM t").unwrap_err().0, 229);
+        assert!(e.auth.read_audit_log().unwrap().iter().any(|event| matches!(event,
+            cassql_auth::AuditEvent::PermissionChange { action, object: Some(object), .. } if action == "REVOKE" && object == "dbo.t")));
+        e.close_session(&mut u);
+        e.close_session(&mut sa);
+        drop(e);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn grant_de_coluna_vem_antes_do_deny_da_tabela() {
+        let e = Engine::open(dir("perm_grant_coluna_deny")).unwrap();
+        let mut sa = sess(&e, "sa", "master");
+        run(&e, &mut sa, "CREATE TABLE t(a int,z int); INSERT t VALUES(1,2); CREATE USER u WITHOUT LOGIN; \
+            DENY SELECT ON t TO u; GRANT SELECT(a) ON t TO u; EXECUTE AS USER='u'").unwrap();
+        assert_eq!(run(&e, &mut sa, "SELECT a FROM t").unwrap(), [["1"]]);
+        assert_eq!(run(&e, &mut sa, "SELECT z FROM t").unwrap_err().0, 230);
+    }
+
+    #[test]
+    fn as_exige_opcao_do_proprio_principal() {
+        let e = Engine::open(dir("perm_as_direto")).unwrap();
+        let mut sa = sess(&e, "sa", "master");
+        run(&e, &mut sa, "CREATE TABLE t3(a int); CREATE ROLE r; CREATE USER u WITHOUT LOGIN; CREATE USER c WITHOUT LOGIN; \
+            ALTER ROLE r ADD MEMBER u; GRANT SELECT ON t3 TO r WITH GRANT OPTION").unwrap();
+        let sql = "GRANT SELECT ON t3 TO c AS u";
+        let expected = (15151, "Cannot find the object 't3', because it does not exist or you do not have permission.".to_string());
+        assert_eq!(run(&e, &mut sa, sql).unwrap_err(), expected);
+        run(&e, &mut sa, "EXECUTE AS USER='u'").unwrap();
+        assert_eq!(run(&e, &mut sa, sql).unwrap_err(), expected);
+        run(&e, &mut sa, "GRANT SELECT ON t3 TO c AS r; REVERT").unwrap();
+        let rows = run(&e, &mut sa, "SELECT USER_NAME(grantor_principal_id) FROM sys.database_permissions \
+            WHERE major_id=OBJECT_ID('dbo.t3') AND grantee_principal_id=USER_ID('c')").unwrap();
+        assert_eq!(rows, [["r"]]);
+    }
+
+    #[test]
+    fn opcao_de_concessao_nao_autoriza_deny() {
+        let e = Engine::open(dir("perm_deny_delegado")).unwrap();
+        let mut sa = sess(&e, "sa", "master");
+        run(&e, &mut sa, "CREATE TABLE m1(a int); CREATE USER b WITHOUT LOGIN; CREATE USER c WITHOUT LOGIN; \
+            GRANT SELECT ON m1 TO b WITH GRANT OPTION; EXECUTE AS USER='b'").unwrap();
+        for sql in ["DENY SELECT ON m1 TO c", "DENY SELECT ON m1 TO c AS b"] {
+            assert_eq!(run(&e, &mut sa, sql).unwrap_err().0, 15151);
+        }
+        run(&e, &mut sa, "GRANT SELECT ON m1 TO c; REVOKE SELECT ON m1 FROM c; REVERT").unwrap();
+        assert_eq!(run(&e, &mut sa, "DENY SELECT ON m1 TO c AS b").unwrap_err().0, 15151);
+        let rows = run(&e, &mut sa, "SELECT USER_NAME(grantee_principal_id),state FROM sys.database_permissions WHERE major_id=OBJECT_ID('dbo.m1')").unwrap();
+        assert_eq!(rows, [["b", "W"]]);
+    }
+
+    #[test]
+    fn deny_cascade_nega_so_o_beneficiario() {
+        let e = Engine::open(dir("perm_deny_cascade_public")).unwrap();
+        let mut sa = sess(&e, "sa", "master");
+        run(&e, &mut sa, "CREATE TABLE t(a int); INSERT t VALUES(1); CREATE USER b WITHOUT LOGIN; CREATE USER c WITHOUT LOGIN; \
+            GRANT SELECT ON t TO b WITH GRANT OPTION; GRANT SELECT ON t TO c AS b; GRANT SELECT ON t TO public; DENY SELECT ON t TO b CASCADE").unwrap();
+        let rows = run(&e, &mut sa, "SELECT USER_NAME(grantee_principal_id),state FROM sys.database_permissions WHERE major_id=OBJECT_ID('dbo.t') ORDER BY 1").unwrap();
+        assert_eq!(rows, [["b", "D"], ["public", "G"]]);
+        run(&e, &mut sa, "EXECUTE AS USER='c'").unwrap();
+        assert_eq!(run(&e, &mut sa, "SELECT * FROM t").unwrap(), [["1"]]);
+    }
+
+    #[test]
+    fn cascade_percorre_ciclo_e_preserva_concedente_independente_por_coluna() {
+        let d = dir("cascade_permissoes");
+        let e = Engine::open(d.clone()).unwrap();
+        let mut sa = sess(&e, "sa", "master");
+        run(&e, &mut sa, "CREATE TABLE dbo.rev_t(a int, b int); CREATE USER rev_a WITHOUT LOGIN; CREATE USER rev_b WITHOUT LOGIN; \
+            CREATE USER rev_c WITHOUT LOGIN; CREATE USER rev_d WITHOUT LOGIN; CREATE USER rev_alt WITHOUT LOGIN").unwrap();
+        for (to, as_) in [("rev_a", "dbo"), ("rev_b", "rev_a"), ("rev_c", "rev_b"), ("rev_a", "rev_c"), ("rev_d", "rev_c")] {
+            run(&e, &mut sa, &format!("GRANT SELECT (a,b) ON dbo.rev_t TO {to} WITH GRANT OPTION AS {as_}")).unwrap();
+        }
+        run(&e, &mut sa, "GRANT SELECT (b) ON dbo.rev_t TO rev_alt WITH GRANT OPTION; \
+            GRANT SELECT (b) ON dbo.rev_t TO rev_b WITH GRANT OPTION AS rev_alt").unwrap();
+        for sql in ["REVOKE SELECT (a) ON dbo.rev_t FROM rev_a", "DENY SELECT (a) ON dbo.rev_t TO rev_a"] {
+            assert_eq!(run(&e, &mut sa, sql).unwrap_err().0, 4611);
+        }
+        run(&e, &mut sa, "REVOKE GRANT OPTION FOR SELECT (a) ON dbo.rev_t FROM rev_a CASCADE; \
+            REVOKE SELECT (b) ON dbo.rev_t FROM rev_a CASCADE AS dbo").unwrap();
+        let sql = "SELECT u.name, g.name, p.minor_id, p.state FROM sys.database_permissions p \
+            JOIN sys.database_principals u ON p.grantee_principal_id=u.principal_id \
+            JOIN sys.database_principals g ON p.grantor_principal_id=g.principal_id \
+            WHERE p.major_id=OBJECT_ID('dbo.rev_t') AND p.permission_name='SELECT' ORDER BY 1,2,3";
+        let rows = run(&e, &mut sa, sql).unwrap();
+        assert_eq!(rows.concat(), ["rev_a", "dbo", "1", "G", "rev_a", "rev_c", "2", "W", "rev_alt", "dbo", "2", "W",
+            "rev_b", "rev_a", "2", "W", "rev_b", "rev_alt", "2", "W", "rev_c", "rev_b", "2", "W", "rev_d", "rev_c", "2", "W"]);
+        run(&e, &mut sa, "DENY SELECT (b) ON dbo.rev_t TO rev_a CASCADE").unwrap();
+        let rows = run(&e, &mut sa, sql).unwrap();
+        assert_eq!(rows.concat(), ["rev_a", "dbo", "1", "G", "rev_a", "dbo", "2", "D", "rev_a", "rev_c", "2", "W",
+            "rev_alt", "dbo", "2", "W", "rev_b", "rev_alt", "2", "W", "rev_c", "rev_b", "2", "W", "rev_d", "rev_c", "2", "W"]);
+        e.close_session(&mut sa);
+        drop(e);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn broker_exige_references_no_contrato_e_limpa_permissoes_ao_apagar() {
+        let d = dir("broker_references");
+        let e = Engine::open(d.clone()).unwrap();
+        let mut sa = sess(&e, "sa", "master");
+        run(&e, &mut sa, "CREATE DATABASE d; CREATE LOGIN dlg WITH PASSWORD='Abc12345', CHECK_POLICY=OFF").unwrap();
+        e.close_session(&mut sa);
+        let mut sa = sess(&e, "sa", "d");
+        run(&e, &mut sa, "CREATE USER dlg FOR LOGIN dlg; CREATE MESSAGE TYPE [Pedido] VALIDATION = NONE; \
+            CREATE CONTRACT [Acordo] ([Pedido] SENT BY ANY); CREATE QUEUE dbo.origem; CREATE SERVICE s1 ON QUEUE dbo.origem").unwrap();
+        let mut dlg = sess(&e, "dlg", "d");
+        let sql = "DECLARE @h uniqueidentifier; BEGIN DIALOG @h FROM SERVICE s1 TO SERVICE 's2' ON CONTRACT [Acordo]";
+        run(&e, &mut sa, "GRANT REFERENCES ON MESSAGE TYPE::[pedido] TO dlg").unwrap();
+        assert_eq!(run(&e, &mut dlg, sql).unwrap_err().0, 229);
+        run(&e, &mut sa, "GRANT RECEIVE ON dbo.origem TO dlg").unwrap();
+        assert_eq!(run(&e, &mut dlg, sql).unwrap_err().0, 229);
+        run(&e, &mut sa, "GRANT REFERENCES ON CONTRACT::[acordo] TO dlg; GRANT VIEW DEFINITION ON MESSAGE TYPE::[Pedido] TO dlg").unwrap();
+        assert_eq!(run(&e, &mut sa, "GRANT SEND ON CONTRACT::[Acordo] TO dlg").unwrap_err().0, 4606);
+        assert_eq!(run(&e, &mut sa, "GRANT SELECT ON MESSAGE TYPE::[Pedido] TO dlg").unwrap_err().0, 4606);
+        run(&e, &mut dlg, sql).unwrap();
+        let default = "DECLARE @h uniqueidentifier; BEGIN DIALOG @h FROM SERVICE s1 TO SERVICE 's2'";
+        assert_eq!(run(&e, &mut dlg, default).unwrap_err().0, 229);
+        run(&e, &mut sa, "GRANT REFERENCES ON CONTRACT::[DEFAULT] TO dlg").unwrap();
+        run(&e, &mut dlg, default).unwrap();
+        run(&e, &mut sa, "REVOKE REFERENCES ON CONTRACT::[DEFAULT] FROM dlg").unwrap();
+        let rows = run(&e, &mut sa, "SELECT p.class, p.class_desc, p.permission_name FROM sys.database_permissions p \
+            JOIN sys.database_principals u ON p.grantee_principal_id=u.principal_id WHERE u.name='dlg' AND p.class IN (15,16) ORDER BY 1,3").unwrap();
+        assert_eq!(rows.concat(), ["15", "MESSAGE_TYPE", "REFERENCES", "15", "MESSAGE_TYPE", "VIEW DEFINITION", "16", "SERVICE_CONTRACT", "REFERENCES"]);
+        run(&e, &mut sa, "DENY REFERENCES ON CONTRACT::[Acordo] TO dlg").unwrap();
+        assert_eq!(run(&e, &mut dlg, sql).unwrap_err().0, 229);
+        run(&e, &mut sa, "BEGIN TRAN; DROP CONTRACT [ACORDO]; DROP MESSAGE TYPE [PEDIDO]; ROLLBACK").unwrap();
+        assert_eq!(e.auth.database_permission_rows("d").iter().filter(|p| matches!(p.class, PermClass::Contract | PermClass::MessageType)).count(), 3);
+        run(&e, &mut sa, "DROP CONTRACT [ACORDO]; DROP MESSAGE TYPE [PEDIDO]; \
+            CREATE MESSAGE TYPE [Pedido]; CREATE CONTRACT [Acordo] ([Pedido] SENT BY ANY)").unwrap();
+        assert!(e.auth.database_permission_rows("d").iter().all(|p| !matches!(p.class, PermClass::Contract | PermClass::MessageType)));
+        assert_eq!(run(&e, &mut dlg, sql).unwrap_err().0, 229);
+        e.close_session(&mut dlg);
+        e.close_session(&mut sa);
+        drop(e);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn broker_create_confere_references_nos_objetos_referenciados() {
+        let d = dir("broker_create_references");
+        let e = Engine::open(d.clone()).unwrap();
+        let mut sa = sess(&e, "sa", "master");
+        run(&e, &mut sa, "CREATE LOGIN autor WITH PASSWORD='Abc12345', CHECK_POLICY=OFF; CREATE USER autor FOR LOGIN autor; \
+            GRANT CREATE CONTRACT, CREATE SERVICE TO autor; CREATE MESSAGE TYPE pedido; CREATE MESSAGE TYPE retorno; \
+            CREATE QUEUE dbo.fila; CREATE CONTRACT acordo (pedido SENT BY ANY); CREATE MESSAGE TYPE proprio AUTHORIZATION autor").unwrap();
+        let mut autor = sess(&e, "autor", "master");
+        let contract = "CREATE CONTRACT criado (pedido SENT BY INITIATOR, retorno SENT BY TARGET)";
+        let service = "CREATE SERVICE criado ON QUEUE dbo.fila (acordo)";
+        assert_eq!(run(&e, &mut autor, contract).unwrap_err().0, 229);
+        run(&e, &mut sa, "GRANT REFERENCES ON MESSAGE TYPE::pedido TO autor").unwrap();
+        assert_eq!(run(&e, &mut autor, contract).unwrap_err().0, 229);
+        run(&e, &mut sa, "GRANT REFERENCES ON MESSAGE TYPE::retorno TO autor").unwrap();
+        run(&e, &mut autor, contract).unwrap();
+        run(&e, &mut autor, "CREATE CONTRACT meu (proprio SENT BY ANY)").unwrap();
+        assert_eq!(run(&e, &mut autor, service).unwrap_err().0, 229);
+        run(&e, &mut sa, "GRANT REFERENCES ON dbo.fila TO autor").unwrap();
+        assert_eq!(run(&e, &mut autor, service).unwrap_err().0, 229);
+        run(&e, &mut sa, "GRANT REFERENCES ON CONTRACT::acordo TO autor").unwrap();
+        run(&e, &mut autor, service).unwrap();
+        run(&e, &mut autor, "CREATE SERVICE meu ON QUEUE dbo.fila (meu)").unwrap();
+        e.close_session(&mut autor);
+        e.close_session(&mut sa);
+        drop(e);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -5086,6 +6066,55 @@ mod tests {
         e.close_session(&mut dd);
         e.close_session(&mut sa);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn sec_permissoes_de_banco_do_ddladmin() {
+        let d = dir("permedida");
+        let e = Engine::open(d.clone()).unwrap();
+        let mut sa = sess(&e, "sa", "master");
+        for sql in ["CREATE DATABASE permedida", "USE permedida", "CREATE SCHEMA s9", "CREATE TABLE s9.t (id int)", "CREATE USER ddl WITHOUT LOGIN",
+            "ALTER ROLE db_ddladmin ADD MEMBER ddl", "EXECUTE AS USER = 'ddl'"] {
+            run(&e, &mut sa, sql).unwrap();
+        }
+        let query = "SELECT permission_name FROM sys.fn_my_permissions(NULL, 'DATABASE') ORDER BY permission_name";
+        assert_eq!(run(&e, &mut sa, query).unwrap(), [
+            ["ALTER ANY ASSEMBLY"], ["ALTER ANY CONTRACT"], ["ALTER ANY MESSAGE TYPE"], ["ALTER ANY REMOTE SERVICE BINDING"],
+            ["ALTER ANY ROUTE"], ["ALTER ANY SCHEMA"], ["ALTER ANY SERVICE"], ["ALTER LEDGER"], ["CONNECT"],
+            ["CREATE AGGREGATE"], ["CREATE ASSEMBLY"],
+            ["CREATE CONTRACT"], ["CREATE FUNCTION"], ["CREATE MESSAGE TYPE"], ["CREATE PROCEDURE"],
+            ["CREATE QUEUE"], ["CREATE REMOTE SERVICE BINDING"], ["CREATE ROUTE"], ["CREATE SCHEMA"],
+            ["CREATE SERVICE"], ["CREATE TABLE"], ["CREATE TYPE"], ["CREATE VIEW"], ["ENABLE LEDGER"], ["REFERENCES"],
+        ]);
+        for sql in ["CREATE TABLE dbo.l9 (id int) WITH (LEDGER=ON (APPEND_ONLY=ON))", "DROP TABLE dbo.l9",
+            "CREATE TABLE dbo.t (id int)", "ALTER TABLE dbo.t ADD v int", "DROP TABLE dbo.t", "DROP TABLE s9.t", "DROP SCHEMA s9", "REVERT"] {
+            run(&e, &mut sa, sql).unwrap();
+        }
+        e.close_session(&mut sa);
+        drop(e);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn sec_ddladmin_enxerga_objetos_sem_view_definition() {
+        let d = dir("ddladmin_metadados");
+        let e = Engine::open(d.clone()).unwrap();
+        let mut sa = sess(&e, "sa", "master");
+        for sql in ["CREATE DATABASE permedida", "USE permedida", "CREATE SCHEMA s9", "CREATE TABLE s9.t (id int)",
+            "CREATE VIEW s9.v AS SELECT id FROM s9.t", "CREATE USER ddl9 WITHOUT LOGIN",
+            "ALTER ROLE db_ddladmin ADD MEMBER ddl9", "EXECUTE AS USER = 'ddl9'"] {
+            run(&e, &mut sa, sql).unwrap();
+        }
+        assert_eq!(run(&e, &mut sa, "SELECT permission_name FROM sys.fn_my_permissions('s9', 'SCHEMA') ORDER BY 1").unwrap(),
+            [["ALTER"], ["CREATE SEQUENCE"], ["REFERENCES"]]);
+        assert_eq!(run(&e, &mut sa, "SELECT permission_name FROM sys.fn_my_permissions('s9.t', 'OBJECT') WHERE subentity_name = '' ORDER BY 1").unwrap(),
+            [["ALTER"], ["REFERENCES"]]);
+        assert_eq!(run(&e, &mut sa, "SELECT name FROM sys.objects WHERE name IN ('t', 'v') ORDER BY 1").unwrap(), [["t"], ["v"]]);
+        assert!(run(&e, &mut sa, "SELECT OBJECT_DEFINITION(OBJECT_ID('s9.v'))").unwrap()[0][0].contains("SELECT id FROM s9.t"));
+        assert!(run(&e, &mut sa, "EXEC sp_helptext 's9.v'").unwrap().concat().concat().contains("SELECT id FROM s9.t"));
+        e.close_session(&mut sa);
+        drop(e);
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]
@@ -5539,6 +6568,164 @@ mod tests {
         ]);
         prepara(&e, "msdb", &["CREATE TABLE dbo.xq (id int, v int)", "INSERT dbo.xq VALUES (1, 10)", "CREATE PROCEDURE dbo.pxq AS SELECT 1"]);
         e
+    }
+
+    // Permissão em tipo de tabela e tipo apelido, medida no SQL Server 2025.
+    #[test]
+    fn sec_permissao_em_tipo_de_tabela_e_apelido() {
+        let e = Engine::open(dir("tipo_perm")).unwrap();
+        prepara(&e, "master", &["CREATE DATABASE tp", "CREATE LOGIN u WITH PASSWORD='Abc12345', CHECK_POLICY=OFF"]);
+        let sa = |sql: &str| prepara(&e, "tp", &[sql]);
+        for sql in [
+            "CREATE USER u FOR LOGIN u", "CREATE SCHEMA s", "CREATE TYPE s.lista AS TABLE(a int)", "CREATE TYPE s.apelido FROM int",
+            "CREATE TABLE s.tab(c s.apelido)", "CREATE PROCEDURE s.p_interno AS BEGIN DECLARE @x s.lista; INSERT @x VALUES (1) END",
+            "CREATE PROCEDURE s.p_param @l s.lista READONLY AS SELECT COUNT(*) FROM @l",
+            "CREATE PROCEDURE s.p_apelido @l s.apelido AS SELECT @l",
+            "CREATE FUNCTION s.f_param(@l s.lista READONLY) RETURNS int AS BEGIN RETURN (SELECT COUNT(*) FROM @l) END",
+            "CREATE PROCEDURE s.p_dinamico AS EXEC('DECLARE @x s.lista')",
+            "GRANT EXECUTE ON OBJECT::s.p_interno TO u; GRANT EXECUTE ON OBJECT::s.p_param TO u; GRANT EXECUTE ON OBJECT::s.p_apelido TO u",
+            "GRANT EXECUTE ON OBJECT::s.f_param TO u; GRANT EXECUTE ON OBJECT::s.p_dinamico TO u; GRANT SELECT ON s.tab TO u",
+        ] {
+            sa(sql);
+        }
+        const DECLARA: &str = "DECLARE @x s.lista";
+        let declara = |erro: i32| casos(&e, &[("u", "tp", DECLARA, erro)]);
+        casos(&e, &[
+            ("u", "tp", DECLARA, 229), ("sa", "tp", DECLARA, 0), ("u", "tp", "EXEC s.p_interno", 0), ("u", "tp", "EXEC s.p_param", 0),
+            ("u", "tp", "EXEC s.p_apelido 1", 0), ("u", "tp", "SELECT s.f_param(DEFAULT)", 0), ("u", "tp", "DECLARE @a s.apelido", 0),
+            ("u", "tp", "SELECT c FROM s.tab", 0), ("u", "tp", "DECLARE @t TABLE(c s.apelido)", 0), ("u", "tp", "EXEC s.p_dinamico", 229),
+        ]);
+        for tipo in ["s.lista", "s.apelido"] {
+            for perm in ["EXECUTE", "REFERENCES", "CONTROL", "TAKE OWNERSHIP", "VIEW DEFINITION"] {
+                for verbo in ["GRANT", "DENY", "REVOKE"] {
+                    sa(&format!("{verbo} {perm} ON TYPE::{tipo} TO u"));
+                }
+            }
+        }
+        for (concede, erro) in [
+            ("GRANT REFERENCES ON TYPE::s.lista", 229), ("GRANT EXECUTE ON TYPE::s.lista", 0), ("GRANT CONTROL ON TYPE::s.lista", 0),
+            ("GRANT EXECUTE ON SCHEMA::s", 0), ("GRANT CONTROL ON SCHEMA::s", 0), ("GRANT ALTER ON SCHEMA::s", 229),
+            ("GRANT REFERENCES ON SCHEMA::s", 229), ("GRANT EXECUTE", 0),
+        ] {
+            sa(&format!("{concede} TO u"));
+            declara(erro);
+            sa(&format!("{} TO u", concede.replace("GRANT", "REVOKE")));
+        }
+        for (concede, nega) in [
+            ("GRANT EXECUTE ON TYPE::s.lista", "DENY EXECUTE ON SCHEMA::s"), ("GRANT EXECUTE ON SCHEMA::s", "DENY EXECUTE ON TYPE::s.lista"),
+            ("GRANT EXECUTE", "DENY EXECUTE ON SCHEMA::s"), ("GRANT EXECUTE ON TYPE::s.lista", "DENY CONTROL ON SCHEMA::s"),
+        ] {
+            sa(&format!("{concede} TO u; {nega} TO u"));
+            declara(229);
+            sa(&format!("{} TO u; {} TO u", concede.replace("GRANT", "REVOKE"), nega.replace("DENY", "REVOKE")));
+        }
+        sa("ALTER AUTHORIZATION ON SCHEMA::s TO u");
+        declara(0);
+        sa("DENY EXECUTE ON TYPE::s.lista TO public");
+        declara(229);
+        sa("REVOKE EXECUTE ON TYPE::s.lista TO public");
+        sa("ALTER AUTHORIZATION ON SCHEMA::s TO dbo");
+
+        sa("CREATE FUNCTION s.f_linha(@l s.lista READONLY) RETURNS TABLE AS RETURN (SELECT COUNT(*) n FROM @l)");
+        sa("CREATE FUNCTION s.f_multi(@l s.lista READONLY) RETURNS @r TABLE(n int) AS BEGIN INSERT @r SELECT COUNT(*) FROM @l RETURN END");
+        for sql in ["SELECT s.f_param(DEFAULT)", "SELECT n FROM s.f_linha(DEFAULT)", "SELECT n FROM s.f_multi(DEFAULT)"] {
+            assert_eq!(run(&e, &mut sess(&e, "sa", "tp"), sql).unwrap(), vec![vec!["0".to_string()]], "{sql}");
+        }
+        // A função recebe as linhas da variável passada, seja qual for o nome dela; `DEFAULT` é a tabela vazia.
+        sa("CREATE FUNCTION s.f_h(@l s.lista READONLY) RETURNS int AS BEGIN RETURN s.f_param(@l) * 10 + s.f_param(DEFAULT) END");
+        sa("CREATE FUNCTION s.f_dois(@a s.lista READONLY, @l s.lista READONLY) RETURNS int AS BEGIN RETURN (SELECT COUNT(*) FROM @a) * 10 + (SELECT COUNT(*) FROM @l) END");
+        sa("CREATE FUNCTION s.f_erro(@l s.lista READONLY) RETURNS int AS BEGIN RETURN 1 / 0 END");
+        sa("CREATE TABLE s.t3(id int); INSERT s.t3 VALUES(1),(2),(3); GRANT EXECUTE ON OBJECT::s.f_param TO u; GRANT SELECT ON OBJECT::s.f_linha TO u; GRANT SELECT ON OBJECT::s.f_multi TO u");
+        const LISTAS: &str = "DECLARE @l s.lista, @o s.lista; INSERT @l VALUES(1); INSERT @o VALUES(1),(2),(3); ";
+        let linhas = |login: &str, sql: &str| run(&e, &mut sess(&e, login, "tp"), &format!("{LISTAS}{sql}"))
+            .map(|r| r.into_iter().map(|row| row.join(",")).collect::<Vec<_>>().join(";")).map_err(|x| x.0);
+        for (sql, esperado) in [
+            ("SELECT s.f_param(@l), s.f_param(@o), s.f_param(DEFAULT)", "1,3,0"),
+            ("SELECT (SELECT n FROM s.f_linha(@l)), (SELECT n FROM s.f_linha(@o))", "1,3"),
+            ("SELECT (SELECT n FROM s.f_multi(@l)), (SELECT n FROM s.f_multi(@o))", "1,3"),
+            ("SELECT s.f_h(@o), s.f_dois(@l, @o), s.f_dois(@o, @o), (SELECT COUNT(*) FROM @l), (SELECT COUNT(*) FROM @o)", "30,13,33,1,3"),
+            ("SELECT id, s.f_param(@o) FROM s.t3 ORDER BY id", "1,3;2,3;3,3"),
+            ("SELECT a, s.f_param(@o) FROM @o ORDER BY a", "1,3;2,3;3,3"),
+            ("UPDATE @o SET a = s.f_param(@o); SELECT SUM(a), COUNT(*) FROM @o", "9,3"),
+            ("BEGIN TRY SELECT s.f_erro(@o) x INTO #e END TRY BEGIN CATCH END CATCH; SELECT COUNT(*), (SELECT COUNT(*) FROM @l) FROM @o", "3,1"),
+        ] {
+            assert_eq!(linhas("sa", sql), Ok(esperado.to_string()), "{sql}");
+        }
+        // O mesmo vale para parâmetro escalar: o resultado de uma chamada não serve para a outra.
+        sa("CREATE FUNCTION s.f_ate(@n int) RETURNS int AS BEGIN RETURN (SELECT COUNT(*) FROM s.t3 WHERE id <= @n) END");
+        assert_eq!(linhas("sa", "SELECT id, s.f_ate(id) FROM s.t3 ORDER BY id"), Ok("1,1;2,2;3,3".to_string()));
+        for sql in ["SELECT s.f_param(NULL)", "SELECT s.f_param(1)", "DECLARE @t TABLE(a int); SELECT s.f_param(@t)", "DECLARE @t TABLE(a int); SELECT n FROM s.f_linha(@t)"] {
+            assert_eq!(linhas("sa", sql), Err(206), "{sql}");
+        }
+        for (sql, esperado) in [("SELECT s.f_param(@o)", Err(229)), ("SELECT n FROM s.f_linha(@o)", Ok("3".to_string())), ("SELECT n FROM s.f_multi(@o)", Err(229))] {
+            assert_eq!(linhas("sa", &format!("EXECUTE AS USER='u'; {sql}")), esperado, "u: {sql}");
+        }
+
+        // Passar valor a parâmetro de tabela pede EXECUTE no tipo, mesmo com a variável declarada antes do EXECUTE AS.
+        let passa = |erro: i32| {
+            casos(&e, &[
+                ("sa", "tp", "DECLARE @l s.lista; EXECUTE AS USER='u'; EXEC s.p_param @l", erro),
+                ("sa", "tp", "DECLARE @l s.lista; EXECUTE AS USER='u'; EXEC sp_executesql N'SELECT 1', N'@l s.lista READONLY', @l", erro),
+                ("u", "tp", "EXEC sp_executesql N'SELECT 1', N'@l s.lista READONLY'", erro),
+                ("u", "tp", "EXEC s.p_param", 0),
+                ("u", "tp", "EXEC s.p_passa", 0),
+            ])
+        };
+        sa("CREATE PROCEDURE s.p_passa AS BEGIN DECLARE @l s.lista; EXEC s.p_param @l END");
+        sa("GRANT EXECUTE ON OBJECT::s.p_passa TO u; GRANT EXECUTE ON OBJECT::s.p_param TO u");
+        passa(229);
+        sa("GRANT EXECUTE ON TYPE::s.lista TO u");
+        passa(0);
+        sa("REVOKE EXECUTE ON TYPE::s.lista TO u");
+
+        // TVP pela rede, para procedure e para texto SQL.
+        let tvp = || SqlValue::Bytes(b"\x01CASTVP\x01\x01\x00\x01\x01\x02\x00\x00\x0023\x00".to_vec());
+        let rede = [
+            ("s.p_param", vec![(Some("@l".to_string()), tvp(), false)]),
+            ("sp_executesql", vec![
+                (Some("@stmt".to_string()), SqlValue::String("SELECT COUNT(*) FROM @l".into()), false),
+                (Some("@params".to_string()), SqlValue::String("@l s.lista READONLY".into()), false),
+                (Some("@l".to_string()), tvp(), false),
+            ]),
+        ];
+        for erro in [229, 0] {
+            sa(if erro == 0 { "GRANT EXECUTE ON TYPE::s.lista TO u" } else { "REVOKE EXECUTE ON TYPE::s.lista TO u" });
+            for (nome, args) in &rede {
+                let veio = e.execute_rpc(&mut sess(&e, "u", "tp"), nome, args).map(|r| r.rows.len()).map_err(|x| crate::classify_error(&x).0);
+                assert_eq!(veio, if erro == 0 { Ok(1) } else { Err(erro) }, "{nome}");
+            }
+        }
+        sa("REVOKE EXECUTE ON TYPE::s.lista TO u");
+
+        // Sem permissão o tipo não aparece; com ela, aparece inteiro.
+        let vistos = |sql: &str| run(&e, &mut sess(&e, "u", "tp"), sql).unwrap()[0][0].clone();
+        const CATALOGO: &str = "SELECT (SELECT COUNT(*) FROM sys.types WHERE name IN ('lista','apelido','int')) \
+            + 10 * (SELECT COUNT(*) FROM sys.table_types WHERE name = 'lista') \
+            + 100 * (SELECT COUNT(*) FROM sys.columns c JOIN sys.table_types t ON t.type_table_object_id = c.object_id)";
+        const COLUNAS: &str = "SELECT COUNT(*) FROM sys.columns WHERE name = 'a'";
+        const IDS: &str = "SELECT CASE WHEN TYPE_ID('s.lista') IS NULL THEN 0 ELSE 1 END + CASE WHEN TYPE_ID('[s].[apelido]') IS NULL THEN 0 ELSE 10 END";
+        assert_eq!((vistos(CATALOGO), vistos(COLUNAS), vistos(IDS)), ("1".into(), "0".into(), "0".into()));
+        sa("GRANT REFERENCES ON TYPE::s.lista TO u; GRANT VIEW DEFINITION ON TYPE::s.apelido TO u");
+        assert_eq!((vistos(CATALOGO), vistos(COLUNAS), vistos(IDS)), ("113".into(), "1".into(), "11".into()));
+        sa("REVOKE REFERENCES ON TYPE::s.lista TO u; REVOKE VIEW DEFINITION ON TYPE::s.apelido TO u");
+        sa("GRANT VIEW DEFINITION ON SCHEMA::s TO u");
+        assert_eq!(vistos(CATALOGO), "113");
+        sa("REVOKE VIEW DEFINITION ON SCHEMA::s TO u");
+        sa("GRANT EXECUTE ON TYPE::s.lista TO u");
+        let classe = run(&e, &mut sess(&e, "sa", "tp"), "SELECT COUNT(*) FROM sys.database_permissions WHERE class = 6 AND class_desc = 'TYPE' AND major_id = (SELECT user_type_id FROM sys.types WHERE name = 'lista')").unwrap();
+        assert_eq!(classe[0][0], "1");
+        sa("CREATE TYPE s.solto AS TABLE(a int); GRANT EXECUTE ON TYPE::s.solto TO u");
+        let id = || run(&e, &mut sess(&e, "sa", "tp"), "SELECT user_type_id FROM sys.types WHERE name = 'solto'").unwrap()[0][0].clone();
+        let antes = id();
+        sa("BEGIN TRAN; DROP TYPE s.solto; CREATE TYPE s.solto AS TABLE(a int); ROLLBACK");
+        assert_eq!(id(), antes);
+        casos(&e, &[("u", "tp", "DECLARE @x s.solto", 0)]);
+        sa("DROP TYPE s.solto; CREATE TYPE s.solto AS TABLE(a int)");
+        casos(&e, &[("u", "tp", "DECLARE @x s.solto", 229)]);
+        sa("GRANT EXECUTE ON TYPE::s.solto TO u");
+        sa("CREATE SCHEMA s2");
+        sa("ALTER SCHEMA s2 TRANSFER TYPE::s.solto");
+        casos(&e, &[("u", "tp", "DECLARE @x s2.solto", 229)]);
     }
 
     // Defeito A: o db_owner de um banco lia e alterava os outros por EXECUTE AS, procedure, gatilho, view, função e sinônimo.
@@ -6361,12 +7548,43 @@ mod tests {
         casos(&e, &[("don1", "fb", "ALTER USER usu WITH DEFAULT_SCHEMA = dbo", 15151), ("don2", "fb", "ALTER USER usu WITH DEFAULT_SCHEMA = dbo", 0)]);
 
         // nas outras classes o comando segue aceito, e avisa que não teve efeito
-        for sql in ["ALTER AUTHORIZATION ON SCHEMA::dbo TO usu", "ALTER AUTHORIZATION ON OBJECT::dbo.t TO usu", "ALTER AUTHORIZATION ON dbo.t TO SCHEMA OWNER"] {
+        for sql in ["ALTER AUTHORIZATION ON OBJECT::dbo.t TO usu", "ALTER AUTHORIZATION ON dbo.t TO SCHEMA OWNER"] {
             let r = e.execute_in_session(&mut sess(&e, "sa", "fb"), sql).unwrap();
             assert!(r.info_messages.iter().any(|m| m.contains("no effect")), "{sql}: {:?}", r.info_messages);
         }
         let d = e.data_dir.clone();
         drop(e);
         dono(&Engine::open(d).unwrap(), "don2");
+    }
+
+    // Permissões e erros medidos no SQL Server 2025.
+    #[test]
+    fn sec_dono_do_schema() {
+        let e = Engine::open(dir("dono_schema")).unwrap();
+        for q in ["antigo", "novo", "leitor", "alt"] {
+            prepara(&e, "master", &[&format!("CREATE LOGIN {q} WITH PASSWORD='Abc12345', CHECK_POLICY=OFF"), &format!("CREATE USER {q} FOR LOGIN {q}")]);
+        }
+        prepara(&e, "master", &[
+            "CREATE SCHEMA esq AUTHORIZATION antigo", "CREATE TABLE esq.t (id int)", "GRANT SELECT ON esq.t TO leitor",
+            "GRANT ALTER ON SCHEMA::esq TO alt", "GRANT TAKE OWNERSHIP TO alt",
+        ]);
+        let mut sa = sess(&e, "sa", "master");
+        let dono = |esperado: &str, leitura: i32| {
+            let sql = "SELECT p.name FROM sys.schemas s, sys.database_principals p WHERE s.name = 'esq' AND p.principal_id = s.principal_id";
+            assert_eq!(run(&e, &mut sess(&e, "sa", "master"), sql).unwrap(), vec![vec![esperado]]);
+            casos(&e, &[("leitor", "master", "SELECT id FROM esq.t", leitura)]);
+        };
+        const TROCA: &str = "ALTER AUTHORIZATION ON SCHEMA::esq TO novo";
+        casos(&e, &[
+            ("alt", "master", TROCA, 15151), ("sa", "master", "ALTER AUTHORIZATION ON SCHEMA::dbo TO novo", 15150),
+            ("sa", "master", "ALTER AUTHORIZATION ON SCHEMA::esq TO antigo", 0),
+        ]);
+        dono("antigo", 0);
+        for sql in ["BEGIN TRAN", TROCA, "ROLLBACK"] {
+            run(&e, &mut sa, sql).unwrap();
+        }
+        dono("antigo", 0);
+        run(&e, &mut sa, TROCA).unwrap();
+        dono("novo", 229);
     }
 }

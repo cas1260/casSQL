@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>System.Data</AssemblyName>
+    <AssemblyVersion>4.0.0.0</AssemblyVersion>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <SignAssembly>true</SignAssembly>
+    <PublicSign>true</PublicSign>
+    <AllowMissingPrunePackageData>true</AllowMissingPrunePackageData>
+  </PropertyGroup>
+  <UsingTask TaskName="WriteEcmaPublicKey" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)/Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup><KeyPath ParameterType="System.String" Required="true" /></ParameterGroup>
+    <Task>
+      <Code Type="Fragment" Language="cs"><![CDATA[
+        System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(KeyPath));
+        System.IO.File.WriteAllBytes(KeyPath, new byte[] { 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0 });
+      ]]></Code>
+    </Task>
+  </UsingTask>
+  <Target Name="CreateEcmaPublicKey" BeforeTargets="ResolveKeySource">
+    <PropertyGroup><AssemblyOriginatorKeyFile>$(IntermediateOutputPath)ecma.snk</AssemblyOriginatorKeyFile></PropertyGroup>
+    <WriteEcmaPublicKey KeyPath="$(AssemblyOriginatorKeyFile)" />
+  </Target>
+</Project>

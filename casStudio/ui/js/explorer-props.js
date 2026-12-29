@@ -73,6 +73,21 @@ export async function nodeProperties(sel) {
       if (sel.kind === 'type') out.push(P('Geral', 'Tipo base', typeDisplay(e.name, e.max_length, e.precision, e.scale)), P('Geral', 'Tabela', yes(e.is_table_type)));
       return out;
     }
+    case 'assembly': {
+      const where = `WHERE a.name = ${qs(sel.name)}`;
+      const file = 'FROM sys.assemblies a JOIN sys.assembly_files f ON f.assembly_id = a.assembly_id AND f.file_id = 1';
+      const a = await sv(server, `SELECT USER_NAME(a.principal_id) AS owner, a.permission_set_desc, a.is_visible, a.clr_name, a.create_date, a.modify_date FROM sys.assemblies a ${where}`, db);
+      const f = await sv(server, `SELECT DATALENGTH(f.content) AS size, HASHBYTES('SHA2_512', f.content) AS hash ${file} ${where}`, db);
+      // Consulta separada: sem permissão na view ela falha sozinha e o resto da janela continua.
+      const t = f.hash ? await sv(server, `SELECT COUNT(*) AS n FROM sys.trusted_assemblies WHERE hash = ${f.hash}`, db) : {};
+      return [
+        P('Geral', 'Nome', sel.name), P('Geral', 'Proprietário', a.owner), P('Geral', 'Conjunto de permissões', a.permission_set_desc),
+        P('Geral', 'Visível', a.is_visible == null ? '' : yes(a.is_visible)), P('Geral', 'Versão', /version=([\d.]+)/i.exec(a.clr_name || '')?.[1]), P('Geral', 'Nome CLR', a.clr_name),
+        P('Geral', 'Data de criação', dt(a.create_date)), P('Geral', 'Última modificação', dt(a.modify_date)),
+        P('Conteúdo', 'Tamanho', f.size == null ? '' : formatBytes(Number(f.size))), P('Conteúdo', 'SHA2_512', f.hash),
+        P('Conteúdo', 'Confiável', t.n == null ? 'Não disponível' : yes(Number(t.n) > 0)),
+      ];
+    }
     case 'login': return [P('Geral', 'Nome', sel.name), P('Geral', 'Tipo', e.type_desc), P('Geral', 'Desabilitado', yes(e.is_disabled)), P('Geral', 'Banco de dados padrão', e.default_database_name), P('Geral', 'Data de criação', dt(e.create_date))];
     case 'user': return [P('Geral', 'Nome', sel.name), P('Geral', 'Tipo', e.type_desc), P('Geral', 'Esquema padrão', e.default_schema_name), P('Geral', 'Data de criação', dt(e.create_date))];
     case 'role': return [P('Geral', 'Nome', sel.name), P('Geral', 'Fixa', yes(e.is_fixed_role)), P('Geral', 'Data de criação', dt(e.create_date))];

@@ -176,7 +176,7 @@ impl SqlValue {
                 }
             }
             SqlValue::String(s) => SqlType::NVarChar {
-                max: Some(s.chars().count().max(1)),
+                max: Some(convert::utf16_len(s).max(1)),
             },
             SqlValue::Bytes(b) => SqlType::VarBinary {
                 max: Some(b.len().max(1)),
@@ -421,6 +421,10 @@ impl SqlValue {
         }
         if let (SqlValue::String(a), SqlValue::String(b)) = (self, rhs) {
             return Ok(SqlValue::String(format!("{}{}", a, b)));
+        }
+        // Binário com binário junta os bytes; no formato Raft antigo vale a soma da 0.2.3.
+        if let (SqlValue::Bytes(a), SqlValue::Bytes(b), false) = (self, rhs, cassql_core::det::is_active() && !cassql_core::det::is_raft_sql_v2()) {
+            return Ok(SqlValue::Bytes([a.as_slice(), b].concat()));
         }
         numeric_binary_op(self, rhs, ArithOp::Add)
     }
@@ -711,6 +715,18 @@ pub enum SqlType {
     Json,
     /// SQL Server 2025 `vector(n)` of float32.
     Vector { dims: u16 },
+    ClrUdt(Box<ClrUdtType>),
+}
+
+/// Identidade SQL de um valor CLR; a linha contém apenas os bytes de serialização.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClrUdtType {
+    pub database: String,
+    pub schema: String,
+    pub name: String,
+    pub assembly_qualified_name: String,
+    pub maximum: i32,
+    pub byte_ordered: bool,
 }
 
 impl SqlType {
@@ -1206,10 +1222,33 @@ mod tests {
     }
 
     #[test]
+    fn estouro_de_inteiro_depende_da_origem() {
+        let casos = [
+            (SqlValue::I32(300), SqlType::TinyInt, 220, "Arithmetic overflow error for data type tinyint, value = 300."),
+            (SqlValue::I16(300), SqlType::TinyInt, 220, "Arithmetic overflow error for data type tinyint, value = 300."),
+            (SqlValue::I32(70000), SqlType::SmallInt, 220, "Arithmetic overflow error for data type smallint, value = 70000."),
+            (SqlValue::F64(-300.75), SqlType::TinyInt, 232, "Arithmetic overflow error for type tinyint, value = -300.750000."),
+            (SqlValue::F32(70000.0), SqlType::SmallInt, 232, "Arithmetic overflow error for type smallint, value = 70000.000000."),
+            (SqlValue::String(" 300 ".into()), SqlType::TinyInt, 244, "The conversion of the varchar value ' 300 ' overflowed an INT1 column. Use a larger integer column."),
+            (SqlValue::String("70000".into()), SqlType::SmallInt, 244, "The conversion of the varchar value '70000' overflowed an INT2 column. Use a larger integer column."),
+            (SqlValue::String("3000000000".into()), SqlType::Int, 248, "The conversion of the varchar value '3000000000' overflowed an int column."),
+            (SqlValue::I64(300), SqlType::TinyInt, 8115, "Arithmetic overflow error converting expression to data type tinyint."),
+            (SqlValue::Decimal { value: 3005, scale: 1 }, SqlType::TinyInt, 8115, "Arithmetic overflow error converting expression to data type tinyint."),
+        ];
+        for (valor, tipo, numero, mensagem) in casos {
+            match cast(&valor, &tipo) {
+                Err(CasError::Sql { number, message }) => assert_eq!((number, message.as_str()), (numero, mensagem)),
+                outro => panic!("{valor:?} para {tipo:?}: {outro:?}"),
+            }
+        }
+        assert!(matches!(convert::parse("300", &SqlType::TinyInt, None), Err(CasError::Sql { number: 9819, .. })));
+    }
+
+    #[test]
     fn test_w5_tinyint_range_guid_collation_datecmp() {
         // tinyint 0..=255
         assert_eq!(cast(&SqlValue::I32(255), &SqlType::TinyInt).unwrap().to_i64().unwrap(), 255);
-        assert!(matches!(cast(&SqlValue::I32(256), &SqlType::TinyInt), Err(CasError::Sql { number: 8115, .. })));
+        assert!(matches!(cast(&SqlValue::I32(256), &SqlType::TinyInt), Err(CasError::Sql { number: 220, .. })));
         assert!(cast(&SqlValue::I32(-1), &SqlType::TinyInt).is_err());
         let a = cast(&SqlValue::I32(250), &SqlType::TinyInt).unwrap();
         let b = cast(&SqlValue::I32(10), &SqlType::TinyInt).unwrap();

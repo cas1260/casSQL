@@ -47,6 +47,7 @@ const CLIENT_PROOF: u8 = 2;
 const SERVER_PROOF: u8 = 3;
 const SHARD_ALPN: &[u8] = b"cassql-shard/1";
 const SHARD_FRAME_LIMIT: usize = 1024 * 1024;
+const BROKER_ALPN: &[u8] = b"cassql-broker/1";
 
 struct SnapshotReceiver {
     dir: PathBuf,
@@ -129,6 +130,68 @@ fn mutual_tls(ca_file: &Path, cert_file: &Path, key_file: &Path) -> io::Result<(
         .with_single_cert(chain, key)
         .map_err(|_| invalid("identidade TLS servidora inválida"))?;
     Ok((client, server))
+}
+
+/// Transporte do Broker: reutiliza a validação de CA, nome e folha, com ALPN separado do Raft.
+#[derive(Clone)]
+pub struct BrokerTransport {
+    client: TlsConnector,
+    server: TlsAcceptor,
+    peers: Arc<BTreeMap<Uuid, ShardEndpoint>>,
+}
+
+impl BrokerTransport {
+    pub fn open(config: &cassql_core::config::BrokerTransportConfig) -> io::Result<Self> {
+        if config.identity.is_empty() || config.peers.len() > 256 || config.peers.iter().any(|(id, peer)| {
+            id.is_nil() || peer.address.port() == 0 || peer.address.ip().is_unspecified()
+        }) { return Err(invalid("configuração TLS do Broker inválida")); }
+        let (mut client, mut server) = mutual_tls(&config.ca_file, &config.cert_file, &config.key_file)?;
+        client.alpn_protocols = vec![BROKER_ALPN.to_vec()];
+        client.enable_early_data = false;
+        server.alpn_protocols = vec![BROKER_ALPN.to_vec()];
+        server.max_early_data_size = 0;
+        let peers = config.peers.iter().map(|(&id, peer)| {
+            let (name, leaf) = tls_peer(peer.server_name.clone(), &peer.cert_file)?;
+            Ok((id, ShardEndpoint { address: peer.address, name, leaf }))
+        }).collect::<io::Result<_>>()?;
+        Ok(Self { client: TlsConnector::from(Arc::new(client)), server: TlsAcceptor::from(Arc::new(server)), peers: Arc::new(peers) })
+    }
+
+    pub async fn request(&self, from: Uuid, to: Uuid, address: SocketAddr, frame: &[u8]) -> io::Result<Vec<u8>> {
+        let peer = self.peers.get(&to).filter(|peer| peer.address == address).ok_or_else(auth_error)?;
+        let mut stream = timeout(HANDSHAKE_LIMIT, async {
+            let tcp = TcpStream::connect(peer.address).await?;
+            let tls = self.client.connect(peer.name.clone(), tcp).await?;
+            verify_tls_leaf(&peer.leaf, tls.get_ref().1.peer_certificates())?;
+            if tls.get_ref().1.alpn_protocol() != Some(BROKER_ALPN) { return Err(auth_error()); }
+            Ok::<_, io::Error>(tls)
+        }).await??;
+        timeout(IDLE_LIMIT, async {
+            stream.write_all(from.as_bytes()).await?;
+            stream.write_all(to.as_bytes()).await?;
+            write_shard_frame(&mut stream, frame).await?;
+            read_shard_frame(&mut stream).await
+        }).await?
+    }
+
+    pub async fn receive<F, Fut>(&self, tcp: TcpStream, handle: F) -> io::Result<()>
+    where F: FnOnce(Uuid, Uuid, Vec<u8>) -> Fut, Fut: Future<Output = io::Result<Vec<u8>>> {
+        let (mut stream, from, to) = timeout(HANDSHAKE_LIMIT, async {
+            let mut tls = self.server.accept(tcp).await?;
+            if tls.get_ref().1.alpn_protocol() != Some(BROKER_ALPN) { return Err(auth_error()); }
+            let mut ids = [0; 32];
+            tls.read_exact(&mut ids).await?;
+            let from = Uuid::from_slice(&ids[..16]).map_err(|_| auth_error())?;
+            let to = Uuid::from_slice(&ids[16..]).map_err(|_| auth_error())?;
+            verify_tls_leaf(&self.peers.get(&from).ok_or_else(auth_error)?.leaf, tls.get_ref().1.peer_certificates())?;
+            Ok::<_, io::Error>((tls, from, to))
+        }).await??;
+        timeout(IDLE_LIMIT, async {
+            let frame = read_shard_frame(&mut stream).await?;
+            let response = handle(from, to, frame).await?;
+            write_shard_frame(&mut stream, &response).await
+        }).await?
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -284,11 +347,12 @@ pub(crate) struct Network {
     cipher: Arc<Aes256GcmCipher>,
     tls: Option<PeerTls>,
     learner: bool,
+    pub(crate) sql_v2: bool,
 }
 
 impl Network {
     pub(crate) fn new(id: u64, cipher: Arc<Aes256GcmCipher>) -> Self {
-        Self { id, cipher, tls: None, learner: false }
+        Self { id, cipher, tls: None, learner: false, sql_v2: false }
     }
 
     pub(crate) fn with_peer_tls(mut self, tls: PeerTls) -> Self {
@@ -322,6 +386,14 @@ impl Network {
         session.write(&self.cipher, REQUEST, &[]).await?;
         let bytes = session.read(&self.cipher, RESPONSE).await?;
         decode::<Result<LogId, String>>(&bytes)?.map_err(|_| invalid("líder não confirmou a leitura Raft"))
+    }
+
+    pub(crate) async fn supports_sql_v2(&self, target: u64, addr: &str) -> bool {
+        timeout(HANDSHAKE_LIMIT, async {
+            let mut session = Session::connect(addr, self, target, Rpc::SqlV2).await?;
+            session.write(&self.cipher, REQUEST, &[]).await?;
+            decode::<bool>(&session.read(&self.cipher, RESPONSE).await?)
+        }).await.is_ok_and(|result| matches!(result, Ok(true)))
     }
 
     pub(crate) fn serve(self, listener: TcpListener, raft: ClusterRaft, peers: BTreeMap<u64, BasicNode>, admission: Arc<RwLock<()>>, snapshots: Option<(PathBuf, Arc<dyn Applier>)>) -> Server {
@@ -416,6 +488,8 @@ impl Network {
                     Rpc::Snapshot => unreachable!("snapshot tem sessão própria"),
                     Rpc::ReadIndex if bytes.is_empty() => reply(crate::read_index(&raft).await),
                     Rpc::ReadIndex => return Err(invalid("solicitação de leitura Raft inválida")),
+                    Rpc::SqlV2 if bytes.is_empty() => encode(&self.sql_v2),
+                    Rpc::SqlV2 => return Err(invalid("sondagem SQL V2 inválida")),
                     Rpc::ReplacementApplied => {
                         let (request, boundary): (Uuid, LogId) = decode(&bytes)?;
                         let Some(receiver) = snapshots.as_ref() else { return Err(auth_error()); };
@@ -574,6 +648,7 @@ enum Rpc {
     Snapshot = 4,
     ReadIndex = 5,
     ReplacementApplied = 6,
+    SqlV2 = 7,
 }
 
 impl Rpc {
@@ -585,6 +660,7 @@ impl Rpc {
             4 => Ok(Self::Snapshot),
             5 => Ok(Self::ReadIndex),
             6 => Ok(Self::ReplacementApplied),
+            7 => Ok(Self::SqlV2),
             _ => Err(invalid("tipo de RPC Raft inválido")),
         }
     }
@@ -595,7 +671,7 @@ impl Rpc {
             Self::Vote => RPCTypes::Vote,
             Self::PreVote => RPCTypes::PreVote,
             Self::Snapshot => RPCTypes::InstallSnapshot,
-            Self::ReadIndex | Self::ReplacementApplied => unreachable!("RPC auxiliar não é enviado pelo RaftNetwork"),
+            Self::ReadIndex | Self::ReplacementApplied | Self::SqlV2 => unreachable!("RPC auxiliar não é enviado pelo RaftNetwork"),
         }
     }
 }
@@ -701,9 +777,9 @@ impl Session {
     async fn read(&mut self, cipher: &Aes256GcmCipher, kind: u8) -> io::Result<Vec<u8>> {
         let len = self.stream.read_u32_le().await? as usize;
         let max = match (self.rpc, kind) {
-            (_, CLIENT_PROOF | SERVER_PROOF) | (Rpc::ReadIndex, REQUEST) => AEAD_OVERHEAD,
+            (_, CLIENT_PROOF | SERVER_PROOF) | (Rpc::ReadIndex | Rpc::SqlV2, REQUEST) => AEAD_OVERHEAD,
             (Rpc::ReadIndex, RESPONSE) => AEAD_OVERHEAD + 256,
-            (Rpc::ReplacementApplied, _) => AEAD_OVERHEAD + 256,
+            (Rpc::ReplacementApplied | Rpc::SqlV2, _) => AEAD_OVERHEAD + 256,
             (Rpc::Snapshot, REQUEST) if self.sequence == 0 => AEAD_OVERHEAD + SNAPSHOT_MANIFEST_LIMIT,
             (Rpc::Snapshot, REQUEST) => AEAD_OVERHEAD + SNAPSHOT_CHUNK,
             (Rpc::Snapshot, RESPONSE) => AEAD_OVERHEAD + 1024,
@@ -1000,6 +1076,34 @@ mod tests {
             let (client, server) = troca_read_index(client, server).await;
             assert!(client.is_err());
             assert!(matches!(server, Err(error) if error.kind() == io::ErrorKind::PermissionDenied));
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let from = Uuid::new_v4();
+        let to = Uuid::new_v4();
+        let make = |name: &str, id, peer: &str| BrokerTransport::open(&cassql_core::config::BrokerTransportConfig {
+            identity: name.into(), ca_file: fixture.0.join("ca.pem"), cert_file: fixture.0.join(format!("{name}.pem")),
+            key_file: fixture.0.join(format!("{name}.key")), peers: BTreeMap::from([(id, cassql_core::config::BrokerTransportPeer {
+                address, server_name: peer.into(), cert_file: fixture.0.join(format!("{peer}.pem")),
+            })]),
+        }).unwrap();
+        let client = make("first.test", to, "second.test");
+        let valid = make("second.test", from, "first.test");
+        let wrong = make("second.test", from, "second.test");
+        for (server, frame, accepted) in [(&valid, vec![7], true), (&wrong, vec![7], false),
+            (&valid, vec![0; SHARD_FRAME_LIMIT + 1], false)] {
+            let receive = async {
+                let (tcp, _) = listener.accept().await.unwrap();
+                server.receive(tcp, |source, target, bytes| async move {
+                    assert!(accepted);
+                    assert_eq!((source, target, bytes), (from, to, vec![7]));
+                    Ok(vec![1])
+                }).await
+            };
+            let (sent, received) = tokio::join!(client.request(from, to, address, &frame), receive);
+            assert_eq!(sent.is_ok(), accepted);
+            assert_eq!(received.is_ok(), accepted);
         }
         let (client, server) = troca_read_index(&configured_client, &legacy_server).await;
         assert!(matches!(client, Err(error) if error.kind() == io::ErrorKind::PermissionDenied));

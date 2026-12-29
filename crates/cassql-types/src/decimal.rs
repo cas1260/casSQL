@@ -558,9 +558,9 @@ impl SqlDecimal {
         let mut res_s = max_s;
         let mut res_p = max_s + max_int + 1;
         if res_p > 38 {
-            // SQL Server reduces scale if needed, keeping at least integral part
-            let overflow_digits = res_p - 38;
-            res_s = res_s.saturating_sub(overflow_digits);
+            let antigo = cassql_core::det::is_active() && !cassql_core::det::is_raft_sql_v2();
+            // O vai-um limita a precisão, mas não reduz a escala no formato atual.
+            res_s = res_s.min(38_u16.saturating_sub(max_int + u16::from(antigo)));
             res_p = 38;
         }
         let target_scale = res_s as u8;
@@ -681,10 +681,23 @@ impl SqlDecimal {
             return Err(divide_by_zero_error());
         }
         let target_scale = self.scale.max(rhs.scale);
-        let a = self.rescale_unbounded(target_scale)?;
-        let b = rhs.rescale_unbounded(target_scale)?;
-        let rem = a % b;
-        Self::from_value_scale(rem, target_scale)
+        if cassql_core::det::is_active() && !cassql_core::det::is_raft_sql_v2() {
+            let a = self.rescale_unbounded(target_scale)?;
+            let b = rhs.rescale_unbounded(target_scale)?;
+            return Self::from_value_scale(a % b, target_scale);
+        }
+
+        let a = self.value.unsigned_abs();
+        let b = rhs.value.unsigned_abs();
+        // Só um dos operandos precisa ser ampliado, e pode ultrapassar i128 antes do resto.
+        let rem = if self.scale < target_scale {
+            mul_u128_by_pow10_u256(a, u32::from(target_scale - self.scale))?.div_rem_u128(b).1
+        } else {
+            let b = mul_u128_by_pow10_u256(b, u32::from(target_scale - rhs.scale))?;
+            b.to_u128().map_or(a, |b| a % b)
+        };
+        let precision = (self.precision - self.scale).min(rhs.precision - rhs.scale) + target_scale;
+        Self::new(u128_to_signed(rem, self.value < 0)?, precision, target_scale)
     }
 
     /// Compares two SqlDecimals by their exact mathematical value regardless of scale.

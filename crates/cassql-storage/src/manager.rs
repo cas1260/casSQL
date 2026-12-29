@@ -6,6 +6,7 @@ use crate::{ColumnDef, StorageEngine, TableDef};
 use cassql_core::{CasError, CasResult, TxnId};
 use cassql_types::SqlValue;
 use serde::{Deserialize, Serialize};
+use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::OpenOptions;
 use std::io::{BufWriter, Write};
@@ -41,6 +42,8 @@ struct Catalog {
 struct TableMeta {
     columns: Vec<ColumnDefSer>,
     pages: Vec<u64>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    free_pages: BTreeSet<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,6 +101,19 @@ pub fn readable<T>(read: CasResult<T>) -> CasResult<Option<T>> {
 }
 
 fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> CasResult<()> {
+    atomic_write_json_with_prefix(path, value, &[], false)
+}
+
+fn atomic_write_json_with_prefix<T: Serialize>(path: &Path, value: &T, prefix: &[u8], durable: bool) -> CasResult<()> {
+    atomic_write(path, durable, |writer| {
+        writer.write_all(prefix)?;
+        serde_json::to_writer(writer, value).map_err(|error| {
+            if error.is_io() { CasError::Io(error.into()) } else { CasError::Serde(error.to_string()) }
+        })
+    })
+}
+
+fn atomic_write(path: &Path, durable: bool, write: impl FnOnce(&mut BufWriter<std::fs::File>) -> CasResult<()>) -> CasResult<()> {
     // PERF: JSON compacto (o formato "pretty" multiplicava por ~10x o tamanho de indexes.json: 1 numero por linha).
     let tmp_path = path.with_extension("json.tmp");
     {
@@ -107,14 +123,30 @@ fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> CasResult<()> {
             .truncate(true)
             .open(&tmp_path)?;
         let mut writer = BufWriter::with_capacity(1024 * 1024, file);
-        serde_json::to_writer(&mut writer, value).map_err(|error| {
-            if error.is_io() { CasError::Io(error.into()) } else { CasError::Serde(error.to_string()) }
-        })?;
+        write(&mut writer)?;
         writer.flush()?;
         writer.get_ref().sync_all()?;
     }
-    cassql_core::replace::replace_file(&tmp_path, path)?;
+    if durable {
+        cassql_core::replace::replace_file_durable(&tmp_path, path)?;
+        #[cfg(not(windows))]
+        std::fs::File::open(path.parent().unwrap())?.sync_all()?;
+    } else {
+        cassql_core::replace::replace_file(&tmp_path, path)?;
+    }
     Ok(())
+}
+
+/// Índice transitório do heap físico. O consumidor escolhe as colunas e guarda só chaves e RowIds.
+pub trait HeapIndex: Any + Send + Sync {
+    /// `false` indica linha incompatível; nesse caso, o consumidor deve usar a varredura.
+    fn insert(&mut self, rid: RowId, values: &[SqlValue]) -> bool;
+    fn remove(&mut self, rid: RowId);
+}
+
+struct CachedHeapIndex {
+    version: u64,
+    index: Box<dyn HeapIndex>,
 }
 
 pub struct StorageManager {
@@ -123,6 +155,7 @@ pub struct StorageManager {
     data_dir: PathBuf,
     bp: Arc<Mutex<BufferPool>>,
     catalog: Catalog,
+    catalog_format: u8,
     indexes: HashMap<String, BTreeIndex>,
     // PERF: persistencia adiada. Indices/catalogo de paginas so vao ao disco em checkpoint()/commit_flush()/Drop;
     // `indexes.dirty` (arquivo marcador) faz o open reconstruir os indices a partir do heap apos uma queda.
@@ -131,42 +164,88 @@ pub struct StorageManager {
     // O slot conserva a imagem no disco; o mapa só identifica o dono durante a aplicação.
     delete_reservations: HashMap<TxnId, BTreeSet<RowId>>,
     // Páginas LOB das versões substituídas: até o fim da transação o disco ainda pode apontar para elas.
-    replaced_lobs: Vec<LobPointer>,
-    txn_lobs: HashMap<TxnId, Vec<LobPointer>>,
+    replaced_lobs: Vec<(String, LobPointer)>,
+    txn_lobs: HashMap<TxnId, Vec<(String, LobPointer)>>,
+    freed_lob_pages: HashMap<String, BTreeSet<u64>>,
+    empty_pages: HashMap<String, BTreeSet<u64>>,
+    reuse_pages: bool,
+    // Só em memória: o número decide quando propor o recolhimento, nunca quais páginas.
+    emptied_pages: usize,
     // Tabelas com linha ou página ilegível: os índices delas estão incompletos e não podem ser usados.
     unreadable: BTreeSet<String>,
     // Índices refeitos das linhas desde a abertura, para o log.
     rebuilt: BTreeSet<String>,
     // PERF: versao por tabela (contador global monotonico entre instancias) para caches derivados do executor.
     versions: HashMap<String, u64>,
+    heap_indexes: HashMap<String, CachedHeapIndex>,
 }
 
 static TABLE_VERSION_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl StorageManager {
+    /// RESTORE offline: marca o catálogo original sem abrir nem modificar o heap.
+    pub fn mark_catalog_before_restore(data_dir: &Path) -> CasResult<()> {
+        use cassql_core::version::{CATALOG_FORMAT, open_catalog_json};
+        let reader = match open_catalog_json(data_dir)? {
+            Some((0, reader)) => Some(reader),
+            Some(_) => return Ok(()),
+            None => None,
+        };
+        atomic_write(&data_dir.join("catalog.json"), true, |writer| {
+            writer.write_all(&[0xFF, CATALOG_FORMAT])?;
+            if let Some(mut reader) = reader {
+                std::io::copy(&mut reader, writer)?;
+            } else {
+                writer.write_all(br#"{"tables":{}}"#)?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn open(data_dir: PathBuf) -> CasResult<Self> {
         Self::open_with_buffer_pool(data_dir, 256)
     }
 
     pub fn open_with_buffer_pool(data_dir: PathBuf, buffer_pool_pages: usize) -> CasResult<Self> {
-        cassql_core::version::refuse_newer_format(&data_dir)?;
-        std::fs::create_dir_all(&data_dir)?;
+        Self::open_impl(data_dir, buffer_pool_pages, false)
+    }
+
+    pub fn open_read_only_snapshot(data_dir: PathBuf, buffer_pool_pages: usize) -> CasResult<Self> {
+        Self::open_impl(data_dir, buffer_pool_pages, true)
+    }
+
+    fn open_impl(data_dir: PathBuf, buffer_pool_pages: usize, read_only: bool) -> CasResult<Self> {
+        let (catalog_format, mut catalog): (_, Catalog) = match cassql_core::version::open_catalog_json(&data_dir)? {
+            Some((format, reader)) => (format, serde_json::from_reader(reader)
+                .map_err(|e| CasError::Storage(format!("catalog.json ilegível: {e}. Nada foi alterado; restaure o arquivo de uma cópia da pasta.")))?),
+            None if !read_only => (0, Catalog::default()),
+            None => return Err(CasError::Storage("Snapshot sem catalog.json.".into())),
+        };
+        let mut catalog_dirty = false;
+        if catalog_format != 0 {
+            let listed: BTreeSet<_> = catalog.tables.values().flat_map(|table| table.pages.iter().copied()).collect();
+            for table in catalog.tables.values_mut() {
+                let before = table.free_pages.len();
+                table.free_pages.retain(|page| !listed.contains(page));
+                catalog_dirty |= before != table.free_pages.len();
+            }
+        } else if catalog.tables.values().any(|table| !table.free_pages.is_empty()) {
+            return Err(CasError::Storage("Lista de páginas livres sem marca no catálogo".into()));
+        }
         let db_path = data_dir.join("casdata.db");
-        let bp = BufferPool::open(db_path, buffer_pool_pages.max(16))?;
-        let catalog_path = data_dir.join("catalog.json");
-        let catalog = if catalog_path.try_exists()? {
-            // Um catálogo vazio no lugar do ilegível perderia as páginas de todas as tabelas no próximo checkpoint.
-            serde_json::from_slice(&std::fs::read(&catalog_path)?)
-                .map_err(|e| CasError::Storage(format!("catalog.json ilegível: {e}. Nada foi alterado; restaure o arquivo de uma cópia da pasta.")))?
+        let bp = if read_only {
+            BufferPool::open_read_only(db_path, buffer_pool_pages.max(16))?
         } else {
-            Catalog::default()
+            std::fs::create_dir_all(&data_dir)?;
+            BufferPool::open(db_path, buffer_pool_pages.max(16))?
         };
         let indexes_path = data_dir.join("indexes.json");
         let index_store: IndexStore = if indexes_path.try_exists()? {
-            serde_json::from_slice(&std::fs::read(&indexes_path)?).unwrap_or_else(|e| {
+            let parsed = serde_json::from_slice(&std::fs::read(&indexes_path)?);
+            if read_only { parsed? } else { parsed.unwrap_or_else(|e| {
                 tracing::warn!(error = %e, "indexes.json ilegível: os índices serão refeitos a partir das linhas");
                 IndexStore::default()
-            })
+            }) }
         } else {
             IndexStore::default()
         };
@@ -174,21 +253,30 @@ impl StorageManager {
         let old_keys = !index_store.indexes.is_empty() && index_store.format < INDEX_KEY_FORMAT;
         let dirty = data_dir.join("indexes.dirty").try_exists()?;
         let mut sm = Self {
-            recovery_required: false,
+            recovery_required: read_only,
             log_failed: Arc::default(),
             data_dir,
             bp: Arc::new(Mutex::new(bp)),
             catalog,
+            catalog_format,
             indexes: index_store.indexes,
-            catalog_dirty: false,
+            catalog_dirty,
             indexes_dirty: dirty,
             delete_reservations: HashMap::new(),
             replaced_lobs: Vec::new(),
             txn_lobs: HashMap::new(),
+            freed_lob_pages: HashMap::new(),
+            empty_pages: HashMap::new(),
+            reuse_pages: false,
+            emptied_pages: 0,
             unreadable: BTreeSet::new(),
             rebuilt: BTreeSet::new(),
             versions: HashMap::new(),
+            heap_indexes: HashMap::new(),
         };
+        if read_only && (old_keys || dirty) {
+            return Err(CasError::Storage("Snapshot com índices pendentes ou em formato antigo.".into()));
+        }
         if old_keys || dirty {
             // No disco antes de tudo: com tabela ilegível o marcador fica, e a próxima queda depende dele.
             sm.mark_indexes_dirty()?;
@@ -197,6 +285,47 @@ impl StorageManager {
         }
         Ok(sm)
     }
+
+    /// Materializa somente páginas/metadados que o motor sabe estarem sujos.
+    pub fn flush_verification_snapshot(&mut self) -> CasResult<()> {
+        self.commit_flush()?;
+        if self.indexes_dirty { self.save_indexes()?; }
+        Ok(())
+    }
+
+    pub fn verify_index(&self, name: &str, mut check: impl FnMut() -> CasResult<()>) -> CasResult<()> {
+        let index = self.indexes.get(name).ok_or_else(|| CasError::NotFound(name.into()))?;
+        let mut rows = 0;
+        self.for_each_row(&index.meta.table, |_, _| { check()?; rows += 1; Ok(()) })?;
+        let pages: BTreeSet<_> = self.table_pages(&index.meta.table)?.into_iter().collect();
+        let mut entries = 0usize;
+        let mut previous_key = Vec::new();
+        let mut row_ids = BTreeSet::new();
+        index.try_for_each(|key, rid| {
+            check()?;
+            if entries == 0 || previous_key != key {
+                if entries != 0 && previous_key.as_slice() > key {
+                    return Err(CasError::Storage(format!("Índice '{name}' fora de ordem.")));
+                }
+                previous_key = key.to_vec();
+                row_ids.clear();
+            }
+            let valid = if pages.contains(&rid.page_id) && row_ids.insert(rid) {
+                self.get_row(rid)?.map(|raw| -> CasResult<bool> {
+                    let values: Vec<SqlValue> = serde_json::from_slice(&raw)?;
+                    Ok(encode_key(&Self::extract_index_key(&index.meta, &values)) == key)
+                }).transpose()?.unwrap_or(false)
+            } else { false };
+            if !valid { return Err(CasError::Storage(format!("Índice '{name}' diverge do heap."))); }
+            entries += 1;
+            Ok(())
+        })?;
+        if rows != entries || entries != index.len() {
+            return Err(CasError::Storage(format!("Índice '{name}' tem entradas excedentes.")));
+        }
+        Ok(())
+    }
+
 
     pub fn require_recovery(&mut self) {
         self.recovery_required = true;
@@ -244,6 +373,7 @@ impl StorageManager {
             } else {
                 // Fica vazio, e não com linhas a menos: a leitura por ele dá erro, e a próxima abertura tenta de novo.
                 self.unreadable.insert(t.clone());
+                self.heap_indexes.remove(&t);
                 continue;
             }
             for (rid, raw) in rows {
@@ -284,9 +414,221 @@ impl StorageManager {
 
     /// Se falhar, fica pendente: o próximo COMMIT grava. Sem isso, as páginas novas de outra transação não chegariam ao arquivo.
     fn save_catalog(&mut self) -> CasResult<()> {
+        self.save_catalog_format(self.catalog_format)
+    }
+
+    fn save_catalog_format(&mut self, format: u8) -> CasResult<()> {
         self.catalog_dirty = true;
-        atomic_write_json(&self.data_dir.join("catalog.json"), &self.catalog)?;
+        let header = [0xFF, format];
+        let prefix = if format == 0 { &[][..] } else { &header[..] };
+        atomic_write_json_with_prefix(&self.data_dir.join("catalog.json"), &self.catalog, prefix, format != 0 || self.catalog_format != 0)?;
+        self.catalog_format = format;
         self.catalog_dirty = false;
+        Ok(())
+    }
+
+    pub fn is_new_format(&self) -> bool {
+        self.catalog_format != 0
+    }
+
+    pub fn set_page_reuse(&mut self, enabled: bool) {
+        self.reuse_pages = enabled;
+        if enabled && self.has_free_pages() {
+            match self.page_ownership_conflicts() {
+                Ok(conflicts) if conflicts.is_empty() => {}
+                result => {
+                    self.reuse_pages = false;
+                    tracing::warn!(?result, "Reuso de páginas suspenso: confira o catálogo com DBCC CHECKDB");
+                }
+            }
+        }
+    }
+
+    pub fn has_free_pages(&self) -> bool {
+        self.catalog.tables.values().any(|table| !table.free_pages.is_empty())
+    }
+
+    pub fn emptied_pages(&self) -> usize {
+        self.emptied_pages
+    }
+
+    pub fn empty_page_candidates(&self, tables: &BTreeSet<String>) -> usize {
+        if !self.reuse_pages { return 0; }
+        tables.iter().filter_map(|key| {
+            let empty = self.empty_pages.get(key)?;
+            let last = self.catalog.tables.get(key)?.pages.last();
+            Some(empty.len() - usize::from(last.is_some_and(|pid| empty.contains(pid))))
+        }).sum()
+    }
+
+    /// Só depois de trocar o WAL. O catálogo anterior ainda conserva as páginas em caso de falha.
+    pub fn collect_free_pages(&mut self, tables: &BTreeSet<String>, cited: &BTreeSet<u64>) -> CasResult<()> {
+        self.ensure_writable()?;
+        if !self.reuse_pages || !self.is_new_format() || cassql_core::det::is_active() {
+            return Ok(());
+        }
+        let mut changes = Vec::new();
+        {
+            let mut bp = self.bp.lock().unwrap();
+            for key in tables {
+                let Some(table) = self.catalog.tables.get(key) else { continue };
+                let count = table.pages.len().saturating_sub(1);
+                let mut heap = BTreeSet::new();
+                for &pid in &table.pages[..count] {
+                    if cited.contains(&pid) { continue; }
+                    if readable(bp.get(pid))?.is_some_and(|page| page.header.flags == crate::page::PAGE_FLAG_DATA && Self::page_is_empty(&page)) {
+                        heap.insert(pid);
+                    }
+                }
+                let lob: BTreeSet<_> = self.freed_lob_pages.get(key).into_iter().flatten()
+                    .filter(|pid| !cited.contains(pid)).copied().collect();
+                if !heap.is_empty() || !lob.is_empty() {
+                    changes.push((key, heap, lob));
+                }
+            }
+        }
+        self.release_pages(changes)
+    }
+
+    /// Só com o WAL já cortado e sem transação aberta. O resultado depende apenas das páginas e do catálogo gravados.
+    pub fn reclaim_pages(&mut self, tables: &BTreeSet<String>) -> CasResult<usize> {
+        self.emptied_pages = 0;
+        self.ensure_writable()?;
+        if !self.is_new_format() {
+            return Ok(0);
+        }
+        let mut changes = Vec::new();
+        {
+            let mut bp = self.bp.lock().unwrap();
+            let (owners, conflicts, complete) = self.page_owners(&mut bp)?;
+            if !conflicts.is_empty() {
+                tracing::warn!(?conflicts, "Páginas não recolhidas: confira o catálogo com DBCC CHECKDB");
+                return Ok(0);
+            }
+            // Recolher só parte faria um nó do cluster com página ilegível escolher páginas diferentes.
+            let unreadable = || CasError::Storage("Páginas não recolhidas: há página ou valor longo ilegível; confira com DBCC CHECKDB".into());
+            if !complete {
+                return Err(unreadable());
+            }
+            let mut orphans = BTreeSet::new();
+            for pid in (0..bp.num_pages()).filter(|pid| !owners.contains_key(pid)) {
+                let page = readable(bp.get(pid))?.ok_or_else(unreadable)?;
+                // delete_lob deixa a página liberada como página de dados vazia.
+                if page.header.flags == PAGE_FLAG_LOB || (page.header.flags == crate::page::PAGE_FLAG_DATA && Self::page_is_empty(&page)) {
+                    orphans.insert(pid);
+                }
+            }
+            for key in tables {
+                let Some(table) = self.catalog.tables.get(key) else { continue };
+                let mut heap = BTreeSet::new();
+                for &pid in &table.pages[..table.pages.len().saturating_sub(1)] {
+                    let page = readable(bp.get(pid))?.ok_or_else(unreadable)?;
+                    if page.header.flags == crate::page::PAGE_FLAG_DATA && Self::page_is_empty(&page) {
+                        heap.insert(pid);
+                    }
+                }
+                let lob = std::mem::take(&mut orphans);
+                if !heap.is_empty() || !lob.is_empty() {
+                    changes.push((key, heap, lob));
+                }
+            }
+        }
+        let reclaimed = changes.iter().map(|(_, heap, lob)| heap.len() + lob.len()).sum();
+        self.release_pages(changes)?;
+        Ok(reclaimed)
+    }
+
+    /// Move para a lista livre de cada tabela e grava o catálogo; se a gravação falhar, desfaz.
+    fn release_pages(&mut self, changes: Vec<(&String, BTreeSet<u64>, BTreeSet<u64>)>) -> CasResult<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let mut previous = Vec::with_capacity(changes.len());
+        for (key, heap, lob) in &changes {
+            let table = self.catalog.tables.get_mut(*key).unwrap();
+            previous.push((*key, table.pages.clone(), table.free_pages.clone()));
+            table.pages.retain(|pid| !heap.contains(pid));
+            table.free_pages.extend(heap.iter().chain(lob).copied());
+        }
+        if let Err(error) = self.save_catalog() {
+            for (key, pages, free_pages) in previous {
+                let table = self.catalog.tables.get_mut(key).unwrap();
+                table.pages = pages;
+                table.free_pages = free_pages;
+            }
+            return Err(error);
+        }
+        for (key, heap, lob) in changes {
+            if let Some(empty) = self.empty_pages.get_mut(key) { empty.retain(|pid| !heap.contains(pid)); }
+            if let Some(freed) = self.freed_lob_pages.get_mut(key) { freed.retain(|pid| !lob.contains(pid)); }
+        }
+        Ok(())
+    }
+
+    /// Cada ocorrência tem um dono, inclusive slots de texto longo e páginas livres.
+    pub fn page_ownership_conflicts(&self) -> CasResult<Vec<(u64, String, String)>> {
+        Ok(self.page_owners(&mut self.bp.lock().unwrap())?.1)
+    }
+
+    /// Dono de cada página, donos em conflito e se todas as páginas e cadeias de texto longo puderam ser lidas.
+    #[allow(clippy::type_complexity)]
+    fn page_owners(&self, bp: &mut BufferPool) -> CasResult<(BTreeMap<u64, String>, Vec<(u64, String, String)>, bool)> {
+        let mut owners = BTreeMap::new();
+        let mut conflicts = Vec::new();
+        let mut complete = true;
+        let mut record = |page, owner: String| {
+            if let Some(previous) = owners.insert(page, owner.clone()) {
+                conflicts.push((page, previous, owner));
+            }
+        };
+        for (key, table) in &self.catalog.tables {
+            for &pid in &table.free_pages { record(pid, format!("lista livre de {key}")); }
+            for &pid in &table.pages {
+                record(pid, key.clone());
+                let Some(page) = readable(bp.get(pid))? else { complete = false; continue };
+                for (slot, raw, flags) in page.iter_records_with_slots_and_flags() {
+                    if flags & SLOT_FLAG_LOB_PTR == 0 { continue; }
+                    let Ok(ptr) = LobPointer::from_bytes(&raw) else { complete = false; continue };
+                    let mut next = ptr.head_page_id;
+                    let mut seen = BTreeSet::new();
+                    while next != crate::lob::NO_NEXT_PAGE && seen.insert(next) {
+                        record(next, format!("valor longo de {key} ({pid}:{slot})"));
+                        let Some((following, _, _)) = readable(bp.get(next))?.and_then(|chunk| LobManager::verify_lob_page(&chunk).ok()) else {
+                            complete = false;
+                            break;
+                        };
+                        next = following;
+                    }
+                }
+            }
+        }
+        Ok((owners, conflicts, complete))
+    }
+
+    fn page_is_empty(page: &Page) -> bool {
+        !page.has_delete_reservations()
+            && page.slots().iter().all(|slot| slot.flags & crate::page::SLOT_FLAG_DELETED != 0)
+    }
+
+    pub fn ensure_new_format(&mut self) -> CasResult<()> {
+        if cassql_core::det::is_active() && !cassql_core::det::is_raft_sql_v2() {
+            return Err(CasError::Sql { number: 40510, message: "Recurso não suportado no cluster Raft.".into() });
+        }
+        self.ensure_writable()?;
+        if !self.is_new_format() {
+            self.save_catalog_format(cassql_core::version::CATALOG_FORMAT)?;
+        }
+        Ok(())
+    }
+
+    /// Somente após checkpoint e o corte completo do WAL, sem transação aberta.
+    pub fn clear_new_format_after_full_cut(&mut self) -> CasResult<()> {
+        self.ensure_writable()?;
+        if self.is_new_format() {
+            self.save_catalog_format(0)?;
+            self.freed_lob_pages.clear();
+            self.empty_pages.clear();
+        }
         Ok(())
     }
 
@@ -324,13 +666,49 @@ impl StorageManager {
     }
 
     /// PERF: incrementa a versao da tabela (qualquer mutacao de linhas, criacao ou remocao).
-    fn bump(&mut self, table: &str) {
+    fn bump(&mut self, table: &str) -> u64 {
         let n = TABLE_VERSION_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        match self.versions.get_mut(table) {
-            Some(v) => *v = n,
-            None => {
-                self.versions.insert(table.to_string(), n);
-            }
+        if let Some(version) = self.versions.get_mut(table) {
+            std::mem::replace(version, n)
+        } else {
+            self.versions.insert(table.to_string(), n);
+            0
+        }
+    }
+
+    /// Uma projeção por tabela, reconstruída sob a mesma trava externa que protege o heap.
+    /// `None`: tabela ilegível ou linha incompatível. O chamador mantém o erro da leitura antiga.
+    pub fn heap_index<I: HeapIndex + Default>(&mut self, table: &str) -> Option<&I> {
+        if self.unreadable.contains(table) { return None; }
+        let version = self.table_version(table);
+        if !self.heap_indexes.get(table).is_some_and(|cached| cached.version == version && (&*cached.index as &dyn Any).is::<I>()) {
+            self.heap_indexes.remove(table);
+            let mut index = I::default();
+            self.for_each_row(table, |rid, raw| {
+                let values: Vec<SqlValue> = serde_json::from_slice(raw)?;
+                if index.insert(rid, &values) { Ok(()) }
+                else { Err(CasError::Storage("Linha incompatível com o índice em memória.".into())) }
+            }).ok()?;
+            self.heap_indexes.insert(table.into(), CachedHeapIndex { version, index: Box::new(index) });
+        }
+        self.cached_heap_index(table)
+    }
+
+    /// Consulta uma projeção já aberta, sem tomar emprestado o armazenamento para escrita.
+    pub fn cached_heap_index<I: HeapIndex>(&self, table: &str) -> Option<&I> {
+        let cached = self.heap_indexes.get(table)?;
+        if cached.version != self.table_version(table) || self.unreadable.contains(table) { return None; }
+        (&*cached.index as &dyn Any).downcast_ref()
+    }
+
+    fn change_heap_index(&mut self, table: &str, previous: u64, old: Option<RowId>, new: Option<(RowId, &[u8])>) {
+        let version = self.table_version(table);
+        let Some(cached) = self.heap_indexes.get_mut(table).filter(|cached| cached.version == previous) else { return };
+        if let Some(rid) = old { cached.index.remove(rid); }
+        if new.is_none_or(|(rid, raw)| serde_json::from_slice::<Vec<SqlValue>>(raw).is_ok_and(|values| cached.index.insert(rid, &values))) {
+            cached.version = version;
+        } else {
+            self.heap_indexes.remove(table);
         }
     }
 
@@ -420,6 +798,7 @@ impl StorageManager {
             TableMeta {
                 columns: def.columns.iter().map(ColumnDefSer::from).collect(),
                 pages: vec![pid],
+                free_pages: BTreeSet::new(),
             },
         );
         self.bump(&def.name);
@@ -432,6 +811,9 @@ impl StorageManager {
             return Err(CasError::NotFound(name.into()));
         };
         self.catalog_dirty = true;
+        self.freed_lob_pages.remove(name);
+        self.empty_pages.remove(name);
+        self.heap_indexes.remove(name);
         self.bump(name);
         self.unreadable.remove(name);
         let cleared = (|| {
@@ -479,6 +861,14 @@ impl StorageManager {
         Ok(m.columns.iter().cloned().map(ColumnDef::from).collect())
     }
 
+    pub fn replace_table_columns(&mut self, name: &str, columns: Vec<ColumnDef>) -> CasResult<()> {
+        self.ensure_writable()?;
+        let table = self.catalog.tables.get_mut(name).ok_or_else(|| CasError::NotFound(name.into()))?;
+        table.columns = columns.iter().map(ColumnDefSer::from).collect();
+        self.catalog_dirty = true;
+        Ok(())
+    }
+
     pub fn table_pages(&self, name: &str) -> CasResult<Vec<u64>> {
         let m = self
             .catalog
@@ -497,8 +887,12 @@ impl StorageManager {
     }
 
     fn encode_payload(bp: &mut BufferPool, row: &[u8]) -> CasResult<(Vec<u8>, u16)> {
+        Self::encode_payload_reusing(bp, row, &mut BTreeSet::new())
+    }
+
+    fn encode_payload_reusing(bp: &mut BufferPool, row: &[u8], free: &mut BTreeSet<u64>) -> CasResult<(Vec<u8>, u16)> {
         if row.len() > MAX_INLINE_RECORD_SIZE {
-            let ptr = LobManager::write_lob(bp, row)?;
+            let ptr = LobManager::write_lob_reusing(bp, row, free)?;
             Ok((ptr.to_bytes().to_vec(), SLOT_FLAG_LOB_PTR))
         } else {
             Ok((row.to_vec(), 0))
@@ -527,28 +921,30 @@ impl StorageManager {
     /// adicionar mapa de espaco livre se tabelas com muita rotatividade crescerem demais.
     pub fn insert_row_returning_id(&mut self, table: &str, row: Vec<u8>) -> CasResult<RowId> {
         self.ensure_writable()?;
-        let last = self
+        let previous = self.bump(table);
+        let meta = self
             .catalog
             .tables
-            .get(table)
-            .ok_or_else(|| CasError::NotFound(table.into()))?
-            .pages
-            .last()
-            .copied();
+            .get_mut(table)
+            .ok_or_else(|| CasError::NotFound(table.into()))?;
+        let last = meta.pages.last().copied();
+        let mut no_reuse = BTreeSet::new();
+        let free = if (self.reuse_pages && !cassql_core::det::is_active()) || cassql_core::det::is_raft_sql_v2() { &mut meta.free_pages } else { &mut no_reuse };
 
-        let (rid, new_page) = {
+        let before = free.len();
+        let inserted = (|| -> CasResult<_> {
             let mut bp = self.bp.lock().unwrap();
-            let (payload, flags) = Self::encode_payload(&mut bp, &row)?;
+            let (payload, flags) = Self::encode_payload_reusing(&mut bp, &row, free)?;
             let mut placed = None;
             if let Some(pid) = last {
                 if let Some(slot) = bp.insert_record_in_page(pid, &payload, flags)? {
                     placed = Some(RowId::new(pid, slot));
                 }
             }
-            match placed {
+            Ok(match placed {
                 Some(r) => (r, false),
                 None => {
-                    let pid = bp.allocate_page()?;
+                    let pid = bp.allocate_page_reusing(free)?;
                     let mut page = Page::new(pid);
                     let slot_id = page.insert_record_with_flags(&payload, flags).ok_or_else(|| {
                         CasError::Storage("failed to insert record into newly allocated page".into())
@@ -556,16 +952,19 @@ impl StorageManager {
                     bp.put(page, true)?;
                     (RowId::new(pid, slot_id), true)
                 }
-            }
-        };
+            })
+        })();
+        self.catalog_dirty |= free.len() != before;
+        let (rid, new_page) = inserted?;
 
         if new_page {
-            self.catalog.tables.get_mut(table).unwrap().pages.push(rid.page_id);
+            meta.pages.push(rid.page_id);
             // PERF: lista de paginas adiada: gravada 1x por commit (`commit_catalog`, antes do registro Commit do WAL),
             // pois o redo enderea linhas por (pagina, slot) e a pagina precisa estar listada apos uma queda.
             self.catalog_dirty = true;
         }
-        self.bump(table);
+        if let Some(empty) = self.empty_pages.get_mut(table) { empty.remove(&rid.page_id); }
+        self.change_heap_index(table, previous, None, Some((rid, &row)));
         Ok(rid)
     }
 
@@ -583,6 +982,7 @@ impl StorageManager {
         if rows.is_empty() {
             return Ok(());
         }
+        self.bump(table);
         let mut last = self
             .catalog
             .tables
@@ -616,7 +1016,6 @@ impl StorageManager {
             self.catalog.tables.get_mut(table).unwrap().pages.extend(new_pages);
             self.catalog_dirty = true;
         }
-        self.bump(table); // PERF
         Ok(())
     }
 
@@ -677,7 +1076,7 @@ impl StorageManager {
     /// Antes de recuperar: página citada que não chegou ao arquivo passa a existir, ilegível. Sem isto ela seria lida como vazia,
     /// ou o número dela iria para outra tabela.
     pub fn reserve_pages(&mut self, cited: u64) -> CasResult<()> {
-        let listed = self.catalog.tables.values().flat_map(|t| &t.pages).map(|pid| pid + 1).max().unwrap_or(0);
+        let listed = self.catalog.tables.values().flat_map(|t| t.pages.iter().chain(&t.free_pages)).map(|pid| pid + 1).max().unwrap_or(0);
         self.bp.lock().unwrap().extend(cited.max(listed))
     }
 
@@ -694,6 +1093,7 @@ impl StorageManager {
 
     /// Esvazia a página: tudo que ela tinha está no WAL.
     pub fn clear_page(&mut self, pid: u64) -> CasResult<()> {
+        self.heap_indexes.clear();
         self.bp.lock().unwrap().put(Page::new(pid), true)
     }
 
@@ -705,6 +1105,7 @@ impl StorageManager {
         if pages.is_empty() {
             return Ok(out);
         }
+        self.heap_indexes.clear();
         let mut bp = self.bp.lock().unwrap();
         for (table, pid) in self.catalog.tables.iter().flat_map(|(name, t)| t.pages.iter().map(move |pid| (name, *pid))) {
             if pages.remove(&pid) {
@@ -758,12 +1159,15 @@ impl StorageManager {
     /// ponytail: elas ficam sem uso; varrê-las se o arquivo crescer.
     pub fn restore_wal_page(&mut self, table: &str, pid: u64, rows: &BTreeMap<u16, Option<&[u8]>>) -> CasResult<Vec<u16>> {
         self.ensure_writable()?;
+        self.bump(table);
         let mut left_out = Vec::new();
         let mut bp = self.bp.lock().unwrap();
         while pid >= bp.num_pages() {
             bp.allocate_page()?;
         }
-        let old = bp.get(pid)?;
+        // A imagem antiga de uma página livre pode ser uma cadeia LOB sem dono depois da queda.
+        let was_free = self.catalog.tables.values().any(|table| table.free_pages.contains(&pid));
+        let old = if was_free { Page::new(pid) } else { bp.get(pid)? };
         if old.header.flags == PAGE_FLAG_LOB
             || (old.has_delete_reservations() && !self.delete_reservations.is_empty())
             || self.catalog.tables.iter().any(|(name, t)| name != table && t.pages.contains(&pid))
@@ -817,12 +1221,15 @@ impl StorageManager {
     }
 
     pub fn list_page(&mut self, table: &str, pid: u64) -> CasResult<()> {
+        for meta in self.catalog.tables.values_mut() {
+            self.catalog_dirty |= meta.free_pages.remove(&pid);
+        }
         let meta = self.catalog.tables.get_mut(table).ok_or_else(|| CasError::NotFound(table.into()))?;
         if !meta.pages.contains(&pid) {
             meta.pages.push(pid);
             self.catalog_dirty = true;
+            self.bump(table);
         }
-        self.bump(table);
         Ok(())
     }
 
@@ -835,23 +1242,34 @@ impl StorageManager {
 
     /// Libera as versões LOB que `txn` substituiu. Só depois do registro Commit ou Abort: até ali a queda precisa delas.
     pub fn free_replaced_lobs(&mut self, txn: TxnId) {
+        let recycle = self.reuse_pages && self.is_new_format();
         let mut bp = self.bp.lock().unwrap();
-        for ptr in self.txn_lobs.remove(&txn).unwrap_or_default() {
-            let _ = LobManager::delete_lob(&mut bp, ptr);
+        for (table, ptr) in self.txn_lobs.remove(&txn).unwrap_or_default() {
+            match LobManager::delete_lob(&mut bp, ptr) {
+                Ok(freed) => {
+                    self.emptied_pages += freed.len();
+                    if recycle { self.freed_lob_pages.entry(table).or_default().extend(freed); }
+                }
+                Err(error) => tracing::warn!(%error, %table, "Falha ao liberar páginas de valor longo"),
+            }
         }
     }
 
     pub fn update_row(&mut self, table: &str, rid: RowId, new_row: Vec<u8>) -> CasResult<RowId> {
         self.ensure_writable()?;
-        let pages = self
+        let previous = self.bump(table);
+        let recycle = self.reuse_pages && self.is_new_format();
+        let meta = self
             .catalog
             .tables
-            .get(table)
-            .ok_or_else(|| CasError::NotFound(table.into()))?
-            .pages
-            .clone();
+            .get_mut(table)
+            .ok_or_else(|| CasError::NotFound(table.into()))?;
+        let pages = &meta.pages;
+        let mut no_reuse = BTreeSet::new();
+        let free = if (recycle && !cassql_core::det::is_active()) || cassql_core::det::is_raft_sql_v2() { &mut meta.free_pages } else { &mut no_reuse };
+        let before = free.len();
 
-        let (new_rid, new_page) = {
+        let updated = (|| -> CasResult<_> {
             let mut bp = self.bp.lock().unwrap();
             if rid.page_id >= bp.num_pages() {
                 return Err(CasError::NotFound(format!("row {:?}", rid)));
@@ -865,7 +1283,7 @@ impl StorageManager {
             } else {
                 None
             };
-            let (new_payload, new_flags) = Self::encode_payload(&mut bp, &new_row)?;
+            let (new_payload, new_flags) = Self::encode_payload_reusing(&mut bp, &new_row, free)?;
             let result = if page.update_record_with_flags(rid.slot_id, &new_payload, new_flags) {
                 bp.put(page, true)?;
                 (rid, false)
@@ -874,14 +1292,14 @@ impl StorageManager {
                 bp.get(rid.page_id)?;
                 bp.pin(rid.page_id);
                 let destination = (|| -> CasResult<_> {
-                    for &pid in &pages {
+                    for &pid in pages {
                         if pid != rid.page_id {
                             if let Some(slot) = bp.insert_record_in_page(pid, &new_payload, new_flags)? {
                                 return Ok((RowId::new(pid, slot), false));
                             }
                         }
                     }
-                    let pid = bp.allocate_page()?;
+                    let pid = bp.allocate_page_reusing(free)?;
                     let mut target = Page::new(pid);
                     let slot = target.insert_record_with_flags(&new_payload, new_flags)
                         .ok_or_else(|| CasError::Storage("failed to insert relocated row".into()))?;
@@ -891,17 +1309,22 @@ impl StorageManager {
                 bp.unpin(rid.page_id);
                 let destination = destination?;
                 page.delete_record(rid.slot_id);
+                let empty = Self::page_is_empty(&page);
                 bp.put(page, true)?;
+                if recycle && empty { self.empty_pages.entry(table.to_owned()).or_default().insert(rid.page_id); }
                 destination
             };
-            self.replaced_lobs.extend(old_lob);
-            result
-        };
+            self.replaced_lobs.extend(old_lob.map(|ptr| (table.to_owned(), ptr)));
+            Ok(result)
+        })();
+        self.catalog_dirty |= free.len() != before;
+        let (new_rid, new_page) = updated?;
         if new_page {
-            self.catalog.tables.get_mut(table).unwrap().pages.push(new_rid.page_id);
+            meta.pages.push(new_rid.page_id);
             self.catalog_dirty = true;
         }
-        self.bump(table);
+        if let Some(empty) = self.empty_pages.get_mut(table) { empty.remove(&new_rid.page_id); }
+        self.change_heap_index(table, previous, Some(rid), Some((new_rid, &new_row)));
         Ok(new_rid)
     }
 
@@ -910,6 +1333,7 @@ impl StorageManager {
         if !self.catalog.tables.contains_key(table) {
             return Err(CasError::NotFound(table.into()));
         }
+        let previous = self.bump(table);
         let mut bp = self.bp.lock().unwrap();
         if rid.page_id >= bp.num_pages() {
             return Ok(false);
@@ -925,10 +1349,12 @@ impl StorageManager {
         };
         let deleted = page.delete_record(rid.slot_id);
         if deleted {
+            let empty = self.reuse_pages && self.is_new_format() && Self::page_is_empty(&page);
             bp.put(page, true)?;
             drop(bp);
-            self.replaced_lobs.extend(lob_ptr);
-            self.bump(table); // PERF: sem flush por linha (durabilidade no commit)
+            if empty { self.empty_pages.entry(table.to_owned()).or_default().insert(rid.page_id); }
+            self.replaced_lobs.extend(lob_ptr.map(|ptr| (table.to_owned(), ptr)));
+            self.change_heap_index(table, previous, Some(rid), None);
         }
         Ok(deleted)
     }
@@ -938,6 +1364,7 @@ impl StorageManager {
         if !self.catalog.tables.get(table).is_some_and(|meta| meta.pages.contains(&rid.page_id)) {
             return Err(CasError::Storage(format!("Página fora da tabela no DELETE Raft: {rid:?}")));
         }
+        self.bump(table);
         let mut bp = self.bp.lock().unwrap();
         let mut page = bp.get(rid.page_id)?;
         if !page.reserve_delete(rid.slot_id) {
@@ -947,7 +1374,6 @@ impl StorageManager {
         bp.put(page, true)?;
         drop(bp);
         self.delete_reservations.entry(txn).or_default().insert(rid);
-        self.bump(table);
         Ok(())
     }
 
@@ -956,6 +1382,7 @@ impl StorageManager {
         if !self.delete_reservations.get(&txn).is_some_and(|rows| rows.contains(&rid)) {
             return Err(Self::missing_delete_reservation(rid));
         }
+        self.bump(table);
         let mut bp = self.bp.lock().unwrap();
         let mut page = bp.get(rid.page_id)?;
         let (payload, flags) = page.read_reserved_delete(rid.slot_id)
@@ -968,7 +1395,6 @@ impl StorageManager {
         let rows = self.delete_reservations.get_mut(&txn).unwrap();
         rows.remove(&rid);
         if rows.is_empty() { self.delete_reservations.remove(&txn); }
-        self.bump(table);
         Ok(())
     }
 
@@ -996,9 +1422,10 @@ impl StorageManager {
                 }
             }
             page.compact();
+            self.emptied_pages += usize::from(Self::page_is_empty(&page));
             bp.put(page, true)?;
             for ptr in lobs {
-                LobManager::delete_lob(&mut bp, ptr)?;
+                self.emptied_pages += LobManager::delete_lob(&mut bp, ptr)?.len();
             }
         }
         drop(bp);
@@ -1023,6 +1450,7 @@ impl StorageManager {
             .ok_or_else(|| CasError::NotFound(table.into()))?
             .pages
             .clone();
+        self.bump(table);
 
         let first_pid = {
             let mut bp = self.bp.lock().unwrap();
@@ -1049,7 +1477,6 @@ impl StorageManager {
             keep
         };
 
-        self.bump(table); // PERF
         self.catalog_dirty = true;
         if let Some(meta) = self.catalog.tables.get_mut(table) {
             meta.pages = vec![first_pid];
@@ -1382,6 +1809,53 @@ mod tests {
         ))
     }
 
+    #[derive(Default)]
+    struct Chaves(BTreeMap<RowId, i32>);
+
+    impl HeapIndex for Chaves {
+        fn insert(&mut self, rid: RowId, values: &[SqlValue]) -> bool {
+            let Some(SqlValue::I32(key)) = values.first() else { return false };
+            self.0.insert(rid, *key);
+            true
+        }
+
+        fn remove(&mut self, rid: RowId) { self.0.remove(&rid); }
+    }
+
+    #[test]
+    fn indice_transitorio_acompanha_heap_e_reconstroi_apos_carga() {
+        let dir = temp_dir("indice_transitorio");
+        let mut sm = StorageManager::open(dir.clone()).unwrap();
+        let def = || TableDef { name: "t".into(), columns: vec![], pages: vec![] };
+        let row = |key| serde_json::to_vec(&[SqlValue::I32(key)]).unwrap();
+        sm.create_table(def()).unwrap();
+        assert!(sm.heap_index::<Chaves>("t").unwrap().0.is_empty());
+        let rid = sm.insert_row_returning_id("t", row(1)).unwrap();
+        let moved = sm.update_row("t", rid, row(2)).unwrap();
+        assert_eq!(sm.heap_indexes["t"].version, sm.table_version("t"));
+        assert_eq!(sm.heap_index::<Chaves>("t").unwrap().0, BTreeMap::from([(moved, 2)]));
+        sm.delete_row("t", moved).unwrap();
+        assert!(sm.heap_index::<Chaves>("t").unwrap().0.is_empty());
+        sm.insert_rows_bulk("t", vec![row(3)]).unwrap();
+        assert_ne!(sm.heap_indexes["t"].version, sm.table_version("t"));
+        assert_eq!(sm.heap_index::<Chaves>("t").unwrap().0.values().copied().collect::<Vec<_>>(), [3]);
+        sm.insert_row_returning_id("t", vec![1]).unwrap();
+        assert!(sm.heap_index::<Chaves>("t").is_none());
+        sm.truncate_table("t").unwrap();
+        assert!(sm.heap_index::<Chaves>("t").unwrap().0.is_empty());
+        sm.drop_table("t").unwrap();
+        assert!(!sm.heap_indexes.contains_key("t"));
+        sm.restore_table(def()).unwrap();
+        let rid = sm.insert_row_returning_id("t", row(4)).unwrap();
+        sm.commit_flush().unwrap();
+        drop(sm);
+        let mut sm = StorageManager::open(dir.clone()).unwrap();
+        assert!(sm.heap_indexes.is_empty());
+        assert_eq!(sm.heap_index::<Chaves>("t").unwrap().0, BTreeMap::from([(rid, 4)]));
+        drop(sm);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn json_e_gravado_em_fluxo() {
         struct EmFluxo(PathBuf);
@@ -1559,6 +2033,47 @@ mod tests {
         assert_eq!(page.free_space(), free + LobPointer::ENCODED_SIZE + 2048);
         assert!(!page.has_delete_reservations());
         assert!((0..bp.num_pages()).all(|pid| bp.read_page_raw_for_verify(pid).unwrap().header.flags != PAGE_FLAG_LOB));
+    }
+
+    #[test]
+    fn reclaim_pages_igual_com_e_sem_reabertura() {
+        let run = |reopen: bool| {
+            let dir = temp_dir("reclaim");
+            let mut sm = StorageManager::open(dir.clone()).unwrap();
+            sm.create_table(TableDef { name: "t".into(), columns: vec![], pages: vec![] }).unwrap();
+            sm.ensure_new_format().unwrap();
+            let rows: Vec<_> = (0..12).map(|_| sm.insert_row_returning_id("t", vec![1; 4000]).unwrap()).collect();
+            for &rid in &rows[..6] {
+                assert!(sm.delete_row("t", rid).unwrap());
+            }
+            LobManager::write_lob(&mut sm.bp.lock().unwrap(), &[2; PAGE_SIZE * 2]).unwrap();
+            let long = sm.insert_row_returning_id("t", vec![4; PAGE_SIZE * 2]).unwrap();
+            let ptr = {
+                let page = sm.bp.lock().unwrap().get(long.page_id).unwrap();
+                LobPointer::from_bytes(&page.read_record(long.slot_id).unwrap()).unwrap()
+            };
+            assert!(sm.delete_row("t", long).unwrap());
+            let freed = LobManager::delete_lob(&mut sm.bp.lock().unwrap(), ptr).unwrap();
+            assert!(!freed.is_empty());
+            sm.checkpoint().unwrap();
+            if reopen {
+                drop(sm);
+                sm = StorageManager::open(dir.clone()).unwrap();
+            }
+            let reclaimed = sm.reclaim_pages(&BTreeSet::from(["t".to_string()])).unwrap();
+            let table = &sm.catalog.tables["t"];
+            let result = (reclaimed, table.pages.clone(), table.free_pages.clone());
+            assert!(sm.page_ownership_conflicts().unwrap().is_empty());
+            assert!(freed.iter().all(|pid| result.2.contains(pid)));
+            cassql_core::det::raft_sql_v2_scope(1, || sm.insert_row_returning_id("t", vec![3; PAGE_SIZE])).unwrap();
+            assert!(sm.catalog.tables["t"].free_pages.len() < result.2.len());
+            drop(sm);
+            let _ = std::fs::remove_dir_all(dir);
+            result
+        };
+        let result = run(false);
+        assert!(result.0 > 0 && result.0 == result.2.len());
+        assert_eq!(result, run(true));
     }
 
     #[test]

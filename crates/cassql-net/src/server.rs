@@ -59,6 +59,7 @@ pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default idle read timeout for authenticated connections waiting for the next client packet.
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 pub const CLUSTER_MAX_SQL_BYTES: usize = 64 * 1024;
+pub const CLUSTER_MAX_ASSEMBLY_SQL_BYTES: usize = 15 * 1024 * 1024;
 const CLUSTER_MAX_ALL_HEADERS: usize = 4096;
 const CLUSTER_MAX_PREPARED: usize = 64;
 pub const CLUSTER_MAX_RPC_ARGS: usize = 2098;
@@ -279,6 +280,9 @@ pub struct ClusterRoutingTarget {
 /// Recebe apenas o login autenticado e a instrução decodificada do TDS.
 pub trait ClusterSql: Send + Sync + 'static {
     fn batch<'a>(&'a self, connection: &'a Arc<Uuid>, session: &'a mut SessionState, sql: String, read_only: bool) -> ClusterBatch<'a>;
+    fn cancelable_batch(&self, _sql: &str) -> bool { false }
+    fn batch_with_cancel<'a>(&'a self, connection: &'a Arc<Uuid>, session: &'a mut SessionState, sql: String, read_only: bool,
+        _cancel: watch::Receiver<bool>) -> ClusterBatch<'a> { self.batch(connection, session, sql, read_only) }
     fn rpc<'a>(&'a self, connection: &'a Arc<Uuid>, session: &'a mut SessionState, rpc: ClusterRpc, read_only: bool) -> ClusterBatch<'a>;
     fn prepare(&self, sql: &str, declarations: &str, read_only: bool) -> CasResult<()>;
 
@@ -964,6 +968,7 @@ where
     let deadline =
         handshake_deadline.unwrap_or_else(|| tokio::time::Instant::now() + ctx.handshake_timeout);
     let mut interrupted = shutdown_rx.clone();
+    let in_waitfor = std::sync::atomic::AtomicBool::new(false);
     let clustered = state.cluster.is_some();
     let work = run_packet_loop(
         stream,
@@ -972,14 +977,17 @@ where
         &mut shutdown_rx,
         &mut state,
         &mut pending_packet,
-        deadline,
+        (deadline, &in_waitfor),
     );
     let outcome = if clustered {
         // Cancela também um LOGIN ou lote em voo; a limpeza abaixo ainda roda.
+        tokio::pin!(work);
         tokio::select! {
             biased;
-            _ = wait_for_shutdown_watch(&mut interrupted) => Ok(()),
-            result = work => result,
+            _ = wait_for_shutdown_watch(&mut interrupted) => {
+                if in_waitfor.load(std::sync::atomic::Ordering::Relaxed) { work.await } else { Ok(()) }
+            },
+            result = &mut work => result,
         }
     } else { work.await };
 
@@ -1019,7 +1027,11 @@ async fn session_killed(engine: &Engine, sid: i32, kills: &mut watch::Receiver<u
 
 async fn read_authenticated_packet<S: AsyncRead + Unpin>(stream: &mut S, cluster: bool) -> CasResult<Packet> {
     if cluster {
-        cassql_tds::read_packet_with_limit_async(stream, CLUSTER_MAX_MESSAGE).await
+        cassql_tds::read_packet_with_type_limit_async(stream, |ptype| if ptype == PacketType::SqlBatch as u8 {
+            2 * CLUSTER_MAX_ASSEMBLY_SQL_BYTES + CLUSTER_MAX_ALL_HEADERS
+        } else {
+            CLUSTER_MAX_MESSAGE
+        }).await
     } else {
         read_packet_async(stream).await
     }
@@ -1032,7 +1044,7 @@ async fn run_packet_loop<S>(
     shutdown_rx: &mut watch::Receiver<bool>,
     state: &mut ConnState,
     pending_packet: &mut Option<Packet>,
-    handshake_deadline: tokio::time::Instant,
+    (handshake_deadline, in_waitfor): (tokio::time::Instant, &std::sync::atomic::AtomicBool),
 ) -> CasResult<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -1226,7 +1238,7 @@ where
                 if !ensure_authenticated(stream, engine, ctx, state).await? {
                     return Ok(());
                 }
-                handle_sql_batch_packet(stream, engine, state, &pkt).await?;
+                handle_sql_batch_packet(stream, engine, state, &pkt, shutdown_rx, in_waitfor).await?;
             }
             x if x == PacketType::Rpc as u8 => {
                 if !ensure_authenticated(stream, engine, ctx, state).await? {
@@ -1950,6 +1962,8 @@ async fn handle_sql_batch_packet<S>(
     engine: &Arc<Engine>,
     state: &mut ConnState,
     pkt: &Packet,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    in_waitfor: &std::sync::atomic::AtomicBool,
 ) -> CasResult<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -1973,10 +1987,43 @@ where
 
     let (prev_db, prev_txn, exec_res, attn) = if let Some(cluster) = &state.cluster {
         let sess = state.session.as_mut().expect("session checked");
+        let prev_db = sess.current_db.clone();
         let prev_txn = sess.current_txn;
-        let res = cluster.sql.batch(&state.cluster_connection, sess, sql, cluster.read_only).await;
+        let (res, attention) = if cluster.sql.cancelable_batch(&sql) {
+            in_waitfor.store(true, std::sync::atomic::Ordering::Relaxed);
+            let spid = i32::from(sess.session_id);
+            let mut kills = engine.diag.subscribe_kills();
+            let (cancel, cancelled) = watch::channel(false);
+            let mut batch = cluster.sql.batch_with_cancel(&state.cluster_connection, sess, sql, cluster.read_only, cancelled);
+            let outcome = tokio::select! {
+                biased;
+                _ = wait_for_shutdown_watch(shutdown_rx) => {
+                    cancel.send_replace(true);
+                    state.cluster_indeterminate = closes_cluster_connection(&batch.await);
+                    return Err(CasError::Protocol("Conexão TDS encerrada durante a execução.".into()));
+                }
+                packet = cassql_tds::read_packet_with_limit_async(stream, CLUSTER_MAX_MESSAGE) => {
+                    cancel.send_replace(true);
+                    let res = batch.await;
+                    state.cluster_indeterminate = closes_cluster_connection(&res);
+                    let packet = packet?;
+                    if packet.ptype != PacketType::Attention as u8 { return Err(CasError::Protocol("Apenas ATTENTION é aceito durante a execução Raft.".into())); }
+                    // Todo ATTENTION é confirmado; o resultado indeterminado ainda vai ao cliente antes de fechar.
+                    let attention = !closes_cluster_connection(&res);
+                    (res, attention)
+                }
+                _ = session_killed(engine, spid, &mut kills) => {
+                    cancel.send_replace(true);
+                    state.cluster_indeterminate = closes_cluster_connection(&batch.await);
+                    return Err(CasError::Sql { number: 596, message: "Sessão Raft encerrada por KILL.".into() });
+                }
+                res = &mut batch => (res, false),
+            };
+            in_waitfor.store(false, std::sync::atomic::Ordering::Relaxed);
+            outcome
+        } else { (cluster.sql.batch(&state.cluster_connection, sess, sql, cluster.read_only).await, false) };
         state.cluster_indeterminate = closes_cluster_connection(&res);
-        (sess.current_db.clone(), prev_txn, res, false)
+        (prev_db, prev_txn, res, attention)
     } else {
         let sess = state.session.take().expect("session checked");
         let prev_db = sess.current_db.clone();
@@ -2575,6 +2622,7 @@ where
     };
 
     let proc_name = rpc.proc.display_name();
+    let param_types: Vec<SqlType> = rpc.params.iter().map(|param| param.sql_type.clone()).collect();
     let exec_params: Vec<(Option<String>, SqlValue, bool)> = rpc
         .params
         .iter()
@@ -2599,7 +2647,7 @@ where
         let prev_txn = sess.current_txn;
         let pn = proc_name.clone();
         let (sess, res, attn, panicked) =
-            run_cancelable(stream, engine, sess, move |e, s| e.execute_rpc(s, &pn, &exec_params)).await?;
+            run_cancelable(stream, engine, sess, move |e, s| e.execute_typed_rpc(s, &pn, &exec_params, &param_types)).await?;
         state.session = Some(sess);
         state.execution_panicked = panicked;
         (prev_db, prev_txn, res, attn)
@@ -2638,11 +2686,11 @@ where
             tokens.extend_from_slice(&encode_returnstatus(res.return_status.unwrap_or(0)));
 
             for (ordinal, (out_name, out_val)) in res.output_params.iter().enumerate() {
-                let declared_type = rpc
+                let declared_type = res.output_types.get(&out_name.to_ascii_lowercase()).cloned().or_else(|| rpc
                     .params
                     .iter()
                     .find(|p| p.name.eq_ignore_ascii_case(out_name))
-                    .map(|p| p.sql_type.clone())
+                    .map(|p| p.sql_type.clone()))
                     .unwrap_or_else(|| wire_type(&infer_sql_type(out_val), state.wire));
                 tokens.extend_from_slice(&encode_returnvalue_typed(
                     ordinal as u16,
@@ -3428,11 +3476,12 @@ mod tests {
         let (mut server, mut client) = tokio::io::duplex(4096);
         let mut pending = None;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let in_waitfor = std::sync::atomic::AtomicBool::new(false);
         let mut batch = lote("INSERT INTO r VALUES (1)");
         batch[..22].copy_from_slice(&encode_all_headers(state.txn_descriptor, 1));
         let (served, ()) = tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(
-                run_packet_loop(&mut server, &engine, &ctx, &mut shutdown_rx, &mut state, &mut pending, deadline),
+                run_packet_loop(&mut server, &engine, &ctx, &mut shutdown_rx, &mut state, &mut pending, (deadline, &in_waitfor)),
                 async move {
                     let (batch_type, ignore) = (PacketType::SqlBatch, cassql_tds::STATUS_IGNORE);
                     enviar_dois_pacotes(&mut client, batch_type, 0, &batch, batch_type, ignore).await;
@@ -3447,6 +3496,67 @@ mod tests {
         }).await.unwrap();
         served.unwrap();
         assert_eq!(state.session.as_ref().unwrap().current_txn, Some(cassql_core::TxnId(12)));
+    }
+
+    #[tokio::test]
+    async fn attention_no_cluster_e_sempre_confirmado_salvo_resultado_indeterminado() {
+        /// O texto do lote escolhe o que sai depois do sinal de cancelamento; 0 é `Ok`.
+        struct WaitSql;
+        impl ClusterSql for WaitSql {
+            fn batch<'a>(&'a self, _: &'a Arc<Uuid>, _: &'a mut SessionState, _: String, _: bool) -> ClusterBatch<'a> {
+                unreachable!("todo lote é cancelável")
+            }
+            fn cancelable_batch(&self, _: &str) -> bool { true }
+            fn batch_with_cancel<'a>(&'a self, _: &'a Arc<Uuid>, _: &'a mut SessionState, sql: String, _: bool,
+                mut cancel: watch::Receiver<bool>) -> ClusterBatch<'a> {
+                Box::pin(async move {
+                    if sql == "seguinte" { return Ok(ExecResult::default()); }
+                    cancel.wait_for(|cancelled| *cancelled).await.unwrap();
+                    match sql.parse().unwrap() {
+                        -1 => Ok(ExecResult::default()),
+                        number => Err(CasError::Sql { number, message: "teste".into() }),
+                    }
+                })
+            }
+            fn rpc<'a>(&'a self, _: &'a Arc<Uuid>, _: &'a mut SessionState, _: ClusterRpc, _: bool) -> ClusterBatch<'a> {
+                unreachable!("teste de SQL Batch")
+            }
+            fn prepare(&self, _: &str, _: &str, _: bool) -> CasResult<()> { Ok(()) }
+        }
+
+        let dir = TempDataDir::new("raft-attention");
+        let engine = Arc::new(Engine::open(dir.0.clone()).unwrap());
+        let mut state = ConnState::new(false);
+        state.cluster = Some(ClusterTds { sql: Arc::new(WaitSql), read_only: false });
+        state.authenticated = true;
+        state.session = Some(engine.new_session());
+        let ctx = ConnectionContext::default();
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (mut server, mut client) = tokio::io::duplex(4096);
+        let mut pending = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let in_waitfor = std::sync::atomic::AtomicBool::new(false);
+        let (_, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                run_packet_loop(&mut server, &engine, &ctx, &mut shutdown_rx, &mut state, &mut pending, (deadline, &in_waitfor)),
+                async move {
+                    for sql in ["-1", "0", "208", "40511"] {
+                        cassql_tds::write_packet_async(&mut client, PacketType::SqlBatch as u8, &lote(sql)).await.unwrap();
+                        cassql_tds::write_packet_async(&mut client, PacketType::Attention as u8, &[]).await.unwrap();
+                        let reply = read_packet_async(&mut client).await.unwrap();
+                        if sql == "40511" {
+                            let tokens = scan_tokens(&reply.data);
+                            assert!(tokens.iter().any(|t| matches!(t, DecodedToken::Error { number: 40511, .. })), "{tokens:?}");
+                            break;
+                        }
+                        assert_eq!(reply.data, cassql_tds::encode_attention_ack(), "{sql}");
+                        cassql_tds::write_packet_async(&mut client, PacketType::SqlBatch as u8, &lote("seguinte")).await.unwrap();
+                        let reply = read_packet_async(&mut client).await.unwrap();
+                        assert!(!scan_tokens(&reply.data).iter().any(|t| matches!(t, DecodedToken::Error { .. })));
+                    }
+                }
+            )
+        }).await.unwrap();
     }
 
     #[test]
@@ -3491,11 +3601,11 @@ mod tests {
         assert_eq!(cassql_tds::parse_sql_batch_full(&payload).unwrap().sql.len(), super::CLUSTER_MAX_SQL_BYTES);
         for (size, cluster, accepted) in [
             (payload.len(), true, true),
-            (super::CLUSTER_MAX_MESSAGE + 1, true, false),
+            (2 * super::CLUSTER_MAX_ASSEMBLY_SQL_BYTES + super::CLUSTER_MAX_ALL_HEADERS + 1, true, false),
             (super::CLUSTER_MAX_MESSAGE + 1, false, true),
         ] {
             payload.resize(size, 0);
-            let (mut writer, mut reader) = tokio::io::duplex(size + 1024);
+            let (mut writer, mut reader) = tokio::io::duplex(size + size / 256 + 1024);
             cassql_tds::write_packet_async(&mut writer, cassql_tds::PacketType::SqlBatch as u8, &payload).await.unwrap();
             let result = super::read_authenticated_packet(&mut reader, cluster).await;
             if accepted {
@@ -3504,6 +3614,11 @@ mod tests {
                 assert!(matches!(result, Err(cassql_core::CasError::Protocol(message)) if message.contains("exceeds limit")));
             }
         }
+        payload.resize(super::CLUSTER_MAX_MESSAGE + 1, 0);
+        let (mut writer, mut reader) = tokio::io::duplex(2 * payload.len());
+        cassql_tds::write_packet_async(&mut writer, cassql_tds::PacketType::Rpc as u8, &payload).await.unwrap();
+        assert!(matches!(super::read_authenticated_packet(&mut reader, true).await,
+            Err(cassql_core::CasError::Protocol(message)) if message.contains("exceeds limit")));
     }
 
     use super::*;
@@ -3798,6 +3913,8 @@ mod tests {
     async fn reset_do_pool_volta_ao_estado_do_logon() {
         let senha = cassql_auth::AuthManager::generate_random_sa_password();
         let (_dir, engine, addr, shutdown_tx, handle) = spawn_test_server("reset-estado", &senha).await;
+        // As chaves abertas são por spid no processo inteiro: longe dos spids que os testes em paralelo usam.
+        let _ocupados: Vec<_> = (0..3000).map(|_| engine.new_session()).collect();
         let mut setup = engine.new_session();
         let chave = cassql_auth::AuthManager::generate_random_sa_password();
         for sql in ["CREATE DATABASE InicioPool", "CREATE DATABASE OutroPool", "USE OutroPool",

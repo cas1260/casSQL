@@ -27,6 +27,8 @@ pub enum LockResource {
     AppLock(String),
     /// Nome de objeto (`banco.schema.nome`) em uso por um DDL, exista o objeto ou não.
     Object(String),
+    ConversationGroup(String, [u8; 16]),
+    ConversationRoute(String, [u8; 16]),
 }
 
 impl LockResource {
@@ -39,6 +41,8 @@ impl LockResource {
             LockResource::Row(_, _, _) => "RID",
             LockResource::Key(_, _) | LockResource::KeyRange(_, _, _) => "KEY",
             LockResource::AppLock(_) => "APPLICATION",
+            LockResource::ConversationGroup(..) => "CONVERSATION_GROUP",
+            LockResource::ConversationRoute(..) => "CONVERSATION_ENDPOINT",
         }
     }
 
@@ -50,7 +54,8 @@ impl LockResource {
             | LockResource::Row(t, _, _)
             | LockResource::Key(t, _)
             | LockResource::KeyRange(t, _, _) => Some(t.as_str()),
-            LockResource::Database(_) | LockResource::AppLock(_) | LockResource::Object(_) => None,
+            LockResource::Database(_) | LockResource::AppLock(_) | LockResource::Object(_)
+            | LockResource::ConversationGroup(..) | LockResource::ConversationRoute(..) => None,
         }
     }
 
@@ -74,6 +79,8 @@ impl fmt::Display for LockResource {
             LockResource::Key(t, hash) => write!(f, "KEY:{}:({:016x})", t, hash),
             LockResource::KeyRange(t, lo, hi) => write!(f, "KEY:{}:[{}..{}]", t, lo, hi),
             LockResource::AppLock(name) => write!(f, "APPLICATION:{}", name),
+            LockResource::ConversationGroup(db, group) => write!(f, "CONVERSATION_GROUP:{db}:{group:02x?}"),
+            LockResource::ConversationRoute(db, handle) => write!(f, "CONVERSATION_ENDPOINT:{db}:{handle:02x?}"),
         }
     }
 }
@@ -1175,6 +1182,23 @@ impl LockManager {
         }
 
         count
+    }
+
+    /// Consulta pontual para sondagens que não podem tomar a trava, inclusive se há espera.
+    pub fn has_group_lock_activity(&self, database: &str, group: [u8; 16]) -> bool {
+        let resource = LockResource::ConversationGroup(database.to_lowercase(), group);
+        self.get_entry(&resource).is_some_and(|entry| {
+            let state = entry.state.lock().unwrap();
+            !state.grants.is_empty() || !state.wait_queue.is_empty()
+        })
+    }
+
+    pub fn has_granted_lock(&self, resource: &LockResource) -> bool {
+        self.get_entry(resource).is_some_and(|entry| !entry.state.lock().unwrap().grants.is_empty())
+    }
+
+    pub fn has_exclusive_lock(&self, resource: &LockResource) -> bool {
+        self.get_entry(resource).is_some_and(|entry| entry.state.lock().unwrap().grants.values().any(|grant| grant.mode == LockMode::Exclusive))
     }
 
     /// Returns a snapshot of all currently granted and waiting locks (backs `sys.dm_tran_locks`).

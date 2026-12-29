@@ -45,6 +45,13 @@ TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
 RELEASE_DIR="${TARGET_DIR}/release"
 BINARIES=(cassql cassql-cli cassql-installer casstudio)
 
+# Auxiliar .NET do CLR: sem o SDK nao ha pacote.
+dotnet --list-sdks 2>/dev/null | grep '^10\.' >/dev/null || {
+  echo "ERRO: SDK do .NET 10 nao encontrado (auxiliar CLR, tools/cassql-clr). Instale em https://dotnet.microsoft.com/download/dotnet/10.0." >&2
+  exit 1
+}
+CLR_FILES=(cassql-clr.dll cassql-clr.runtimeconfig.json shim/System.Data.dll)
+
 if [ "${SKIP_BUILD}" -eq 0 ]; then
   echo ">> Compilando binarios release..."
   ( cd "${REPO_ROOT}" && cargo build --release --locked \
@@ -77,6 +84,11 @@ for b in "${BINARIES[@]}"; do
   install -m 0755 "${RELEASE_DIR}/${b}" "${STAGE}/usr/bin/${b}"
   strip --strip-unneeded "${STAGE}/usr/bin/${b}" 2>/dev/null || true
 done
+echo ">> Publicando o auxiliar CLR..."
+dotnet publish "${REPO_ROOT}/tools/cassql-clr/cassql-clr.csproj" -c Release --no-self-contained \
+  -p:UseAppHost=false -p:DebugType=none -p:DebugSymbols=false "-p:PathMap=${REPO_ROOT}=/cassql" \
+  -o "${STAGE}/usr/bin/clr"
+chmod -R u=rwX,go=rX "${STAGE}/usr/bin/clr"
 
 install -m 0644 "${REPO_ROOT}/README.md"            "${STAGE}/usr/share/doc/cassql/README.md"
 install -m 0644 "${REPO_ROOT}/install/README.md"    "${STAGE}/usr/share/doc/cassql/README-installer.md"
@@ -131,7 +143,7 @@ TGZ="${OUT_DIR}/cassql-${VERSION}-${ARCH}-linux.tar.gz"
 echo ">> Gerando ${TGZ##*/}..."
 PORTABLE="${OUT_DIR}/stage/portable/cassql-${VERSION}-${ARCH}"
 rm -rf "${PORTABLE}"; mkdir -p "${PORTABLE}"
-cp "${STAGE}/usr/bin/"* "${PORTABLE}/"
+cp -R "${STAGE}/usr/bin/"* "${PORTABLE}/"
 cp "${STAGE}/usr/share/applications/casstudio.desktop" "${PORTABLE}/"
 cp "${REPO_ROOT}/LICENSE" "${REPO_ROOT}/config.example.json" "${PORTABLE}/"
 cp "${REPO_ROOT}/README.md" "${PORTABLE}/README-casSQL.md"
@@ -160,6 +172,7 @@ Architecture: ${ARCH}
 Maintainer: casSQL Team <cassql@example.invalid>
 Installed-Size: ${INSTALLED_KB}
 Depends: libc6 (>= 2.39), adduser
+Suggests: dotnet-runtime-10.0
 Recommends: chromium | chromium-browser | google-chrome-stable | microsoft-edge-stable, xdg-utils
 Homepage: https://github.com/cassql/casSQL
 Description: Motor de banco de dados relacional compativel com SQL Server
@@ -266,6 +279,7 @@ License:        MIT
 URL:            https://github.com/cassql/casSQL
 BuildArch:      ${RPM_ARCH}
 Requires:       glibc, shadow-utils, systemd
+Suggests:       dotnet-runtime-10.0
 %global __strip /bin/true
 %global debug_package %{nil}
 
@@ -281,6 +295,7 @@ cp -a ${STAGE}/. %{buildroot}/
 /usr/bin/cassql-cli
 /usr/bin/cassql-installer
 /usr/bin/casstudio
+/usr/bin/clr
 /usr/share/applications/casstudio.desktop
 /usr/share/icons/hicolor/scalable/apps/casstudio.svg
 /lib/systemd/system/cassql.service
@@ -331,6 +346,28 @@ EOF
   find "${OUT_DIR}" -maxdepth 1 -name "cassql-${VERSION}-1.*.rpm" -printf '   %f\n'
 else
   echo ">> rpmbuild ausente; .rpm ignorado (o .deb e o .tar.gz cobrem a maioria das distros)."
+fi
+
+# --------------------------------------------------------------------------
+# Nenhum pacote sai sem o auxiliar CLR
+# --------------------------------------------------------------------------
+conferir_clr() { # $1 = pacote, $2 = lista de arquivos dele
+  local f
+  for f in "${CLR_FILES[@]}"; do
+    grep -F "clr/${f}" <<<"$2" >/dev/null || { echo "${1##*/} sem clr/${f}" >&2; exit 1; }
+  done
+}
+LISTA="$(tar -tzf "${TGZ}")"
+conferir_clr "${TGZ}" "${LISTA}"
+if command -v dpkg-deb >/dev/null 2>&1; then
+  LISTA="$(dpkg-deb -c "${DEB}")"
+  conferir_clr "${DEB}" "${LISTA}"
+fi
+if command -v rpmbuild >/dev/null 2>&1; then
+  for f in "${OUT_DIR}"/cassql-"${VERSION}"-1*."${RPM_ARCH}".rpm; do
+    LISTA="$(rpm -qlp "${f}")"
+    conferir_clr "${f}" "${LISTA}"
+  done
 fi
 
 # --------------------------------------------------------------------------

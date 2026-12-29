@@ -17,6 +17,7 @@ use tracing::level_filters::LevelFilter;
 use tracing::{debug, error, info, warn};
 
 mod cluster;
+mod broker_network;
 
 const AGENT_TICK_INTERVAL: Duration = Duration::from_secs(5);
 /// Da parada pedida até o KILL dos comandos em execução, e até desistir do flush. O Windows dá 5 s ao desligar.
@@ -379,6 +380,30 @@ async fn run_agent_scheduler(engine: Arc<Engine>, mut shutdown_rx: watch::Receiv
     }
 }
 
+async fn run_broker_scheduler(engine: std::sync::Weak<Engine>, mut shutdown: watch::Receiver<bool>) {
+    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let Some(started) = engine.upgrade() else { return };
+    let mut wake = cassql_exec::broker::subscribe_activation(&started);
+    drop(started);
+    loop {
+        let maintenance = tokio::select! {
+            biased;
+            _ = shutdown.changed() => break,
+            _ = interval.tick() => true,
+            result = wake.changed() => { if result.is_err() { break; } false },
+        };
+        let Some(engine) = engine.upgrade() else { break };
+        let stop = shutdown.clone();
+        if let Err(error) = tokio::task::spawn_blocking(move || {
+            if maintenance { cassql_exec::broker::tick_until(&engine, || *stop.borrow()); }
+            cassql_exec::broker::schedule_activation(&engine, &stop);
+        }).await {
+            warn!(%error, "Falha na tarefa do Service Broker");
+        }
+    }
+}
+
 fn run_agent_step(engine: &Engine, db: &str, cmd: &str) -> Result<String, String> {
     let mut sess = engine.new_session();
     sess.login_name = "sa".to_string();
@@ -417,15 +442,32 @@ async fn take_engine(mut engine: Arc<Engine>) -> Result<Engine, Arc<Engine>> {
 }
 
 fn flush_engine_on_shutdown(engine: &Engine) -> CasResult<()> {
+    flush_engine_checkpoint(engine, false)
+}
+
+fn flush_engine_checkpoint(engine: &Engine, raft: bool) -> CasResult<()> {
+    if !raft { engine.shutdown_clr(); }
     info!("Flushing storage checkpoint and WAL before exit");
     let mut cat = engine.catalog.lock().map_err(|_| CasError::Storage("catalog lock poisoned".into()))?;
+    let txn = engine.txn.lock().map_err(|_| CasError::Storage("txn lock poisoned".into()))?;
     let mut wal = engine.wal.lock().map_err(|_| CasError::Storage("WAL lock poisoned".into()))?;
     wal.flush()?;
     drop(wal);
     cat.flush_identity_exact()?;
     cat.storage().checkpoint()?;
+    let reusable = cat.reusable_table_keys();
+    if !raft && cat.storage_ref().is_new_format() && txn.active_txns().is_empty() && !cassql_core::det::is_active() {
+        cat.flush_catalog_before_wal_cut()?;
+        let mut wal = engine.wal.lock().map_err(|_| CasError::Storage("WAL lock poisoned".into()))?;
+        wal.resolve_aborts()?;
+        wal.truncate()?;
+        drop(wal);
+        cat.storage().collect_free_pages(&reusable, &std::collections::BTreeSet::new())?;
+        cat.clear_new_format_after_full_cut()?;
+        return Ok(());
+    }
     engine.wal.lock().map_err(|_| CasError::Storage("WAL lock poisoned".into()))?.resolve_aborts()?;
-    if engine.txn.lock().map_err(|_| CasError::Storage("txn lock poisoned".into()))?.active_txns().is_empty() {
+    if txn.active_txns().is_empty() {
         let mut wal = engine.wal.lock().map_err(|_| CasError::Storage("WAL lock poisoned".into()))?;
         wal.append(0, WalRecordType::Checkpoint)?;
         wal.flush()?;
@@ -479,6 +521,9 @@ fn run_server(cli: &Cli, server_cfg: &ServerConfig) -> CasResult<()> {
     if cli.bootstrap_raft && server_cfg.cluster.mode != cassql_core::ClusterMode::Raft {
         return Err(CasError::Invalid("--bootstrap-raft exige modo Raft".into()));
     }
+    if let Some(clr) = &server_cfg.clr {
+        clr.validate()?;
+    }
     if let Some(entra) = &server_cfg.entra {
         entra.validate()?;
         if server_cfg.cluster.mode != cassql_core::ClusterMode::Standalone || cli.no_auth
@@ -513,12 +558,16 @@ fn server_runtime(config: &ServerConfig) -> std::io::Result<tokio::runtime::Runt
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(16 * 1024 * 1024)
-        .max_blocking_threads(config.max_connections.saturating_add(64).max(512))
+        .max_blocking_threads(config.max_connections.saturating_add(64).max(512)
+            .saturating_add(cassql_exec::broker::MAX_ACTIVATION_READERS))
         .build()
 }
 
 async fn async_main(cli: &Cli, server_cfg: &ServerConfig, directory: &DataDirectory) -> CasResult<()> {
     if server_cfg.cluster.mode == cassql_core::ClusterMode::Raft {
+        if server_cfg.broker_transport.is_some() {
+            return Err(CasError::Sql { number: 40510, message: "Transporte do Service Broker indisponível em Raft.".into() });
+        }
         return cluster::run(cli, server_cfg, directory).await;
     }
     run_standalone(cli, server_cfg, directory, wait_for_shutdown_signal()).await
@@ -555,10 +604,12 @@ async fn run_standalone(
     }
 
     // Opening Engine initializes catalog, storage, auth, agent, admin, diag and runs WAL crash recovery.
-    let engine = Arc::new(Engine::open_with_buffer_pool(
+    let mut engine = Engine::open_with_buffer_pool(
         server_cfg.data_dir.clone(),
         server_cfg.buffer_pool_pages,
-    )?);
+    )?;
+    engine.configure_clr(server_cfg.clr.clone(), server_cfg.log_dir.clone());
+    let engine = Arc::new(engine);
 
     if let Some(ref sa_pw) = cli.sa_password {
         if sa_pw.is_empty() {
@@ -598,6 +649,12 @@ async fn run_standalone(
         warn!("Authentication disabled via --no-auth (for development/testing only)");
     }
 
+    let broker_transport = server_cfg.broker_transport.clone().filter(|_| !cli.no_auth).map(|config| {
+        let transport = cassql_cluster::BrokerTransport::open(&config)
+            .map_err(|_| CasError::Invalid("Não foi possível carregar a configuração de TLS mútuo do Broker.".into()))?;
+        Ok::<_, CasError>((config, transport))
+    }).transpose()?;
+
     let tds_cfg = build_tds_config(cli, server_cfg);
     let tls_enabled = tds_cfg.tls_cert_path.is_some() && tds_cfg.tls_key_path.is_some();
     let (server, bound_addr) = TdsServer::bind(engine.clone(), tds_cfg).await?;
@@ -609,6 +666,9 @@ async fn run_standalone(
     let agent_handle = tokio::spawn(async move {
         run_agent_scheduler(agent_engine, agent_shutdown).await;
     });
+    let broker_handle = tokio::spawn(run_broker_scheduler(Arc::downgrade(&engine), shutdown_rx.clone()));
+    let broker_network_handle = broker_transport.map(|(config, transport)|
+        tokio::spawn(broker_network::run(Arc::downgrade(&engine), config, transport, shutdown_rx.clone())));
 
     let server_shutdown = shutdown_rx.clone();
     let server_handle = tokio::spawn(async move { server.run_until_shutdown(server_shutdown).await });
@@ -633,7 +693,9 @@ async fn run_standalone(
         }
     };
 
+    engine.shutdown_clr();
     let _ = shutdown_tx.send(true);
+    cassql_exec::broker::stop_activation(&engine);
 
     let engine = match take_engine(engine).await {
         Ok(engine) => engine,
@@ -651,6 +713,12 @@ async fn run_standalone(
     }
     if let Err(e) = agent_handle.await {
         warn!(error = %e, "Agent scheduler task join error");
+    }
+    if let Err(error) = broker_handle.await {
+        warn!(%error, "Falha ao encerrar a tarefa do Service Broker");
+    }
+    if let Some(handle) = broker_network_handle {
+        if let Err(error) = handle.await { warn!(%error, "Falha ao encerrar o transporte do Service Broker"); }
     }
 
     flush_engine_on_shutdown(&engine).inspect_err(|e| error!(error = %e, "Falha no flush da parada"))?;

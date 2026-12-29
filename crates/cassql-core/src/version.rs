@@ -1,6 +1,7 @@
 //! Identidade de versão anunciada aos clientes: SQL Server 2025 RTM (17.0.1000.7). Único ponto de edição.
 
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
+use std::path::Path;
 
 use crate::{CasError, CasResult};
 
@@ -31,22 +32,35 @@ pub const DEFAULT_COMPATIBILITY_LEVEL: u8 = 170;
 /// Nível assumido para um banco gravado sem o campo (catálogos anteriores à versão 2025).
 pub const LEGACY_COMPATIBILITY_LEVEL: u8 = 160;
 
-/// Versão mais nova que muda o formato marca `catalog.json` com 0xFF, que não inicia nenhum texto UTF-8, no primeiro byte.
-/// Conferido antes de qualquer gravação na pasta: restaurar uma cópia do arquivo perderia a lista de páginas.
-pub fn refuse_newer_format(data_dir: &std::path::Path) -> CasResult<()> {
-    let mut first = [0];
-    match std::fs::File::open(data_dir.join("catalog.json")) {
-        Ok(mut file) => {
-            let _ = file.read(&mut first)?;
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+pub const CATALOG_FORMAT: u8 = 1;
+
+/// Abre `catalog.json` com o leitor posicionado no JSON, após o cabeçalho opcional.
+pub fn open_catalog_json(data_dir: &Path) -> CasResult<Option<(u8, BufReader<std::fs::File>)>> {
+    let mut reader = match std::fs::File::open(data_dir.join("catalog.json")) {
+        Ok(file) => BufReader::new(file),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
+    };
+    if reader.fill_buf()?.first() != Some(&0xFF) {
+        return Ok(Some((0, reader)));
     }
-    if first[0] == 0xFF {
+    let mut header = [0; 2];
+    if let Err(error) = reader.read_exact(&mut header) {
+        if error.kind() != std::io::ErrorKind::UnexpectedEof {
+            return Err(error.into());
+        }
+    }
+    if !(1..=CATALOG_FORMAT).contains(&header[1]) {
         return Err(CasError::Storage(
             "A pasta de dados foi gravada por uma versão mais nova do casSQL: abra-a com essa versão. Nada foi alterado; não restaure nem apague arquivos.".into(),
         ));
     }
+    Ok(Some((header[1], reader)))
+}
+
+/// Conferido antes de qualquer gravação na pasta.
+pub fn refuse_newer_format(data_dir: &Path) -> CasResult<()> {
+    open_catalog_json(data_dir)?;
     Ok(())
 }
 

@@ -53,7 +53,7 @@ export async function generateAll(server, db, objs, opts = {}, progress = () => 
     for (const ob of ordered) {
       const entry = { label: `${KIND_TITLE[ob.kind] || ob.kind} ${keyOf(ob)}`, kind: ob.kind, name: keyOf(ob), batches: [], error: null };
       try {
-        const so = ob.kind === 'table' && defer ? { ...o, foreignKeys: false } : o;
+        const so = ob.kind === 'table' && defer ? { ...o, foreignKeys: false, ledgerForeignKeys: o.foreignKeys } : o;
         entry.batches = await scriptBatches(server, db, { schema: ob.schema, name: ob.name, kind: ob.kind, database: ob.database }, 'CREATE', so);
         if (ob.kind === 'table') tables.push(ob);
       } catch (e) { entry.error = e.message || String(e); }
@@ -64,7 +64,7 @@ export async function generateAll(server, db, objs, opts = {}, progress = () => 
         const entry = { label: `Chaves estrangeiras de ${keyOf(t)}`, kind: 'foreign-keys', name: keyOf(t), batches: [], error: null };
         try {
           const meta = await M.loadTable(server, db, t.schema, t.name);
-          for (const fk of meta.foreignKeys) {
+          for (const fk of meta.ledger ? [] : meta.foreignKeys) { // Ledger: já estão no CREATE TABLE
             entry.batches.push(...frame({ ...o, includeUse: false }, db, 'ForeignKey', `${q2(t.schema, t.name)}.${qn(fk.name)}`, [foreignKeySql(meta, fk), checkConstraintState(meta, fk.name, !fk.disabled)]));
           }
         } catch (e) { entry.error = e.message || String(e); }

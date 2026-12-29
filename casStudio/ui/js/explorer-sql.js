@@ -9,6 +9,7 @@ export const KIND_LABEL = {
   'server-role': 'Função de Servidor', credential: 'Credencial', 'linked-server': 'Servidor Vinculado', 'backup-device': 'Dispositivo de Backup',
   job: 'Trabalho', operator: 'Operador', alert: 'Alerta', 'error-log': 'Log de Erros', diagram: 'Diagrama de Banco de Dados', endpoint: 'Ponto de Extremidade',
   assembly: 'Assembly', certificate: 'Certificado', 'asym-key': 'Chave Assimétrica', 'sym-key': 'Chave Simétrica', proxy: 'Proxy', rule: 'Regra', default: 'Padrão',
+  'message-type': 'Tipo de Mensagem', contract: 'Contrato', queue: 'Fila', service: 'Serviço',
 };
 
 /** Tipo do objeto para scripting.js (inglês, como o SSMS) e código de sys.objects. */
@@ -18,6 +19,7 @@ export const SCRIPT_TYPE = {
   constraint: ['CONSTRAINT', null], statistic: ['STATISTIC', null], schema: ['SCHEMA', null], user: ['USER', null], role: ['ROLE', null],
   login: ['LOGIN', null], database: ['DATABASE', null], job: ['JOB', null], column: ['COLUMN', null], 'server-role': ['SERVER ROLE', null],
   credential: ['CREDENTIAL', null], 'linked-server': ['LINKED SERVER', null],
+  assembly: ['ASSEMBLY', null], 'message-type': ['MESSAGE TYPE', null], contract: ['CONTRACT', null], queue: ['QUEUE', 'SQ'], service: ['SERVICE', null],
 };
 
 export function scriptObj(sel) {
@@ -43,6 +45,11 @@ export function dropSql(sel) {
     case 'user': return `DROP USER ${qn(sel.name)}`;
     case 'role': return `DROP ROLE ${qn(sel.name)}`;
     case 'schema': return `DROP SCHEMA ${qn(sel.name)}`;
+    case 'assembly': return `DROP ASSEMBLY ${qn(sel.name)}`;
+    case 'message-type': return `DROP MESSAGE TYPE ${qn(sel.name)}`;
+    case 'contract': return `DROP CONTRACT ${qn(sel.name)}`;
+    case 'queue': return `DROP QUEUE ${q2(sel.schema, sel.name)}`;
+    case 'service': return `DROP SERVICE ${qn(sel.name)}`;
     case 'login': return `DROP LOGIN ${qn(sel.name)}`;
     case 'database': return `DROP DATABASE ${qn(sel.name)}`;
     case 'credential': return `DROP CREDENTIAL ${qn(sel.name)}`;
@@ -108,10 +115,53 @@ export function alterIndexSql(schema, table, name, action) {
   return `ALTER INDEX ${name == null ? 'ALL' : qn(name)} ON ${q2(schema, table)} ${a}`;
 }
 export const updateStatsSql = (schema, table, stat) => `UPDATE STATISTICS ${q2(schema, table)}${stat ? ' ' + qn(stat) : ''}`;
+export const queueStateSql = (sel, enable) => `ALTER QUEUE ${q2(sel.schema, sel.name)} WITH STATUS = ${enable ? 'ON' : 'OFF'}`;
 export function triggerStateSql(sel, enable) {
   const on = sel.parentName ? q2(sel.schema, sel.parentName) : 'DATABASE';
   return `${enable ? 'ENABLE' : 'DISABLE'} TRIGGER ${sel.parentName ? q2(sel.schema, sel.name) : qn(sel.name)} ON ${on}`;
 }
+
+// ---------------------------------------------------------------------------------------------
+// Assemblies
+// ---------------------------------------------------------------------------------------------
+const assemblyContent = (name) => 'FROM sys.assemblies a JOIN sys.assembly_files f ON f.assembly_id = a.assembly_id AND f.file_id = 1 '
+  + `WHERE a.name = ${qs(name)}`;
+export const assemblyHashSql = (name) => `SELECT HASHBYTES('SHA2_512', f.content) AS hash ${assemblyContent(name)}`;
+export const assemblyTrustInfoSql = (name) => 'SELECT h.name, h.hash, CASE WHEN t.hash IS NULL THEN 0 ELSE 1 END AS is_trusted, t.description, t.create_date, t.created_by\n'
+  + `FROM (SELECT a.name, HASHBYTES('SHA2_512', f.content) AS hash ${assemblyContent(name)}) h\n`
+  + 'LEFT JOIN sys.trusted_assemblies t ON t.hash = h.hash;';
+
+/** Rotinas do assembly e assemblies que o referenciam. O LEFT JOIN em sys.triggers cobre gatilho DDL, que não está em sys.objects. */
+export const assemblyDependentsSql = (name) => 'SELECT s.name AS [schema], ISNULL(o.name, t.name) AS name, ISNULL(o.type_desc, t.type_desc) AS type, m.assembly_class, m.assembly_method\n'
+  + 'FROM sys.assembly_modules m\n'
+  + 'JOIN sys.assemblies a ON a.assembly_id = m.assembly_id\n'
+  + 'LEFT JOIN sys.objects o ON o.object_id = m.object_id\n'
+  + 'LEFT JOIN sys.schemas s ON s.schema_id = o.schema_id\n'
+  + 'LEFT JOIN sys.triggers t ON t.object_id = m.object_id\n'
+  + `WHERE a.name = ${qs(name)}\n`
+  + 'ORDER BY [schema], name;\n\n'
+  + 'SELECT r.name AS referencing_assembly\n'
+  + 'FROM sys.assembly_references ar\n'
+  + 'JOIN sys.assemblies a ON a.assembly_id = ar.referenced_assembly_id\n'
+  + 'JOIN sys.assemblies r ON r.assembly_id = ar.assembly_id\n'
+  + `WHERE a.name = ${qs(name)}\n`
+  + 'ORDER BY r.name;';
+
+/** Script para confiar no assembly; quem executa é o usuário. */
+export function assemblyTrustSql(name, hash) {
+  if (!/^0x[0-9a-f]{128}$/i.test(String(hash))) throw new Error(`Não foi possível calcular o hash do assembly ${qn(name)}.`);
+  return '-- ATENÇÃO: confiar num assembly permite que o código dele rode no servidor.\n'
+    + '-- Execute somente se conhecer a origem e o conteúdo do assembly.\n'
+    + `EXEC sys.sp_add_trusted_assembly @hash = ${hash}, @description = ${qs(name)};\n`;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Livro-Razão
+// ---------------------------------------------------------------------------------------------
+export const ledgerDigestSql = () => 'EXEC sys.sp_generate_database_ledger_digest;\n';
+export const ledgerVerifySql = () => '-- Sem um digest guardado fora do servidor, a verificação não protege contra quem controla o arquivo inteiro.\n'
+  + "DECLARE @digests nvarchar(max) = N'cole aqui o digest guardado';\n"
+  + 'EXEC sys.sp_verify_database_ledger @digests;\n';
 
 // ---------------------------------------------------------------------------------------------
 // Executar Procedimento

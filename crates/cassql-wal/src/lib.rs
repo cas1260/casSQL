@@ -23,6 +23,7 @@ pub enum WalRecordType {
         rid: Option<(u64, u16)>,
     },
     Checkpoint,
+    PartialCut,
     Update {
         table: String,
         page_id: u64,
@@ -88,10 +89,16 @@ fn open_append(path: &Path) -> std::io::Result<File> {
     OpenOptions::new().create(true).append(true).open(path)
 }
 
+fn write_frame(writer: &mut impl Write, bytes: &[u8]) -> std::io::Result<()> {
+    writer.write_all(&(bytes.len() as u32).to_le_bytes())?;
+    writer.write_all(&crc32fast::hash(bytes).to_le_bytes())?;
+    writer.write_all(bytes)
+}
+
 pub struct WalManager {
     path: PathBuf,
     next_lsn: u64,
-    writer: BufWriter<File>,
+    writer: Option<BufWriter<File>>,
     // PERF: tamanho aproximado do arquivo (bytes).
     approx_len: u64,
     // PERF: ha bytes anexados que ainda nao passaram por fsync (flush() sem novidade nao paga fsync).
@@ -101,6 +108,7 @@ pub struct WalManager {
     write_failed: Arc<AtomicBool>,
     // Desfeitas na memória, mas ainda sem poder gravar o desfazer: o Abort delas vem antes de qualquer outra confirmação.
     pending_aborts: Vec<u64>,
+    next_partial_cut_bytes: u64,
 }
 
 impl WalManager {
@@ -128,12 +136,13 @@ impl WalManager {
         Ok(Self {
             path,
             next_lsn: next,
-            writer,
+            writer: Some(writer),
             approx_len,
             unsynced: false,
             recovery_required: None,
             write_failed: Arc::default(),
             pending_aborts: Vec::new(),
+            next_partial_cut_bytes: 0,
         })
     }
 
@@ -297,11 +306,7 @@ impl WalManager {
         self.next_lsn += 1;
         let rec = WalRecord { lsn, txn_id, rtype };
         let bytes = serde_json::to_vec(&rec).map_err(|e| CasError::Serde(e.to_string()))?;
-        let crc = crc32fast::hash(&bytes);
-        let writer = &mut self.writer;
-        let result = writer.write_all(&(bytes.len() as u32).to_le_bytes())
-            .and_then(|()| writer.write_all(&crc.to_le_bytes()))
-            .and_then(|()| writer.write_all(&bytes));
+        let result = write_frame(self.writer.as_mut().unwrap(), &bytes);
         self.written(result)?;
         // PERF: sem flush por registro. O buffer vai ao SO em `flush_buffer()` (antes de uma pagina suja ser
         // evictada do buffer pool) e ao disco em `flush()` (commit).
@@ -314,7 +319,7 @@ impl WalManager {
     /// dados, para que o undo de transacoes nao confirmadas exista mesmo se o processo morrer.
     pub fn flush_buffer(&mut self) -> CasResult<()> {
         self.ensure_writable()?;
-        let result = self.writer.flush();
+        let result = self.writer.as_mut().unwrap().flush();
         self.written(result)
     }
 
@@ -325,11 +330,11 @@ impl WalManager {
 
     pub fn flush(&mut self) -> CasResult<()> {
         self.ensure_writable()?;
-        let result = self.writer.flush();
+        let result = self.writer.as_mut().unwrap().flush();
         self.written(result)?;
         // PERF: sem bytes novos desde o ultimo fsync nao ha o que sincronizar.
         if self.unsynced {
-            self.written(self.writer.get_ref().sync_all())?;
+            self.written(self.writer.as_ref().unwrap().get_ref().sync_all())?;
             self.unsynced = false;
         }
         Ok(())
@@ -352,7 +357,7 @@ impl WalManager {
             f.set_len(scan.valid_bytes_len)?;
             f.sync_all()?;
             let append_file = open_append(&self.path)?;
-            self.writer = BufWriter::with_capacity(WAL_BUF_BYTES, append_file);
+            self.writer = Some(BufWriter::with_capacity(WAL_BUF_BYTES, append_file));
             self.approx_len = scan.valid_bytes_len;
             return Ok(file_len - scan.valid_bytes_len);
         }
@@ -365,10 +370,56 @@ impl WalManager {
         let f = OpenOptions::new().write(true).truncate(true).open(&self.path)?;
         let result = f.sync_all().and_then(|()| open_append(&self.path));
         let append_file = self.written(result)?;
-        self.writer = BufWriter::with_capacity(WAL_BUF_BYTES, append_file);
+        self.writer = Some(BufWriter::with_capacity(WAL_BUF_BYTES, append_file));
         self.next_lsn = 1;
         self.approx_len = 0;
+        self.unsynced = false;
+        self.next_partial_cut_bytes = 0;
         Ok(())
+    }
+
+    pub fn partial_cut_ready(&self) -> bool {
+        self.approx_len >= self.next_partial_cut_bytes
+    }
+
+    /// O chamador já gravou o checkpoint completo e mantém catálogo e transações travados.
+    pub fn truncate_keeping(&mut self, active: &[cassql_core::TxnId]) -> CasResult<Vec<WalRecord>> {
+        self.flush()?;
+        let scan = self.read_all_with_stats()?;
+        if scan.corrupted_tail_count != 0 || !self.pending_aborts.is_empty() {
+            return Err(CasError::Storage("WAL incompleto no corte parcial".into()));
+        }
+        let active: std::collections::HashSet<_> = active.iter().map(|tid| tid.0).collect();
+        let retained: Vec<_> = scan.records.into_iter()
+            .filter(|rec| active.contains(&rec.txn_id) && rec.rtype != WalRecordType::PartialCut).collect();
+        let partial_cut = WalRecord { lsn: self.next_lsn, txn_id: 0, rtype: WalRecordType::PartialCut };
+        self.next_lsn += 1;
+        let tmp = self.path.with_extension("log.tmp");
+        let new_len = {
+            let file = OpenOptions::new().write(true).create(true).truncate(true).open(&tmp)?;
+            let mut writer = BufWriter::with_capacity(WAL_BUF_BYTES, file);
+            for record in retained.iter().chain(std::iter::once(&partial_cut)) {
+                write_frame(&mut writer, &serde_json::to_vec(record)?)?;
+            }
+            writer.flush()?;
+            writer.get_ref().sync_all()?;
+            writer.get_ref().metadata()?.len()
+        };
+        drop(self.writer.take());
+        let swap = cassql_core::replace::replace_file_durable(&tmp, &self.path);
+        if swap.is_ok() {
+            #[cfg(not(windows))]
+            if let Some(parent) = self.path.parent() {
+                let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+                self.written(File::open(parent).and_then(|directory| directory.sync_all()))?;
+            }
+        }
+        let append_file = self.written(open_append(&self.path))?;
+        self.writer = Some(BufWriter::with_capacity(WAL_BUF_BYTES, append_file));
+        swap?;
+        self.next_partial_cut_bytes = if new_len > self.approx_len / 2 { self.approx_len.saturating_mul(2) } else { 0 };
+        self.approx_len = new_len;
+        Ok(retained)
     }
 
     pub fn path(&self) -> &Path {
@@ -403,7 +454,7 @@ mod tests {
         let mut wal = WalManager::open(path.clone()).unwrap();
         wal.append(1, WalRecordType::Begin).unwrap();
         wal.flush().unwrap();
-        wal.writer = BufWriter::new(File::open(&path).unwrap());
+        wal.writer = Some(BufWriter::new(File::open(&path).unwrap()));
         let err = wal.commit(1).unwrap_err();
         assert!(err.to_string().contains("indeterminado"));
         assert!(wal.append(1, WalRecordType::Abort).is_err());

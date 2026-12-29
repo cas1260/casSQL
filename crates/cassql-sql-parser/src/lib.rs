@@ -1,4 +1,7 @@
 pub mod ast;
+mod broker;
+mod clr;
+mod ledger;
 pub mod expr;
 
 pub use ast::*;
@@ -22,6 +25,7 @@ pub struct Parser {
     depth: usize,
     max_depth: usize,
     max_chain: usize,
+    in_subquery: bool,
     // PAR: texto-fonte (chars) para citar o token no erro 102/156; vazio = usa o texto do token.
     src: Vec<char>,
     // RT: `Some(base)` => emite `Statement::Label("\u{1}line:N")` antes de cada instrucao (N = linha 1-based + base);
@@ -33,7 +37,7 @@ pub struct Parser {
     // PAR: viu PERIOD FOR SYSTEM_TIME / GENERATED ALWAYS AS ROW START|END / SYSTEM_VERSIONING = ON
     // (tabela temporal): o CREATE TABLE vira um THROW 40000 claro na execução.
     pub(crate) temporal_seen: bool,
-    ledger_seen: bool,
+    ledger: Option<LedgerOptions>,
 }
 
 /// RT: prefixo dos marcadores de linha (`Statement::Label`) emitidos por `parse_sql_lined`.
@@ -64,11 +68,12 @@ impl Parser {
             depth: 0,
             max_depth: INLINE_MAX_DEPTH,
             max_chain: INLINE_MAX_CHAIN,
+            in_subquery: false,
             src: Vec::new(),
             emit_lines: None,
             inline_indexes: Vec::new(),
             temporal_seen: false,
-            ledger_seen: false,
+            ledger: None,
         }
     }
 
@@ -196,16 +201,6 @@ impl Parser {
         matches!(tokens, [SpannedToken { token: Token::Ident(option), .. },
             SpannedToken { token: Token::Eq, .. }, SpannedToken { token: Token::On, .. }, ..]
             if option.eq_ignore_ascii_case("ledger"))
-    }
-
-    fn ledger_unsupported(object: &str) -> Statement {
-        Statement::Throw {
-            error_number: Some(Expr::Literal(Literal::Int(40000))),
-            message: Some(Expr::Literal(Literal::String(format!(
-                "{object} WITH (LEDGER = ON) is not supported by casSQL. No object was created."
-            )))),
-            state: Some(Expr::Literal(Literal::Int(1))),
-        }
     }
 
     /// PAR: entra em um nível de recursão; erro 191 se passar do limite.
@@ -485,7 +480,8 @@ impl Parser {
                         && matches!(self.peek_at(2), Token::Ident(c) if c.eq_ignore_ascii_case("symmetric")))
             }
             "waitfor" => {
-                matches!(next, Token::Time)
+                self.is_waitfor_broker()
+                    || matches!(next, Token::Time)
                     || matches!(next, Token::Ident(d) if d.eq_ignore_ascii_case("delay") || d.eq_ignore_ascii_case("time"))
             }
             "kill" => {
@@ -620,6 +616,10 @@ impl Parser {
             let label = self.expect_ident()?;
             self.advance(); // ':'
             return Ok(Statement::Label(label));
+        }
+
+        if self.is_broker_command() {
+            return self.parse_broker_command();
         }
 
         match self.peek() {
@@ -1160,7 +1160,7 @@ impl Parser {
             }
             self.expect(&Token::As)?;
             self.expect(&Token::LParen)?;
-            let query = self.parse_query()?;
+            let query = self.parse_subquery()?;
             self.expect(&Token::RParen)?;
             ctes.push(Cte {
                 name,
@@ -1182,6 +1182,13 @@ impl Parser {
         let r = self.parse_query_inner();
         self.leave();
         r
+    }
+
+    fn parse_subquery(&mut self) -> CasResult<Query> {
+        let previous = std::mem::replace(&mut self.in_subquery, true);
+        let result = self.parse_query();
+        self.in_subquery = previous;
+        result
     }
 
     fn parse_query_inner(&mut self) -> CasResult<Query> {
@@ -1440,7 +1447,7 @@ impl Parser {
             self.advance();
             let e = if matches!(self.peek(), Token::Select | Token::With) {
                 // W1: `TOP (SELECT ...)`
-                Expr::Subquery(Box::new(self.parse_query()?))
+                Expr::Subquery(std::sync::Arc::new(self.parse_subquery()?))
             } else {
                 self.parse_expr()?
             };
@@ -1640,7 +1647,7 @@ impl Parser {
         if matches!(self.peek(), Token::LParen) {
             self.advance();
             if matches!(self.peek(), Token::Select | Token::With | Token::Values) {
-                let subquery = self.parse_query()?;
+                let subquery = self.parse_subquery()?;
                 self.expect(&Token::RParen)?;
                 let alias = self.parse_optional_table_alias()?;
                 let derived = TableFactor::Derived {
@@ -1747,13 +1754,25 @@ impl Parser {
             self.advance(); // WITH
             self.advance(); // (
             loop {
-                hints.push(self.expect_ident_any()?);
-                // PAR: `INDEX(1)`, `INDEX(ix_a, ix_b)`, `INDEX = ix`, `FORCESEEK(ix (col))`: argumentos ignorados
+                let hint = self.expect_ident_any()?;
+                let index = hint.eq_ignore_ascii_case("INDEX");
+                hints.push(hint);
+                // Só INDEX guarda argumentos; as outras dicas continuam aceitas como antes.
                 if matches!(self.peek(), Token::LParen) {
+                    let start = self.pos + 1;
                     self.skip_balanced_parens()?;
+                    if index {
+                        let args = &self.toks[start..self.pos - 1];
+                        if !args.iter().any(|token| matches!(token.token, Token::LParen | Token::RParen)) {
+                            for item in args.split(|token| matches!(token.token, Token::Comma)) {
+                                if let [token] = item { Self::push_index_hint(&mut hints, &token.token); }
+                            }
+                        }
+                    }
                 } else if matches!(self.peek(), Token::Eq) {
                     self.advance();
-                    self.advance();
+                    let arg = self.advance();
+                    if index { Self::push_index_hint(&mut hints, &arg); }
                 }
                 if matches!(self.peek(), Token::Comma) {
                     self.advance();
@@ -1764,6 +1783,16 @@ impl Parser {
             self.expect(&Token::RParen)?;
         }
         Ok(hints)
+    }
+
+    fn push_index_hint(hints: &mut Vec<String>, token: &Token) {
+        match token {
+            Token::Number(number) => hints.push(format!("INDEX#{number}")),
+            Token::Ident(name) | Token::QuotedIdent(name) => hints.push(format!("INDEX={name}")),
+            token => {
+                if let Some(name) = token.keyword_str() { hints.push(format!("INDEX={name}")); }
+            }
+        }
     }
 
     /// PAR: `TABLESAMPLE [SYSTEM] (n [PERCENT|ROWS]) [REPEATABLE (seed)]`. ponytail: lido e ignorado
@@ -2267,6 +2296,15 @@ impl Parser {
         let mut assignments = Vec::new();
         loop {
             let target = self.parse_object_name()?;
+            if target.parts.len() >= 2 && matches!(self.peek(), Token::LParen) {
+                let mut parts = target.parts;
+                let member = parts.pop().unwrap();
+                let receiver = if parts.len() == 1 { Expr::Identifier(parts[0].clone()) } else { Expr::CompoundIdentifier(parts.clone()) };
+                let value = expr::udt_member_expr("mutate", member, receiver, self.parse_paren_expr_list()?);
+                assignments.push(Assignment { target: ObjectName::from_parts(parts), op: AssignOp::Eq, value });
+                if self.consume_if(&Token::Comma) { continue; }
+                break;
+            }
             let op = self
                 .parse_assign_op()
                 .ok_or_else(|| self.error(format!("expected assignment operator, got {:?}", self.peek())))?;
@@ -2555,6 +2593,9 @@ impl Parser {
         };
 
         match self.peek() {
+            Token::Ident(_) if !or_alter && self.is_broker_ddl() => self.parse_broker_ddl("CREATE"),
+            Token::Ident(_) if !or_alter && self.broker_is("assembly") => self.parse_create_assembly(),
+            Token::Ident(_) if !or_alter && self.broker_is("aggregate") => self.parse_create_aggregate(),
             Token::Database => self.parse_create_database(),
             Token::Table => self.parse_create_table(),
             Token::Unique | Token::Clustered | Token::NonClustered | Token::Index => {
@@ -2628,6 +2669,9 @@ impl Parser {
     fn parse_create_type(&mut self) -> CasResult<Statement> {
         self.advance(); // TYPE
         let name = self.parse_object_name()?;
+        if self.broker_is("external") {
+            return self.parse_create_external_type(name);
+        }
         if matches!(self.peek(), Token::As) {
             self.advance();
             self.expect(&Token::Table)?;
@@ -2655,11 +2699,18 @@ impl Parser {
         let mut depth = 0usize;
         let mut attach: Option<bool> = None;
         let mut ledger = false;
+        let mut collation = None;
         while !matches!(self.peek(), Token::Eof | Token::Semicolon | Token::Go) {
             ledger |= depth == 0 && Self::ledger_on(&self.toks[self.pos..]);
             match self.peek() {
                 Token::LParen => depth += 1,
                 Token::RParen => depth = depth.saturating_sub(1),
+                Token::Collate if depth == 0 => {
+                    options.push(format!("{:?}", self.advance()));
+                    options.push(format!("{:?}", self.peek()));
+                    collation = Some(self.expect_ident()?);
+                    continue;
+                }
                 // C2: COMPATIBILITY_LEVEL não é opção de CREATE DATABASE (só de ALTER DATABASE) => 102 nele.
                 // https://learn.microsoft.com/en-us/sql/t-sql/statements/create-database-transact-sql?view=sql-server-ver17
                 Token::Ident(s) if depth == 0 && s.eq_ignore_ascii_case("compatibility_level") => {
@@ -2689,12 +2740,13 @@ impl Parser {
             }
             options.push(format!("{:?}", self.advance()));
         }
-        if ledger {
-            return Ok(Self::ledger_unsupported(&format!("CREATE DATABASE '{name}'")));
+        // ponytail: LEDGER com FOR ATTACH é recusado já no parser; a AST do ATTACH não guarda a opção.
+        if ledger && attach.is_some() {
+            return Ok(self.broker_unsupported("FOR ATTACH WITH LEDGER = ON"));
         }
         match attach {
             Some(rebuild_log) => Ok(Statement::AttachDatabase { name, files, rebuild_log }),
-            None => Ok(Statement::CreateDatabase { name, options }),
+            None => Ok(Statement::CreateDatabase { name, options, ledger, collation }),
         }
     }
 
@@ -2703,21 +2755,21 @@ impl Parser {
         let name = self.parse_object_name()?;
         self.inline_indexes.clear();
         self.temporal_seen = false;
-        self.ledger_seen = false;
+        self.ledger = None;
         let (columns, constraints) = self.parse_table_elements()?;
         let idxs = std::mem::take(&mut self.inline_indexes);
         // W1: `ON [PRIMARY]`, `TEXTIMAGE_ON [PRIMARY]`, `WITH (...)` are accepted and ignored
         self.skip_storage_options()?;
-        if std::mem::take(&mut self.ledger_seen) {
-            return Ok(Self::ledger_unsupported(&format!("CREATE TABLE '{}'", name.full_name())));
-        }
-        if std::mem::take(&mut self.temporal_seen) {
+        let ledger = self.ledger.take();
+        // Com LEDGER = ON, versionamento e período fazem parte da tabela ledger atualizável.
+        if std::mem::take(&mut self.temporal_seen) && ledger.as_ref().is_none_or(|options| options.disabled) {
             return Ok(Self::temporal_unsupported(&format!("CREATE TABLE '{}' with PERIOD FOR SYSTEM_TIME / SYSTEM_VERSIONING", name.full_name())));
         }
         let create = Statement::CreateTable {
             name: name.clone(),
             columns,
             constraints,
+            ledger,
         };
         if idxs.is_empty() {
             return Ok(create);
@@ -2728,6 +2780,7 @@ impl Parser {
             v.push(Statement::CreateIndex {
                 unique: false,
                 clustered,
+                drop_existing: false,
                 name: iname,
                 table: name.clone(),
                 columns: cols,
@@ -2815,27 +2868,30 @@ impl Parser {
             self.advance();
             let expr = self.parse_expr()?;
             let persisted = self.consume_if(&Token::Persisted);
-            let constraints = self.parse_column_constraints()?;
+            let (constraints, generated) = self.parse_column_constraints()?;
             return Ok(ColumnDef {
                 name,
                 data_type: None,
                 computed: Some(ComputedColumn { expr, persisted }),
                 constraints,
+                generated,
             });
         }
 
         let data_type = self.parse_data_type()?;
-        let constraints = self.parse_column_constraints()?;
+        let (constraints, generated) = self.parse_column_constraints()?;
         Ok(ColumnDef {
             name,
             data_type: Some(data_type),
             computed: None,
             constraints,
+            generated,
         })
     }
 
-    fn parse_column_constraints(&mut self) -> CasResult<Vec<ColumnConstraint>> {
+    fn parse_column_constraints(&mut self) -> CasResult<(Vec<ColumnConstraint>, Option<LedgerGenerated>)> {
         let mut constraints = Vec::new();
+        let mut generated = None;
         loop {
             match self.peek() {
                 Token::Comma | Token::RParen | Token::Semicolon | Token::Eof => break,
@@ -2855,6 +2911,10 @@ impl Parser {
                     self.advance();
                     self.advance();
                     self.expect(&Token::As)?;
+                    if self.broker_is("transaction_id") || self.broker_is("sequence_number") {
+                        generated = Some(self.parse_ledger_generated()?);
+                        continue;
+                    }
                     self.advance(); // ROW
                     self.advance(); // START | END
                     if matches!(self.peek(), Token::Ident(h) if h.eq_ignore_ascii_case("hidden")) {
@@ -2888,7 +2948,7 @@ impl Parser {
                 }
             }
         }
-        Ok(constraints)
+        Ok((constraints, generated))
     }
 
     fn parse_single_column_constraint(&mut self) -> CasResult<ColumnConstraint> {
@@ -3197,12 +3257,12 @@ impl Parser {
             None
         };
 
-        // W1: `WITH (...)`, `ON [PRIMARY]` accepted and ignored
-        self.skip_storage_options()?;
+        let drop_existing = self.storage_options()?;
 
         Ok(Statement::CreateIndex {
             unique,
             clustered,
+            drop_existing,
             name,
             table,
             columns,
@@ -3227,7 +3287,7 @@ impl Parser {
             }
             self.expect(&Token::RParen)?;
         }
-        self.skip_routine_with_options(); // PAR: `WITH SCHEMABINDING, ENCRYPTION, VIEW_METADATA`
+        self.parse_routine_with_options(false)?; // PAR: `WITH SCHEMABINDING, ENCRYPTION, VIEW_METADATA`
         self.expect(&Token::As)?;
         let query = Box::new(self.parse_query()?);
         // PAR: `WITH CHECK OPTION` no fim da view (aceito; sem verificação)
@@ -3322,9 +3382,13 @@ impl Parser {
     }
 
     fn parse_routine_body(&mut self) -> CasResult<Vec<Statement>> {
-        if matches!(self.peek(), Token::Begin)
-            && !matches!(self.peek_at(1), Token::Tran | Token::Transaction)
-        {
+        // Só `BEGIN ... END` envolve o corpo inteiro. `BEGIN TRY`, `BEGIN TRAN`, `BEGIN DIALOG` e
+        // `BEGIN CONVERSATION TIMER` são o primeiro comando de um corpo que continua até GO.
+        let starts_statement = matches!(self.peek_at(1), Token::Tran | Token::Transaction | Token::Try)
+            || matches!(self.peek_at(1), Token::Ident(s) if s.eq_ignore_ascii_case("distributed"))
+                && matches!(self.peek_at(2), Token::Tran | Token::Transaction)
+            || self.is_broker_begin(1);
+        if matches!(self.peek(), Token::Begin) && !starts_statement {
             let stmt = self.parse_begin()?;
             match stmt {
                 Statement::Block(stmts) => Ok(stmts),
@@ -3349,6 +3413,12 @@ impl Parser {
         }
     }
 
+    fn parse_routine_implementation(&mut self) -> CasResult<(Vec<Statement>, Option<ExternalName>)> {
+        let external = self.parse_external_name()?;
+        let body = if external.is_some() { Vec::new() } else { self.parse_routine_body()? };
+        Ok((body, external))
+    }
+
     fn parse_create_procedure(&mut self, or_alter: bool) -> CasResult<Statement> {
         self.advance(); // PROCEDURE or PROC
         let name = self.parse_object_name()?;
@@ -3357,14 +3427,15 @@ impl Parser {
         } else {
             self.parse_proc_params(false)?
         };
-        self.skip_routine_with_options();
+        self.parse_routine_with_options(false)?;
         self.expect(&Token::As)?;
-        let body = self.parse_routine_body()?;
+        let (body, external) = self.parse_routine_implementation()?;
         Ok(Statement::CreateProcedure {
             or_alter,
             name,
             params,
             body,
+            external,
         })
     }
 
@@ -3376,7 +3447,11 @@ impl Parser {
 
         let returns = if matches!(self.peek(), Token::Table) {
             self.advance();
-            FunctionReturn::Table
+            if matches!(self.peek(), Token::LParen) {
+                self.parse_clr_table_return()?
+            } else {
+                FunctionReturn::Table
+            }
         } else if matches!(self.peek(), Token::Ident(s) if s.starts_with('@')) {
             let var_name = self.expect_var_name()?;
             self.expect(&Token::Table)?;
@@ -3390,14 +3465,24 @@ impl Parser {
             FunctionReturn::Scalar(self.parse_data_type()?)
         };
 
-        self.skip_routine_with_options();
+        let null_on_null_input = self.parse_routine_with_options(true)?;
+        if matches!(returns, FunctionReturn::ClrTable { .. }) && self.consume_if(&Token::Order) {
+            self.parse_clr_table_order()?;
+        }
         self.expect(&Token::As)?;
-        let body = if matches!(returns, FunctionReturn::Table)
-            && !matches!(self.peek(), Token::Begin)
-        {
-            vec![self.parse_inline_tvf_return()?]
-        } else {
-            self.parse_routine_body()?
+        let external = self.parse_external_name()?;
+        let body = match (&returns, &external) {
+            (FunctionReturn::ClrTable { .. }, None) => {
+                return Err(self.error("RETURNS TABLE (columns) requires EXTERNAL NAME"));
+            }
+            (FunctionReturn::Table | FunctionReturn::TableVar { .. }, Some(_)) => {
+                return Err(self.error("EXTERNAL NAME requires column definitions for RETURNS TABLE"));
+            }
+            (_, Some(_)) => Vec::new(),
+            (FunctionReturn::Table, None) if !matches!(self.peek(), Token::Begin) => {
+                vec![self.parse_inline_tvf_return()?]
+            }
+            _ => self.parse_routine_body()?,
         };
         Ok(Statement::CreateFunction {
             or_alter,
@@ -3405,6 +3490,8 @@ impl Parser {
             params,
             returns,
             body,
+            external,
+            null_on_null_input,
         })
     }
 
@@ -3480,7 +3567,7 @@ impl Parser {
 
     fn parse_create_trigger(&mut self, or_alter: bool) -> CasResult<Statement> {
         let (name, table, timing, events) = self.parse_trigger_header()?;
-        let body = self.parse_routine_body()?;
+        let (body, external) = self.parse_routine_implementation()?;
         Ok(Statement::CreateTrigger {
             or_alter,
             name,
@@ -3488,6 +3575,7 @@ impl Parser {
             timing,
             events,
             body,
+            external,
         })
     }
 
@@ -3636,6 +3724,8 @@ impl Parser {
 
     fn parse_alter(&mut self) -> CasResult<Statement> {
         match self.peek() {
+            Token::Ident(_) if self.is_broker_ddl() => self.parse_broker_ddl("ALTER"),
+            Token::Ident(_) if self.broker_is("assembly") => self.parse_alter_assembly(),
             // PAR: `ALTER DATABASE SCOPED CONFIGURATION [FOR SECONDARY] SET|CLEAR ...` (SSMS envia ao criar banco): aceito e ignorado.
             // ponytail: sys.database_scoped_configurations segue vazio; persistir quando o otimizador usar MAXDOP etc.
             Token::Database
@@ -3679,17 +3769,26 @@ impl Parser {
                 self.advance();
                 let name = self.expect_ident()?;
                 self.expect(&Token::Transfer)?;
+                let mut is_type = false;
+                if matches!(self.peek_at(1), Token::ColonColon) {
+                    let class = Self::token_to_display_str(self.peek().clone());
+                    is_type = class.eq_ignore_ascii_case("type");
+                    if is_type || class.eq_ignore_ascii_case("object") {
+                        self.advance();
+                        self.advance();
+                    }
+                }
                 let transfer = self.parse_object_name()?;
-                Ok(Statement::AlterSchema { name, transfer })
+                Ok(Statement::AlterSchema { name, transfer, is_type })
             }
             Token::Procedure | Token::Proc => {
                 let Statement::CreateProcedure {
-                    name, params, body, ..
+                    name, params, body, external, ..
                 } = self.parse_create_procedure(false)?
                 else {
                     unreachable!()
                 };
-                Ok(Statement::AlterProcedure { name, params, body })
+                Ok(Statement::AlterProcedure { name, params, body, external })
             }
             Token::Function => {
                 let Statement::CreateFunction {
@@ -3697,6 +3796,8 @@ impl Parser {
                     params,
                     returns,
                     body,
+                    external,
+                    null_on_null_input,
                     ..
                 } = self.parse_create_function(false)?
                 else {
@@ -3707,17 +3808,20 @@ impl Parser {
                     params,
                     returns,
                     body,
+                    external,
+                    null_on_null_input,
                 })
             }
             Token::Trigger => {
                 let (name, table, timing, events) = self.parse_trigger_header()?;
-                let body = self.parse_routine_body()?;
+                let (body, external) = self.parse_routine_implementation()?;
                 Ok(Statement::AlterTrigger {
                     name,
                     table,
                     timing,
                     events,
                     body,
+                    external,
                 })
             }
             Token::Login => self.parse_alter_login(),
@@ -3741,24 +3845,29 @@ impl Parser {
             // SEC: ALTER MASTER KEY / CERTIFICATE / SYMMETRIC KEY
             Token::Ident(s) if Self::is_crypto_kind_word(s) => self.parse_crypto_ddl("ALTER"),
             Token::Sequence => self.parse_alter_sequence(),
-            // Só o banco tem dono: nas outras classes o comando é aceito, e quem executa avisa que não teve efeito.
+            // Só o banco e o schema têm dono trocado: nas outras classes o comando é aceito, e quem executa avisa que não teve efeito.
             Token::Authorization => {
                 self.advance();
-                if !matches!((self.peek(), self.peek_at(1), self.peek_at(2)), (Token::On, Token::Database, Token::ColonColon)) {
-                    self.skip_to_statement_end();
-                    return Ok(Statement::AlterAuthorization { database: None, owner: String::new() });
-                }
+                let on_schema = match (self.peek(), self.peek_at(1), self.peek_at(2)) {
+                    (Token::On, Token::Database, Token::ColonColon) => false,
+                    (Token::On, Token::Schema, Token::ColonColon) => true,
+                    _ => {
+                        self.skip_to_statement_end();
+                        return Ok(Statement::AlterAuthorization { database: None, schema: None, owner: String::new() });
+                    }
+                };
                 self.advance();
                 self.advance();
                 self.advance();
-                let database = self.expect_ident_any()?;
+                let securable = self.expect_ident_any()?;
                 self.expect(&Token::To)?;
                 let mut owner = self.expect_ident_any()?;
                 if owner.eq_ignore_ascii_case("schema") && matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("owner")) {
                     self.advance();
                     owner.push_str(" OWNER");
                 }
-                Ok(Statement::AlterAuthorization { database: Some(database), owner })
+                let (database, schema) = if on_schema { (None, Some(securable)) } else { (Some(securable), None) };
+                Ok(Statement::AlterAuthorization { database, schema, owner })
             }
             other => Err(self.error(format!("unsupported ALTER target: {:?}", other))),
         }
@@ -3893,12 +4002,22 @@ impl Parser {
         }
         // PAR: `SET (LOCK_ESCALATION = ..., SYSTEM_VERSIONING = ...)` e `SWITCH [PARTITION n] TO t ...`:
         // aceitos como no-op (sem partições / tabelas temporais no motor). ponytail: SWITCH não move linhas.
-        if matches!(self.peek(), Token::Set)
-            || matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("switch"))
-        {
-            self.advance();
+        if self.broker_eat("switch") {
+            while !matches!(self.peek(), Token::To | Token::Semicolon | Token::Go | Token::Eof) { self.advance(); }
+            self.expect(&Token::To)?;
+            actions.push(AlterTableAction::Switch(self.parse_object_name()?));
             self.skip_to_statement_end();
-            actions.push(AlterTableAction::Rebuild);
+            return Ok(Statement::AlterTable { name, actions });
+        }
+        if matches!(self.peek(), Token::Set) {
+            self.advance();
+            let start = self.pos;
+            self.skip_to_statement_end();
+            actions.push(if self.sets_ledger(start) {
+                AlterTableAction::SetLedger
+            } else if self.toks[start..self.pos].iter().any(|token| matches!(&token.token, Token::Ident(value) if value.eq_ignore_ascii_case("system_versioning"))) {
+                AlterTableAction::SetSystemVersioning
+            } else { AlterTableAction::SetOptions });
             return Ok(Statement::AlterTable { name, actions });
         }
 
@@ -3929,7 +4048,15 @@ impl Parser {
                         });
                     } else {
                         self.consume_if(&Token::Column);
-                        actions.push(AlterTableAction::AddColumn(self.parse_column_def()?));
+                        let column = self.parse_column_def()?;
+                        let with_values = matches!(self.peek(), Token::With) && matches!(self.peek_at(1), Token::Values);
+                        let has_default = column.constraints.iter().any(|c| match c {
+                            ColumnConstraint::Named { constraint, .. } => matches!(**constraint, ColumnConstraint::Default(_)),
+                            other => matches!(other, ColumnConstraint::Default(_)),
+                        });
+                        if with_values && !has_default { return Err(self.error("WITH VALUES requires a DEFAULT")); }
+                        if with_values { self.advance(); self.advance(); }
+                        actions.push(AlterTableAction::AddColumn { column, with_values });
                     }
                     if matches!(self.peek(), Token::Comma) {
                         self.advance();
@@ -4046,6 +4173,9 @@ impl Parser {
 
     fn parse_drop(&mut self) -> CasResult<Statement> {
         match self.peek() {
+            Token::Ident(_) if self.is_broker_ddl() => self.parse_broker_ddl("DROP"),
+            Token::Ident(_) if self.broker_is("assembly") => self.parse_drop_assembly(),
+            Token::Ident(_) if self.broker_is("aggregate") => self.parse_drop_aggregate(),
             Token::Database => {
                 self.advance();
                 let if_exists = self.parse_if_exists()?;
@@ -4253,6 +4383,17 @@ impl Parser {
         // SET @var = expr (or +=, -=, etc.)
         if matches!(self.peek(), Token::Ident(s) if s.starts_with('@')) {
             let name = self.expect_var_name()?;
+            if self.consume_if(&Token::Dot) {
+                let member = self.expect_ident_any()?;
+                let receiver = Expr::Variable(name.clone());
+                let value = if matches!(self.peek(), Token::LParen) {
+                    expr::udt_member_expr("mutate", member, receiver, self.parse_paren_expr_list()?)
+                } else {
+                    self.expect(&Token::Eq)?;
+                    expr::udt_member_expr("set", member, receiver, vec![self.parse_expr()?])
+                };
+                return Ok(Statement::SetVariable { name, op: AssignOp::Eq, value });
+            }
             let op = self.parse_assign_op().ok_or_else(|| {
                 self.error(format!("expected assignment operator after {}", name))
             })?;
@@ -4451,15 +4592,19 @@ impl Parser {
             return Ok(Statement::BeginTran { name });
         }
 
+        if self.is_broker_begin(0) {
+            return self.parse_broker_begin();
+        }
+
         // BEGIN TRY ... END TRY BEGIN CATCH ... END CATCH
         if matches!(self.peek(), Token::Try) {
             self.advance();
             let mut try_body = Vec::new();
-            while !matches!(self.peek(), Token::End | Token::Eof) {
+            while !self.at_block_end() {
                 while matches!(self.peek(), Token::Semicolon) {
                     self.advance();
                 }
-                if matches!(self.peek(), Token::End | Token::Eof) {
+                if self.at_block_end() {
                     break;
                 }
                 self.line_marker(&mut try_body); // RT:
@@ -4476,11 +4621,11 @@ impl Parser {
             self.expect(&Token::Begin)?;
             self.expect(&Token::Catch)?;
             let mut catch_body = Vec::new();
-            while !matches!(self.peek(), Token::End | Token::Eof) {
+            while !self.at_block_end() {
                 while matches!(self.peek(), Token::Semicolon) {
                     self.advance();
                 }
-                if matches!(self.peek(), Token::End | Token::Eof) {
+                if self.at_block_end() {
                     break;
                 }
                 self.line_marker(&mut catch_body); // RT:
@@ -4499,11 +4644,11 @@ impl Parser {
 
         // BEGIN ... END block
         let mut stmts = Vec::new();
-        while !matches!(self.peek(), Token::End | Token::Eof) {
+        while !self.at_block_end() {
             while matches!(self.peek(), Token::Semicolon) {
                 self.advance();
             }
-            if matches!(self.peek(), Token::End | Token::Eof) {
+            if self.at_block_end() {
                 break;
             }
             self.line_marker(&mut stmts); // RT:
@@ -4644,7 +4789,7 @@ impl Parser {
     fn parse_inline_tvf_return(&mut self) -> CasResult<Statement> {
         if matches!(self.peek(), Token::Return) && matches!(self.peek_at(1), Token::Select | Token::With) {
             self.advance(); // RETURN
-            return Ok(Statement::Return(Some(Expr::Subquery(Box::new(self.parse_query()?)))));
+            return Ok(Statement::Return(Some(Expr::Subquery(std::sync::Arc::new(self.parse_subquery()?)))));
         }
         self.parse_return()
     }
@@ -5130,7 +5275,14 @@ impl Parser {
         let on_object = if matches!(self.peek(), Token::On) {
             self.advance();
             // Optional securable class prefix like OBJECT::dbo.t or SCHEMA::dbo
-            if matches!(self.peek_at(1), Token::ColonColon) {
+            if Self::token_to_display_str(self.peek().clone()).eq_ignore_ascii_case("MESSAGE")
+                && Self::token_to_display_str(self.peek_at(1).clone()).eq_ignore_ascii_case("TYPE")
+                && matches!(self.peek_at(2), Token::ColonColon) {
+                self.advance();
+                self.advance();
+                self.advance();
+                class = Some("MESSAGE TYPE".into());
+            } else if matches!(self.peek_at(1), Token::ColonColon) {
                 class = Some(Self::token_to_display_str(self.advance()).to_ascii_uppercase());
                 self.advance();
             }
@@ -5554,26 +5706,39 @@ impl Parser {
     /// W1: accept and ignore index/constraint storage options: `WITH (...)`, `ON [filegroup]`,
     /// `ON ps(col)`, `TEXTIMAGE_ON x`, `FILESTREAM_ON x`.
     fn skip_storage_options(&mut self) -> CasResult<()> {
+        self.storage_options().map(|_| ())
+    }
+
+    fn storage_options(&mut self) -> CasResult<bool> {
+        let mut drop_existing = false;
         loop {
             match self.peek().clone() {
                 Token::With if matches!(self.peek_at(1), Token::Ident(s) if s.eq_ignore_ascii_case("ledger"))
                     && matches!(self.peek_at(2), Token::Eq) && matches!(self.peek_at(3), Token::On | Token::Off) => {
                     self.advance();
-                    self.ledger_seen |= Self::ledger_on(&self.toks[self.pos..]);
-                    self.advance();
-                    self.advance();
-                    self.advance();
-                    if matches!(self.peek(), Token::LParen) {
-                        self.skip_balanced_parens()?;
-                    }
+                    self.ledger = self.parse_ledger_option()?;
                 }
                 Token::With if matches!(self.peek_at(1), Token::LParen) => {
                     self.advance();
                     let start = self.pos;
                     self.skip_balanced_parens()?;
                     let end = self.pos;
+                    let mut depth = 0;
+                    for (offset, token) in self.toks[start..end].iter().enumerate() {
+                        match &token.token {
+                            Token::LParen => depth += 1,
+                            Token::RParen => depth -= 1,
+                            Token::Ident(name) if depth == 1 && name.eq_ignore_ascii_case("drop_existing") => {
+                                let pos = start + offset;
+                                if self.toks.get(pos + 1).is_some_and(|token| matches!(token.token, Token::Eq)) {
+                                    drop_existing = self.toks.get(pos + 2).is_some_and(|token| matches!(token.token, Token::On));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     self.note_system_versioning(start, end); // PAR
-                    self.ledger_seen |= self.toks[start..end].windows(3).any(Self::ledger_on);
+                    self.scan_table_ledger(start, end)?;
                 }
                 // PAR: opção legada sem parênteses: `WITH IGNORE_DUP_KEY`, `WITH PAD_INDEX, FILLFACTOR = 80`
                 // (não confundir com CTE `WITH nome AS (...)` / `WITH nome (cols) AS`).
@@ -5584,10 +5749,14 @@ impl Parser {
                 {
                     self.advance();
                     loop {
-                        self.advance(); // nome
+                        let option = self.advance();
+                        let replace = matches!(option, Token::Ident(name) if name.eq_ignore_ascii_case("drop_existing"));
                         if matches!(self.peek(), Token::Eq) {
                             self.advance();
-                            self.advance();
+                            let value = self.advance();
+                            if replace { drop_existing = matches!(value, Token::On); }
+                        } else if replace {
+                            drop_existing = true;
                         }
                         if matches!(self.peek(), Token::Comma) {
                             self.advance();
@@ -5616,25 +5785,43 @@ impl Parser {
                 _ => break,
             }
         }
-        Ok(())
+        Ok(drop_existing)
     }
 
-    /// W1: `WITH ENCRYPTION, RECOMPILE, SCHEMABINDING, EXECUTE AS OWNER` before `AS` in a routine header (ignored).
-    fn skip_routine_with_options(&mut self) {
-        if !matches!(self.peek(), Token::With) {
-            return;
+    /// Lê a opção de entrada NULL da função; as outras opções continuam aceitas e ignoradas.
+    fn parse_routine_with_options(&mut self, function: bool) -> CasResult<bool> {
+        if !self.consume_if(&Token::With) {
+            return Ok(false);
         }
+        let mut null_on_null_input = false;
         let mut prev_exec = false;
+        let mut option_start = true;
         loop {
             match self.peek() {
                 Token::Eof => break,
                 Token::As if !prev_exec => break,
+                Token::Order if function => break,
+                _ if function && option_start && (self.broker_is("returns") || self.broker_is("called")) => {
+                    null_on_null_input = self.consume_if(&Token::Returns);
+                    if null_on_null_input {
+                        self.expect(&Token::Null)?;
+                    } else {
+                        self.broker_expect("called")?;
+                    }
+                    self.expect(&Token::On)?;
+                    self.expect(&Token::Null)?;
+                    self.broker_expect("input")?;
+                    option_start = false;
+                    prev_exec = false;
+                }
                 t => {
                     prev_exec = matches!(t, Token::Exec | Token::Execute);
+                    option_start = matches!(t, Token::Comma);
                     self.advance();
                 }
             }
         }
+        Ok(null_on_null_input)
     }
 
     fn parse_cursor_name(&mut self) -> CasResult<String> {
@@ -5923,7 +6110,7 @@ impl Parser {
                         for_clause: None,
                         max_recursion: None,
                     };
-                    *expr = Expr::Subquery(Box::new(sub));
+                    *expr = Expr::Subquery(std::sync::Arc::new(sub));
                 }
             }
         }

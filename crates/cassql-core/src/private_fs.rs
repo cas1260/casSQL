@@ -32,12 +32,39 @@ pub fn create_private_dir(path: &Path) -> io::Result<()> {
 /// Retira o acesso de usuários comuns. Uma DACL já protegida contra herança é escolha do administrador e fica como está.
 /// Volume sem ACL (FAT, alguns compartilhamentos) não impede o funcionamento: fica o aviso no log.
 pub fn protect(path: &Path) {
-    #[cfg(windows)]
-    if let Err(error) = windows::protect(path) {
+    if let Err(error) = try_protect(path) {
         tracing::warn!(path = %path.display(), %error, "Não foi possível restringir o acesso ao arquivo ou pasta");
     }
+}
+
+/// Como `protect`, mas o chamador decide o que fazer se a proteção falhar.
+pub fn try_protect(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    return windows::protect(path);
     #[cfg(not(windows))]
-    let _ = path;
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+/// Remove concessões a AppContainers da pasta e dos arquivos existentes antes de iniciar o CLR.
+#[cfg(windows)]
+pub fn protect_from_appcontainers(root: &Path) -> io::Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    if root.parent().is_none() { return Err(io::ErrorKind::InvalidInput.into()); }
+    let mut pending = vec![root.to_owned()];
+    while let Some(path) = pending.pop() {
+        let metadata = std::fs::symlink_metadata(&path)?;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Dados ou logs do CLR contêm ponto de nova análise."));
+        }
+        windows::remove_appcontainers(&path)?;
+        if metadata.is_dir() {
+            for entry in std::fs::read_dir(path)? { pending.push(entry?.path()); }
+        }
+    }
+    Ok(())
 }
 
 /// Usuários comuns têm acesso (`write`: acesso de escrita) pela DACL? Sempre `false` fora do Windows.
@@ -167,14 +194,31 @@ mod windows {
         flags.as_bytes().chunks(2).filter(|flag| *flag != b"ID").map(|flag| String::from_utf8_lossy(flag)).collect()
     }
 
+    fn appcontainer_grant(ace: &Ace<'_>) -> bool {
+        ace.kind == "A" && matches!(ace.trustee, "AC" | "S-1-15-2-1" | "S-1-15-2-2")
+    }
+
+    pub fn remove_appcontainers(path: &Path) -> io::Result<()> {
+        let dacl = read_dacl(path)?;
+        let (_, aces) = parse(&dacl)?;
+        remove_appcontainer_grants(path, &aces)
+    }
+
+    fn remove_appcontainer_grants(path: &Path, aces: &[Ace<'_>]) -> io::Result<()> {
+        if !aces.iter().any(appcontainer_grant) { return Ok(()); }
+        let mut sddl = String::from("D:P");
+        for ace in aces.iter().filter(|ace| !appcontainer_grant(ace)) {
+            sddl += &format!("({};{};{};;;{})", ace.kind, inheritable(ace.flags), ace.rights, ace.trustee);
+        }
+        write_dacl(path, &sddl)
+    }
+
     pub fn protect(path: &Path) -> io::Result<()> {
         let current = read_dacl(path)?;
         let (protected, aces) = parse(&current)?;
-        if protected {
-            return Ok(());
-        }
+        if protected { return remove_appcontainer_grants(path, &aces); }
         let mut sddl = String::from("D:P");
-        for ace in aces.iter().filter(|ace| ace.kind == "D" || !(broad(ace.trustee) || matches!(ace.trustee, "SY" | "BA" | "OW"))) {
+        for ace in aces.iter().filter(|ace| !appcontainer_grant(ace) && (ace.kind == "D" || !(broad(ace.trustee) || matches!(ace.trustee, "SY" | "BA" | "OW")))) {
             sddl += &format!("({};{};{};;;{})", ace.kind, inheritable(ace.flags), ace.rights, ace.trustee);
         }
         let flags = if path.is_dir() { "OICI" } else { "" };

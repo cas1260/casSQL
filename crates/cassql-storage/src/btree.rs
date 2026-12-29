@@ -269,6 +269,35 @@ impl BTreeNode {
         }
     }
 
+    fn try_for_each(&self, lower: Option<&[u8]>, upper: Option<&[u8]>,
+        f: &mut impl FnMut(&[u8], RowId) -> CasResult<()>,
+    ) -> CasResult<()> {
+        match self {
+            BTreeNode::Leaf { keys, values } => {
+                if keys.len() != values.len() || keys.windows(2).any(|pair| pair[0] >= pair[1]) || values.iter().any(Vec::is_empty) {
+                    return Err(CasError::Storage("Folha de índice inválida.".into()));
+                }
+                for (key, rows) in keys.iter().zip(values) {
+                    if lower.is_some_and(|min| key.as_slice() < min) || upper.is_some_and(|max| key.as_slice() >= max) {
+                        return Err(CasError::Storage("Chave fora dos limites do ramo de índice.".into()));
+                    }
+                    for rid in rows { f(key, *rid)?; }
+                }
+            }
+            BTreeNode::Internal { keys, children } => {
+                if keys.len() + 1 != children.len() || keys.windows(2).any(|pair| pair[0] >= pair[1]) {
+                    return Err(CasError::Storage("Ramo de índice inválido.".into()));
+                }
+                for (i, child) in children.iter().enumerate() {
+                    let min = i.checked_sub(1).map(|i| keys[i].as_slice()).or(lower);
+                    let max = keys.get(i).map(Vec::as_slice).or(upper);
+                    child.try_for_each(min, max, f)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn repeated_keys(&self) -> usize {
         match self {
             BTreeNode::Leaf { values, .. } => values.iter().filter(|rows| rows.len() > 1).count(),
@@ -552,6 +581,10 @@ impl BTreeIndex {
     /// Cada entrada, com a chave codificada, na ordem do índice.
     pub fn for_each(&self, f: &mut dyn FnMut(&[u8], RowId)) {
         self.root.for_each(f);
+    }
+
+    pub(crate) fn try_for_each(&self, mut f: impl FnMut(&[u8], RowId) -> CasResult<()>) -> CasResult<()> {
+        self.root.try_for_each(None, None, &mut f)
     }
 
     /// Chaves com mais de uma linha.

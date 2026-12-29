@@ -350,8 +350,13 @@ impl StateMachine {
                 let mut membership = manifest.meta.last_membership.clone();
                 let mut candidate = applier.prepare_recovery(image.file.try_clone()?, epoch(boundary))?;
                 let id = logs.replay_recovery(boundary, applied, progress.applying, |entry| {
-                    let payload = match &entry.payload { EntryPayload::Normal(Payload::Sql(payload)) => Some(payload.as_slice()), _ => None };
-                    candidate.apply(entry.log_id.index, epoch(entry.log_id), payload);
+                    let index = entry.log_id.index;
+                    let epoch = epoch(entry.log_id);
+                    match &entry.payload {
+                        EntryPayload::Normal(Payload::Sql(payload)) => candidate.apply(index, epoch, Some(payload)),
+                        EntryPayload::Normal(Payload::SqlV2 { sql_v2 }) => candidate.apply_sql_v2(index, epoch, sql_v2)?,
+                        _ => candidate.apply(index, epoch, None),
+                    }
                     match entry.payload {
                         EntryPayload::Membership(config) => membership = StoredMembershipOf::<Types>::new(Some(entry.log_id), config),
                         EntryPayload::Normal(Payload::ReplaceNode(record)) if candidate.authorize_replacement(&record.operator) => {
@@ -580,6 +585,7 @@ impl StateMachine {
             write_metadata(&path, &cipher, STATE_AAD, &next)?;
             match entry.payload {
                 EntryPayload::Normal(Payload::Sql(payload)) => applier.apply_committed(index, epoch, Some(&payload)),
+                EntryPayload::Normal(Payload::SqlV2 { sql_v2 }) => applier.apply_sql_v2(index, epoch, &sql_v2),
                 EntryPayload::Normal(Payload::ReplaceNode(record)) => {
                     applier.apply_committed(index, epoch, None);
                     if applier.authorize_replacement(&record.operator) {
@@ -767,6 +773,33 @@ mod tests {
         transition(&mut records, Some(&done), &released);
         transition(&mut records, Some(&done), &released);
         assert_eq!(records[&id], released);
+    }
+
+    #[tokio::test]
+    async fn entrada_sql_v2_repetida_nao_reaplica_o_indice() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Applied(AtomicUsize);
+        impl Applier for Applied {
+            fn apply(&self, _index: u64, _payload: &[u8]) { unreachable!(); }
+            fn apply_sql_v2(&self, index: u64, _epoch: LeaderEpoch, _payload: &[u8]) {
+                assert_eq!(index, self.0.fetch_add(1, Ordering::SeqCst) as u64);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("cassql_v2_repeat_{}", Uuid::new_v4()));
+        let (release, _) = tokio::sync::oneshot::channel();
+        let directory = Arc::new(DirectoryLock::open(&dir, release).unwrap());
+        let cipher = Arc::new(Aes256GcmCipher::generate());
+        directory.bootstrap(1, &cipher).unwrap();
+        let applier = Arc::new(Applied(AtomicUsize::new(0)));
+        let mut state = StateMachine::open(directory, cipher, applier.clone()).unwrap();
+        let vote = Vote::new_committed(1, 1);
+        let entry = Entry { log_id: LogId::new(vote.leader_id().to_committed(), 0),
+            payload: EntryPayload::Normal(Payload::SqlV2 { sql_v2: Vec::new() }) };
+        state.apply_entry(entry.clone()).await.unwrap();
+        assert!(state.apply_entry(entry).await.is_err());
+        assert_eq!(applier.0.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

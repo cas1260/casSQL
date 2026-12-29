@@ -3,6 +3,11 @@ use crate::Parser;
 use cassql_core::CasResult;
 use cassql_sql_lexer::Token;
 
+pub(crate) fn udt_member_expr(kind: &str, member: String, target: Expr, args: Vec<Expr>) -> Expr {
+    Expr::Function { name: ObjectName::from_parts(vec![format!("\u{1}udt:{kind}"), member]), distinct: false,
+        args: std::iter::once(target).chain(args).map(FunctionArg::Expr).collect(), over: None, within_group: Vec::new() }
+}
+
 impl Parser {
     /// Parse a full T-SQL expression following SQL Server operator precedence.
     pub fn parse_expr(&mut self) -> CasResult<Expr> {
@@ -53,7 +58,7 @@ impl Parser {
             if matches!(self.peek(), Token::Exists) {
                 self.advance();
                 self.expect(&Token::LParen)?;
-                let subquery = self.parse_query()?;
+                let subquery = self.parse_subquery()?;
                 self.expect(&Token::RParen)?;
                 return Ok(Expr::Exists {
                     subquery: Box::new(subquery),
@@ -138,7 +143,7 @@ impl Parser {
                             _ => unreachable!(),
                         };
                         self.expect(&Token::LParen)?;
-                        let subquery = self.parse_query()?;
+                        let subquery = self.parse_subquery()?;
                         self.expect(&Token::RParen)?;
                         expr = Expr::QuantifiedCompare {
                             left: Box::new(expr),
@@ -167,7 +172,7 @@ impl Parser {
             Token::In => {
                 self.expect(&Token::LParen)?;
                 if matches!(self.peek(), Token::Select | Token::With) {
-                    let subquery = self.parse_query()?;
+                    let subquery = self.parse_subquery()?;
                     self.expect(&Token::RParen)?;
                     Ok(Expr::InSubquery {
                         expr: Box::new(expr),
@@ -356,6 +361,12 @@ impl Parser {
                 let name = self.xml_method_at(0).unwrap();
                 self.advance();
                 expr = self.finish_xml_method(expr, &name)?;
+            } else if self.consume_if(&Token::Dot) {
+                let member = self.expect_ident_any()?;
+                let (kind, args) = if matches!(self.peek(), Token::LParen) {
+                    ("call", self.parse_paren_expr_list()?)
+                } else { ("get", Vec::new()) };
+                expr = udt_member_expr(kind, member, expr, args);
             } else {
                 break;
             }
@@ -436,6 +447,7 @@ impl Parser {
     }
 
     fn parse_next_value_for(&mut self) -> CasResult<Expr> {
+        self.check_next_value_for_subquery()?;
         self.advance();
         self.advance();
         self.advance();
@@ -453,6 +465,14 @@ impl Parser {
             over: None,
             within_group: Vec::new(),
         })
+    }
+
+    fn check_next_value_for_subquery(&self) -> CasResult<()> {
+        if self.in_subquery {
+            return Err(cassql_core::CasError::Sql { number: 11719, message:
+                "NEXT VALUE FOR não é permitido em subconsultas, CTEs ou tabelas derivadas.".into() });
+        }
+        Ok(())
     }
 
     pub(crate) fn parse_primary(&mut self) -> CasResult<Expr> {
@@ -525,7 +545,7 @@ impl Parser {
             Token::Exists => {
                 self.advance();
                 self.expect(&Token::LParen)?;
-                let subquery = self.parse_query()?;
+                let subquery = self.parse_subquery()?;
                 self.expect(&Token::RParen)?;
                 Ok(Expr::Exists {
                     subquery: Box::new(subquery),
@@ -540,9 +560,9 @@ impl Parser {
             Token::LParen => {
                 self.advance();
                 if matches!(self.peek(), Token::Select | Token::With) {
-                    let subquery = self.parse_query()?;
+                    let subquery = self.parse_subquery()?;
                     self.expect(&Token::RParen)?;
-                    Ok(Expr::Subquery(Box::new(subquery)))
+                    Ok(Expr::Subquery(std::sync::Arc::new(subquery)))
                 } else {
                     let e = self.parse_expr()?;
                     self.expect(&Token::RParen)?;
@@ -659,9 +679,11 @@ impl Parser {
                 }
                 parts.push(self.expect_ident_any()?);
             } else if matches!(self.peek(), Token::ColonColon) {
-                // Static method / scope call like geography::Point(...)
                 self.advance();
-                parts.push(self.expect_ident_any()?);
+                let member = self.expect_ident_any()?;
+                let args = self.parse_paren_expr_list()?;
+                let target = if parts.len() == 1 { Expr::Identifier(parts.remove(0)) } else { Expr::CompoundIdentifier(parts) };
+                return Ok(udt_member_expr("static", member, target, args));
             } else {
                 break;
             }
@@ -808,6 +830,9 @@ impl Parser {
     }
 
     pub(crate) fn parse_function_call(&mut self, name: ObjectName) -> CasResult<Expr> {
+        if name.parts.len() == 1 && name.name().eq_ignore_ascii_case("NEXT_VALUE_FOR") {
+            self.check_next_value_for_subquery()?;
+        }
         self.expect(&Token::LParen)?;
         if name.parts.len() == 1 {
             let up = name.name().to_ascii_uppercase();

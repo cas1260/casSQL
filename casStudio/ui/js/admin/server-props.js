@@ -100,6 +100,14 @@ function boolField(st, name, label) {
   return cb;
 }
 
+function clrGroup(st) {
+  const enabled = boolField(st, 'clr enabled', 'Habilitar Integração CLR');
+  if (!enabled) return null;
+  const strict = st.cfg.get('clr strict security');
+  return groupBox('Integração CLR', enabled,
+    strict ? checkbox('Segurança estrita do CLR (clr strict security, fixa)', strict.value === 1, { disabled: true }) : null);
+}
+
 const missing = (...names) => note(`Opções não disponíveis neste servidor: ${names.join(', ')}.`, 'warn');
 const hideNull = (arr) => arr.filter(Boolean);
 
@@ -143,7 +151,8 @@ function pageSecurity(st, g) {
       groupBox('Conformidade de servidor opcional', ...hideNull([boolField(st, 'c2 audit mode', 'Habilitar auditoria C2'),
         boolField(st, 'common criteria compliance enabled', 'Habilitar conformidade com os Critérios Comuns')]),
         note('Aviso: o casSQL apenas guarda estes valores; os recursos de auditoria C2 e Critérios Comuns não são implementados. Exigem reinicialização.', 'warn')),
-      ...hideNull([boolField(st, 'cross db ownership chaining', 'Habilitar encadeamento de propriedade entre bancos de dados')]));
+      ...hideNull([boolField(st, 'cross db ownership chaining', 'Habilitar encadeamento de propriedade entre bancos de dados'),
+        clrGroup(st)]));
   };
 }
 
@@ -256,6 +265,10 @@ export async function serverProperties(s, page) {
       onClick: async (d) => {
         const { changes, perms: ps } = plan();
         if (!changes.length && !ps.length) return true;
+        if (changes.some((c) => c.name.toLowerCase() === 'clr enabled' && c.to === 1)) {
+          const answer = await confirmBox('Código em C# de assemblies confiáveis passará a rodar no servidor, num processo isolado. Ligue somente se for usar.\n\nHabilitar a Integração CLR?', 'Integração CLR');
+          if (answer !== 'Sim') return false;
+        }
         d.setBusy(true);
         d.setStatus('Aplicando alterações...', 'busy');
         for (const b of splitGo(buildConfigSql(changes, st.get('show advanced options') ?? 0))) await studio.exec(s, b);

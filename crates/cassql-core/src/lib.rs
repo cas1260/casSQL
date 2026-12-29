@@ -10,6 +10,11 @@ pub use config::{ClusterConfig, ClusterMode, ClusterPeer, ServerConfig};
 pub use error::{CasError, CasResult};
 pub use ids::{DatabaseId, ObjectId, PageId, SessionId, TxnId, Lsn};
 
+pub fn sha256(bytes: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).into()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IsolationLevel {
     ReadUncommitted,

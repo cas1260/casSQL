@@ -1,13 +1,19 @@
 mod attach;
+pub mod broker;
+mod clr;
+pub mod ledger;
 pub mod eval;
 pub mod procedural;
+pub use broker::raft as broker_raft;
+pub use clr::raft as clr_raft;
+pub use ledger::verify as ledger_verify;
 pub mod query;
 pub mod sec; // SEC
 
 use crate::eval::{
     apply_assign_op, data_type_to_string, eval_bool, eval_expr, eval_predicate, expr_to_sql,
     parse_sql_type_str, preprocess_sql, preprocess_sql_with_catalog, resolve_object_with_synonym,
-    sql_value_eq_for_grouping, sql_value_group_key, ColumnBinding, RowContext,
+    sql_value_eq_for_grouping, sql_value_group_key, ColumnBinding, RowContext, unicode_type,
 };
 use crate::query::{eval_from_and_where, execute_query_top, execute_query_with_outer, QueryExecOutcome};
 use cassql_admin::AdminManager;
@@ -351,7 +357,15 @@ impl RecIdx {
     fn finish(&mut self, cat: &mut CatalogManager, wal: &mut WalManager, records: &[WalRecord], mut unreadable: BTreeSet<u64>) -> CasResult<()> {
         let mut rows = std::mem::take(&mut self.rows);
         let mut homeless = std::mem::take(&mut self.missing);
-        for (pid, (table, slots)) in page_histories(records, &unreadable) {
+        let after_cut = records.iter().rposition(|rec| rec.rtype == WalRecordType::PartialCut).map_or(0, |i| i + 1);
+        let mut rebuild = unreadable.clone();
+        if after_cut != 0 {
+            for pid in wal_page_references(&records[..after_cut])? {
+                rebuild.remove(&pid);
+            }
+        }
+        let since_cut = &records[after_cut..];
+        for (pid, (table, slots)) in page_histories(since_cut, &rebuild) {
             let known = rows.entry(table.to_string()).or_default();
             for (slot, row) in slots {
                 known.entry(RowId::new(pid, slot)).or_insert_with(|| row.map(<[u8]>::to_vec));
@@ -359,9 +373,9 @@ impl RecIdx {
             cat.storage().clear_page(pid)?;
             unreadable.remove(&pid);
         }
-        if !unreadable.is_empty() && logs_every_place(records) {
+        if !unreadable.is_empty() && logs_every_place(since_cut) {
             // Linha grande que perdeu uma das páginas dela: a última imagem no WAL a refaz inteira.
-            let last: BTreeMap<_, _> = records.iter().flat_map(row_changes).map(|(table, rid, row)| ((table, rid), row)).collect();
+            let last: BTreeMap<_, _> = since_cut.iter().flat_map(row_changes).map(|(table, rid, row)| ((table, rid), row)).collect();
             for ((table, rid), row) in last {
                 if row.is_some() && !unreadable.contains(&rid.page_id) && cat.storage_ref().has_table(table)
                     && rows.get(table).is_none_or(|rows| !rows.contains_key(&rid)) && readable(cat.storage_ref().get_row(rid))?.is_none()
@@ -420,6 +434,29 @@ fn row_changes(rec: &WalRecord) -> Vec<(&str, RowId, Option<&[u8]>)> {
     }
 }
 
+fn wal_page_references(records: &[WalRecord]) -> CasResult<BTreeSet<u64>> {
+    let mut pages = BTreeSet::new();
+    for record in records {
+        pages.extend(row_changes(record).into_iter().map(|(_, rid, _)| rid.page_id));
+        match &record.rtype {
+            WalRecordType::DropTable { table } => {
+                if let Some(payload) = decode_wal_ddl_payload(table) {
+                    pages.extend(payload.rows.iter().map(|(page, _, _)| *page));
+                } else if table.starts_with(WAL_DDL_SNAP_PREFIX) {
+                    return Err(CasError::Storage("Registro DROP TABLE inválido no WAL".into()));
+                }
+            }
+            WalRecordType::Clr { undo_lsn: 0, table } => {
+                for (_, old, new) in serde_json::from_str::<Vec<RowRemap>>(table)? {
+                    pages.extend([old.0, new.0]);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(pages)
+}
+
 /// Versões anteriores não registravam o lugar do INSERT nem o undo; nelas o Abort não vem depois de um Checkpoint.
 fn logs_every_place(records: &[WalRecord]) -> bool {
     !records.iter().any(|rec| matches!(rec.rtype, WalRecordType::Insert { rid: None, .. } | WalRecordType::RollbackTo { since: None, .. }))
@@ -465,7 +502,7 @@ pub struct ResultSet {
 /// Complete execution result returned by `Engine::execute`, `Engine::execute_in_session`,
 /// and `Engine::execute_rpc`. Preserves all legacy string fields (`columns`, `rows`, `message`,
 /// `rows_affected`) alongside full typed multi-result-set fields for TDS / drivers.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExecResult {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<String>>,
@@ -477,13 +514,14 @@ pub struct ExecResult {
     pub info_messages: Vec<String>,
     pub return_status: Option<i32>,
     pub output_params: Vec<(String, SqlValue)>,
+    pub output_types: HashMap<String, SqlType>,
     pub db_changed_to: Option<String>,
     /// W4: ordem real dos eventos do lote (result sets, contagens de DML, erros não fatais).
     pub events: Vec<ExecEvent>,
 }
 
 /// Erro de statement (ou mensagem informativa 3621) entregue ao cliente sem abortar o lote.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExecError {
     pub number: i32,
     pub state: u8,
@@ -494,7 +532,7 @@ pub struct ExecError {
 }
 
 /// Evento ordenado de um lote: `ResultSet(i)` indexa `ExecResult::result_sets`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ExecEvent {
     ResultSet(usize),
     Count(usize),
@@ -514,6 +552,7 @@ pub fn classify_error(err: &CasError) -> (i32, u8, u8, String) {
         CasError::Sql { number, message } => {
             let state = match *number {
                 515 => 2,
+                8197 => 4,
                 547 => 0,
                 2714 => 6,
                 220 | 8115 => 2,
@@ -528,7 +567,7 @@ pub fn classify_error(err: &CasError) -> (i32, u8, u8, String) {
                 _ => 1,
             };
             let sev = match *number {
-                102 | 103 | 105 | 111 | 113 | 128 | 153 | 156 | 170 | 174 | 191 | 195 | 319 | 10759 | 4103 | 1074 | 1046 => 15, // PAR: +113, +191
+                102 | 103 | 105 | 111 | 113 | 128 | 134 | 153 | 156 | 170 | 174 | 191 | 195 | 319 | 10759 | 11719 | 4103 | 1074 | 1046 | 2110 => 15, // PAR: +113, +191
                 18456 | 6102 | 2557 | 2571 => 14,
                 8631 => 17, // PAR
                 596 => 21,
@@ -613,7 +652,7 @@ pub(crate) fn ensure_not_killed(engine: &Engine, session: &SessionState) -> CasR
             message: "Cannot continue the execution because the session is in the kill state.".into(),
         });
     }
-    Ok(())
+    clr::check_deadline(session.clr_deadline)
 }
 
 /// O cliente cancelou o lote: nada mais dele roda, nem o CATCH. No Raft não vale, como o KILL.
@@ -628,6 +667,16 @@ pub(crate) fn ensure_not_canceled(session: &SessionState) -> CasResult<()> {
 pub(crate) fn ensure_not_interrupted(engine: &Engine, session: &SessionState) -> CasResult<()> {
     ensure_not_killed(engine, session)?;
     ensure_not_canceled(session)
+}
+
+fn ensure_not_interrupted_id(engine: &Engine, id: u16) -> CasResult<()> {
+    if engine.diag.is_killed(i32::from(id)) {
+        return Err(CasError::Sql { number: 596, message: "Cannot continue the execution because the session is in the kill state.".into() });
+    }
+    if cassql_types::cancel::requested(id) {
+        return Err(CasError::Sql { number: 3617, message: "The batch was canceled by the client.".into() });
+    }
+    Ok(())
 }
 
 /// Laço par a par: confere o KILL e o cancelamento do cliente a cada 1.024 pares, contados no total, e não por linha.
@@ -655,7 +704,7 @@ pub(crate) fn statement_error_continues(session: &SessionState, err: &CasError) 
     match err {
         CasError::Sql { number, .. } => !matches!(
             *number,
-            102 | 105 | 134 | 137 | 156 | 170 | 207 | 208 | 217 | 596 | 3609 | 3617 | 1205
+            102 | 105 | 134 | 137 | 156 | 170 | 207 | 208 | 217 | 257 | 596 | 3609 | 3617 | 1205
         ),
         CasError::NotFound(_) | CasError::Invalid(_) => false,
         CasError::ProcedureParameterConversion(_) => true,
@@ -677,11 +726,22 @@ pub(crate) fn record_stmt_error(
 ) {
     let ee = exec_error_from(session, err);
     let err_line = ee.line;
+    let clr_type_missing = ee.number == 6556;
     session.last_error = ee.number;
     // SQL Server acrescenta 3621 aos erros de execucao de INSERT/UPDATE/DELETE/MERGE (nao a SELECT/RAISERROR/THROW).
     let terminated = dml && ee.number != 3621 && !(50000..60000).contains(&ee.number)
         || matches!(ee.number, 515 | 547 | 2601 | 2627 | 2628 | 544 | 8101 | 3906);
     out.events.push(ExecEvent::Error(ee));
+    if clr_type_missing {
+        out.events.push(ExecEvent::Error(ExecError {
+            number: 6597,
+            state: 1,
+            severity: 16,
+            message: "Falha na criação do tipo ou agregado CLR.".into(),
+            procedure: String::new(),
+            line: err_line,
+        }));
+    }
     if terminated {
         out.events.push(ExecEvent::Error(ExecError {
             number: 3621,
@@ -702,12 +762,32 @@ pub(crate) fn committed_scan(
     session: &SessionState,
     storage_key: &str,
 ) -> CasResult<Vec<Vec<u8>>> {
+    scan_with_isolation(engine, session, storage_key, session.isolation_level)
+}
+
+/// Leitura em réplica do cluster; consulta de função CLR não conta.
+pub(crate) fn replica_read(session: &SessionState) -> bool {
+    cassql_core::det::current().is_some() && session.clr_context_depth == 0
+}
+
+fn scan_with_isolation(engine: &Engine, session: &SessionState, storage_key: &str, isolation: IsolationLevel) -> CasResult<Vec<Vec<u8>>> {
+    scan_checked(engine, session, storage_key, isolation, &|_| Ok(()))
+}
+
+fn scan_with_index_access(engine: &Engine, session: &SessionState, storage_key: &str, check: impl Fn(&TableMeta) -> CasResult<()>) -> CasResult<Vec<Vec<u8>>> {
+    scan_checked(engine, session, storage_key, session.isolation_level, &check)
+}
+
+fn scan_checked(engine: &Engine, session: &SessionState, storage_key: &str, isolation: IsolationLevel,
+    check: &impl Fn(&TableMeta) -> CasResult<()>,
+) -> CasResult<Vec<Vec<u8>>> {
     let cat = engine.catalog.lock().unwrap();
     if !cat.storage_ref().has_table(storage_key) {
         return Err(missing_table(&cat, storage_key));
     }
+    if let Some(table) = cat.find_table_by_storage_key(storage_key) { check(table)?; }
     let rows = cat.storage_ref().scan_rows_with_ids(storage_key)?;
-    if session.isolation_level == IsolationLevel::ReadUncommitted && cassql_core::det::current().is_none() {
+    if isolation == IsolationLevel::ReadUncommitted && !replica_read(session) {
         drop(cat);
         return Ok(rows.into_iter().map(|(_, r)| r).collect());
     }
@@ -722,7 +802,7 @@ pub(crate) fn committed_scan(
         let owner = ObjectLocks { engine, own: Some(tid) };
         lock_wait(engine, session, tid, LockResource::Table(storage_key.to_string()), LockMode::IntentShared)?;
         drop(owner);
-        return committed_scan(engine, session, storage_key);
+        return scan_checked(engine, session, storage_key, isolation, check);
     }
     Ok(confirmed_rows(rows, &others, storage_key))
 }
@@ -831,7 +911,25 @@ impl ExecResult {
         }
     }
 
-    pub fn push_result_set(&mut self, rs: ResultSet) {
+    pub fn push_result_set(&mut self, mut rs: ResultSet) {
+        // Linhas antigas podem exceder o tamanho declarado em UTF-16. O cliente TDS precisa receber um tamanho que comporte os dados.
+        for (index, column) in rs.columns.iter_mut().enumerate() {
+            let limit = match column.sql_type {
+                SqlType::NChar { len } | SqlType::NVarChar { max: Some(len) } => len,
+                _ => continue,
+            };
+            let length = rs.rows.iter().filter_map(|row| match row.get(index) {
+                Some(SqlValue::String(s)) if s.len() > limit => Some(s.encode_utf16().count()),
+                _ => None,
+            }).max().unwrap_or(0);
+            if length > limit {
+                column.sql_type = if length <= 4000 && matches!(column.sql_type, SqlType::NChar { .. }) {
+                    SqlType::NChar { len: length }
+                } else {
+                    SqlType::NVarChar { max: (length <= 4000).then_some(length) }
+                };
+            }
+        }
         self.events.push(ExecEvent::ResultSet(self.result_sets.len()));
         self.columns = rs.columns.iter().map(|c| c.name.clone()).collect();
         self.rows = rs
@@ -865,6 +963,47 @@ pub struct PreparedStmt {
     pub sql: String,
 }
 
+type TempTable = (TableMeta, Vec<Vec<SqlValue>>);
+
+#[derive(Debug, Clone, Default)]
+struct TempUndo {
+    name: Option<String>,
+    tables: BTreeMap<(usize, String), TempBefore>,
+}
+
+#[derive(Debug, Clone)]
+struct TempBefore {
+    table: Option<TempTable>,
+    created_in_scope: bool,
+}
+
+#[derive(Debug, Clone)]
+struct TempOutputUndo {
+    key: String,
+    object_id: i32,
+    len: usize,
+    appended: usize,
+    transaction_level: Option<usize>,
+}
+
+impl TempOutputUndo {
+    fn remove_rows(&self, rows: &mut Vec<Vec<SqlValue>>) {
+        let end = self.len.saturating_add(self.appended).min(rows.len());
+        if self.len < end { rows.drain(self.len..end); }
+    }
+}
+
+#[doc(hidden)]
+#[derive(Debug, Clone, Default)]
+pub struct TempSessionState {
+    undo: Vec<TempUndo>,
+    output_undo: Vec<Option<TempOutputUndo>>,
+    output_depth: usize,
+    autocommit_txn: Option<TxnId>,
+    scopes: Vec<HashMap<String, Option<TempTable>>>,
+    next_id: i32,
+}
+
 /// Per-connection / per-session execution state enabling concurrent multi-session TDS execution.
 #[derive(Debug, Clone)]
 pub struct SessionState {
@@ -883,10 +1022,15 @@ pub struct SessionState {
     pub xact_abort: bool,
     pub nocount: bool,
     pub implicit_transactions: bool,
+    pub clr_context_depth: usize,
+    pub clr_deadline: Option<Instant>,
     pub identity_insert_table: Option<String>,
     pub variables: HashMap<String, SqlValue>,
     pub session_context: HashMap<String, SqlValue>,
-    pub temp_tables: HashMap<String, (TableMeta, Vec<Vec<SqlValue>>)>,
+    pub temp_tables: HashMap<String, TempTable>,
+    #[doc(hidden)]
+    pub temp_state: TempSessionState,
+    pub readonly_function_tables: HashSet<String>,
     /// procedures `#p` da sessão (no SQL Server só a sessão que cria as vê; somem no fim da conexão). Antes iam para o catálogo e
     /// outras sessões as viam e executavam (NEO3A r17).
     pub temp_procs: HashMap<String, ProcedureMeta>,
@@ -896,10 +1040,15 @@ pub struct SessionState {
     pub last_identity: Option<SqlValue>,
     pub user_name: String,
     pub collation: Collation,
+    /// Bancos UTF-8 no início da instrução; separado da colação usada nas comparações.
+    #[doc(hidden)]
+    pub utf8_databases: Option<Arc<[String]>>,
     pub catch_error: Option<CatchErrorInfo>,
     pub prepared_stmts: HashMap<i32, PreparedStmt>,
     pub next_prepared_handle: i32,
     pub proc_depth: usize,
+    pub function_depth: usize,
+    pub broker_identity: Option<broker::ActivationIdentity>,
     pub trigger_depth: usize,
     /// Banco do módulo em execução, dentro do qual vale a cadeia de propriedade; None = lote ou SQL dinâmico.
     pub chain_db: Option<String>,
@@ -967,10 +1116,14 @@ impl SessionState {
             xact_abort: false,
             nocount: false,
             implicit_transactions: false,
+            clr_context_depth: 0,
+            clr_deadline: None,
             identity_insert_table: None,
             variables: HashMap::new(),
             session_context: HashMap::new(),
             temp_tables: HashMap::new(),
+            temp_state: TempSessionState::default(),
+            readonly_function_tables: HashSet::new(),
             temp_procs: HashMap::new(),
             last_rowcount: 0,
             last_error: 0,
@@ -978,10 +1131,13 @@ impl SessionState {
             last_identity: None,
             user_name: "dbo".to_string(),
             collation: Collation::default(),
+            utf8_databases: None,
             catch_error: None,
             prepared_stmts: HashMap::new(),
             next_prepared_handle: 1,
             proc_depth: 0,
+            function_depth: 0,
+            broker_identity: None,
             trigger_depth: 0,
             chain_db: None,
             names_db: None,
@@ -1035,6 +1191,158 @@ pub(crate) struct SetScope {
 }
 
 impl SessionState {
+    fn temp_owner(&self, key: &str) -> usize {
+        self.temp_state.scopes.iter().rposition(|scope| scope.contains_key(key)).map_or(0, |index| index + 1)
+    }
+
+    fn temp_id(&mut self) -> i32 {
+        self.temp_state.next_id -= 1;
+        self.temp_state.next_id
+    }
+
+    fn create_temp_table(&mut self, key: String, mut meta: TableMeta, rows: Vec<Vec<SqlValue>>) {
+        let mut created_in_scope = false;
+        if let Some(scope) = self.temp_state.scopes.last_mut().filter(|_| !key.starts_with("##")) {
+            if let std::collections::hash_map::Entry::Vacant(entry) = scope.entry(key.clone()) {
+                entry.insert(self.temp_tables.remove(&key));
+                created_in_scope = true;
+            }
+        }
+        self.remember_temp_table_before(&key, created_in_scope);
+        meta.object_id = self.temp_id();
+        self.temp_tables.insert(key, (meta, rows));
+    }
+
+    fn leave_temp_scope(&mut self) {
+        let owner = self.temp_state.scopes.len();
+        for (key, previous) in self.temp_state.scopes.pop().unwrap() {
+            if let Some(table) = previous {
+                self.temp_tables.insert(key, table);
+            } else {
+                self.temp_tables.remove(&key);
+            }
+        }
+        for undo in &mut self.temp_state.undo {
+            undo.tables.retain(|(scope, _), _| *scope != owner);
+        }
+    }
+
+    fn remember_temp_table(&mut self, key: &str) {
+        self.remember_temp_table_before(key, false);
+    }
+
+    fn remember_temp_table_before(&mut self, key: &str, created_in_scope: bool) {
+        if !key.starts_with('#') || self.current_txn.is_none() { return; }
+        if self.temp_state.undo.is_empty() {
+            self.temp_state.undo.push(TempUndo::default());
+        }
+        let owner = self.temp_owner(key);
+        self.temp_state.undo.last_mut().unwrap().tables.entry((owner, key.to_owned()))
+            .or_insert_with(|| {
+                TempBefore { table: self.temp_tables.get(key).cloned(), created_in_scope }
+            });
+    }
+
+    fn replace_temp_rows(&mut self, key: &str, rows: Vec<Vec<SqlValue>>) {
+        let previous = std::mem::replace(&mut self.temp_tables.get_mut(key).unwrap().1, rows);
+        if !key.starts_with('#') || self.current_txn.is_none() { return; }
+        if self.temp_state.undo.is_empty() { self.temp_state.undo.push(TempUndo::default()); }
+        let owner = self.temp_owner(key);
+        self.temp_state.undo.last_mut().unwrap().tables.entry((owner, key.to_owned())).or_insert_with(|| {
+            let meta = self.temp_tables[key].0.clone();
+            TempBefore { table: Some((meta, previous)), created_in_scope: false }
+        });
+    }
+
+    fn remember_temp_output(&mut self, key: &str, len: usize, object_id: i32, appended: usize) {
+        let tracked = key.starts_with('#') && self.current_txn.is_some() && self.current_txn != self.temp_state.autocommit_txn;
+        if tracked { self.remember_temp_table(key); }
+        if self.temp_state.output_depth != 0 {
+            let transaction_level = tracked.then(|| self.temp_state.undo.len() - 1);
+            self.temp_state.output_undo.push(Some(TempOutputUndo { key: key.to_owned(), object_id, len, appended, transaction_level }));
+        }
+    }
+
+    fn restore_temp_tables(&mut self, from: usize) {
+        for undo in self.temp_state.undo.drain(from..).rev() {
+            for ((owner, key), before) in undo.tables.into_iter().rev() {
+                let mut previous = before.table;
+                if before.created_in_scope {
+                    previous = self.temp_state.scopes[owner - 1].remove(&key).flatten();
+                }
+                if let Some(hidden) = self.temp_state.scopes[owner..].iter_mut().find_map(|scope| scope.get_mut(&key)) {
+                    *hidden = previous;
+                    continue;
+                }
+                if let Some(table) = previous {
+                    self.temp_tables.insert(key, table);
+                } else {
+                    self.temp_tables.remove(&key);
+                }
+            }
+        }
+        // A restauração já desfez o OUTPUT gravado desde o savepoint.
+        for undo in &mut self.temp_state.output_undo {
+            if undo.as_ref().is_some_and(|entry| entry.transaction_level.is_some_and(|level| level >= from)) {
+                *undo = None;
+            }
+        }
+    }
+
+    fn temp_identity(&mut self, meta: &TableMeta, col: &ColumnMeta, explicit: Option<i64>) -> CasResult<i64> {
+        let key = meta.name.to_ascii_lowercase();
+        let column = self.temp_tables.get_mut(&key).and_then(|(table, _)| table.columns.iter_mut()
+            .find(|column| column.is_identity && column.name.eq_ignore_ascii_case(&col.name)))
+            .ok_or_else(|| CasError::Invalid("Coluna IDENTITY temporária não encontrada.".into()))?;
+        let next = if let Some(value) = explicit {
+            let advances = if column.identity_increment > 0 { value > column.identity_current } else { value < column.identity_current };
+            if column.identity_has_generated && !advances {
+                return Ok(value);
+            }
+            value
+        } else if column.identity_has_generated {
+            column.identity_current.checked_add(column.identity_increment)
+                .ok_or_else(|| CasError::Sql { number: 8115, message: "Arithmetic overflow error converting IDENTITY to data type.".into() })?
+        } else {
+            column.identity_seed
+        };
+        column.identity_current = next;
+        column.identity_has_generated = true;
+        if key.starts_with('#') {
+            let owner = self.temp_owner(&key);
+            let undo_key = (owner, key);
+            for undo in &mut self.temp_state.undo {
+                if let Some(column) = undo.tables.get_mut(&undo_key).and_then(|before| before.table.as_mut())
+                    .filter(|(table, _)| table.object_id == meta.object_id)
+                    .and_then(|(table, _)| table.columns.iter_mut().find(|column| column.is_identity && column.name.eq_ignore_ascii_case(&col.name))) {
+                    column.identity_current = next;
+                    column.identity_has_generated = true;
+                }
+            }
+        }
+        Ok(next)
+    }
+
+    fn with_temp_output_undo<T>(&mut self, f: impl FnOnce(&mut Self) -> CasResult<T>) -> CasResult<T> {
+        let mark = self.temp_state.output_undo.len();
+        self.temp_state.output_depth += 1;
+        let result = f(self);
+        self.temp_state.output_depth -= 1;
+        if result.is_err() {
+            for undo in self.temp_state.output_undo.drain(mark..).rev().flatten() {
+                let visible = self.temp_tables.get_mut(&undo.key).filter(|(meta, _)| meta.object_id == undo.object_id);
+                let table = visible.or_else(|| self.temp_state.scopes.iter_mut().rev().find_map(|scope|
+                    scope.get_mut(&undo.key).and_then(Option::as_mut).filter(|(meta, _)| meta.object_id == undo.object_id)));
+                if let Some((_, rows)) = table {
+                    undo.remove_rows(rows);
+                }
+            }
+        } else if self.temp_state.output_depth == 0 {
+            self.temp_state.output_undo.clear();
+        }
+        result
+    }
+
     /// Prazo da espera por trava, em ms. Na aplicação do log do Raft nada espera.
     fn lock_wait_ms(&self) -> u64 {
         cassql_core::det::lock_timeout_ms(u64::try_from(self.lock_timeout).unwrap_or(u64::MAX))
@@ -1069,6 +1377,7 @@ impl SessionState {
                 self.batch_abort = true;
                 if let Some(tid) = self.current_txn.take() {
                     let _ = rollback_full_txn(engine, tid);
+                    self.restore_temp_tables(0);
                     self.trancount = 0;
                 }
             } else if !cassql_core::det::is_active() {
@@ -1127,6 +1436,7 @@ impl SessionState {
 /// Shared, thread-safe casSQL database engine coordinating catalog, storage, WAL recovery,
 /// ACID transactions/locking, auth, admin, SQL Agent, and live diagnostics.
 pub struct Engine {
+    ledger: Mutex<ledger::LedgerState>,
     pub data_dir: PathBuf,
     pub catalog: Arc<Mutex<CatalogManager>>,
     pub txn: Arc<Mutex<TxnManager>>,
@@ -1150,6 +1460,9 @@ pub struct Engine {
     // PERF: conjuntos de chaves PK/UNIQUE/FK e expressoes parseadas (ver KeySet / parse_scalar_cached).
     pub(crate) perf_keys: Mutex<HashMap<String, KeySet>>,
     pub(crate) perf_exprs: Mutex<HashMap<String, Arc<Expr>>>,
+    clr: clr::ClrRuntime,
+    broker_runtime: Mutex<broker::Runtime>,
+    broker_wake: tokio::sync::watch::Sender<u64>,
 }
 
 /// Faixa dos spids de sessão de usuário (51 é a sessão padrão do motor; acima de 32767 o `@@SPID` smallint saía negativo).
@@ -1157,6 +1470,30 @@ const SPID_FIRST: u16 = 52;
 const SPID_LAST: u16 = 32767;
 
 impl Engine {
+    pub fn configure_clr(&mut self, config: Option<cassql_core::config::ClrConfig>, logs: PathBuf) {
+        self.clr = clr::ClrRuntime::configured(config, logs);
+    }
+
+    pub fn shutdown_clr(&self) {
+        self.clr.shutdown();
+    }
+
+    /// Marca antes de gravar objeto, permissão ou confiança de formato novo.
+    pub fn ensure_new_format(&self) -> CasResult<()> {
+        self.catalog.lock().unwrap().storage().ensure_new_format()
+    }
+
+    /// Mantém a trava do catálogo entre a marca durável e a publicação do recurso.
+    pub fn with_new_format<T>(&self, change: impl FnOnce(&mut CatalogManager) -> CasResult<T>) -> CasResult<T> {
+        let mut catalog = self.catalog.lock().unwrap();
+        catalog.storage().ensure_new_format()?;
+        change(&mut catalog)
+    }
+
+    pub fn has_new_features(&self, database: Option<&str>) -> bool {
+        self.catalog.lock().unwrap().has_new_features(database)
+    }
+
     pub(crate) fn process_affinity_manual(&self) -> bool {
         self.admin.lock().unwrap().process_affinity_manual()
     }
@@ -1171,7 +1508,17 @@ impl Engine {
     /// initializing all subsystems and running ARIES-style WAL Crash Recovery before accepting queries.
     pub fn open_with_buffer_pool(data_dir: PathBuf, buffer_pool_pages: usize) -> CasResult<Self> {
         std::fs::create_dir_all(&data_dir)?;
-        Self::open_engine(data_dir, buffer_pool_pages, true)
+        let engine = Self::open_engine(data_dir, buffer_pool_pages, true, true)?;
+        if let Err(error) = ledger::clean_snapshots(&engine.data_dir) {
+            tracing::warn!(%error, "Falha ao listar a pasta de dados na limpeza Ledger");
+        }
+        Ok(engine)
+    }
+
+    /// Abertura Raft com recuperação local, sem a limpeza de snapshots Ledger do modo normal.
+    pub fn open_with_raft_recovery(data_dir: PathBuf, buffer_pool_pages: usize) -> CasResult<Self> {
+        std::fs::create_dir_all(&data_dir)?;
+        Self::open_engine(data_dir, buffer_pool_pages, true, false)
     }
 
     /// Abre um checkpoint Raft já validado pelo chamador, sem replay nem truncamento do WAL.
@@ -1184,10 +1531,10 @@ impl Engine {
         if data_dir.join(cassql_catalog::PENDING_RESTORE).try_exists()? || data_dir.join("indexes.dirty").try_exists()? {
             return Err(CasError::Storage("Checkpoint Raft exige recuperação local".into()));
         }
-        Self::open_engine(data_dir, buffer_pool_pages, false)
+        Self::open_engine(data_dir, buffer_pool_pages, false, false)
     }
 
-    fn open_engine(data_dir: PathBuf, buffer_pool_pages: usize, recover_wal: bool) -> CasResult<Self> {
+    fn open_engine(data_dir: PathBuf, buffer_pool_pages: usize, recover_wal: bool, reuse_pages: bool) -> CasResult<Self> {
         let catalog = Arc::new(Mutex::new(CatalogManager::open_with_buffer_pool(
             data_dir.clone(),
             buffer_pool_pages,
@@ -1205,10 +1552,12 @@ impl Engine {
             // ponytail: ordem de locks catalogo -> wal (nenhum caminho segura o wal e pede o catalogo). `flush()` so
             // paga fsync se houver bytes novos; no commit o log ja foi sincronizado, entao e barato.
             set_wal_hook(cat.storage(), &wal);
+            cat.storage().set_page_reuse(reuse_pages);
         }
 
         let txn = TxnManager::new();
-        let auth = AuthManager::open(&data_dir)?;
+        let ledger = ledger::LedgerState::open(&catalog.lock().unwrap(), &txn)?;
+        let auth = if reuse_pages { AuthManager::open(&data_dir)? } else { AuthManager::open_for_raft(&data_dir)? };
         for (database, _) in auth.encrypted_databases() {
             tracing::warn!(%database, "SECURITY WARNING: uma versão anterior marcou o banco como criptografado (TDE), mas os dados nunca foram cifrados em disco. \
                 Use ALTER DATABASE ... SET ENCRYPTION OFF para limpar a marca.");
@@ -1239,6 +1588,8 @@ impl Engine {
         });
 
         Ok(Self {
+            clr: clr::ClrRuntime::new(data_dir.join("logs")),
+            ledger: Mutex::new(ledger),
             data_dir,
             catalog,
             txn: Arc::new(Mutex::new(txn)),
@@ -1258,6 +1609,8 @@ impl Engine {
             session_priorities: Mutex::new(HashMap::new()),
             perf_keys: Mutex::new(HashMap::new()),
             perf_exprs: Mutex::new(HashMap::new()),
+            broker_runtime: Mutex::new(broker::Runtime::default()),
+            broker_wake: tokio::sync::watch::channel(0).0,
         })
     }
 
@@ -1282,13 +1635,7 @@ impl Engine {
         let plan = RecoveryEngine::analyze_and_plan(&records);
         // Na parada limpa o último registro é o Checkpoint, e nenhuma transação ficou aberta.
         let crashed = !plan.uncommitted_txns.is_empty() || records.last().is_some_and(|rec| rec.rtype != WalRecordType::Checkpoint);
-        let dropped_rows = plan.undo_records.iter().filter_map(|rec| match &rec.rtype {
-            WalRecordType::DropTable { table } => decode_wal_ddl_payload(table),
-            _ => None,
-        });
-        let cited = records.iter().flat_map(row_changes).map(|(_, rid, _)| rid.page_id)
-            .chain(dropped_rows.flat_map(|p| p.rows).map(|(page_id, _, _)| page_id))
-            .max().map_or(0, |pid| pid + 1);
+        let cited = wal_page_references(&records)?.last().map_or(0, |pid| pid.saturating_add(1));
         catalog.lock().unwrap().storage().reserve_pages(cited)?;
         let rec_idx = std::cell::RefCell::new(RecIdx::new(&records, plan.unlogged_rollbacks));
         let dropped: HashMap<String, u64> = plan.redo_records.into_iter()
@@ -1334,7 +1681,10 @@ impl Engine {
         }
         // As permissões que transações interrompidas mudaram, da mudança mais nova para a mais antiga, antes de descartar o WAL.
         let images: Vec<String> = plan.undo_records.iter().filter_map(|rec| match &rec.rtype {
-            WalRecordType::DropTable { table } => decode_wal_ddl_payload(table)?.perms,
+            WalRecordType::DropTable { table } => {
+                let payload = decode_wal_ddl_payload(table)?;
+                payload.security.or(payload.perms)
+            }
             _ => None,
         }).collect();
         if !images.is_empty() {
@@ -1397,12 +1747,18 @@ impl Engine {
 
     /// Rolls back any open transaction on `session` and unregisters it from live diagnostics.
     pub fn close_session(&self, session: &mut SessionState) {
+        self.close_session_with(session, || {});
+    }
+
+    fn close_session_with(&self, session: &mut SessionState, after_rollback: impl FnOnce()) {
         if let Some(tid) = session.current_txn.take() {
             let _ = rollback_full_txn(self, tid);
+            session.restore_temp_tables(0);
             session.trancount = 0;
         }
         self.clear_session_resources(session.session_id);
         self.diag.unregister_session(session.session_id as i32);
+        after_rollback();
         // por último: o spid só volta a ser entregue depois de todo o estado dele ter sido limpo
         self.live_spids.lock().unwrap_or_else(|e| e.into_inner()).remove(&session.session_id);
     }
@@ -1494,7 +1850,9 @@ impl Engine {
         }
         session.trancount = 0;
         if let Some(tid) = session.current_txn.take() {
-            rollback_full_txn(self, tid)?;
+            let result = rollback_full_txn(self, tid);
+            session.restore_temp_tables(0);
+            result?;
         }
         let out = match result {
             Ok(out) => out,
@@ -1518,6 +1876,7 @@ impl Engine {
         } else if aborts_batch(err) || session.xact_abort && !raiserror {
             if let Some(tid) = session.current_txn.take() {
                 let _ = rollback_full_txn(self, tid);
+                session.restore_temp_tables(0);
                 session.trancount = 0;
             }
         }
@@ -1541,7 +1900,8 @@ impl Engine {
             session.cur_line = 1;
         }
         let req_id = self.next_request_id.fetch_add(1, Ordering::SeqCst);
-        let cmd = sql
+        let monitored_sql = if session.clr_context_depth != 0 { "[SQL CLR]" } else { clr::diagnostic_sql(sql) };
+        let cmd = monitored_sql
             .split_whitespace()
             .next()
             .unwrap_or("BATCH")
@@ -1550,7 +1910,7 @@ impl Engine {
             session_id: session.session_id as i32,
             request_id: req_id,
             command: cmd,
-            sql_text: sql.to_string(),
+            sql_text: monitored_sql.to_string(),
             status: "running".to_string(),
             start_time: Utc::now(),
             wait_type: None,
@@ -1599,14 +1959,14 @@ impl Engine {
                     .map(|rs| rs.rows.len() as u64)
                     .sum::<u64>()
                     .max(out.rows_affected as u64);
-                self.diag.record_query_stat(sql, elapsed_us, row_cnt, true);
+                self.diag.record_query_stat(monitored_sql, elapsed_us, row_cnt, true);
                 Ok(out)
             }
             Err(err) => {
                 let err_num = classify_error(&err).0;
                 session.last_error = err_num;
                 self.abort_txn_on_error(session, &err);
-                self.diag.record_query_stat(sql, elapsed_us, 0, false);
+                self.diag.record_query_stat(monitored_sql, elapsed_us, 0, false);
                 Err(err)
             }
         }
@@ -1663,6 +2023,11 @@ impl Engine {
         proc_name: &str,
         params: &[(Option<String>, SqlValue, bool)],
     ) -> CasResult<ExecResult> {
+        self.execute_typed_rpc(session, proc_name, params, &[])
+    }
+
+    pub fn execute_typed_rpc(&self, session: &mut SessionState, proc_name: &str,
+        params: &[(Option<String>, SqlValue, bool)], types: &[SqlType]) -> CasResult<ExecResult> {
         self.wal.lock().unwrap().ensure_ready()?;
         let started = Instant::now();
         session.partial_out = None;
@@ -1685,7 +2050,7 @@ impl Engine {
             session.results = 0;
         }
         session.batch_depth += 1;
-        let res = procedural::execute_procedure_call(self, session, proc_name, params);
+        let res = procedural::execute_typed_procedure_call(self, session, proc_name, params, types);
         let res = self.end_batch(session, res);
         let elapsed_us = started.elapsed().as_micros() as u64;
         self.diag.unregister_request(session.session_id as i32, req_id);
@@ -1721,6 +2086,9 @@ struct WalDdlPayload {
     /// Permissões antes da mudança, num registro só delas. A 0.2.0 ignora o campo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     perms: Option<String>,
+    /// A imagem real; `snap` continua presente para a leitura de transações encerradas pela 0.2.3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    security: Option<String>,
 }
 
 /// Guarda as permissões do securável antes de uma mudança: o ROLLBACK e a recuperação as devolvem. No Raft o DDL não entra em
@@ -1728,7 +2096,18 @@ struct WalDdlPayload {
 fn log_permissions(engine: &Engine, tid: Option<TxnId>, db: &str, class: PermClass, object: &str) -> CasResult<()> {
     let Some(tid) = tid.filter(|_| !cassql_core::det::is_active()) else { return Ok(()) };
     let image = engine.auth.permission_image(db, class, object)?;
-    let payload = WalDdlPayload { storage_key: String::new(), snap: Vec::new(), rows: Vec::new(), perms: Some(image.clone()) };
+    log_security_image(engine, tid, image, matches!(class, PermClass::Database | PermClass::User | PermClass::Role))
+}
+
+fn log_security_image(engine: &Engine, tid: TxnId, image: String, new_format: bool) -> CasResult<()> {
+    // A 0.2.3 não tenta interpretar `perms` de uma transação encerrada. Se ela tiver de desfazer este registro,
+    // a imagem inválida interrompe a recuperação antes de descartar o WAL.
+    let (perms, security) = if new_format {
+        ("WAL de segurança requer casSQL 0.2.4".into(), Some(image.clone()))
+    } else {
+        (image.clone(), None)
+    };
+    let payload = WalDdlPayload { storage_key: String::new(), snap: Vec::new(), rows: Vec::new(), perms: Some(perms), security };
     {
         let mut wal = engine.wal.lock().unwrap();
         wal.append(tid.0, WalRecordType::DropTable { table: format!("{WAL_DDL_SNAP_PREFIX}{}", serde_json::to_string(&payload)?) })?;
@@ -1758,22 +2137,24 @@ fn forget_permissions(engine: &Engine, tid: Option<TxnId>, names: &[(String, Str
 
 /// Antes do `sp_rename`: `names` é o objeto e, se é ele que muda, o nome novo; `column`, a coluna e o nome novo dela. O nome
 /// antigo só perde as permissões depois: uma queda no meio não pode deixar o objeto sem o DENY.
-pub(crate) fn carry_permissions(engine: &Engine, tid: Option<TxnId>, names: &[(String, String, String)], column: Option<(&str, &str)>) -> CasResult<()> {
+pub(crate) fn carry_permissions(engine: &Engine, cat: &CatalogManager, tid: Option<TxnId>, names: &[(String, String, String)], column: Option<(&str, &str)>) -> CasResult<()> {
     let object = |(_, schema, name): &(String, String, String)| format!("{schema}.{name}");
-    let taken = |(db, schema, name): &(String, String, String)| engine.catalog.lock().unwrap().get_object_id(db, schema, name).is_some();
+    let taken = |(db, schema, name): &(String, String, String)| cat.get_object_id(db, schema, name).is_some();
     match (names, column) {
         ([old, new], _) if !taken(new) => {
             log_permissions(engine, tid, &new.0, PermClass::Object, &object(new))?;
             engine.auth.copy_object_permissions(&old.0, &object(old), &object(new))
         }
-        ([table, ..], Some((old, new))) => {
-            let has = |column: &str| engine.catalog.lock().unwrap().get_table_in_db(&table.0, &table.1, &table.2)
-                .is_some_and(|t| t.columns.iter().any(|c| c.name.eq_ignore_ascii_case(column)));
+        ([target, ..], Some((old, new))) => {
+            let (db, schema, name) = target;
+            let columns = cat.get_table_in_db(db, schema, name).map(|t| &t.columns)
+                .or_else(|| cat.get_view_in_db(db, schema, name).map(|v| &v.columns));
+            let has = |column: &str| columns.is_some_and(|cols| cols.iter().any(|c| c.name.eq_ignore_ascii_case(column)));
             if !has(old) || has(new) {
                 return Ok(());
             }
-            log_permissions(engine, tid, &table.0, PermClass::Object, &object(table))?;
-            engine.auth.change_column_permissions(&table.0, &object(table), old, Some(new))
+            log_permissions(engine, tid, db, PermClass::Object, &object(target))?;
+            engine.auth.change_column_permissions(db, &object(target), old, Some(new))
         }
         _ => Ok(()),
     }
@@ -1783,13 +2164,42 @@ pub(crate) fn carry_permissions(engine: &Engine, tid: Option<TxnId>, names: &[(S
 /// mesmo: num backup de outro servidor ele pode ser o de outro.
 type PermissionOwners = Vec<(PermClass, String, Option<[i64; 3]>)>;
 
+/// Número do securável sem schema. Só o nome do serviço diferencia maiúsculas.
+pub(crate) fn securable_id(cat: &CatalogManager, db: &str, class: PermClass, name: &str) -> Option<i32> {
+    let database = cat.get_database(db)?;
+    match class {
+        PermClass::Service => database.broker.as_ref()?.services.iter().find(|s| s.name == name).map(|s| s.id),
+        PermClass::Contract => std::iter::once(cassql_catalog::broker_default_contract()).find(|c| c.name.eq_ignore_ascii_case(name)).map(|c| c.id)
+            .or_else(|| database.broker.as_ref()?.contracts.iter().find(|c| c.name.eq_ignore_ascii_case(name)).map(|c| c.id)),
+        PermClass::MessageType => cassql_catalog::broker_system_message_types().find(|m| m.name.eq_ignore_ascii_case(name)).map(|m| m.id)
+            .or_else(|| database.broker.as_ref()?.message_types.iter().find(|m| m.name.eq_ignore_ascii_case(name)).map(|m| m.id)),
+        PermClass::Assembly => database.assemblies.iter().find(|a| a.name.eq_ignore_ascii_case(name)).map(|a| a.id),
+        PermClass::Type => {
+            let (schema, name) = name.split_once('.')?;
+            cat.get_user_type_in_db(db, schema, name).map(|ut| ut.object_id)
+        }
+        _ => None,
+    }
+}
+
 fn permission_owner(cat: &CatalogManager, db: &str, class: PermClass, name: &str) -> Option<[i64; 3]> {
     let born = cat.get_database(db)?.created_at_ms;
     if class == PermClass::Schema {
         // ponytail: o schema não guarda a data; vale o número dele no banco.
         return cat.get_schema(db, name).map(|s| [born, s.schema_id.into(), 1]);
     }
+    if class != PermClass::Type && class.securable_prefix().is_some() {
+        let id = securable_id(cat, db, class, name)?;
+        // ponytail: o serviço não guarda a data; vale o número dele no banco.
+        let created = cat.get_database(db)?.assemblies.iter()
+            .find(|a| class == PermClass::Assembly && a.id == id).map_or(1, |a| a.created_at_ms);
+        return Some([born, id.into(), created]);
+    }
     let (schema, object) = name.split_once('.')?;
+    if class == PermClass::Type {
+        let ut = cat.get_user_type_in_db(db, schema, object)?;
+        return Some([born, ut.object_id.into(), ut.created_at_ms]);
+    }
     let id = cat.get_object_id(db, schema, object)?;
     let created = cat.get_table_in_db(db, schema, object).map(|o| o.created_at_ms)
         .or_else(|| cat.get_view_in_db(db, schema, object).map(|o| o.created_at_ms))
@@ -1812,11 +2222,23 @@ fn settle_permissions(engine: &Engine, cat: &CatalogManager, db: &str, before: &
     let names = engine.auth.permission_names(db);
     let now: Vec<Option<String>> = names.iter().map(|(class, name)| {
         let owner = before.iter().find(|(c, n, _)| c == class && n == name)?.2.filter(|owner| !owner.contains(&0))?;
-        let place = if *class == PermClass::Schema {
-            name.clone()
-        } else {
-            let (schema, object) = cat.get_object_name(db, i32::try_from(owner[1]).ok()?)?;
-            format!("{schema}.{object}").to_ascii_lowercase()
+        let id = i32::try_from(owner[1]).ok()?;
+        let place = match class {
+            PermClass::Schema => name.clone(),
+            PermClass::Service => cat.get_database(db)?.broker.as_ref()?.services.iter().find(|s| s.id == id)?.name.clone(),
+            PermClass::Contract if id == cassql_catalog::broker_default_contract().id => name.clone(),
+            PermClass::Contract => cat.get_database(db)?.broker.as_ref()?.contracts.iter().find(|c| c.id == id)?.name.to_ascii_lowercase(),
+            PermClass::MessageType if cassql_catalog::broker_system_message_types().any(|m| m.id == id) => name.clone(),
+            PermClass::MessageType => cat.get_database(db)?.broker.as_ref()?.message_types.iter().find(|m| m.id == id)?.name.to_ascii_lowercase(),
+            PermClass::Assembly => cat.get_database(db)?.assemblies.iter().find(|a| a.id == id)?.name.to_ascii_lowercase(),
+            PermClass::Type => {
+                let ut = cat.list_user_types_in_db(db).into_iter().find(|ut| ut.object_id == id)?;
+                format!("{}.{}", ut.schema, ut.name).to_ascii_lowercase()
+            }
+            _ => {
+                let (schema, object) = cat.get_object_name(db, id)?;
+                format!("{schema}.{object}").to_ascii_lowercase()
+            }
         };
         (permission_owner(cat, db, *class, &place) == Some(owner)).then_some(place)
     }).collect();
@@ -1846,6 +2268,7 @@ fn encode_wal_ddl_payload(
         snap,
         rows,
         perms: None,
+        security: None,
     };
     serde_json::to_string(&payload)
         .map(|j| format!("{}{}", WAL_DDL_SNAP_PREFIX, j))
@@ -1908,7 +2331,7 @@ fn apply_wal_undo(catalog: &mut CatalogManager, rec: &WalRecord, idx: &mut RecId
                 catalog.storage().drop_table(&sk)?;
             }
             if let Some(t) = catalog.find_table_by_storage_key(&sk).cloned() {
-                catalog.drop_table_in_db(&t.database, &t.schema, &t.name)?;
+                catalog.undo_create_table(&t.database, &t.schema, &t.name)?;
             }
             idx.forget(&sk);
         }
@@ -1923,8 +2346,7 @@ fn apply_wal_undo(catalog: &mut CatalogManager, rec: &WalRecord, idx: &mut RecId
                 let r = catalog.ddl_restore(&payload.snap)?;
                 // Os índices ficam para `reconcile_indexes`.
                 if let Some(t) = r.table {
-                    // As linhas voltam ao lugar que tinham, citado pelos registros anteriores: as páginas nunca são reusadas. O DROP
-                    // já as esvaziou, e todas as linhas delas estão no registro.
+                    // O DROP já esvaziou as páginas; o registro guarda suas linhas e impede reuso enquanto estiver no WAL.
                     if !payload.rows.is_empty() {
                         idx.forget(&t.storage_key);
                     }
@@ -1988,7 +2410,11 @@ pub fn exec_non_procedural_statement(
         stmt => matches!(stmt, Statement::Merge { .. }),
     }
     .then(|| session.variables.clone());
-    while let Err(e) = exec_non_procedural_inner(engine, session, stmt, raw_sql, out) {
+    loop {
+        let _binary_text_scope = eval::BinaryTextScope::enter();
+        let Err(e) = exec_non_procedural_inner(engine, session, stmt, raw_sql, out) else {
+            return Ok(());
+        };
         rounds += 1;
         let again = matches!(e, CasError::Sql { number: STALE_TABLE, .. }) && rounds < DML_ROUNDS
             && (matches!(stmt, Statement::Insert { .. } | Statement::Update { .. } | Statement::Delete { .. }
@@ -2005,7 +2431,6 @@ pub fn exec_non_procedural_statement(
         }
         session.permissions_seen = engine.auth.permission_versions();
     }
-    Ok(())
 }
 
 /// Chave duplicada e espera por trava citam a chave de armazenamento; o usuário conhece a tabela pelo nome atual.
@@ -2144,7 +2569,9 @@ pub(crate) fn lock_objects<'a>(
         }
     }
     // Só depois das travas: o ROLLBACK que as soltou pode ter ficado pendente.
-    settle_aborts(engine, &mut engine.catalog.lock().unwrap())?;
+    let mut cat = engine.catalog.lock().unwrap();
+    engine.wal.lock().unwrap().ensure_ready()?;
+    settle_aborts(engine, &mut cat)?;
     Ok(locks)
 }
 
@@ -2179,11 +2606,15 @@ fn ddl_capture_targets(
     for (db, schema, name) in targets {
         if !locks_table(stmt) {
             snaps.push(cat.ddl_capture_beside_table(db, schema, name));
+            if removes_view_triggers(cat, stmt, db, schema, name) {
+                snaps.extend(cat.list_triggers_for_table(db, schema, name).iter()
+                    .map(|tr| cat.ddl_capture_beside_table(&tr.database, &tr.schema, &tr.name)));
+            }
             continue;
         }
         snaps.push(cat.ddl_capture(db, schema, name));
         if matches!(stmt, Statement::DropTable { .. }) {
-            if let Some(t) = cat.get_table_in_db(db, schema, name) {
+            if let Some(t) = cat.get_table_in_db(db, schema, name).filter(|t| t.ledger.is_none()) {
                 // Linhas ilegíveis não teriam como voltar: o DROP só é aceito fora de transação.
                 let rs = cat.storage_ref().scan_rows_with_ids(&t.storage_key)?;
                 rows.push((
@@ -2196,10 +2627,18 @@ fn ddl_capture_targets(
     Ok((snaps, rows))
 }
 
+fn removes_view_triggers(cat: &CatalogManager, stmt: &Statement, db: &str, schema: &str, name: &str) -> bool {
+    match stmt {
+        Statement::DropView { .. } => cat.get_view_in_db(db, schema, name).is_some(),
+        Statement::CreateView { .. } => !cat.object_name_taken(db, schema, name),
+        _ => false,
+    }
+}
+
 /// O DDL mexe na tabela do nome dado, e por isso a trava? Quem cria não espera pela que já existe: o erro 2714 sai na hora.
 fn locks_table(stmt: &Statement) -> bool {
     matches!(stmt, Statement::DropTable { .. } | Statement::CreateIndex { .. } | Statement::DropIndex { .. }
-        | Statement::EnableDisableTrigger { .. })
+        | Statement::AlterIndex { .. } | Statement::EnableDisableTrigger { .. })
 }
 
 /// Executa o comando com os objetos do DDL travados. Dentro de transação guarda a imagem anterior do catálogo (e das linhas, no
@@ -2212,17 +2651,35 @@ fn exec_with_object_locks(
     out: &mut ExecResult,
 ) -> CasResult<()> {
     let cur = session.current_db.clone();
+    if matches!(stmt, Statement::Broker(_)) {
+        return exec_statement(engine, session, stmt, raw_sql, out);
+    }
     let (mut names, schemas) = ddl_targets(&cur, stmt).unwrap_or_default();
+    let object_names = names.len();
+    if let Some(external) = stmt.external_name() {
+        let db = names.first().map_or(cur.as_str(), |(db, _, _)| db);
+        names.push(clr::assembly_lock(db, &external.assembly));
+    }
     if schemas {
         names.push((cur.clone(), String::new(), String::new())); // a imagem é a lista inteira de schemas do banco
     }
 
-    // Os gatilhos fazem parte da imagem da tabela.
+    // Os gatilhos fazem parte da imagem da tabela ou visão.
     let parent = match stmt {
         Statement::CreateTrigger { table, .. } | Statement::AlterTrigger { table, .. } => ddl_target(&cur, table),
         _ => None,
     };
-    let _locks = lock_objects(engine, session, &names, |cat| {
+    // Pai tabela: basta a trava da tabela; o nome pode estar preso por um comando recusado de outra sessão.
+    let mut lock_names = names.clone();
+    if let Statement::CreateSchema { name, .. } = stmt {
+        lock_names.push((cur.clone(), name.clone(), String::new()));
+    }
+    if let Some((db, schema, name)) = &parent {
+        if engine.catalog.lock().unwrap().get_table_in_db(db, schema, name).is_none() {
+            lock_names.extend(parent.clone());
+        }
+    }
+    let _locks = lock_objects(engine, session, &lock_names, |cat| {
         let mut keys: Vec<String> = names.iter().filter(|_| locks_table(stmt)).chain(&parent)
             .filter_map(|(db, schema, name)| cat.storage_key_for(db, schema, name)).collect();
         if matches!(stmt, Statement::DropTrigger { .. }) {
@@ -2231,6 +2688,20 @@ fn exec_with_object_locks(
         }
         keys
     })?;
+    {
+        let cat = engine.catalog.lock().unwrap();
+        for (db, schema, name) in names.iter().chain(&parent) {
+            ledger::guard_ddl(engine, session, &cat, (db, schema, name), stmt)?;
+            if let Some(table) = cat.get_table_in_db(db, schema, name) {
+                if !ledger_guarded_ddl(table, stmt) { table.ensure_user_writable()?; }
+            }
+        }
+        for (db, schema, name) in &names[..object_names] {
+            if removes_view_triggers(&cat, stmt, db, schema, name) {
+                lock_target_triggers(engine, session.current_txn.or(_locks.own), &cat, db, schema, name)?;
+            }
+        }
+    }
     if matches!(stmt, Statement::DropTable { .. }) {
         if let Some(tid) = session.current_txn.or(_locks.own).filter(|_| !cassql_core::det::is_active()) {
             let deleted_names: BTreeSet<_> = {
@@ -2248,10 +2719,11 @@ fn exec_with_object_locks(
     if !names.is_empty() && sec::permissions_outdated(engine, session) {
         sec::check_stmt(engine, session, stmt)?;
     }
-    if let Some(tid) = session.current_txn {
+    if let Some(tid) = session.current_txn.filter(|_| stmt.external_name().is_none()
+        && !matches!(stmt, Statement::AlterIndex { .. } | Statement::CreateIndex { drop_existing: true, .. })) {
         record_ddl_undo(engine, &cur, stmt, tid)?;
     }
-    forget_permissions(engine, session.current_txn, &names)?;
+    forget_permissions(engine, session.current_txn, &names[..object_names])?;
     if let Statement::CreateSchema { name, .. } = stmt {
         let exists = engine.catalog.lock().unwrap().schema_exists(&cur, name);
         if !exists {
@@ -2280,14 +2752,27 @@ fn record_ddl_undo(engine: &Engine, cur: &str, stmt: &Statement, tid: TxnId) -> 
 
 /// Há DDL não confirmado em `db`? O ROLLBACK dele devolve os objetos pelo nome do banco. Chamar com o catálogo preso.
 pub(crate) fn has_open_ddl(engine: &Engine, db: &str) -> bool {
-    let in_db = |snap: &Vec<u8>| serde_json::from_slice::<serde_json::Value>(snap)
+    let in_db = |snap: &[u8]| serde_json::from_slice::<serde_json::Value>(snap)
         .is_ok_and(|s| s["db"].as_str().is_some_and(|name| name.eq_ignore_ascii_case(db)));
     engine.txn.lock().unwrap().other_active_undo(None).iter()
         .any(|e| match e {
-            UndoEntry::Ddl { snaps, .. } => snaps.iter().any(in_db),
-            UndoEntry::Permissions(image) => in_db(&image.clone().into_bytes()),
+            UndoEntry::Ddl { snaps, .. } => snaps.iter().any(|snap| in_db(snap)),
+            UndoEntry::Permissions(image) => in_db(image.as_bytes()),
             _ => false,
         })
+}
+
+/// DROP e RENAME não esperam com o catálogo preso por um DDL que ainda não gravou sua imagem.
+fn database_feature_ddl_in_progress(engine: &Engine, db: &str) -> bool {
+    let broker = broker::database_resource(db);
+    let clr = clr::feature_resource(db);
+    let manager = engine.txn.lock().unwrap().lock_manager().clone();
+    manager.has_granted_lock(&broker) || manager.active_locks().iter().any(|lock| lock.status == cassql_txn::LockStatus::Grant
+        && lock.mode == LockMode::Exclusive && lock.resource == clr)
+}
+
+pub(crate) fn broker_database_in_use(engine: &Engine, db: &str) -> bool {
+    engine.txn.lock().unwrap().lock_manager().has_granted_lock(&broker::database_resource(db))
 }
 
 /// Objetos cuja imagem o DDL guarda para o ROLLBACK, e se guarda também a lista de schemas. None: outro comando.
@@ -2296,8 +2781,10 @@ fn ddl_targets(cur: &str, stmt: &Statement) -> Option<(Vec<(String, String, Stri
     let mut t: Vec<(String, String, String)> = Vec::new();
     let mut schemas = false;
     match stmt {
+        Statement::Broker(command) => t.extend(ddl_target(cur, broker::ddl_queue(command)?)),
         Statement::Query(q) => t.extend(ddl_target(cur, query::leftmost_select_into(&q.body)?)),
         Statement::CreateIndex { table, .. } => t.extend(ddl_target(cur, table)),
+        Statement::AlterIndex { table, action, .. } if action != "STATISTICS" => t.extend(ddl_target(cur, table)),
         Statement::DropIndex { table: Some(table), .. } => t.extend(ddl_target(cur, table)),
         Statement::CreateView { name, .. }
         | Statement::AlterView { name, .. }
@@ -2312,6 +2799,7 @@ fn ddl_targets(cur: &str, stmt: &Statement) -> Option<(Vec<(String, String, Stri
         | Statement::CreateSynonym { name, .. }
         | Statement::DropSynonym { name, .. }
         | Statement::CreateType { name, .. } => t.extend(ddl_target(cur, name)),
+        Statement::Clr(stmt) => t.extend(clr::ddl_names(cur, stmt)),
         Statement::DropTable { names, .. }
         | Statement::DropView { names, .. }
         | Statement::DropProcedure { names, .. }
@@ -2328,17 +2816,52 @@ fn ddl_targets(cur: &str, stmt: &Statement) -> Option<(Vec<(String, String, Stri
 }
 
 /// Imagens para desfazer a troca de nome de um objeto. A tabela é achada pela `storage_key`, que não muda; os demais objetos
-/// precisam também da imagem do nome novo, vazia.
+/// precisam também da imagem do nome novo, vazia, salvo se a chave continuar a mesma.
 pub(crate) fn rename_capture(cat: &CatalogManager, db: &str, schema: &str, name: &str, new_schema: &str, new_name: &str) -> Vec<Vec<u8>> {
-    let mut snaps = vec![cat.ddl_capture(db, schema, name)];
-    if !cat.table_exists_in_db(db, schema, name) {
+    let mut snaps = Vec::new();
+    if !(cat.table_exists_in_db(db, schema, name) || schema.eq_ignore_ascii_case(new_schema) && name.eq_ignore_ascii_case(new_name)) {
+        // O undo lê ao contrário: o nome antigo volta antes de tirar o novo, sem deixar o id sem dono.
         snaps.push(cat.ddl_capture(db, new_schema, new_name));
     }
+    snaps.push(cat.ddl_capture_view_move(db, schema, name));
     snaps
+}
+
+/// A visão já está travada. Não espera pelo nome de um gatilho com o catálogo preso.
+pub(crate) fn lock_view_triggers(engine: &Engine, tid: Option<TxnId>, cat: &CatalogManager, db: &str, schema: &str, name: &str) -> CasResult<()> {
+    if cat.get_view_in_db(db, schema, name).is_some() {
+        lock_target_triggers(engine, tid, cat, db, schema, name)?;
+    }
+    Ok(())
+}
+
+fn lock_target_triggers(engine: &Engine, tid: Option<TxnId>, cat: &CatalogManager, db: &str, schema: &str, name: &str) -> CasResult<()> {
+    if let Some(tid) = tid.filter(|_| !cassql_core::det::is_active()) {
+        let locks = engine.txn.lock().unwrap().lock_manager().clone();
+        for trigger in cat.list_triggers_for_table(db, schema, name) {
+            let resource = LockResource::Object(format!("{db}.{}.{}", trigger.schema, trigger.name).to_lowercase());
+            locks.acquire(tid, resource, LockMode::Exclusive, 0)?;
+        }
+    }
+    Ok(())
 }
 
 /// A transação condenada não grava nem em `#temp`; a variável de tabela não vai ao log, e pode.
 fn ensure_can_write(engine: &Engine, session: &SessionState, stmt: &Statement) -> CasResult<()> {
+    if !session.readonly_function_tables.is_empty() {
+        let (target, output) = match stmt {
+            Statement::Insert { table, output, .. } | Statement::Merge { target: table, output, .. } => (Some(table.clone()), output.as_ref()),
+            Statement::Update { ctes, target, from, output, .. } | Statement::Delete { ctes, target, from, output, .. } => {
+                (Some(dml_target(engine, session, ctes, target, from)?.0), output.as_ref())
+            }
+            _ => (None, None),
+        };
+        for name in target.iter().chain(output.and_then(|out| out.into_table.as_ref())) {
+            if name.parts.len() == 1 && session.readonly_function_tables.contains(&name.name().to_ascii_lowercase()) {
+                return Err(CasError::Sql { number: 10700, message: format!("O parâmetro de tabela '{}' é READONLY.", name.name()) });
+            }
+        }
+    }
     let error = match ensure_session_can_write(engine, session) {
         Err(error @ CasError::Sql { number: 3930, .. }) if engine.is_doomed(session) => error,
         result => return result,
@@ -2369,6 +2892,14 @@ fn exec_non_procedural_inner(
     raw_sql: Option<&str>,
     out: &mut ExecResult,
 ) -> CasResult<()> {
+    if stmt.external_name().is_some() { clr::local_only()?; }
+    if let Statement::Broker(command) = stmt {
+        broker::reject_cluster()?;
+        if session.function_depth > 0 {
+            return Err(broker::function_error());
+        }
+        broker::check_target(engine, session, command)?;
+    }
     sec::check_stmt(engine, session, stmt)?; // SEC: autorizacao (permissoes/roles/GRANT/DENY)
     match stmt {
         Statement::Insert { .. }
@@ -2408,6 +2939,7 @@ fn exec_non_procedural_inner(
         | Statement::DropSynonym { .. }
         | Statement::CreateType { .. }
         | Statement::DropType { .. }
+        | Statement::Clr(_)
         | Statement::CreateLogin { .. }
         | Statement::AlterLogin { .. }
         | Statement::DropLogin { .. }
@@ -2424,7 +2956,7 @@ fn exec_non_procedural_inner(
         | Statement::Permission { .. }
         | Statement::Backup { .. }
         | Statement::Restore { kind: RestoreKind::Database | RestoreKind::Log, .. }
-        | Statement::Checkpoint { .. } => ensure_can_write(engine, session, stmt)?,
+        | Statement::Checkpoint { .. } | Statement::Broker(_) => ensure_can_write(engine, session, stmt)?,
         Statement::Query(q) if query::leftmost_select_into(&q.body).is_some() => {
             ensure_can_write(engine, session, stmt)?;
         }
@@ -2450,6 +2982,7 @@ fn exec_non_procedural_inner(
                 | Statement::AlterTable { .. }
                 | Statement::DropTable { .. }
                 | Statement::CreateIndex { .. }
+                | Statement::AlterIndex { .. }
                 | Statement::DropIndex { .. }
                 | Statement::CreateView { .. }
                 | Statement::AlterView { .. }
@@ -2457,6 +2990,7 @@ fn exec_non_procedural_inner(
                 | Statement::CreateSchema { .. }
                 | Statement::AlterSchema { .. }
                 | Statement::DropSchema { .. }
+                | Statement::AlterAuthorization { schema: Some(_), .. }
                 | Statement::CreateProcedure { .. }
                 | Statement::AlterProcedure { .. }
                 | Statement::DropProcedure { .. }
@@ -2471,6 +3005,8 @@ fn exec_non_procedural_inner(
                 | Statement::CreateSynonym { .. }
                 | Statement::DropSynonym { .. }
                 | Statement::Permission { .. }
+                | Statement::Clr(_)
+                | Statement::Broker(_)
         )
     {
         exec_begin_tran(engine, session, out)?;
@@ -2501,6 +3037,32 @@ fn exec_non_procedural_inner(
         return Ok(());
     }
 
+    if matches!(stmt, Statement::Clr(_)) { return exec_statement(engine, session, stmt, raw_sql, out); }
+    if !cassql_core::det::is_active() && (matches!(stmt, Statement::CreateIndex { drop_existing: true, .. })
+        || matches!(stmt, Statement::AlterIndex { action, .. } if matches!(action.as_str(), "DISABLE" | "REBUILD"))) {
+        return with_dml_txn(engine, session, |_, session| exec_with_object_locks(engine, session, stmt, raw_sql, out));
+    }
+    if matches!(stmt, Statement::DropView { .. } | Statement::CreateView { .. }) && !cassql_core::det::is_active() {
+        return with_dml_txn(engine, session, |_, session| exec_with_object_locks(engine, session, stmt, raw_sql, out));
+    }
+    if let Statement::DropTable { names, .. } = stmt {
+        let has_ledger = {
+            let cat = engine.catalog.lock().unwrap();
+            names.iter().filter_map(|name| ddl_target(&session.current_db, name))
+                .any(|(db, schema, name)| cat.get_table_in_db(&db, &schema, &name).is_some_and(|table| table.ledger.is_some()))
+        };
+        if has_ledger {
+            return with_dml_txn(engine, session, |_, session| exec_with_object_locks(engine, session, stmt, raw_sql, out));
+        }
+    }
+    if let Statement::Query(query) = stmt {
+        if let Some(target) = query::leftmost_select_into(&query.body).filter(|target| !session_object(target)) {
+            let db = target.database().unwrap_or(&session.current_db);
+            if ledger::database_enabled(&engine.catalog.lock().unwrap(), db) {
+                return with_dml_txn(engine, session, |_, session| exec_with_object_locks(engine, session, stmt, raw_sql, out));
+            }
+        }
+    }
     exec_with_object_locks(engine, session, stmt, raw_sql, out)
 }
 
@@ -2611,11 +3173,22 @@ fn exec_statement(
         Statement::Rollback { name } => exec_rollback_tran(engine, session, name.as_deref(), out),
         Statement::SaveTran { name } => exec_save_tran(engine, session, name, out),
         // --- DDL ---
-        Statement::CreateDatabase { name, .. } => {
+        Statement::CreateDatabase { name, ledger, collation, .. } => {
+            let collation = collation.as_deref().filter(|_| !cassql_core::det::is_active() || cassql_core::det::is_raft_sql_v2());
+            // Sem uma lista completa, nomes desconhecidos não UTF-8 ficam na colação padrão, como na 0.2.3.
+            let collation = collation.filter(|name| Collation::uses_utf8(name) || procedural::validate_database_collation(name).is_ok());
+            if *ledger {
+                ledger::local_only()?;
+                ledger::check_enable(engine, session, &session.current_db)?;
+            }
             {
                 let mut cat = engine.catalog.lock().unwrap();
                 sec::check_new_name(engine, &cat, name)?;
-                cat.create_database(name)?;
+                if *ledger {
+                    cat.create_ledger_database(name, collation)?;
+                } else {
+                    cat.create_database_with_options(name, collation, None, None)?;
+                }
             }
             claim_database_name(engine, session, name)?;
             out.message = format!("Database '{}' created.", name);
@@ -2625,6 +3198,12 @@ fn exec_statement(
             attach::exec_attach(engine, session, name, files, *rebuild_log, out)
         }
         Statement::AlterDatabase { name, action } => {
+            let upper = action.to_ascii_uppercase();
+            let words = upper.split_whitespace().collect::<Vec<_>>();
+            if words.first() == Some(&"SET") && words.get(1).is_some_and(|word|
+                *word == "HONOR_BROKER_PRIORITY" || cassql_catalog::BrokerDatabaseOption::parse(word).is_some()) {
+                return procedural::exec_alter_database_w3(engine, session, name, action, out);
+            }
             exec_alter_database(engine, name, action, out)
         }
         Statement::AlterServerAffinity { cpus } => {
@@ -2645,11 +3224,17 @@ fn exec_statement(
                 if *if_exists && !cat.database_exists(name) {
                     continue;
                 }
-                if has_open_ddl(engine, name) {
+                if database_feature_ddl_in_progress(engine, name) || has_open_ddl(engine, name)
+                    || ledger::has_open_changes(&cat, &engine.txn.lock().unwrap(), name) {
                     return Err(CasError::Sql { number: 3702, message: format!("Cannot drop database \"{name}\" because it is currently in use.") });
                 }
                 settle_aborts(engine, &mut cat)?;
+                let dropped_id = cat.get_database(name).map(|db| db.database_id);
                 cat.drop_database(name)?;
+                if let Some(id) = dropped_id {
+                    clr::invalidate(engine, id);
+                    ledger::after_drop(engine, id);
+                }
                 engine.admin.lock().unwrap().drop_db_access(name);
                 let _ = engine.auth.drop_database_security(name); // SEC
                 // Quem perdeu a chave do serviço de vez ainda precisa poder apagar o banco.
@@ -2674,6 +3259,9 @@ fn exec_statement(
                 cat.set_current_database(database)?;
                 cat.current_database().to_string()
             };
+            if !session.current_db.eq_ignore_ascii_case(&canon) {
+                clr::invalidate_database(engine, &session.current_db);
+            }
             session.current_db = canon.clone();
             engine
                 .diag
@@ -2686,13 +3274,23 @@ fn exec_statement(
             name,
             columns,
             constraints,
-        } => exec_create_table(engine, session, name, columns, constraints, out).map_err(|e| {
+            ledger: options,
+        } => {
+            let mut create = |session: &mut SessionState| exec_create_table(engine, session, name, columns, constraints, options.as_ref(), out);
+            let db = name.database().unwrap_or(&session.current_db);
+            let default_ledger = !session_object(name) && ledger::database_enabled(&engine.catalog.lock().unwrap(), db);
+            let result = if default_ledger || options.as_ref().is_some_and(|opt| !opt.disabled) {
+                ledger::local_only()?;
+                with_dml_txn(engine, session, |_, session| create(session))
+            } else {
+                create(session)
+            };
             // RT: 2714 na origem (ERROR_NUMBER() em TRY/CATCH tambem enxerga).
-            match classify_error(&e) {
+            result.map_err(|e| match classify_error(&e) {
                 (2714, _, _, message) => CasError::Sql { number: 2714, message },
                 _ => e,
-            }
-        }),
+            })
+        },
         Statement::AlterTable { name, actions } => {
             exec_alter_table(engine, session, name, actions, out)
         }
@@ -2702,6 +3300,7 @@ fn exec_statement(
         Statement::CreateIndex {
             unique,
             clustered,
+            drop_existing,
             name,
             table,
             columns,
@@ -2712,6 +3311,7 @@ fn exec_statement(
             session,
             *unique,
             *clustered,
+            *drop_existing,
             name,
             table,
             columns,
@@ -2743,54 +3343,57 @@ fn exec_statement(
                 if *if_exists && cat.get_view_in_db(&db, &schema, obj.name()).is_none() {
                     continue;
                 }
+                if cat.get_view_in_db(&db, &schema, obj.name()).is_some() {
+                    for trigger in cat.list_triggers_for_table(&db, &schema, obj.name()) {
+                        drop_permissions(engine, session.current_txn, &db, PermClass::Object, &format!("{}.{}", trigger.schema, trigger.name))?;
+                    }
+                    drop_permissions(engine, session.current_txn, &db, PermClass::Object, &format!("{schema}.{}", obj.name()))?;
+                }
                 cat.drop_view_in_db(&db, &schema, obj.name())?;
             }
             out.message = "View(s) dropped.".into();
             Ok(())
         }
-        Statement::CreateSchema { name, .. } => {
+        Statement::CreateSchema { name, authorization } => {
+            // exec_with_object_locks mantém a trava dos schemas do banco, também usada pelo DROP USER/ROLE.
+            let db = &session.current_db;
+            let caller = sec::caller(engine, session);
+            let owner = if let Some(owner) = authorization {
+                let id = engine.auth.db_principal_id(db, owner).ok_or_else(|| CasError::Sql { number: 15151,
+                    message: format!("Cannot find the principal '{owner}', because it does not exist or you do not have permission.") })?;
+                if !session.auth_disabled && !engine.auth.is_dbo(&caller, db)
+                    && !engine.auth.can_impersonate(&caller, db, owner)
+                    && engine.auth.is_db_role_member(&caller, db, owner, None) != Some(true) {
+                    return Err(CasError::Sql { number: 15151, message: format!("Cannot assign ownership to '{owner}'.") });
+                }
+                id
+            } else {
+                1
+            };
             engine
                 .catalog
                 .lock()
                 .unwrap()
-                .create_schema_in_db(&session.current_db, name)?;
+                .create_schema_owned(db, name, owner)?;
             out.message = format!("Schema '{}' created.", name);
             Ok(())
         }
-        Statement::AlterSchema { name, transfer } => {
+        Statement::AlterSchema { name, transfer, is_type } => {
             let db = transfer
                 .database()
                 .unwrap_or(&session.current_db)
                 .to_string();
             let src_schema = transfer.schema().unwrap_or("dbo").to_string();
             let obj_name = transfer.name().to_string();
-            // As FKs que apontam para a tabela mudam junto.
-            let referencing = |cat: &CatalogManager| -> Vec<TableMeta> {
-                cat.tables_in_db(&db).filter(|t| t.constraints.iter().any(|c| matches!(&c.kind,
-                    ConstraintKind::ForeignKey { ref_schema, ref_table, .. }
-                        if ref_schema.eq_ignore_ascii_case(&src_schema) && ref_table.eq_ignore_ascii_case(&obj_name)
-                ))).cloned().collect()
-            };
-            let names = [(db.clone(), src_schema.clone(), obj_name.clone()), (db.clone(), name.clone(), obj_name.clone())];
-            let _locks = lock_objects(engine, session, &names, |cat| {
-                let mut keys: Vec<String> = referencing(cat).into_iter().map(|t| t.storage_key).collect();
-                keys.extend(cat.storage_key_for(&db, &src_schema, &obj_name));
-                keys.sort();
-                keys
-            })?;
-            if sec::permissions_outdated(engine, session) {
-                sec::check_stmt(engine, session, stmt)?;
+            let old = (db.as_str(), src_schema.as_str(), obj_name.as_str());
+            let ledger = !is_type && ledger::object_is_ledger(&engine.catalog.lock().unwrap(), old.0, old.1, old.2);
+            if ledger {
+                ledger::check_alter(engine, session, &db)?;
             }
-            forget_permissions(engine, session.current_txn, &names)?;
-            let mut cat = engine.catalog.lock().unwrap();
-            let capture = |cat: &CatalogManager| {
-                let mut snaps = rename_capture(cat, &db, &src_schema, &obj_name, name, &obj_name);
-                snaps.extend(referencing(cat).iter().map(|t| cat.ddl_capture(&db, &t.schema, &t.name)));
-                snaps
-            };
-            with_catalog_undo(engine, session.current_txn, &mut cat, capture, |cat| {
-                cat.transfer_object_schema_in_db(&db, name, &src_schema, &obj_name)
-            })?;
+            if !is_type {
+                ledger::check_function_in_use(&engine.catalog.lock().unwrap(), old.0, old.1, old.2, 15348)?;
+            }
+            with_dml_txn(engine, session, |_, session| transfer_schema(engine, session, stmt, old, name, ledger))?;
             out.message = format!("Transferred '{}.{}' to schema '{}'.", src_schema, obj_name, name);
             Ok(())
         }
@@ -2807,10 +3410,11 @@ fn exec_statement(
             or_alter,
             name,
             params,
+            external,
             ..
-        } => exec_create_or_alter_proc(engine, session, *or_alter, false, name, params, raw_sql, out),
-        Statement::AlterProcedure { name, params, .. } => {
-            exec_create_or_alter_proc(engine, session, false, true, name, params, raw_sql, out)
+        } => exec_create_or_alter_proc(engine, session, *or_alter, false, name, params, external.as_ref(), raw_sql, out),
+        Statement::AlterProcedure { name, params, external, .. } => {
+            exec_create_or_alter_proc(engine, session, false, true, name, params, external.as_ref(), raw_sql, out)
         }
         Statement::DropProcedure { if_exists, names } => {
             let mut cat = engine.catalog.lock().unwrap();
@@ -2852,18 +3456,28 @@ fn exec_statement(
             name,
             params,
             returns,
+            external,
+            null_on_null_input,
+            body,
             ..
-        } => exec_create_or_alter_func(
-            engine, session, *or_alter, false, name, params, returns, raw_sql, out,
-        ),
+        } => {
+            broker::check_function_body(body)?;
+            check_table_params(engine, session, params, returns, body)?;
+            exec_create_or_alter_func(engine, session, *or_alter, false, name, params, returns, external.as_ref(), *null_on_null_input, body, raw_sql, out)
+        }
         Statement::AlterFunction {
             name,
             params,
             returns,
+            external,
+            null_on_null_input,
+            body,
             ..
-        } => exec_create_or_alter_func(
-            engine, session, false, true, name, params, returns, raw_sql, out,
-        ),
+        } => {
+            broker::check_function_body(body)?;
+            check_table_params(engine, session, params, returns, body)?;
+            exec_create_or_alter_func(engine, session, false, true, name, params, returns, external.as_ref(), *null_on_null_input, body, raw_sql, out)
+        }
         Statement::DropFunction { if_exists, names } => {
             let mut cat = engine.catalog.lock().unwrap();
             for obj in names {
@@ -2872,6 +3486,7 @@ fn exec_statement(
                 if *if_exists && cat.get_function_in_db(&db, &schema, obj.name()).is_none() {
                     continue;
                 }
+                ledger::check_function_in_use(&cat, &db, &schema, obj.name(), 3729)?;
                 cat.drop_function_in_db(&db, &schema, obj.name())?;
             }
             out.message = "Function(s) dropped.".into();
@@ -2883,18 +3498,20 @@ fn exec_statement(
             table,
             timing,
             events,
+            external,
             ..
         } => exec_create_or_alter_trigger(
-            engine, session, *or_alter, false, name, table, *timing, events, raw_sql, out,
+            engine, session, *or_alter, false, name, table, *timing, events, external.as_ref(), raw_sql, out,
         ),
         Statement::AlterTrigger {
             name,
             table,
             timing,
             events,
+            external,
             ..
         } => exec_create_or_alter_trigger(
-            engine, session, false, true, name, table, *timing, events, raw_sql, out,
+            engine, session, false, true, name, table, *timing, events, external.as_ref(), raw_sql, out,
         ),
         Statement::DropTrigger { if_exists, names } => {
             let mut cat = engine.catalog.lock().unwrap();
@@ -2985,6 +3602,23 @@ fn exec_statement(
             out.message = "Sequence(s) dropped.".into();
             Ok(())
         }
+        Statement::Broker(command) => {
+            use cassql_sql_parser::BrokerStmt;
+            let dropped = match command {
+                BrokerStmt::DropContract { name } => Some((PermClass::Contract, name)),
+                BrokerStmt::DropMessageType { name } => Some((PermClass::MessageType, name)),
+                _ => None,
+            };
+            if let Some((class, name)) = dropped {
+                with_dml_txn(engine, session, |tid, session| {
+                    broker::execute(engine, session, command, out)?;
+                    drop_permissions(engine, Some(tid), &session.current_db, class, name)
+                })
+            } else {
+                broker::execute(engine, session, command, out)
+            }
+        }
+        Statement::Clr(stmt) => clr::exec_ddl(engine, session, stmt, out),
         Statement::CreateSynonym { name, target } => {
             let db = name.database().unwrap_or(&session.current_db).to_string();
             let schema = name.schema().unwrap_or("dbo").to_string();
@@ -3076,7 +3710,15 @@ fn exec_statement(
             database,
             from_disk,
             options,
-        } => exec_restore(engine, session, *kind, database.as_deref(), from_disk, options, out),
+        } => {
+            let db = database.as_deref().unwrap_or(&session.current_db);
+            exec_restore(engine, session, *kind, database.as_deref(), from_disk, options, out)?;
+            if matches!(kind, RestoreKind::Database | RestoreKind::Log) {
+                clr::invalidate_database(engine, db);
+                clr::restore_warnings(engine, db, out);
+            }
+            Ok(())
+        }
         // RT: ENABLE/DISABLE TRIGGER name[,..] ON table | ALL ON table
         Statement::EnableDisableTrigger { enable, names, on } => {
             let mut cat = engine.catalog.lock().unwrap();
@@ -3101,34 +3743,7 @@ fn exec_statement(
             out.message = if *enable { "Trigger(s) enabled." } else { "Trigger(s) disabled." }.into();
             Ok(())
         }
-        // RT: ALTER INDEX ... REBUILD/REORGANIZE: reconstroi as arvores do storage a partir das linhas.
-        // ponytail: DISABLE/SET sao aceitos sem efeito; REBUILD nao compacta paginas, so reindexa.
-        Statement::AlterIndex { table, action, .. } => {
-            if matches!(action.as_str(), "REBUILD" | "REORGANIZE") {
-                let mut cat = engine.catalog.lock().unwrap();
-                let db = table.database().unwrap_or(&session.current_db).to_string();
-                let schema = table.schema().unwrap_or("dbo").to_string();
-                let meta = cat
-                    .get_table_in_db(&db, &schema, table.name())
-                    .cloned()
-                    .ok_or_else(|| CasError::Sql {
-                        number: 1088,
-                        message: format!(
-                            "Cannot find the object \"{}\" because it does not exist or you do not have permissions.",
-                            table.full_name()
-                        ),
-                    })?;
-                let rows = cat.storage_ref().scan_rows_with_ids(&meta.storage_key)?;
-                for (rid, raw) in &rows {
-                    if let Ok(vals) = serde_json::from_slice::<Vec<SqlValue>>(raw) {
-                        let _ = cat.storage().maintain_indexes_on_delete(&meta.storage_key, &vals, *rid);
-                        cat.storage().restore_index_row(&meta.storage_key, &vals, *rid)?;
-                    }
-                }
-            }
-            out.message = "Index altered.".into();
-            Ok(())
-        }
+        Statement::AlterIndex { name, table, action } => exec_alter_index(engine, session, name.as_deref(), table, action, out),
         // CAT2: tipos definidos pelo usuário (alias e table type) guardados no catálogo.
         Statement::CreateType { name, base, not_null, table } => {
             let db = name.database().unwrap_or(&session.current_db).to_string();
@@ -3146,10 +3761,13 @@ fn exec_statement(
                 columns: Vec::new(),
                 constraints: Vec::new(),
                 created_at_ms: 0,
+                clr: None,
             };
             if let Some((cdefs, cons)) = table {
                 let (mut cols, cons) = convert_column_defs(&schema, name.name(), cdefs, cons);
-                apply_alias_types(&cat, &db, cdefs, &mut cols);
+                apply_alias_types(&cat, &db, cdefs, &mut cols)?;
+                for ty in cols.iter().filter_map(|col| col.clr_type.as_ref()) { clr::authorize_type_in(engine, session, &cat, ty)?; }
+                validate_udt_keys(name.name(), &cols, &cons)?;
                 ut.is_table_type = true;
                 ut.columns = cols;
                 ut.constraints = cons;
@@ -3169,17 +3787,24 @@ fn exec_statement(
             Ok(())
         }
         Statement::DropType { if_exists, names } => {
-            let mut cat = engine.catalog.lock().unwrap();
             for obj in names {
+                let mut cat = engine.catalog.lock().unwrap();
                 let db = obj.database().unwrap_or(&session.current_db).to_string();
                 let schema = obj.schema().unwrap_or("dbo").to_string();
-                if *if_exists && cat.get_user_type_in_db(&db, &schema, obj.name()).is_none() {
+                let ut = cat.get_user_type_in_db(&db, &schema, obj.name());
+                if *if_exists && ut.is_none() {
                     continue;
                 }
+                let is_clr = ut.is_some_and(|ut| ut.clr.is_some());
+                if is_clr { clr::udt_local_only()?; }
                 // RT2: tipo (tabela) usado por parametro de procedure/funcao => 3732.
                 let tn = obj.name().to_ascii_lowercase();
                 let uses = |tname: &str| {
                     let t = tname.replace(['[', ']'], "").to_ascii_lowercase();
+                    if is_clr {
+                        let (db_dep, schema_dep, name_dep) = eval::resolve_three_part_str(&db, &t);
+                        return db_dep.eq_ignore_ascii_case(&db) && schema_dep.eq_ignore_ascii_case(&schema) && name_dep == tn;
+                    }
                     t == tn || t.ends_with(&format!(".{}", tn))
                 };
                 let dep = cat
@@ -3190,7 +3815,7 @@ fn exec_statement(
                     .or_else(|| {
                         cat.list_functions_in_db(&db, None)
                             .into_iter()
-                            .find(|f| f.params.iter().any(|x| uses(&x.type_name)))
+                            .find(|f| f.params.iter().any(|x| uses(&x.type_name)) || (is_clr && uses(&f.return_type)))
                             .map(|f| f.name)
                     });
                 if let Some(d) = dep {
@@ -3204,6 +3829,8 @@ fn exec_statement(
                     });
                 }
                 cat.drop_user_type_in_db(&db, &schema, obj.name())?;
+                drop(cat);
+                drop_permissions(engine, session.current_txn, &db, PermClass::Type, &format!("{schema}.{}", obj.name()))?;
             }
             out.message = "Type(s) dropped.".into();
             Ok(())
@@ -3221,6 +3848,79 @@ fn exec_statement(
     }
 }
 
+fn transfer_schema(engine: &Engine, session: &SessionState, stmt: &Statement,
+    (db, schema, name): (&str, &str, &str), target: &str, ledger: bool,
+) -> CasResult<()> {
+    // As FKs que apontam para a tabela mudam junto.
+    let referencing = |cat: &CatalogManager| -> Vec<TableMeta> {
+        cat.tables_in_db(db).filter(|t| t.constraints.iter().any(|c| matches!(&c.kind,
+            ConstraintKind::ForeignKey { ref_schema, ref_table, .. }
+                if ref_schema.eq_ignore_ascii_case(schema) && ref_table.eq_ignore_ascii_case(name)
+        ))).cloned().collect()
+    };
+    let mut names = vec![(db.into(), schema.into(), name.into()), (db.into(), target.into(), name.into())];
+    if ledger { names.push((db.into(), String::new(), String::new())); }
+    let locked = std::cell::RefCell::new(Vec::new());
+    let _locks = lock_objects(engine, session, &names, |cat| {
+        let mut keys: Vec<_> = referencing(cat).into_iter().map(|t| t.storage_key).collect();
+        keys.extend(cat.storage_key_for(db, schema, name));
+        keys.sort_unstable();
+        keys.dedup();
+        locked.replace(keys.clone());
+        keys
+    })?;
+    if sec::permissions_outdated(engine, session) {
+        sec::check_stmt(engine, session, stmt)?;
+    }
+    if matches!(stmt, Statement::AlterSchema { is_type: true, .. }) {
+        let moves = !schema.eq_ignore_ascii_case(target);
+        // A sobra no destino sai antes; a permissão de um tipo que já está lá fica.
+        if moves && engine.catalog.lock().unwrap().get_user_type_in_db(db, target, name).is_none() {
+            drop_permissions(engine, session.current_txn, db, PermClass::Type, &format!("{target}.{name}"))?;
+        }
+        let mut cat = engine.catalog.lock().unwrap();
+        with_catalog_undo(engine, session.current_txn, &mut cat,
+            |cat| [target, schema].map(|schema| cat.ddl_capture_beside_table(db, schema, name)).to_vec(),
+            |cat| cat.transfer_object_schema_in_db(db, target, schema, name, true))?;
+        if moves {
+            drop_permissions(engine, session.current_txn, db, PermClass::Type, &format!("{schema}.{name}"))?;
+        }
+        return Ok(());
+    }
+    let capture = |cat: &CatalogManager| {
+        let mut snaps = rename_capture(cat, db, schema, name, target, name);
+        snaps.extend(referencing(cat).iter().filter(|t| !t.schema.eq_ignore_ascii_case(schema) || !t.name.eq_ignore_ascii_case(name))
+            .map(|t| cat.ddl_capture(db, &t.schema, &t.name)));
+        snaps
+    };
+    let mut cat = engine.catalog.lock().unwrap();
+    if ledger::object_is_ledger(&cat, db, schema, name) {
+        if !ledger { return Err(ledger::error(1222, "Objeto Ledger mudou durante ALTER SCHEMA. Repita o comando.")); }
+        ledger::check_alter(engine, session, db)?;
+        let tid = session.current_txn.ok_or_else(|| ledger::error(1222, "Objeto Ledger mudou durante ALTER SCHEMA. Repita o comando."))?;
+        let Statement::AlterSchema { transfer, .. } = stmt else { unreachable!() };
+        if transfer.parts.len() > 2 || matches!(target.to_ascii_lowercase().as_str(), "sys" | "information_schema") {
+            return Err(ledger::error(15151, "ALTER SCHEMA requer um schema de usuário no banco atual."));
+        }
+        if referencing(&cat).iter().any(|t| !locked.borrow().contains(&t.storage_key)) {
+            return Err(ledger::error(1222, "Uma chave estrangeira mudou durante ALTER SCHEMA. Repita o comando."));
+        }
+        let snaps = capture(&cat);
+        return ledger::transfer_schema(engine, tid, &mut cat, (db, schema, name), target, snaps);
+    }
+    lock_view_triggers(engine, session.current_txn.or(_locks.own), &cat, db, schema, name)?;
+    drop(cat);
+    forget_permissions(engine, session.current_txn, &names)?;
+    let mut cat = engine.catalog.lock().unwrap();
+    with_catalog_undo(engine, session.current_txn, &mut cat, capture, |cat| {
+        cat.transfer_object_schema_in_db(db, target, schema, name, false)
+    })?;
+    if !schema.eq_ignore_ascii_case(target) {
+        drop_permissions(engine, session.current_txn, db, PermClass::Object, &format!("{schema}.{name}"))?;
+    }
+    Ok(())
+}
+
 // ============================================================================
 // ACID Transaction Operations
 // ============================================================================
@@ -3234,14 +3934,14 @@ fn begin_session_txn(engine: &Engine, session: &SessionState, sql_transaction: b
     let txn = engine.txn.lock().unwrap();
     let tid = txn.begin_with_options(isolation, xact_abort, session.deadlock_priority);
     txn.lock_manager().register_session(tid, session.session_id);
-    drop(txn);
     if sql_transaction {
         let begin = engine.wal.lock().unwrap().append(tid.0, WalRecordType::Begin);
         if let Err(error) = begin {
-            engine.txn.lock().unwrap().rollback(tid)?;
+            txn.rollback(tid)?;
             return Err(error);
         }
     }
+    drop(txn);
     engine.txn_spid.lock().unwrap().insert(tid.0, session.session_id as i32);
     Ok(tid)
 }
@@ -3275,9 +3975,10 @@ fn exec_commit_tran(
                 .into(),
         });
     };
-    session.trancount = commit_durable(engine, tid).map_err(deterministic_dml_error)?;
+    session.trancount = commit_durable(engine, session, tid).map_err(deterministic_dml_error)?;
     if session.trancount == 0 {
         session.current_txn = None;
+        session.temp_state.undo.clear();
     }
     out.message = "Committed.".into();
     Ok(())
@@ -3295,24 +3996,65 @@ fn set_wal_hook(storage: &mut cassql_storage::StorageManager, wal: &Arc<Mutex<Wa
 
 const WAL_CHECKPOINT_BYTES: u64 = 32 * 1024 * 1024;
 
-fn commit_durable(engine: &Engine, tid: TxnId) -> CasResult<usize> {
+fn commit_durable(engine: &Engine, session: &SessionState, tid: TxnId) -> CasResult<usize> {
     let mut cat = engine.catalog.lock().unwrap();
     let txn = engine.txn.lock().unwrap();
     let dropped = txn.dropped_storage(tid);
-    txn.commit_with(tid, || {
+    let changes = txn.ledger_changes_for_commit(tid);
+    let attempt = if !changes.is_empty() {
+        let mark = txn.undo_mark(tid);
+        let since = engine.wal.lock().unwrap().next_lsn();
+        Some((mark, since))
+    } else { None };
+    // Com catálogo preso, ninguém lê o ordinal provisório nem prepara o próximo COMMIT.
+    let prepared = if changes.is_empty() { Ok(Vec::new()) } else {
+        engine.ledger.lock().unwrap().prepare(engine, &mut cat, &txn, tid, session, changes)
+    };
+    let result = prepared.and_then(|prepared| txn.commit_with(tid, || {
         engine.wal.lock().unwrap().flush()?;
         cat.storage().commit_catalog()?;
         cat.storage().commit_flush()?;
         cat.flush_pending()?;
+        if attempt.is_some() { cat.flush_catalog_before_wal_cut()?; }
         let mut wal = engine.wal.lock().unwrap();
         let result = wal.commit(tid.0);
         if wal.ensure_ready().is_err() {
             cat.storage().require_recovery();
         }
         result
-    })?;
+    }).map(|()| prepared));
+    match result {
+        Ok(prepared) if !prepared.is_empty() => engine.ledger.lock().unwrap().confirm(prepared),
+        Ok(_) => {}
+        Err(error) => {
+            if let Some((mark, since)) = attempt {
+                if engine.wal.lock().unwrap().ensure_writable().is_ok() {
+                    let entries = txn.rollback_since(tid, mark)?;
+                    drop(txn);
+                    let undone = apply_undo_entries(engine, tid, &mut cat, entries)
+                        .and_then(|()| cat.storage().commit_flush())
+                        .and_then(|()| {
+                            let mut wal = engine.wal.lock().unwrap();
+                            wal.append(tid.0, WalRecordType::RollbackTo { name: "\u{1}ledger_commit".into(), since: Some(since) })?;
+                            wal.flush()
+                        });
+                    if let Err(undo_error) = undone {
+                        engine.wal.lock().unwrap().require_recovery("Falha ao desfazer o COMMIT Ledger.".into());
+                        cat.storage().require_recovery();
+                        engine.txn.lock().unwrap().mark_uncommittable(tid)?;
+                        return Err(undo_error);
+                    }
+                } else {
+                    cat.storage().require_recovery();
+                    txn.mark_uncommittable(tid)?;
+                }
+            }
+            return Err(error);
+        }
+    }
     let remaining = txn.trancount(tid) as usize;
     if remaining == 0 {
+        broker::finish_transaction(engine, &mut cat, tid, true)?;
         cat.storage().free_replaced_lobs(tid);
         // O commit já é definitivo: o que sobrar aqui é apagado na próxima recuperação.
         for key in dropped {
@@ -3324,12 +4066,41 @@ fn commit_durable(engine: &Engine, tid: TxnId) -> CasResult<usize> {
     if remaining == 0 && cassql_core::det::is_active() {
         cat.storage().commit_raft_deletes(tid)?;
     }
-    if remaining == 0 && txn.active_txns().is_empty() && !cassql_core::det::is_active() {
+    if remaining == 0 && !cassql_core::det::is_active() {
         // O commit já é definitivo. Falha de manutenção não autoriza repetir o lote.
         let checkpoint = (|| -> CasResult<()> {
-            if engine.wal.lock().unwrap().len_bytes() > WAL_CHECKPOINT_BYTES {
+            let active = txn.active_txns();
+            let marked = cat.storage_ref().is_new_format();
+            let reusable = if marked { cat.reusable_table_keys() } else { BTreeSet::new() };
+            let many_empty = cat.storage_ref().empty_page_candidates(&reusable) >= 1000;
+            let should_cut = {
+                let wal = engine.wal.lock().unwrap();
+                let threshold = many_empty || wal.len_bytes() > WAL_CHECKPOINT_BYTES;
+                if active.is_empty() {
+                    cat.can_clear_new_format() || threshold
+                } else {
+                    marked && wal.partial_cut_ready() && threshold
+                }
+            };
+            if should_cut {
+                engine.wal.lock().unwrap().flush()?;
+                cat.flush_pending()?;
+                cat.storage().commit_catalog()?;
                 cat.storage().checkpoint()?;
-                engine.wal.lock().unwrap().truncate()?;
+                cat.flush_catalog_before_wal_cut()?;
+                let mut wal = engine.wal.lock().unwrap();
+                wal.resolve_aborts()?;
+                let cited = if active.is_empty() {
+                    wal.truncate()?;
+                    BTreeSet::new()
+                } else {
+                    wal_page_references(&wal.truncate_keeping(&active)?)?
+                };
+                drop(wal);
+                if !reusable.is_empty() {
+                    cat.storage().collect_free_pages(&reusable, &cited)?;
+                }
+                if active.is_empty() { cat.clear_new_format_after_full_cut()?; }
             }
             Ok(())
         })();
@@ -3363,6 +4134,8 @@ fn exec_save_tran(
             name: name.to_string(),
         },
     )?;
+    broker::save_receive_state(engine, tid, name);
+    session.temp_state.undo.push(TempUndo { name: Some(name.to_owned()), ..TempUndo::default() });
     out.message = format!("Savepoint '{}' set.", name);
     Ok(())
 }
@@ -3410,6 +4183,10 @@ fn exec_rollback_tran(
                 return Err(CasError::Sql { number: 3931, message: "The current transaction cannot be committed and cannot be rolled back to a savepoint. Roll back the entire transaction.".into() });
             }
             let entries = engine.txn.lock().unwrap().rollback_to(tid, &exact_name).map_err(deterministic_dml_error)?;
+            if let Some(index) = session.temp_state.undo.iter().rposition(|undo| undo.name.as_deref() == Some(&exact_name)) {
+                session.restore_temp_tables(index);
+                session.temp_state.undo.push(TempUndo { name: Some(exact_name.clone()), ..TempUndo::default() });
+            }
             apply_undo_entries(engine, tid, &mut cat, entries)?;
             cat.storage().commit_flush().map_err(deterministic_dml_error)?;
             // O RollbackTo tira o DDL do plano da recuperação: o catálogo tem de estar gravado antes, mesmo que o DDL tenha
@@ -3419,6 +4196,7 @@ fn exec_rollback_tran(
             }
             engine.wal.lock().unwrap().append(tid.0, WalRecordType::RollbackTo { name: exact_name, since: Some(0) })?;
             engine.wal.lock().unwrap().flush()?;
+            broker::rollback_receive_state(engine, tid, sp_name);
             out.message = format!("Rolled back to savepoint '{}'.", sp_name);
             return Ok(());
         }
@@ -3431,6 +4209,7 @@ fn exec_rollback_tran(
     let done = rollback_full_txn(engine, tid);
     // A falha no log pode vir depois do aborto: a sessão acompanha o gerenciador.
     if done.is_ok() || engine.txn.lock().unwrap().state(tid) != Some(cassql_txn::TxnState::Active) {
+        session.restore_temp_tables(0);
         session.current_txn = None;
         session.trancount = 0;
     }
@@ -3445,6 +4224,7 @@ fn rollback_full_txn(engine: &Engine, tid: TxnId) -> CasResult<()> {
     engine.wal.lock().unwrap().ensure_writable()?;
     let entries = engine.txn.lock().unwrap().rollback(tid).map_err(deterministic_dml_error)?;
     apply_undo_entries(engine, tid, &mut cat, entries)?;
+    broker::finish_transaction(engine, &mut cat, tid, false)?;
     // PERF: o desfazer ja esta em disco antes do registro Abort (sem isso, linhas nao confirmadas ja evictadas para o
     // arquivo de dados ficariam sem undo na recuperacao, pois uma transacao Abort nao e desfeita de novo).
     if cassql_core::det::is_active() {
@@ -3531,13 +4311,16 @@ fn apply_undo_entries(engine: &Engine, tid: TxnId, cat: &mut CatalogManager, ent
             }
         }
     }
-    undone
+    undone.map(|databases| {
+        // O catálogo só volta a ficar disponível depois que o desfazer e a invalidação terminam.
+        for database in databases { clr::invalidate(engine, database); }
+    })
 }
 
 /// Replays `UndoEntry`s (already in reverse chronological order) against `StorageManager`
 /// and maintains B-Tree indexes so rolled-back data is truly reverted on disk!
 /// Cada passo vai ao WAL como qualquer outra mudança: uma queda no meio, ou depois, encontra as linhas onde elas estão.
-fn apply_undo_steps(engine: &Engine, tid: TxnId, cat: &mut CatalogManager, mut entries: Vec<UndoEntry>) -> CasResult<()> {
+fn apply_undo_steps(engine: &Engine, tid: TxnId, cat: &mut CatalogManager, mut entries: Vec<UndoEntry>) -> CasResult<BTreeSet<i32>> {
     let log = |record: WalRecordType| engine.wal.lock().unwrap().append(tid.0, record).map(|_| ());
     let inserted = |table: &str, rid: RowId, data: Vec<u8>| {
         log(WalRecordType::Insert { table: table.to_string(), data, rid: Some((rid.page_id, rid.slot_id)) })
@@ -3550,6 +4333,7 @@ fn apply_undo_steps(engine: &Engine, tid: TxnId, cat: &mut CatalogManager, mut e
     // na transacao deixa fantasma / imagem errada.
     let mut remaps: Vec<RowRemap> = Vec::new();
     let mut local_remaps = UndoRowRemaps::default();
+    let mut clr_databases = BTreeSet::new();
     let raft = cassql_core::det::is_active();
     entries.reverse();
     while let Some(mut entry) = entries.pop() {
@@ -3642,17 +4426,31 @@ fn apply_undo_steps(engine: &Engine, tid: TxnId, cat: &mut CatalogManager, mut e
                 }
             }
             UndoEntry::CreateTable { schema, table } => {
-                cat.drop_table(&schema, &table)?;
+                let database = cat.current_database().to_owned();
+                if schema.eq_ignore_ascii_case("sys") && cat.get_internal_table(&database, &table).is_some() {
+                    cat.drop_internal_table(&database, &table)?;
+                } else {
+                    cat.drop_table(&schema, &table)?;
+                }
             }
             UndoEntry::DropTable { .. } => {}
             UndoEntry::Permissions(image) => engine.auth.restore_permissions(&image)?,
+            UndoEntry::Ledger(_) => {}
             UndoEntry::Ddl { snaps, rows } => {
                 for snap in snaps.iter().rev() {
                     let r = cat.ddl_restore(snap)?;
+                    clr_databases.extend(r.clr_database_id);
                     if let Some(key) = &r.replaced {
-                        let _ = cat.storage().drop_table(key);
+                        if cat.storage_ref().has_table(key) {
+                            if let Err(error) = cat.storage().drop_table(key) {
+                                // Só a gravação falhou: a memória está certa e o catálogo é gravado depois.
+                                if cat.storage().ensure_writable().is_err() { return Err(error); }
+                                tracing::warn!(%error, table = %key, "Falha ao remover armazenamento no ROLLBACK");
+                            }
+                        }
                     }
                     if let Some(t) = r.table {
+                        engine.perf_keys.lock().unwrap().retain(|_, keys| keys.table != t.storage_key);
                         for (tb, o, n) in rebuild_after_ddl_restore(cat, &t, &rows, r.recreated)? {
                             let (from, to) = (RowId::new(o.0, o.1), RowId::new(n.0, n.1));
                             if let Some(raw) = cat.storage_ref().get_row(to)? {
@@ -3691,7 +4489,7 @@ fn apply_undo_steps(engine: &Engine, tid: TxnId, cat: &mut CatalogManager, mut e
             }
         }
     }
-    Ok(())
+    Ok(clr_databases)
 }
 
 type UndoRowRemaps = HashMap<String, HashMap<(u64, u16), (u64, u16)>>;
@@ -3735,25 +4533,18 @@ fn rebuild_after_ddl_restore(
 ) -> CasResult<Vec<RowRemap>> {
     let mut remaps = Vec::new();
     let mut created_any = false;
-    let wanted: HashSet<String> =
-        t.indexes.iter().map(|i| format!("{}::{}", t.storage_key, i.name)).collect();
+    let indexes: Vec<_> = t.indexes.iter().filter_map(|idx| t.storage_index(idx)).collect();
     for im in cat.storage_ref().list_table_indexes(&t.storage_key) {
         // Tabela recriada: índice que restou é de uma queda no meio do DROP e aponta para as linhas antigas.
-        if recreated || !wanted.contains(&im.name) {
+        if recreated || !indexes.iter().any(|index| index.name == im.name && index.same_definition(&im)) {
             let _ = cat.storage().drop_index(&im.name);
         }
     }
-    for idx in &t.indexes {
-        if !recreated
-            && cat
-                .storage_ref()
-                .get_index(&format!("{}::{}", t.storage_key, idx.name))
-                .is_some()
-        {
+    for sm in indexes {
+        if !recreated && cat.storage_ref().get_index(&sm.name).is_some() {
             continue;
         }
         created_any = true;
-        let Some(sm) = t.storage_index(idx) else { continue };
         let name = sm.name.clone();
         if let Err(error) = cat.storage().create_index(sm) {
             // Sem gravar o `indexes.json` o índice fica em memória e é preenchido abaixo.
@@ -3814,6 +4605,13 @@ fn with_dml_txn<T, F>(engine: &Engine, session: &mut SessionState, f: F) -> CasR
 where
     F: FnOnce(TxnId, &mut SessionState) -> CasResult<T>,
 {
+    session.with_temp_output_undo(|session| with_dml_txn_inner(engine, session, f))
+}
+
+fn with_dml_txn_inner<T, F>(engine: &Engine, session: &mut SessionState, f: F) -> CasResult<T>
+where
+    F: FnOnce(TxnId, &mut SessionState) -> CasResult<T>,
+{
     if let Some(tid) = session.current_txn {
         // RT: atomicidade de statement dentro de BEGIN TRAN (erro desfaz so o statement).
         let mark = engine.txn.lock().unwrap().undo_mark(tid);
@@ -3860,7 +4658,9 @@ where
         // RT: durante o statement a transacao automatica fica visivel na sessao (ROLLBACK em trigger).
         session.current_txn = Some(tid);
         session.trancount = 1;
+        let previous_autocommit = session.temp_state.autocommit_txn.replace(tid);
         let res = f(tid, session).and_then(|value| ensure_not_killed(engine, session).and_then(|()| ensure_not_canceled(session)).map(|()| value));
+        session.temp_state.autocommit_txn = previous_autocommit;
         let rolled_back_inside = session.current_txn.is_none();
         session.current_txn = None;
         session.trancount = 0;
@@ -3869,23 +4669,28 @@ where
         }
         match res {
             Ok(val) => {
-                if let Err(e) = commit_durable(engine, tid) {
+                if let Err(e) = commit_durable(engine, session, tid) {
                     // O WAL pode ter confirmado antes de uma falha ao liberar reservas Raft.
                     if cassql_core::det::is_active()
                         && engine.txn.lock().unwrap().state(tid) == Some(cassql_txn::TxnState::Committed)
                     {
+                        session.temp_state.undo.clear();
                         return Err(deterministic_dml_error(e));
                     }
                     // Com o log falho não há como desfazer: vale o erro do COMMIT.
                     if engine.wal.lock().unwrap().ensure_writable().is_err() {
+                        session.restore_temp_tables(0);
                         return Err(deterministic_dml_error(e));
                     }
+                    session.restore_temp_tables(0);
                     rollback_full_txn(engine, tid)?;
                     return Err(deterministic_dml_error(e));
                 }
+                session.temp_state.undo.clear();
                 Ok(val)
             }
             Err(err) => {
+                session.restore_temp_tables(0);
                 // WAL falho ou indeterminado: preservar a falha original e não publicar Abort.
                 if engine.wal.lock().unwrap().ensure_writable().is_err() {
                     return Err(err);
@@ -3955,6 +4760,7 @@ fn exec_insert(
         if let Some(meta) = prepared {
             let tid = session.current_txn.unwrap();
             lock_wait(engine, session, tid, LockResource::Table(meta.storage_key.clone()), LockMode::IntentExclusive)?;
+            check_dml_index_state(engine, meta)?;
             let keys = row_keys(engine, meta);
             let parents = keys.parents.into_iter().map(|(_, parent, _)| parent).collect::<BTreeSet<_>>();
             for parent in parents {
@@ -3977,11 +4783,22 @@ fn exec_insert_rows(
 ) -> CasResult<()> {
     let cte_map = eval_dml_ctes(engine, session, ctes)?;
 
+    let mut source_udts = Vec::new();
+    let has_clr_types = cassql_catalog::has_clr_types();
     // Collect source rows as Vec<Vec<Option<SqlValue>>> (None means DEFAULT)
-    let source_rows: Vec<Vec<Option<SqlValue>>> = match source {
+    let mut source_rows: Vec<Vec<Option<SqlValue>>> = match source {
         InsertSource::DefaultValues => vec![Vec::new()],
         InsertSource::Values(expr_rows) => {
             let empty_row = RowContext::empty();
+            if cassql_catalog::has_clr_types() {
+                for row in expr_rows {
+                    for (index, expr) in row.iter().enumerate() {
+                        if let Some(ty) = eval::udt_expr_type(engine, session, &empty_row, expr)? {
+                            source_udts.push((index, ty));
+                        }
+                    }
+                }
+            }
             let mut out_rows = Vec::with_capacity(expr_rows.len());
             for erow in expr_rows {
                 let mut vals = Vec::with_capacity(erow.len());
@@ -3998,6 +4815,12 @@ fn exec_insert_rows(
         }
         InsertSource::Query(q) => {
             let rs = execute_query_with_outer(engine, session, q, &cte_map, None)?;
+            if has_clr_types {
+                source_udts.extend(rs.columns.into_iter().enumerate().filter_map(|(index, column)| match column.sql_type {
+                    SqlType::ClrUdt(ty) => Some((index, *ty)),
+                    _ => None,
+                }));
+            }
             rs.rows
                 .into_iter()
                 .map(|r| r.into_iter().map(Some).collect())
@@ -4034,14 +4857,23 @@ fn exec_insert_rows(
                 message: format!("Invalid object name '{}'.", raw_name),
             })?;
         let mut inserted_rows = Vec::new();
+        for (index, source) in &source_udts { check_insert_clr_assignment(session, &meta, columns, *index, source)?; }
+        let preconverted = batch_insert_udt(engine, session, &meta, columns, &mut source_rows)?;
+        let checks = temp_check_meta(&meta);
         // RT2: PK/UNIQUE/CHECK/NOT NULL em #temp e @tabela; o statement e atomico (erro desfaz as linhas ja postas).
         let orig_len = session.temp_tables.get(&tkey).map(|(_, r)| r.len()).unwrap_or(0);
         for src_row in source_rows {
             let step = (|| -> CasResult<Vec<SqlValue>> {
-                let temp_count = session.temp_tables.get(&meta.name.to_ascii_lowercase()).map_or(0, |(_, rows)| rows.len());
-                let built = build_row_for_insert(engine, session, &meta, columns, &src_row, Some(temp_count))?;
-                let existing = session.temp_tables.get(&tkey).map(|(_, r)| r.clone()).unwrap_or_default();
-                validate_temp_row(engine, session, &meta, &existing, &built)?;
+                let built = build_row_for_insert(engine, session, &meta, columns, &src_row, true, preconverted)?;
+                if let Some(checks) = &checks {
+                    validate_temp_row(engine, session, checks, &[], &built)?;
+                }
+                let existing = &session.temp_tables[&tkey].1;
+                for c in meta.constraints.iter().filter(|c| !c.is_disabled) {
+                    if let ConstraintKind::PrimaryKey { columns, .. } | ConstraintKind::Unique { columns, .. } = &c.kind {
+                        validate_temp_row_key(session.collation, &meta, existing, &built, c, columns)?;
+                    }
+                }
                 Ok(built)
             })();
             let built = match step {
@@ -4053,16 +4885,20 @@ fn exec_insert_rows(
                     return Err(e);
                 }
             };
+            session.remember_temp_table(&tkey);
             if let Some((_, rows_vec)) = session.temp_tables.get_mut(&tkey) {
                 rows_vec.push(built.clone());
             }
             inserted_rows.push(built);
         }
         let cnt = inserted_rows.len();
-        session.last_rowcount = cnt as i64;
         if let Some(oc) = output {
-            emit_output_clause(engine, session, oc, &meta, &inserted_rows, &[], out)?;
+            if let Err(error) = emit_output_clause(engine, session, oc, &meta, &inserted_rows, &[], out) {
+                session.temp_tables.get_mut(&tkey).unwrap().1.truncate(orig_len);
+                return Err(error);
+            }
         }
+        session.last_rowcount = cnt as i64;
         out.rows_affected += cnt;
         out.push_count(session, cnt);
         out.message = format!("{} row(s) inserted.", cnt);
@@ -4078,15 +4914,20 @@ fn exec_insert_rows(
         })?;
         &current
     };
+    check_clustered_access(meta)?;
+    for (index, source) in &source_udts { check_insert_clr_assignment(session, meta, columns, *index, source)?; }
+    let preconverted = batch_insert_udt(engine, session, meta, columns, &mut source_rows)?;
 
     // RT: INSTEAD OF INSERT substitui a operacao (nada e gravado na tabela).
     if has_triggers(engine, meta, CatTriggerEvent::Insert, CatTriggerTiming::InsteadOf) {
         let mut rows = Vec::with_capacity(source_rows.len());
         for src_row in &source_rows {
-            rows.push(build_row_for_insert(engine, session, meta, columns, src_row, None)?);
+            rows.push(build_row_for_insert(engine, session, meta, columns, src_row, false, preconverted)?);
         }
         let cnt = rows.len();
-        with_dml_txn(engine, session, |_tid, sess| {
+        with_dml_txn(engine, session, |tid, sess| {
+            lock_wait(engine, sess, tid, LockResource::Table(meta.storage_key.clone()), LockMode::IntentExclusive)?;
+            check_dml_index_state(engine, meta)?;
             fire_triggers(
                 engine,
                 sess,
@@ -4113,15 +4954,16 @@ fn exec_insert_rows(
             LockResource::Table(meta.storage_key.clone()),
             if cassql_core::det::is_active() { LockMode::Exclusive } else { LockMode::IntentExclusive },
         )?;
+        check_dml_index_state(engine, meta)?;
         let keys = row_keys(engine, meta);
 
         let mut inserted = Vec::with_capacity(source_rows.len());
         for src_row in &source_rows {
             ensure_not_killed(engine, sess)?;
-            let built = build_row_for_insert(engine, sess, meta, columns, src_row, None)?;
+            let mut built = build_row_for_insert(engine, sess, meta, columns, src_row, false, preconverted)?;
             lock_row_keys(engine, sess, tid, &keys, None, Some(&built))?;
             validate_row_constraints(engine, sess, meta, &built, None)?;
-            insert_indexed_row(engine, tid, &meta.storage_key, &built)?;
+            insert_indexed_row(engine, tid, &meta.storage_key, &mut built)?;
             inserted.push(built);
         }
         // RT: OUTPUT e triggers AFTER rodam dentro da transacao do statement (ROLLBACK no trigger desfaz o INSERT).
@@ -4151,13 +4993,52 @@ fn exec_insert_rows(
     Ok(())
 }
 
+fn check_insert_clr_assignment(session: &SessionState, meta: &TableMeta, names: &[String], index: usize,
+    source: &cassql_types::ClrUdtType) -> CasResult<()> {
+    let target = if names.is_empty() {
+        let identity = session.identity_insert_table.as_deref().is_some_and(|name|
+            name.eq_ignore_ascii_case(&meta.name) || name.eq_ignore_ascii_case(&format!("{}.{}", meta.schema, meta.name)));
+        meta.columns.iter().filter(|c| c.computed_expr.is_none() && (!c.is_identity || identity)
+            && meta.ledger_generated(&c.name).is_none() && !meta.ledger_column_dropped(&c.name)).nth(index)
+    } else {
+        names.get(index).and_then(|name| meta.columns.iter().find(|col| col.name.eq_ignore_ascii_case(name)))
+    };
+    if let Some(col) = target {
+        eval::check_clr_assignment(source, &col.type_name, col.clr_type.as_ref(), true)?;
+    }
+    Ok(())
+}
+
+fn batch_insert_udt(engine: &Engine, session: &SessionState, meta: &TableMeta, names: &[String],
+    rows: &mut [Vec<Option<SqlValue>>]) -> CasResult<bool> {
+    if rows.len() < 2 || !meta.columns.iter().any(|col| col.clr_type.is_some()) { return Ok(false); }
+    let explicit_identity = session.identity_insert_table.as_deref().is_some_and(|name|
+        name.eq_ignore_ascii_case(&meta.name) || name.eq_ignore_ascii_case(&format!("{}.{}", meta.schema, meta.name)));
+    let targets: Vec<_> = if names.is_empty() {
+        meta.columns.iter().filter(|c| c.computed_expr.is_none() && (!c.is_identity || explicit_identity)
+            && meta.ledger_generated(&c.name).is_none() && !meta.ledger_column_dropped(&c.name)).map(Some).collect()
+    } else {
+        names.iter().map(|name| meta.columns.iter().find(|col| col.name.eq_ignore_ascii_case(name))).collect()
+    };
+    if rows.iter().any(|row| row.len() != targets.len()) { return Ok(false); }
+    for (index, column) in targets.into_iter().enumerate() {
+        let Some(ty) = column.and_then(|col| col.clr_type.as_ref()) else { continue };
+        let mut values: Vec<_> = rows.iter_mut().filter_map(|row| row[index].as_mut())
+            .map(|value| std::mem::replace(value, SqlValue::Null)).collect();
+        clr::coerce_udt_rows(engine, session, ty, &mut values)?;
+        for (slot, value) in rows.iter_mut().filter_map(|row| row[index].as_mut()).zip(values) { *slot = value; }
+    }
+    Ok(true)
+}
+
 fn build_row_for_insert(
     engine: &Engine,
     session: &mut SessionState,
     meta: &TableMeta,
     col_list: &[String],
     src_vals: &[Option<SqlValue>],
-    temp_rows: Option<usize>,
+    temporary: bool,
+    preconverted: bool,
 ) -> CasResult<Vec<SqlValue>> {
     let identity_insert_on = session
         .identity_insert_table
@@ -4190,6 +5071,7 @@ fn build_row_for_insert(
             .enumerate()
             .filter(|(_, c)| {
                 c.computed_expr.is_none() && (!c.is_identity || identity_insert_on)
+                    && meta.ledger_generated(&c.name).is_none() && !meta.ledger_column_dropped(&c.name)
             })
             .map(|(i, _)| i)
             .collect();
@@ -4223,6 +5105,7 @@ fn build_row_for_insert(
                     number: 207,
                     message: format!("Invalid column name '{}'.", cname),
                 })?;
+            ledger::writable_column(meta, cname)?;
             if meta.columns[idx].is_identity && !identity_insert_on {
                 return Err(CasError::Sql {
                     number: 544,
@@ -4241,7 +5124,7 @@ fn build_row_for_insert(
     let mut row = vec![SqlValue::Null; meta.columns.len()];
 
     for (idx, col) in meta.columns.iter().enumerate() {
-        if col.computed_expr.is_some() {
+        if col.computed_expr.is_some() || meta.ledger_generated(&col.name).is_some() || meta.ledger_column_dropped(&col.name) {
             continue;
         }
         let target_ty = parse_sql_type_str(&col.type_name);
@@ -4250,7 +5133,9 @@ fn build_row_for_insert(
                 if col.is_identity {
                     if let Ok(n) = implicit_convert(v, &target_ty).and_then(|value| value.to_i64()) {
                         // RT: IDENTITY_INSERT com valor alem do contador avanca o seed (evita PK duplicada).
-                        if temp_rows.is_none() {
+                        if temporary {
+                            session.temp_identity(meta, col, Some(n))?;
+                        } else {
                             let mut cat = engine.catalog.lock().unwrap();
                             let cur = cat
                                 .get_table_in_db(&meta.database, &meta.schema, &meta.name)
@@ -4273,8 +5158,8 @@ fn build_row_for_insert(
             }
             Some(None) | None => {
                 if col.is_identity {
-                    let next_id = if let Some(rows) = temp_rows {
-                        col.identity_seed + (rows as i64) * col.identity_increment
+                    let next_id = if temporary {
+                        session.temp_identity(meta, col, None)?
                     } else {
                         engine.catalog.lock().unwrap().next_identity_in_db(
                             &meta.database,
@@ -4294,12 +5179,15 @@ fn build_row_for_insert(
             }
         };
 
-        let coerced = if raw_val.is_null() {
+        let coerced = if let Some(ty) = &col.clr_type {
+            if preconverted && matches!(mapped[idx], Some(Some(_))) { raw_val }
+            else { clr::coerce_udt(engine, session, ty, raw_val)? }
+        } else if raw_val.is_null() {
             SqlValue::Null
         } else {
-            check_truncation(meta, &col.name, &raw_val, &target_ty)?;
+            check_truncation(meta, col, &raw_val, &target_ty)?;
             let raw_val = eval::check_native_type(&col.type_name, raw_val)?; // P3: json / vector(n)
-            implicit_convert(&raw_val, &target_ty)?
+            column_convert(col, &raw_val, &target_ty)?
         };
         row[idx] = coerced;
     }
@@ -4311,6 +5199,7 @@ fn build_row_for_insert(
         .map(|c| ColumnBinding {
             table_alias: Some(meta.name.clone()),
             column_name: c.name.clone(),
+            unicode: unicode_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new),
         })
         .collect();
     for (idx, col) in meta.columns.iter().enumerate() {
@@ -4321,7 +5210,7 @@ fn build_row_for_insert(
                 outer: None,
             };
             let v = sec::in_table_db(session, meta, |s| eval_sql_scalar_expr(engine, s, csql, &rctx))?;
-            row[idx] = v;
+            row[idx] = ledger::computed_value(col, v)?;
         }
     }
 
@@ -4329,34 +5218,46 @@ fn build_row_for_insert(
     Ok(row)
 }
 
+fn column_convert(col: &ColumnMeta, val: &SqlValue, ty: &SqlType) -> CasResult<SqlValue> {
+    cassql_types::convert::convert_collated(val, ty, None, Collation::uses_utf8(&col.collation))
+}
+
 /// RT: erro 2628 quando o valor excede o tamanho declarado da coluna (char/varchar/nchar/nvarchar/binary).
 fn check_truncation(
     meta: &TableMeta,
-    col: &str,
+    col: &ColumnMeta,
     val: &SqlValue,
     ty: &SqlType,
 ) -> CasResult<()> {
-    let (limit, len, text) = match (ty, val) {
+    let trunc = match (ty, val) {
         (SqlType::VarChar { max: Some(m) }, SqlValue::String(s))
-        | (SqlType::NVarChar { max: Some(m) }, SqlValue::String(s)) => (*m, s.chars().count(), Some(s)),
-        (SqlType::Char { len: m }, SqlValue::String(s))
-        | (SqlType::NChar { len: m }, SqlValue::String(s)) => (*m, s.chars().count(), Some(s)),
-        (SqlType::VarBinary { max: Some(m) }, SqlValue::Bytes(b)) => (*m, b.len(), None),
-        (SqlType::Binary { len: m }, SqlValue::Bytes(b)) => (*m, b.len(), None),
+        | (SqlType::NVarChar { max: Some(m) }, SqlValue::String(s))
+        | (SqlType::Char { len: m }, SqlValue::String(s))
+        | (SqlType::NChar { len: m }, SqlValue::String(s)) if s.len() > *m => {
+            let unicode = matches!(ty, SqlType::NVarChar { .. } | SqlType::NChar { .. });
+            let utf8 = !unicode && Collation::uses_utf8(&col.collation)
+                && !(cassql_core::det::is_active() && !cassql_core::det::is_raft_sql_v2());
+            let mut restante = *m;
+            let Some((fim, _)) = s.char_indices().find(|&(_, c)| {
+                let largura = if unicode { c.len_utf16() } else if utf8 { c.len_utf8() } else { 1 };
+                if largura > restante {
+                    return true;
+                }
+                restante -= largura;
+                false
+            }) else {
+                return Ok(());
+            };
+            format!(" Truncated value: '{}'.", &s[..fim])
+        }
+        (SqlType::VarBinary { max: Some(m) } | SqlType::Binary { len: m }, SqlValue::Bytes(b)) if b.len() > *m => String::new(),
         _ => return Ok(()),
-    };
-    if len <= limit {
-        return Ok(());
-    }
-    let trunc = match text {
-        Some(s) => format!(" Truncated value: '{}'.", s.chars().take(limit).collect::<String>()),
-        None => String::new(),
     };
     Err(CasError::Sql {
         number: 2628,
         message: format!(
             "String or binary data would be truncated in table '{}.{}.{}', column '{}'.{}",
-            meta.database, meta.schema, meta.name, col, trunc
+            meta.database, meta.schema, meta.name, col.name, trunc
         ),
     })
 }
@@ -4383,6 +5284,21 @@ fn eval_default(engine: &Engine, session: &mut SessionState, meta: &TableMeta, e
     value
 }
 
+fn check_clr_defaults(engine: &Engine, session: &mut SessionState, db: &str, columns: &[ColumnMeta]) -> CasResult<()> {
+    if !cassql_catalog::has_clr_types() { return Ok(()); }
+    let previous = session.names_db.replace(db.to_owned());
+    let result = columns.iter().try_for_each(|column| {
+        let Some(sql) = &column.default_expr else { return Ok(()) };
+        let Some(expr) = parse_scalar_cached(engine, sql)? else { return Ok(()) };
+        if let Some(source) = eval::udt_expr_type(engine, session, &RowContext::empty(), &expr)? {
+            eval::check_clr_assignment(&source, &column.type_name, column.clr_type.as_ref(), true)?;
+        }
+        Ok(())
+    });
+    session.names_db = previous;
+    result
+}
+
 /// RT2: NOT NULL / PK / UNIQUE / CHECK para #temp e variaveis de tabela (FK nao existe em temp).
 fn validate_temp_row(
     engine: &Engine,
@@ -4391,9 +5307,8 @@ fn validate_temp_row(
     existing: &[Vec<SqlValue>],
     row: &[SqlValue],
 ) -> CasResult<()> {
-    let collation = session.collation;
     for (i, col) in meta.columns.iter().enumerate() {
-        if !col.nullable && row.get(i).map(|v| v.is_null()).unwrap_or(true) {
+        if !col.nullable && row.get(i).is_none_or(SqlValue::is_null) {
             return Err(CasError::Sql {
                 number: 515,
                 message: format!(
@@ -4406,7 +5321,7 @@ fn validate_temp_row(
     let bindings: Vec<ColumnBinding> = meta
         .columns
         .iter()
-        .map(|c| ColumnBinding { table_alias: Some(meta.name.clone()), column_name: c.name.clone() })
+        .map(|c| ColumnBinding { table_alias: Some(meta.name.clone()), column_name: c.name.clone(), unicode: unicode_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new), })
         .collect();
     for c in &meta.constraints {
         if c.is_disabled {
@@ -4414,40 +5329,7 @@ fn validate_temp_row(
         }
         match &c.kind {
             ConstraintKind::PrimaryKey { columns, .. } | ConstraintKind::Unique { columns, .. } => {
-                let is_pk = matches!(c.kind, ConstraintKind::PrimaryKey { .. });
-                let idxs: Vec<usize> = columns
-                    .iter()
-                    .filter_map(|cn| meta.columns.iter().position(|mc| mc.name.eq_ignore_ascii_case(cn)))
-                    .collect();
-                let tuple: Vec<SqlValue> =
-                    idxs.iter().map(|&i| row.get(i).cloned().unwrap_or(SqlValue::Null)).collect();
-                if is_pk && tuple.iter().any(|v| v.is_null()) {
-                    return Err(CasError::Sql {
-                        number: 515,
-                        message: format!("Cannot insert NULL into PRIMARY KEY constraint '{}'.", c.name),
-                    });
-                }
-                let dup = existing.iter().any(|ev| {
-                    idxs.iter().zip(tuple.iter()).all(|(&ci, nv)| {
-                        sql_value_eq_for_grouping(ev.get(ci).unwrap_or(&SqlValue::Null), nv, collation)
-                    })
-                });
-                if dup {
-                    return Err(CasError::Sql {
-                        number: 2627,
-                        message: format!(
-                            "Violation of {} constraint '{}'. Cannot insert duplicate key in object '{}'. The duplicate key value is ({}).",
-                            if is_pk { "PRIMARY KEY" } else { "UNIQUE KEY" },
-                            c.name,
-                            meta.name,
-                            tuple
-                                .iter()
-                                .map(|v| if v.is_null() { "<NULL>".to_string() } else { v.to_string_repr() })
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        ),
-                    });
-                }
+                validate_temp_row_key(session.collation, meta, existing, row, c, columns)?;
             }
             ConstraintKind::Check { expr_sql } => {
                 let parsed = parse_sql(&format!("SELECT {}", preprocess_sql(expr_sql)))?;
@@ -4474,6 +5356,26 @@ fn validate_temp_row(
     Ok(())
 }
 
+fn validate_temp_row_key(collation: Collation, meta: &TableMeta, existing: &[Vec<SqlValue>], row: &[SqlValue],
+    c: &ConstraintMeta, columns: &[String]) -> CasResult<()> {
+    let is_pk = matches!(c.kind, ConstraintKind::PrimaryKey { .. });
+    let idxs = positions(meta, columns);
+    let tuple: Vec<_> = idxs.iter().map(|&i| row.get(i).unwrap_or(&SqlValue::Null)).collect();
+    if is_pk && tuple.iter().any(|v| v.is_null()) {
+        return alter_error(515, format!("Cannot insert NULL into PRIMARY KEY constraint '{}'.", c.name));
+    }
+    if existing.iter().any(|ev| idxs.iter().zip(&tuple).all(|(&ci, nv)| {
+        sql_value_eq_for_grouping(ev.get(ci).unwrap_or(&SqlValue::Null), nv, collation)
+    })) {
+        let values = tuple.iter().map(|v| if v.is_null() { "<NULL>".to_string() } else { v.to_string_repr() })
+            .collect::<Vec<_>>().join(", ");
+        return alter_error(2627, format!(
+            "Violation of {} constraint '{}'. Cannot insert duplicate key in object '{}'. The duplicate key value is ({}).",
+            if is_pk { "PRIMARY KEY" } else { "UNIQUE KEY" }, c.name, meta.name, values));
+    }
+    Ok(())
+}
+
 /// Validates NOT NULL, PRIMARY KEY, UNIQUE, CHECK, and outgoing FOREIGN KEY constraints for a row.
 /// `replaces`: posição e valores anteriores da linha alterada. FK cujas colunas não mudaram não é conferida de novo.
 fn validate_row_constraints(
@@ -4488,7 +5390,10 @@ fn validate_row_constraints(
 
     // 1. NOT NULL checks
     for (i, col) in meta.columns.iter().enumerate() {
-        if !col.nullable && row.get(i).map(|v| v.is_null()).unwrap_or(true) {
+        // Colunas geradas pelo Ledger só são preenchidas depois, em `ledger::prepare_insert`.
+        if !col.nullable && row.get(i).map(|v| v.is_null()).unwrap_or(true)
+            && meta.ledger_generated(&col.name).is_none() && !meta.ledger_column_dropped(&col.name)
+        {
             return Err(CasError::Sql {
                 number: 515,
                 message: format!(
@@ -4600,7 +5505,7 @@ fn check_row_constraint(
             if let Some(expr) = parse_scalar_cached(engine, expr_sql)? {
                 let rctx = RowContext {
                     columns: meta.columns.iter().map(|c| ColumnBinding {
-                        table_alias: Some(meta.name.clone()), column_name: c.name.clone(),
+                        table_alias: Some(meta.name.clone()), column_name: c.name.clone(), unicode: unicode_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new),
                     }).collect(),
                     values: row.to_vec(), outer: None,
                 };
@@ -4624,15 +5529,15 @@ fn check_row_constraint(
                 meta
             } else {
                 catalog_parent = engine.catalog.lock().unwrap().get_table_in_db(&meta.database, ref_schema, ref_table)
+                    .filter(|table| !table.internal && table.queue.is_none())
                     .cloned().ok_or_else(|| CasError::Sql { number: 547, message: format!(
                         "FOREIGN KEY '{}' references missing table '{}.{}'.", constraint.name, ref_schema, ref_table) })?;
                 &catalog_parent
             };
+            check_udt_fk(&meta.name, &meta.columns, columns, &parent.name, &parent.columns, ref_columns)?;
             let indexes: Vec<_> = if ref_columns.is_empty() {
                 parent.columns.iter().enumerate().filter_map(|(i, c)| c.is_pk.then_some(i)).collect()
-            } else {
-                positions(parent, ref_columns)
-            };
+            } else { positions(parent, ref_columns) };
             let n = indexes.len().min(values.len());
             let (indexes, values) = (&indexes[..n], &values[..n]);
             let found = if let Some(keys) = confirmed_parent {
@@ -4767,26 +5672,14 @@ fn independent_unique_indexes(cat: &CatalogManager, table: &TableMeta) -> Vec<Un
     let current = cat.find_table_by_storage_key(&table.storage_key).unwrap_or(table);
     let mut indexes: Vec<_> = cat.storage_ref().list_table_indexes(&current.storage_key).into_iter().filter_map(|index| {
         let meta = current.indexes.iter().find(|i| index.name == format!("{}::{}", current.storage_key, i.name));
-        if !meta.map_or_else(|| index.is_unique(), |i| i.is_unique && !i.is_primary_key && !i.is_unique_constraint) {
+        if !meta.map_or_else(|| index.is_unique(), |i| i.is_unique && !i.is_disabled && !i.is_primary_key && !i.is_unique_constraint) {
             return None;
         }
         let predicate = meta.and_then(|i| i.filter_expr.as_deref());
-        let filter = predicate.map(|sql| {
-            let parsed = parse_sql(&format!("SELECT {sql}"));
-            let expr = parsed.as_ref().ok().and_then(|s| match s.as_slice() {
-                [Statement::Query(query)] => match &query.body { SetExpr::Select(sel) => match sel.projection.as_slice() {
-                    [SelectItem::Expr { expr, .. }] => Some(expr), _ => None,
-                }, _ => None },
-                _ => None,
-            });
-            match expr.and_then(|expr| IndexFilter::compile(current, expr).ok()) {
-                Some(filter) => filter,
-                None => {
-                    tracing::warn!(index = %index.name, "Filtro legado de índice único não reconhecido; unicidade aplicada a todas as linhas");
-                    IndexFilter::default()
-                }
-            }
-        }).unwrap_or_default();
+        let filter = meta.map(|meta| index_filter(current, meta).unwrap_or_else(|_| {
+            tracing::warn!(index = %index.name, "Filtro legado de índice único não reconhecido; unicidade aplicada a todas as linhas");
+            IndexFilter::default()
+        })).unwrap_or_default();
         Some(UniqueIndex { storage: index, filter, filtered: predicate.is_some() })
     }).collect();
     indexes.sort_by(|a, b| a.storage.name.cmp(&b.storage.name));
@@ -4805,6 +5698,20 @@ fn fk_columns(child: &TableMeta, columns: &[String], parent: &TableMeta, ref_col
     cols.truncate(n);
     parent_cols.truncate(n);
     (cols, parent_cols)
+}
+
+fn check_udt_fk(child: &str, child_cols: &[ColumnMeta], columns: &[String], parent: &str, parent_cols: &[ColumnMeta], ref_columns: &[String]) -> CasResult<()> {
+    if !child_cols.iter().chain(parent_cols).any(|col| col.clr_type.is_some()) { return Ok(()); }
+    let parents: Vec<_> = if ref_columns.is_empty() { parent_cols.iter().filter(|col| col.is_pk).collect() }
+        else { ref_columns.iter().filter_map(|name| parent_cols.iter().find(|col| col.name.eq_ignore_ascii_case(name))).collect() };
+    for (name, right) in columns.iter().zip(parents) {
+        let Some(left) = child_cols.iter().find(|col| col.name.eq_ignore_ascii_case(name)) else { continue };
+        if left.clr_type != right.clr_type {
+            return Err(CasError::Sql { number: 1778, message: format!("Tipos incompatíveis na chave estrangeira: '{child}.{}' e '{parent}.{}'.", left.name, right.name) });
+        }
+        check_udt_key(parent, right)?;
+    }
+    Ok(())
 }
 
 /// Uma vez por comando. No Raft fica vazio: lá as tabelas inteiras já estão travadas, e nada espera.
@@ -4896,9 +5803,10 @@ fn key_lock_resource(table: &str, table_cols: &[usize], row: &[SqlValue], cols: 
     LockResource::Key(table.to_string(), hash.finish())
 }
 
-fn insert_indexed_row(engine: &Engine, tid: TxnId, sk: &str, row: &[SqlValue]) -> CasResult<()> {
-    let row_bytes = serde_json::to_vec(row)?;
+fn insert_indexed_row(engine: &Engine, tid: TxnId, sk: &str, row: &mut Vec<SqlValue>) -> CasResult<()> {
     let mut cat = engine.catalog.lock().unwrap();
+    ledger::prepare_insert(engine, &cat, tid, sk, row)?;
+    let row_bytes = serde_json::to_vec(row)?;
     let v_before = cat.storage_ref().table_version(sk);
     let rid = cat.storage().insert_row_returning_id(sk, row_bytes.clone()).map_err(deterministic_dml_error)?;
     // Registre o undo antes dos índices, do lock da linha e do WAL, e antes de soltar o catálogo: sem ele a
@@ -4929,10 +5837,11 @@ fn update_indexed_row(
     rid: RowId,
     old_bytes: &[u8],
     old_vals: &[SqlValue],
-    new_vals: &[SqlValue],
+    new_vals: &mut Vec<SqlValue>,
 ) -> CasResult<()> {
-    let new_bytes = serde_json::to_vec(new_vals)?;
     let mut cat = engine.catalog.lock().unwrap();
+    ledger::preserve_version(engine, &mut cat, tid, sk, old_vals, Some(new_vals))?;
+    let new_bytes = serde_json::to_vec(new_vals)?;
     let v_before = cat.storage_ref().table_version(sk);
     let new_rid = cat.storage().update_row(sk, rid, new_bytes.clone()).map_err(deterministic_dml_error)?;
     cat.storage().keep_replaced_lobs(tid);
@@ -4954,7 +5863,9 @@ fn update_indexed_row(
         txn.lock_manager().acquire(tid, LockResource::Row(sk.to_string(), new_rid.page_id, new_rid.slot_id), LockMode::Exclusive, 0)?;
     }
     drop(txn);
-    cat.storage().maintain_indexes_on_update(sk, (old_vals, rid), (new_vals, new_rid)).map_err(deterministic_dml_error)?;
+    cat.storage().maintain_indexes_on_update(sk, (old_vals, rid), (new_vals, new_rid)).map_err(|error| {
+        if matches!(error, CasError::Sql { number: 2601 | 2627, .. }) { error } else { deterministic_dml_error(error) }
+    })?;
     let v_after = cat.storage_ref().table_version(sk);
     drop(cat);
     perf_keys_after_update(engine, sk, v_before, v_after, old_vals, new_vals, rid, new_rid);
@@ -4995,10 +5906,21 @@ fn exec_update(
             Some(alias) => Some((alias, eval_from_and_where(engine, session, from, where_clause, &cte_map, None)?)),
             None => None,
         };
+        let mut checked_clr = !cassql_catalog::has_clr_types();
+        if !checked_clr && (from.is_empty() || in_from.is_some()) {
+            let columns = in_from.as_ref().map_or_else(|| update_clr_bindings(&meta, &meta.name), |(_, rel)| rel.bindings.clone());
+            let ctx = RowContext { columns, values: Vec::new(), outer: None };
+            check_update_clr_assignments(engine, session, &meta, assignments, &ctx)?;
+            checked_clr = true;
+        }
         let mut deleted_rows = Vec::new();
         let mut inserted_rows = Vec::new();
         let mut updated_cnt = 0usize;
+        let checks = temp_check_meta(&meta);
+        let subqueries = eval::SubqScope::enter();
+        let seen = std::cell::Cell::new(0);
         for row in &mut rows {
+            check_pairs(engine, session, &seen)?;
             if let Some(lim) = limit {
                 if updated_cnt >= lim {
                     break;
@@ -5009,25 +5931,36 @@ fn exec_update(
             else {
                 continue;
             };
+            if !checked_clr {
+                check_update_clr_assignments(engine, session, &meta, assignments, &rctx)?;
+                checked_clr = true;
+            }
             let old_row = row.clone();
             let new_row = apply_update_assignments(engine, session, &meta, &old_row, &rctx, assignments, &cte_map)?;
+            if let Some(checks) = &checks {
+                validate_temp_row(engine, session, checks, &[], &new_row)?;
+            }
             *row = new_row.clone();
             deleted_rows.push(old_row);
             inserted_rows.push(new_row);
             updated_cnt += 1;
         }
-        session.temp_tables.insert(tkey, (meta.clone(), rows));
-        session.last_rowcount = updated_cnt as i64;
-        if let Some(oc) = output {
-            emit_output_clause(engine, session, oc, &meta, &inserted_rows, &deleted_rows, out)?;
+        drop(subqueries);
+        if updated_cnt != 0 {
+            validate_temp_keys(engine, session, &meta, rows.iter())?;
         }
+        finish_temp_dml_output(engine, session, tkey, meta, rows, output, (&inserted_rows, &deleted_rows), out)?;
+        session.last_rowcount = updated_cnt as i64;
         out.rows_affected += updated_cnt;
         out.push_count(session, updated_cnt);
         out.message = format!("{} row(s) updated.", updated_cnt);
         return Ok(());
     }
 
-    let meta = dml_table(engine, session, &target)?;
+        let meta = dml_table(engine, session, &target)?;
+    check_clustered_access(&meta)?;
+    ledger::check_change(&meta, true)?;
+    for assignment in assignments { ledger::writable_column(&meta, update_column_name(&meta, &assignment.target))?; }
     let outside = target_alias.is_none() && !from.is_empty();
     let target_alias = target_alias.unwrap_or_else(|| match view {
         Some(view) => view.name.clone(),
@@ -5038,17 +5971,27 @@ fn exec_update(
     // RT: colunas atribuidas, para `IF UPDATE(col)` / COLUMNS_UPDATED() dentro do trigger.
     let assigned_cols: HashSet<String> = assignments
         .iter()
-        .map(|a| a.target.name().to_ascii_lowercase())
+        .map(|a| update_column_name(&meta, &a.target).to_ascii_lowercase())
         .filter(|n| !n.starts_with('@'))
         .collect();
     let prev_trigger_cols = session.trigger_cols.replace(assigned_cols);
+    let mut checked_clr = !cassql_catalog::has_clr_types();
+    let mut check_clr = |sess: &SessionState, columns: &[ColumnBinding]| {
+        if !checked_clr {
+            let ctx = RowContext { columns: columns.to_vec(), values: Vec::new(), outer: None };
+            check_update_clr_assignments(engine, sess, &meta, assignments, &ctx)?;
+            checked_clr = true;
+        }
+        Ok(())
+    };
 
     // RT: INSTEAD OF UPDATE substitui a operacao.
     if has_triggers(engine, &meta, CatTriggerEvent::Update, CatTriggerTiming::InsteadOf) {
         let r = with_dml_txn(engine, session, |tid, sess| {
             lock_wait(engine, sess, tid, LockResource::Table(meta.storage_key.clone()), LockMode::IntentExclusive)?;
+            check_dml_index_state(engine, &meta)?;
             let matches = lock_matches(engine, sess, tid, &meta.storage_key, limit, from.is_empty(), LockMode::Exclusive, |sess, rows| {
-                collect_dml_matches(engine, sess, &meta, (&target_alias, view, outside), rows, from, where_clause, &cte_map, limit)
+                collect_dml_matches(engine, sess, &meta, (&target_alias, view, outside), rows, from, where_clause, &cte_map, limit, Some(&mut check_clr))
             })?;
             let mut old_rows = Vec::new();
             let mut new_rows = Vec::new();
@@ -5079,22 +6022,47 @@ fn exec_update(
             LockResource::Table(meta.storage_key.clone()),
             if cassql_core::det::is_active() { LockMode::Exclusive } else { LockMode::IntentExclusive },
         )?;
+        check_dml_index_state(engine, &meta)?;
 
         // Determine matching (RowId, old_vals, joined_RowContext)
         let matches = lock_matches(engine, sess, tid, &meta.storage_key, limit, from.is_empty(), LockMode::Exclusive, |sess, rows| {
-            collect_dml_matches(engine, sess, &meta, (&target_alias, view, outside), rows, from, where_clause, &cte_map, limit)
+            collect_dml_matches(engine, sess, &meta, (&target_alias, view, outside), rows, from, where_clause, &cte_map, limit, Some(&mut check_clr))
         })?;
 
         let keys = row_keys(engine, &meta);
         let mut del_out = Vec::with_capacity(matches.len());
         let mut ins_out = Vec::with_capacity(matches.len());
 
+        // Atribuição simples: a expressão usa apenas a linha antiga; não há variáveis de saída nem modificadores.
+        let converted = if let [assignment] = assignments {
+            if assignment.op == cassql_sql_parser::AssignOp::Eq && assignment.target.parts.len() == 1
+                && matches!(assignment.value, Expr::Literal(_) | Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Variable(_))
+                && matches.len() > 1 {
+                if let Some(index) = meta.columns.iter().position(|col| col.clr_type.is_some() && col.name.eq_ignore_ascii_case(assignment.target.name())) {
+                    let mut values = matches.iter().map(|(_, _, _, row)| eval_expr(engine, sess, &assignment.value, row, &cte_map, None))
+                        .collect::<CasResult<Vec<_>>>()?;
+                    clr::coerce_udt_rows(engine, sess, meta.columns[index].clr_type.as_ref().unwrap(), &mut values)?;
+                    Some((index, values.into_iter()))
+                } else { None }
+            } else { None }
+        } else { None };
+        let mut converted = converted;
+
+        // Calcula todos os novos valores antes da primeira gravação: subconsultas no SET
+        // precisam ler a tabela como estava antes deste UPDATE.
+        let mut writes = Vec::with_capacity(matches.len());
+        // Subconsulta que não depende da linha é calculada uma vez só, mesmo lendo a variável do `SET @v`.
+        let subqueries = eval::SubqScope::enter();
         for (rid, old_bytes, old_vals, rctx) in matches {
-            let new_vals =
-                apply_update_assignments(engine, sess, &meta, &old_vals, &rctx, assignments, &cte_map)?;
+            let prepared = converted.as_mut().and_then(|(index, values)| values.next().map(|value| (*index, value)));
+            let new_vals = apply_update_assignments_inner(engine, sess, &meta, &old_vals, &rctx, assignments, &cte_map, prepared)?;
+            writes.push((rid, old_bytes, old_vals, new_vals));
+        }
+        drop(subqueries);
+        for (rid, old_bytes, old_vals, mut new_vals) in writes {
             lock_row_keys(engine, sess, tid, &keys, Some(&old_vals), Some(&new_vals))?;
             validate_row_constraints(engine, sess, &meta, &new_vals, Some((rid, &old_vals)))?;
-            update_indexed_row(engine, tid, &meta.storage_key, rid, &old_bytes, &old_vals, &new_vals)?;
+            update_indexed_row(engine, tid, &meta.storage_key, rid, &old_bytes, &old_vals, &mut new_vals)?;
 
             del_out.push(old_vals);
             ins_out.push(new_vals);
@@ -5130,6 +6098,27 @@ fn exec_update(
     Ok(())
 }
 
+fn update_clr_bindings(meta: &TableMeta, alias: &str) -> Vec<ColumnBinding> {
+    meta.columns.iter().map(|c| ColumnBinding { table_alias: Some(alias.to_owned()), column_name: c.name.clone(),
+        unicode: unicode_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new) }).collect()
+}
+
+fn check_update_clr_assignments(engine: &Engine, session: &SessionState, meta: &TableMeta,
+    assignments: &[Assignment], ctx: &RowContext<'_>) -> CasResult<()> {
+    for assign in assignments {
+        let Some(source) = eval::udt_expr_type(engine, session, ctx, &assign.value)? else { continue };
+        let name = assign.target.name();
+        if name.starts_with('@') {
+            procedural::check_clr_variable_assignment(session, name, &source)?;
+        } else if update_udt_target(meta, &assign.target).is_none() {
+            if let Some(col) = meta.columns.iter().find(|col| col.name.eq_ignore_ascii_case(name)) {
+                eval::check_clr_assignment(&source, &col.type_name, col.clr_type.as_ref(), true)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn apply_update_assignments(
     engine: &Engine,
     session: &mut SessionState,
@@ -5139,6 +6128,12 @@ fn apply_update_assignments(
     assignments: &[Assignment],
     ctes: &CteMap,
 ) -> CasResult<Vec<SqlValue>> {
+    apply_update_assignments_inner(engine, session, meta, old_vals, rctx, assignments, ctes, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_update_assignments_inner(engine: &Engine, session: &mut SessionState, meta: &TableMeta, old_vals: &[SqlValue],
+    rctx: &RowContext<'_>, assignments: &[Assignment], ctes: &CteMap, mut prepared: Option<(usize, SqlValue)>) -> CasResult<Vec<SqlValue>> {
     let mut new_vals = old_vals.to_vec();
     if new_vals.len() < meta.columns.len() {
         new_vals.resize(meta.columns.len(), SqlValue::Null);
@@ -5149,9 +6144,20 @@ fn apply_update_assignments(
             // RT: `UPDATE t SET @v = col` atribui a variavel (ultima linha vence, como no SQL Server).
             let rhs = eval_expr(engine, session, &assign.value, rctx, ctes, None)?;
             let key = col_name.to_ascii_lowercase();
+            procedural::check_binary_var_assignment(session, &key, || eval::unicode_expr(engine, session, rctx, ctes, &assign.value))?;
             let cur = session.variables.get(&key).cloned().unwrap_or(SqlValue::Null);
             let next = apply_assign_op(&cur, assign.op, &rhs)?;
+            let next = procedural::coerce_var_assignment(engine, session, &key, next)?;
             session.variables.insert(key, next);
+            continue;
+        }
+        if let Some((index, member)) = update_udt_target(meta, &assign.target) {
+            if assign.op != cassql_sql_parser::AssignOp::Eq { return Err(clr::udt_value_unavailable()); }
+            let column = &meta.columns[index];
+            ledger::writable_column(meta, &column.name)?;
+            let value = eval_expr(engine, session, &assign.value, rctx, ctes, None)?;
+            new_vals[index] = eval::set_udt_member(engine, session, column.clr_type.as_ref().unwrap(), member,
+                new_vals[index].clone(), value)?;
             continue;
         }
         let idx = meta
@@ -5162,6 +6168,12 @@ fn apply_update_assignments(
                 number: 207,
                 message: format!("Invalid column name '{}'.", col_name),
             })?;
+        ledger::writable_column(meta, col_name)?;
+        if let Some((index, value)) = prepared.take() {
+            if index != idx { return Err(clr::udt_value_unavailable()); }
+            new_vals[index] = value;
+            continue;
+        }
         let target_ty = parse_sql_type_str(&meta.columns[idx].type_name);
         let rhs = if matches!(assign.value, Expr::Default) {
             if let Some(ref def_sql) = meta.columns[idx].default_expr {
@@ -5173,12 +6185,14 @@ fn apply_update_assignments(
             eval_expr(engine, session, &assign.value, rctx, ctes, None)?
         };
         let computed = apply_assign_op(&new_vals[idx], assign.op, &rhs)?;
-        new_vals[idx] = if computed.is_null() {
+        new_vals[idx] = if let Some(ty) = &meta.columns[idx].clr_type {
+            clr::coerce_udt(engine, session, ty, computed)?
+        } else if computed.is_null() {
             SqlValue::Null
         } else {
-            check_truncation(meta, &meta.columns[idx].name, &computed, &target_ty)?;
+            check_truncation(meta, &meta.columns[idx], &computed, &target_ty)?;
             let computed = eval::check_native_type(&meta.columns[idx].type_name, computed)?; // P3
-            implicit_convert(&computed, &target_ty)?
+            column_convert(&meta.columns[idx], &computed, &target_ty)?
         };
     }
 
@@ -5189,6 +6203,7 @@ fn apply_update_assignments(
         .map(|c| ColumnBinding {
             table_alias: Some(meta.name.clone()),
             column_name: c.name.clone(),
+            unicode: unicode_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new),
         })
         .collect();
     for (idx, col) in meta.columns.iter().enumerate() {
@@ -5198,10 +6213,21 @@ fn apply_update_assignments(
                 values: new_vals.clone(),
                 outer: None,
             };
-            new_vals[idx] = sec::in_table_db(session, meta, |s| eval_sql_scalar_expr(engine, s, csql, &cctx))?;
+            let value = sec::in_table_db(session, meta, |s| eval_sql_scalar_expr(engine, s, csql, &cctx))?;
+            new_vals[idx] = ledger::computed_value(col, value)?;
         }
     }
     Ok(new_vals)
+}
+
+fn update_udt_target<'a>(meta: &TableMeta, target: &'a ObjectName) -> Option<(usize, &'a str)> {
+    let [.., column, member] = target.parts.as_slice() else { return None };
+    if meta.columns.iter().any(|col| col.name.eq_ignore_ascii_case(member)) { return None; }
+    meta.columns.iter().position(|col| col.clr_type.is_some() && col.name.eq_ignore_ascii_case(column)).map(|index| (index, member.as_str()))
+}
+
+pub(crate) fn update_column_name<'a>(meta: &'a TableMeta, target: &'a ObjectName) -> &'a str {
+    update_udt_target(meta, target).map_or_else(|| target.name(), |(i, _)| meta.columns[i].name.as_str())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5238,7 +6264,9 @@ fn exec_delete(
         };
         let mut kept = Vec::new();
         let mut deleted = Vec::new();
+        let seen = std::cell::Cell::new(0);
         for row in rows {
+            check_pairs(engine, session, &seen)?;
             let under_limit = limit.map(|l| deleted.len() < l).unwrap_or(true);
             let matches = under_limit
                 && match_temp_row(engine, session, &meta, &row, in_from.as_ref(), from, where_clause, &cte_map)?.is_some();
@@ -5249,11 +6277,8 @@ fn exec_delete(
             }
         }
         let cnt = deleted.len();
-        session.temp_tables.insert(tkey, (meta.clone(), kept));
+        finish_temp_dml_output(engine, session, tkey, meta, kept, output, (&[], &deleted), out)?;
         session.last_rowcount = cnt as i64;
-        if let Some(oc) = output {
-            emit_output_clause(engine, session, oc, &meta, &[], &deleted, out)?;
-        }
         out.rows_affected += cnt;
         out.push_count(session, cnt);
         out.message = format!("{} row(s) deleted.", cnt);
@@ -5261,6 +6286,8 @@ fn exec_delete(
     }
 
     let meta = dml_table(engine, session, &target)?;
+    check_clustered_access(&meta)?;
+    ledger::check_change(&meta, true)?;
     let outside = target_alias.is_none() && !from.is_empty();
     let target_alias = target_alias.unwrap_or_else(|| match view {
         Some(view) => view.name.clone(),
@@ -5272,8 +6299,9 @@ fn exec_delete(
     if has_triggers(engine, &meta, CatTriggerEvent::Delete, CatTriggerTiming::InsteadOf) {
         let cnt = with_dml_txn(engine, session, |tid, sess| {
             lock_wait(engine, sess, tid, LockResource::Table(meta.storage_key.clone()), LockMode::IntentExclusive)?;
+            check_dml_index_state(engine, &meta)?;
             let matches = lock_matches(engine, sess, tid, &meta.storage_key, limit, from.is_empty(), LockMode::Exclusive, |sess, rows| {
-                collect_dml_matches(engine, sess, &meta, (&target_alias, view, outside), rows, from, where_clause, &cte_map, limit)
+                collect_dml_matches(engine, sess, &meta, (&target_alias, view, outside), rows, from, where_clause, &cte_map, limit, None)
             })?;
             let old_rows: Vec<Vec<SqlValue>> = matches.into_iter().map(|(_, _, v, _)| v).collect();
             fire_triggers(
@@ -5296,9 +6324,10 @@ fn exec_delete(
             LockResource::Table(meta.storage_key.clone()),
             if cassql_core::det::is_active() { LockMode::Exclusive } else { LockMode::IntentExclusive },
         )?;
+        check_dml_index_state(engine, &meta)?;
 
         let matches = lock_matches(engine, sess, tid, &meta.storage_key, limit, from.is_empty(), LockMode::Exclusive, |sess, rows| {
-            collect_dml_matches(engine, sess, &meta, (&target_alias, view, outside), rows, from, where_clause, &cte_map, limit)
+            collect_dml_matches(engine, sess, &meta, (&target_alias, view, outside), rows, from, where_clause, &cte_map, limit, None)
         })?;
 
         let delete_record = |rid: RowId, before: &[u8]| WalRecordType::Delete {
@@ -5329,6 +6358,9 @@ fn exec_delete(
             let (v_before, v_after) = {
                 let mut cat = engine.catalog.lock().unwrap();
                 let v_before = cat.storage_ref().table_version(&meta.storage_key);
+                if !deterministic || cassql_core::det::is_raft_sql_v2() {
+                    ledger::preserve_version(engine, &mut cat, tid, &meta.storage_key, &old_vals, None)?;
+                }
                 if deterministic {
                     cat.storage().maintain_indexes_on_delete(&meta.storage_key, &old_vals, rid).map_err(deterministic_dml_error)?;
                     cat.storage().reserve_raft_delete(tid, &meta.storage_key, rid).map_err(deterministic_dml_error)?;
@@ -5423,6 +6455,18 @@ fn delete_row_and_entries(cat: &mut CatalogManager, table: &str, rid: RowId, val
 
 fn delete_indexed_row(engine: &Engine, tid: TxnId, table: &str, rid: RowId, before: Vec<u8>, values: &[SqlValue]) -> CasResult<()> {
     let mut cat = engine.catalog.lock().unwrap();
+    ledger::preserve_version(engine, &mut cat, tid, table, values, None)?;
+    if cassql_core::det::is_raft_sql_v2() {
+        let mut wal = engine.wal.lock().unwrap();
+        wal.append(tid.0, WalRecordType::Delete { table: table.to_owned(), page_id: rid.page_id, slot_id: rid.slot_id, before: before.clone() })?;
+        wal.flush()?;
+        drop(wal);
+        cat.storage().maintain_indexes_on_delete(table, values, rid).map_err(deterministic_dml_error)?;
+        cat.storage().reserve_raft_delete(tid, table, rid).map_err(deterministic_dml_error)?;
+        return engine.txn.lock().unwrap().record_undo(tid, UndoEntry::Delete {
+            table: table.to_owned(), page_id: rid.page_id, slot_id: rid.slot_id, old_row: before,
+        }).map_err(deterministic_dml_error);
+    }
     if !delete_row_and_entries(&mut cat, table, rid, values)? {
         return Err(CasError::NotFound(format!("row {rid:?}")));
     }
@@ -5513,12 +6557,16 @@ fn apply_referential_actions(
                 }
 
                 lock_wait(engine, session, tid, LockResource::Table(child.storage_key.clone()), LockMode::IntentExclusive)?;
+                check_dml_index_state(engine, child)?;
                 let referencing = lock_matches(engine, session, tid, &child.storage_key, None, true, LockMode::Exclusive, |_, rows| {
-                    let rows = rows.into_iter().filter_map(|(rid, raw)| {
-                        let vals: Vec<SqlValue> = serde_json::from_slice(&raw).unwrap_or_default();
-                        targets.contains_key(&perf_key_bytes(&vals, &cols, collation)).then(|| (rid, raw, vals, RowContext::empty()))
-                    });
-                    Ok((rows.collect(), false))
+                    let mut matching = Vec::new();
+                    for (rid, raw) in rows {
+                        let vals = ledger::decode_row(child, &raw)?;
+                        if targets.contains_key(&perf_key_bytes(&vals, &cols, collation)) {
+                            matching.push((rid, raw, vals, RowContext::empty()));
+                        }
+                    }
+                    Ok((matching, false))
                 })?;
                 let keys = row_keys(engine, child);
                 let mut next: Vec<RowChange<'_>> = Vec::new();
@@ -5555,7 +6603,7 @@ fn apply_referential_actions(
                     }
                     lock_row_keys(engine, session, tid, &keys, Some(&old), Some(&vals))?;
                     validate_row_constraints(engine, session, child, &vals, Some((rid, &others)))?;
-                    update_indexed_row(engine, tid, &child.storage_key, rid, &raw, &old, &vals)?;
+                    update_indexed_row(engine, tid, &child.storage_key, rid, &raw, &old, &mut vals)?;
                     next.push((old.into(), Some(vals.into())));
                 }
                 if !next.is_empty() {
@@ -5693,6 +6741,24 @@ fn dml_table(engine: &Engine, session: &SessionState, target: &ObjectName) -> Ca
     })
 }
 
+pub(crate) fn check_clustered_access(table: &TableMeta) -> CasResult<()> {
+    if let Some(index) = table.disabled_clustered_index() {
+        return alter_error(8655, format!("The query processor is unable to produce a plan because the index '{}' on table or view '{}' is disabled.", index.name, table.name));
+    }
+    Ok(())
+}
+
+fn check_dml_index_state(engine: &Engine, before: &TableMeta) -> CasResult<()> {
+    let cat = engine.catalog.lock().unwrap();
+    if let Some(current) = cat.get_table_in_db(&before.database, &before.schema, &before.name) {
+        check_clustered_access(current)?;
+        if before.storage_key == current.storage_key && before.constraints == current.constraints && before.indexes == current.indexes {
+            return Ok(());
+        }
+    }
+    alter_error(STALE_TABLE, format!("The definition of object '{}' has changed since it was compiled.", before.name))
+}
+
 /// Linha de `#temp` ou `@t` escolhida pelo FROM e pelo WHERE, com as colunas do FROM. None: não escolhida.
 /// CAT2: `UPDATE #t SET .. FROM outra_tabela x WHERE x.k = #t.k` (SMO DiscoverDependencies): a FROM é avaliada por linha com a linha
 /// da #temp como contexto externo; usa a 1ª linha casada. Com a #temp na própria FROM, `in_from` traz a FROM já avaliada, uma vez só.
@@ -5709,7 +6775,7 @@ fn match_temp_row(
     ctes: &CteMap,
 ) -> CasResult<Option<RowContext<'static>>> {
     let columns = meta.columns.iter()
-        .map(|c| ColumnBinding { table_alias: Some(meta.name.clone()), column_name: c.name.clone() })
+        .map(|c| ColumnBinding { table_alias: Some(meta.name.clone()), column_name: c.name.clone(), unicode: unicode_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new), })
         .collect();
     let mut rctx = RowContext { columns, values: row.to_vec(), outer: None };
     if from.is_empty() {
@@ -5936,7 +7002,7 @@ fn lock_matches(
 }
 
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn collect_dml_matches(
     engine: &Engine,
     session: &mut SessionState,
@@ -5947,24 +7013,27 @@ fn collect_dml_matches(
     where_clause: Option<&Expr>,
     ctes: &CteMap,
     limit: Option<usize>,
+    check_bindings: Option<&mut dyn FnMut(&SessionState, &[ColumnBinding]) -> CasResult<()>>,
 ) -> CasResult<(Vec<DmlMatch>, bool)> {
-    let bindings: Vec<ColumnBinding> = meta
-        .columns
-        .iter()
-        .map(|c| ColumnBinding {
-            table_alias: Some(target_alias.to_string()),
-            column_name: c.name.clone(),
-        })
-        .collect();
+    let bindings = update_clr_bindings(meta, target_alias);
 
     if from.is_empty() || outside {
         let shown = view.map(|v| (v, v.shown(meta)));
-        let pairs = if outside {
-            let own: Vec<ColumnBinding> = shown.as_ref().map_or_else(|| bindings.clone(), |(_, shown)| {
-                shown.iter().map(|(name, _)| ColumnBinding { table_alias: Some(target_alias.to_string()), column_name: name.clone() }).collect()
+        let own = || shown.as_ref().map(|(_, shown)| {
+                shown.iter().map(|(name, i)| ColumnBinding { table_alias: Some(target_alias.to_string()), column_name: name.clone(), unicode: unicode_type(&meta.columns[*i].type_name), clr_type: meta.columns[*i].clr_type.clone().map(Arc::new), }).collect()
             });
-            Some(query::OutsidePairs::new(engine, session, from, where_clause, ctes, &own)?)
+        let pairs = if outside {
+            let own = own().unwrap_or_else(|| bindings.clone());
+            let pairs = query::OutsidePairs::new(engine, session, from, where_clause, ctes, &own)?;
+            if let Some(check_bindings) = check_bindings.filter(|_| cassql_catalog::has_clr_types()) {
+                let columns: Vec<_> = own.into_iter().chain(pairs.bindings().iter().cloned()).collect();
+                check_bindings(session, &columns)?;
+            }
+            Some(pairs)
         } else {
+            if let Some(check_bindings) = check_bindings.filter(|_| cassql_catalog::has_clr_types()) {
+                check_bindings(session, own().as_deref().unwrap_or(&bindings))?;
+            }
             None
         };
         let mut out = Vec::new();
@@ -5974,7 +7043,7 @@ fn collect_dml_matches(
                     break;
                 }
             }
-            let mut vals: Vec<SqlValue> = serde_json::from_slice(&raw).unwrap_or_default();
+            let mut vals = ledger::decode_row(meta, &raw)?;
             if vals.len() < meta.columns.len() {
                 vals.resize(meta.columns.len(), SqlValue::Null);
             }
@@ -5983,7 +7052,7 @@ fn collect_dml_matches(
                 Some((view, shown)) => {
                     if let Some((alias, filter)) = &view.filter {
                         let columns = meta.columns.iter()
-                            .map(|c| ColumnBinding { table_alias: Some(alias.clone()), column_name: c.name.clone() })
+                            .map(|c| ColumnBinding { table_alias: Some(alias.clone()), column_name: c.name.clone(), unicode: unicode_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new), })
                             .collect();
                         let base = RowContext { columns, values: vals.clone(), outer: None };
                         if !eval_bool(engine, session, filter, &base, &CteMap::new(), None)? {
@@ -5993,7 +7062,7 @@ fn collect_dml_matches(
                     // O comando só enxerga as colunas da view, com os nomes dela.
                     RowContext {
                         columns: shown.iter()
-                            .map(|(name, _)| ColumnBinding { table_alias: Some(target_alias.to_string()), column_name: name.clone() })
+                            .map(|(name, i)| ColumnBinding { table_alias: Some(target_alias.to_string()), column_name: name.clone(), unicode: unicode_type(&meta.columns[*i].type_name), clr_type: meta.columns[*i].clr_type.clone().map(Arc::new), })
                             .collect(),
                         values: shown.iter().map(|(_, i)| vals[*i].clone()).collect(),
                         outer: None,
@@ -6014,6 +7083,7 @@ fn collect_dml_matches(
 
     // DML with FROM / JOIN: evaluate the FROM+WHERE join result, then match each joined row back to its target RowId
     let joined = eval_from_and_where(engine, session, from, where_clause, ctes, None)?;
+    if let Some(check_bindings) = check_bindings { check_bindings(session, &joined.bindings)?; }
     let target_col_positions: Vec<Option<usize>> = meta
         .columns
         .iter()
@@ -6039,13 +7109,13 @@ fn collect_dml_matches(
     let decoded_targets: Vec<(RowId, Vec<u8>, Vec<SqlValue>)> = all_target_rows
         .into_iter()
         .map(|(rid, raw)| {
-            let mut v: Vec<SqlValue> = serde_json::from_slice(&raw).unwrap_or_default();
+            let mut v = ledger::decode_row(meta, &raw)?;
             if v.len() < meta.columns.len() {
                 v.resize(meta.columns.len(), SqlValue::Null);
             }
-            (rid, raw, v)
+            Ok((rid, raw, v))
         })
-        .collect();
+        .collect::<CasResult<_>>()?;
 
     let same_row = |tvals: &[SqlValue], jrow: &[SqlValue]| {
         target_col_positions
@@ -6163,8 +7233,31 @@ fn exec_merge(
         .map(|c| ColumnBinding {
             table_alias: Some(t_alias.clone()),
             column_name: c.name.clone(),
+            unicode: unicode_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new),
         })
         .collect();
+
+    if cassql_catalog::has_clr_types() {
+        let source_ctx = RowContext { columns: src_rel.bindings.clone(), values: Vec::new(), outer: None };
+        let target_ctx = RowContext { columns: t_bindings.clone(), values: Vec::new(), outer: None };
+        let matched_ctx = RowContext { columns: t_bindings.iter().chain(&src_rel.bindings).cloned().collect(), values: Vec::new(), outer: None };
+        for clause in clauses {
+            match clause {
+                MergeClause::NotMatchedByTarget { columns, values, .. } => {
+                    for (index, expr) in values.iter().enumerate() {
+                        if let Some(source) = eval::udt_expr_type(engine, session, &source_ctx, expr)? {
+                            check_insert_clr_assignment(session, &meta, columns, index, &source)?;
+                        }
+                    }
+                }
+                MergeClause::Matched { action: MergeMatchedAction::Update(assignments), .. } =>
+                    check_update_clr_assignments(engine, session, &meta, assignments, &matched_ctx)?,
+                MergeClause::NotMatchedBySource { action: MergeMatchedAction::Update(assignments), .. } =>
+                    check_update_clr_assignments(engine, session, &meta, assignments, &target_ctx)?,
+                _ => {}
+            }
+        }
+    }
 
     let events = [("INSERT", CatTriggerEvent::Insert), ("UPDATE", CatTriggerEvent::Update), ("DELETE", CatTriggerEvent::Delete)];
     let mut used = [false; 3];
@@ -6181,6 +7274,9 @@ fn exec_merge(
             },
         }
     }
+    // Como no UPDATE e no DELETE: a recusa do Ledger vale mesmo quando nenhuma linha casa.
+    if used[1] || used[2] { ledger::check_change(&meta, true)?; }
+    for column in &update_columns { ledger::writable_column(&meta, column)?; }
     let mut updated_temp_rows = None;
     let check_instead_of = |tid: Option<TxnId>| -> CasResult<CatTriggerTiming> {
         let needed = used.iter().filter(|&&uses| uses).count();
@@ -6198,6 +7294,7 @@ fn exec_merge(
         }
         if let Some(tid) = tid {
             lock_wait(engine, sess, tid, LockResource::Table(meta.storage_key.clone()), LockMode::Exclusive)?;
+            check_dml_index_state(engine, &meta)?;
         }
         let timing = check_instead_of(tid)?;
         let writes = tid.filter(|_| timing == CatTriggerTiming::After);
@@ -6208,13 +7305,12 @@ fn exec_merge(
         } else {
             let cat = engine.catalog.lock().unwrap();
             cat.storage_ref().scan_rows_with_ids(&meta.storage_key)?.into_iter().map(|(rid, raw)| {
-                let mut row: Vec<SqlValue> = serde_json::from_slice(&raw).unwrap_or_default();
+                let mut row = ledger::decode_row(&meta, &raw)?;
                 if row.len() < meta.columns.len() { row.resize(meta.columns.len(), SqlValue::Null); }
-                (rid, raw, row)
-            }).collect()
+                Ok((rid, raw, row))
+            }).collect::<CasResult<_>>()?
         };
-        let mut temp_changes = Vec::new();
-        let mut temp_inserts = 0;
+        let mut staged_changes = Vec::new();
 
         let mut combined_bindings = t_bindings.clone();
         combined_bindings.extend(src_rel.bindings.clone());
@@ -6227,37 +7323,24 @@ fn exec_merge(
         let mut affected = 0usize;
 
         let sk = &meta.storage_key;
-        let apply_action = |sess: &mut SessionState,
-                            action: &MergeMatchedAction,
-                            rid: RowId,
-                            old_bytes: &[u8],
-                            tvals: &[SqlValue],
-                            ctx: &RowContext<'_>|
+        let eval_action = |sess: &mut SessionState, action: &MergeMatchedAction, tvals: &[SqlValue], ctx: &RowContext<'_>|
          -> CasResult<(&'static str, Vec<SqlValue>)> {
             match action {
                 MergeMatchedAction::Update(assigns) => {
-                    let new_vals = apply_update_assignments(engine, sess, &meta, tvals, ctx, assigns, &cte_map)?;
-                    if let Some((tid, keys)) = &keys {
-                        lock_row_keys(engine, sess, *tid, keys, Some(tvals), Some(&new_vals))?;
-                        validate_row_constraints(engine, sess, &meta, &new_vals, Some((rid, tvals)))?;
-                        update_indexed_row(engine, *tid, sk, rid, old_bytes, tvals, &new_vals)?;
-                    }
-                    Ok(("UPDATE", new_vals))
+                    Ok(("UPDATE", apply_update_assignments(engine, sess, &meta, tvals, ctx, assigns, &cte_map)?))
                 }
-                MergeMatchedAction::Delete => {
-                    if let Some((tid, keys)) = &keys {
-                        lock_row_keys(engine, sess, *tid, keys, Some(tvals), None)?;
-                        delete_indexed_row(engine, *tid, sk, rid, old_bytes.to_vec(), tvals)?;
-                    }
-                    Ok(("DELETE", vec![SqlValue::Null; meta.columns.len()]))
-                }
+                MergeMatchedAction::Delete => Ok(("DELETE", vec![SqlValue::Null; meta.columns.len()])),
             }
         };
 
+        let seen = std::cell::Cell::new(0);
         for srow in &src_rel.rows {
             ensure_not_interrupted(engine, sess)?;
             let mut src_matched_any = false;
-            for (ti, (rid, old_bytes, tvals)) in target_rows.iter().enumerate() {
+            for (ti, (_, _, tvals)) in target_rows.iter().enumerate() {
+                if temp_key.is_some() {
+                    check_pairs(engine, sess, &seen)?;
+                }
                 let mut combined_vals = tvals.clone();
                 combined_vals.extend_from_slice(srow);
                 let rctx = RowContext {
@@ -6285,8 +7368,8 @@ fn exec_merge(
                             return Err(CasError::Sql { number: 8672, message:
                                 "The MERGE statement attempted to UPDATE or DELETE the same row more than once.".into() });
                         }
-                        let (name, values) = apply_action(sess, action, *rid, old_bytes, tvals, &rctx)?;
-                        if temp_key.is_some() { temp_changes.push((Some(ti), affected)); }
+                        let (name, values) = eval_action(sess, action, tvals, &rctx)?;
+                        staged_changes.push((Some(ti), affected));
                         del_rows.push(tvals.clone());
                         ins_rows.push(values);
                         actions.push(name);
@@ -6332,17 +7415,8 @@ fn exec_merge(
                             }
                             vs
                         };
-                        let temp_count = temp_key.as_ref().map(|_| target_rows.len() + temp_inserts);
-                        let built = build_row_for_insert(engine, sess, &meta, columns, &eval_vals, temp_count)?;
-                        if let Some((tid, keys)) = &keys {
-                            lock_row_keys(engine, sess, *tid, keys, None, Some(&built))?;
-                            validate_row_constraints(engine, sess, &meta, &built, None)?;
-                            insert_indexed_row(engine, *tid, sk, &built)?;
-                        }
-                        if temp_key.is_some() {
-                            temp_changes.push((None, affected));
-                            temp_inserts += 1;
-                        }
+                        let built = build_row_for_insert(engine, sess, &meta, columns, &eval_vals, temp_key.is_some(), false)?;
+                        staged_changes.push((None, affected));
                         ins_rows.push(built);
                         del_rows.push(vec![SqlValue::Null; meta.columns.len()]);
                         actions.push("INSERT");
@@ -6354,7 +7428,7 @@ fn exec_merge(
         }
 
         // WHEN NOT MATCHED BY SOURCE
-        for (ti, (rid, old_bytes, tvals)) in target_rows.iter().enumerate() {
+        for (ti, (_, _, tvals)) in target_rows.iter().enumerate() {
             ensure_not_interrupted(engine, sess)?;
             if target_matched[ti] {
                 continue;
@@ -6373,8 +7447,8 @@ fn exec_merge(
                     if !cond_ok {
                         continue;
                     }
-                    let (name, values) = apply_action(sess, action, *rid, old_bytes, tvals, &tctx)?;
-                    if temp_key.is_some() { temp_changes.push((Some(ti), affected)); }
+                    let (name, values) = eval_action(sess, action, tvals, &tctx)?;
+                    staged_changes.push((Some(ti), affected));
                     del_rows.push(tvals.clone());
                     ins_rows.push(values);
                     actions.push(name);
@@ -6384,7 +7458,27 @@ fn exec_merge(
             }
         }
 
-        if let Some(tid) = writes {
+        // ON, WHEN e as expressões das ações leem o estado anterior ao MERGE.
+        if let Some((tid, keys)) = keys {
+            for &(target, index) in &staged_changes {
+                ensure_not_interrupted(engine, sess)?;
+                let new = &mut ins_rows[index];
+                if let Some(target) = target {
+                    let (rid, old_bytes, old) = &target_rows[target];
+                    if actions[index] == "DELETE" {
+                        lock_row_keys(engine, sess, tid, &keys, Some(old), None)?;
+                        delete_indexed_row(engine, tid, sk, *rid, old_bytes.clone(), old)?;
+                    } else {
+                        lock_row_keys(engine, sess, tid, &keys, Some(old), Some(new))?;
+                        validate_row_constraints(engine, sess, &meta, new, Some((*rid, old)))?;
+                        update_indexed_row(engine, tid, sk, *rid, old_bytes, old, new)?;
+                    }
+                } else {
+                    lock_row_keys(engine, sess, tid, &keys, None, Some(new))?;
+                    validate_row_constraints(engine, sess, &meta, new, None)?;
+                    insert_indexed_row(engine, tid, sk, new)?;
+                }
+            }
             let changes = actions.iter().zip(del_rows.iter().zip(&ins_rows)).filter(|(action, _)| **action != "INSERT")
                 .map(|(action, (old, new))| (old.into(), (*action == "UPDATE").then(|| new.into()))).collect();
             apply_referential_actions(engine, sess, tid, "MERGE", &meta, changes)?;
@@ -6392,7 +7486,7 @@ fn exec_merge(
 
         if let Some(key) = &temp_key {
             let rows = finish_temp_merge(engine, sess, &meta, key, target_rows.into_iter().map(|(_, _, row)| row).collect(),
-                &temp_changes, &ins_rows, &del_rows, &actions, output, out)?;
+                &staged_changes, &ins_rows, &del_rows, &actions, output, out)?;
             updated_temp_rows = Some(rows);
             return Ok(affected);
         }
@@ -6426,13 +7520,17 @@ fn exec_merge(
     };
     let total_affected = if temp_key.is_some() {
         let previous = (session.scope_identity.clone(), session.last_identity.clone(), session.variables.clone());
-        let mut run = |sess: &mut SessionState| merge(None, sess, out);
         let writes_persistent = output.and_then(|o| o.into_table.as_ref()).is_some_and(|target|
             target.parts.len() != 1 || !target.name().starts_with(['#', '@']));
+        let mut run = |sess: &mut SessionState| {
+            let affected = merge(None, sess, out)?;
+            ensure_not_interrupted(engine, sess)?;
+            Ok(affected)
+        };
         let result = if writes_persistent {
             with_dml_txn(engine, session, |_, sess| run(sess))
         } else {
-            run(session)
+            session.with_temp_output_undo(run)
         };
         result.inspect_err(|_| {
             session.scope_identity = previous.0;
@@ -6443,7 +7541,7 @@ fn exec_merge(
         with_dml_txn(engine, session, |tid, sess| merge(Some(tid), sess, out))?
     };
     if let (Some(key), Some(rows)) = (temp_key, updated_temp_rows) {
-        session.temp_tables.insert(key, (meta, rows));
+        session.replace_temp_rows(&key, rows);
     }
 
     session.last_rowcount = total_affected as i64;
@@ -6460,32 +7558,34 @@ fn finish_temp_merge(
     output: Option<&OutputClause>, out: &mut ExecResult,
 ) -> CasResult<Vec<Vec<SqlValue>>> {
     let mut rows: Vec<_> = rows.into_iter().map(Some).collect();
-    let mut checks = meta.clone();
-    checks.constraints.retain(|c| matches!(c.kind, ConstraintKind::Check { .. }));
+    let checks = temp_check_meta(meta);
     for &(index, change) in changes {
         ensure_not_interrupted(engine, session)?;
         let replaced = if actions[change] == "DELETE" {
             None
         } else {
             let row = &inserted[change];
-            validate_temp_row(engine, session, &checks, &[], row)?;
+            if let Some(checks) = &checks {
+                validate_temp_row(engine, session, checks, &[], row)?;
+            }
             Some(row.clone())
         };
         if let Some(index) = index { rows[index] = replaced; } else { rows.push(replaced); }
     }
     let rows: Vec<_> = rows.into_iter().flatten().collect();
-    validate_temp_merge_keys(engine, session, meta, &rows)?;
+    validate_temp_keys(engine, session, meta, rows.iter())?;
 
     ensure_not_interrupted(engine, session)?;
     if let Some(output) = output {
         let same_target = output.into_table.as_ref().is_some_and(|target|
             target.parts.len() == 1 && target.name().eq_ignore_ascii_case(key));
         if same_target {
+            session.remember_temp_table(key);
             let entry = session.temp_tables.get_mut(key).expect("alvo temporário conferido");
             let old = std::mem::replace(&mut entry.1, rows);
-            let result = emit_output_clause_ex(engine, session, output, meta, inserted, deleted, Some(actions), out)
-                .and_then(|()| validate_temp_merge_keys(engine, session, meta, &session.temp_tables[key].1))
-                .and_then(|()| ensure_not_interrupted(engine, session));
+            let mark = session.temp_state.output_undo.len();
+            let result = emit_output_clause_ex(engine, session, output, meta, inserted, deleted, Some(actions), out);
+            session.temp_state.output_undo.truncate(mark);
             let rows = std::mem::replace(&mut session.temp_tables.get_mut(key).unwrap().1, old);
             return result.map(|()| rows);
         }
@@ -6494,7 +7594,18 @@ fn finish_temp_merge(
     Ok(rows)
 }
 
-fn validate_temp_merge_keys(engine: &Engine, session: &SessionState, meta: &TableMeta, rows: &[Vec<SqlValue>]) -> CasResult<()> {
+fn temp_check_meta(meta: &TableMeta) -> Option<TableMeta> {
+    if meta.columns.iter().all(|col| col.nullable)
+        && !meta.constraints.iter().any(|c| !c.is_disabled && matches!(c.kind, ConstraintKind::Check { .. }))
+    {
+        return None;
+    }
+    let mut checks = meta.clone();
+    checks.constraints.retain(|c| matches!(c.kind, ConstraintKind::Check { .. }));
+    Some(checks)
+}
+
+fn validate_temp_keys<'a>(engine: &Engine, session: &SessionState, meta: &TableMeta, rows: impl Iterator<Item = &'a Vec<SqlValue>> + Clone) -> CasResult<()> {
     for c in meta.constraints.iter().filter(|c| !c.is_disabled) {
         let (columns, primary) = match &c.kind {
             ConstraintKind::PrimaryKey { columns, .. } => (columns, true),
@@ -6503,7 +7614,7 @@ fn validate_temp_merge_keys(engine: &Engine, session: &SessionState, meta: &Tabl
         };
         let indexes = positions(meta, columns);
         let mut keys = HashSet::new();
-        for row in rows {
+        for row in rows.clone() {
             ensure_not_interrupted(engine, session)?;
             if primary && indexes.iter().any(|&i| row.get(i).is_none_or(SqlValue::is_null)) {
                 return alter_error(515, format!("Cannot insert NULL into PRIMARY KEY constraint '{}'.", c.name));
@@ -6526,8 +7637,14 @@ fn exec_truncate(
     let raw_name = table.name();
     if table.parts.len() == 1 && raw_name.starts_with('#') {
         let key = raw_name.to_ascii_lowercase();
-        if let Some((_, rows)) = session.temp_tables.get_mut(&key) {
+        session.remember_temp_table(&key);
+        if let Some((meta, rows)) = session.temp_tables.get_mut(&key) {
             rows.clear();
+            if session.current_txn.is_none() {
+                for column in &mut meta.columns {
+                    if column.is_identity { column.identity_has_generated = false; }
+                }
+            }
             out.message = format!("Table '{}' truncated.", raw_name);
             return Ok(());
         }
@@ -6547,6 +7664,10 @@ fn exec_truncate(
             message: format!("Invalid object name '{}'.", table.full_name()),
         })?;
 
+    if meta.ledger.is_some() {
+        ledger::local_only()?;
+        return Err(ledger::error(37360, "TRUNCATE TABLE não é permitido em tabelas Ledger."));
+    }
     // Disallow TRUNCATE if referenced by a FOREIGN KEY (SQL Server error 4712)
     for other in cat.list_tables_in_db(&db, None) {
         for c in &other.constraints {
@@ -6599,6 +7720,37 @@ fn exec_truncate(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn finish_temp_dml_output(engine: &Engine, session: &mut SessionState, key: String, meta: TableMeta, rows: Vec<Vec<SqlValue>>,
+    output: Option<&OutputClause>, (inserted, deleted): (&[Vec<SqlValue>], &[Vec<SqlValue>]), out: &mut ExecResult) -> CasResult<()> {
+    ensure_not_interrupted(engine, session)?;
+    if let Some(output) = output {
+        session.remember_temp_table(&key);
+        let old = std::mem::replace(&mut session.temp_tables.get_mut(&key).unwrap().1, rows);
+        let result = if output.into_table.as_ref().is_some_and(|target| target.parts.len() == 1 && target.name().starts_with(['#', '@'])) {
+            session.with_temp_output_undo(|sess| {
+                let mark = sess.temp_state.output_undo.len();
+                emit_output_clause(engine, sess, output, &meta, inserted, deleted, out)?;
+                ensure_not_interrupted(engine, sess)?;
+                if output.into_table.as_ref().is_some_and(|target| target.name().eq_ignore_ascii_case(&key)) {
+                    // O undo do próprio comando já repõe a origem inteira.
+                    sess.temp_state.output_undo.truncate(mark);
+                }
+                Ok(())
+            })
+        } else {
+            emit_output_clause(engine, session, output, &meta, inserted, deleted, out)
+        };
+        if let Err(error) = result {
+            session.temp_tables.get_mut(&key).unwrap().1 = old;
+            return Err(error);
+        }
+    } else {
+        session.replace_temp_rows(&key, rows);
+    }
+    Ok(())
+}
+
 fn emit_output_clause(
     engine: &Engine,
     session: &mut SessionState,
@@ -6624,7 +7776,15 @@ fn emit_output_clause_ex(
     out: &mut ExecResult,
 ) -> CasResult<()> {
     let n = inserted.len().max(deleted.len());
-    if n == 0 {
+    let temp_destination = output.into_table.as_ref().filter(|target| target.parts.len() == 1 && target.name().starts_with(['#', '@']))
+        .map(|target| target.name().to_ascii_lowercase());
+    if let Some((dm, _)) = temp_destination.as_ref().and_then(|key| session.temp_tables.get(key)) {
+        if dm.constraints.iter().any(|c| !c.is_disabled && matches!(c.kind, ConstraintKind::Check { .. })) {
+            return alter_error(333, format!("The target table '{}' of the OUTPUT INTO clause cannot have any enabled check constraints.", dm.name));
+        }
+    }
+    let check_clr = output.into_table.is_some() && cassql_catalog::has_clr_types();
+    if n == 0 && !check_clr {
         return Ok(());
     }
 
@@ -6634,10 +7794,11 @@ fn emit_output_clause_ex(
         bindings.push(ColumnBinding {
             table_alias: Some("inserted".into()),
             column_name: c.name.clone(),
+            unicode: unicode_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new),
         });
         col_types.push(TypedColumn {
             name: c.name.clone(),
-            sql_type: parse_sql_type_str(&c.type_name),
+            sql_type: c.sql_type(parse_sql_type_str),
             nullable: c.nullable,
         });
     }
@@ -6645,15 +7806,19 @@ fn emit_output_clause_ex(
         bindings.push(ColumnBinding {
             table_alias: Some("deleted".into()),
             column_name: c.name.clone(),
+            unicode: unicode_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new),
         });
         col_types.push(TypedColumn {
             name: c.name.clone(),
-            sql_type: parse_sql_type_str(&c.type_name),
+            sql_type: c.sql_type(parse_sql_type_str),
             nullable: c.nullable,
         });
     }
 
     let mut out_cols: Vec<TypedColumn> = Vec::new();
+    let type_context = check_clr.then(|| RowContext {
+        columns: bindings.clone(), values: Vec::new(), outer: None,
+    });
     enum OutSpec {
         Direct(usize),
         Expr(Expr),
@@ -6664,6 +7829,7 @@ fn emit_output_clause_ex(
         match item {
             SelectItem::Wildcard => {
                 for (i, tc) in col_types[..meta.columns.len()].iter().enumerate() {
+                    if meta.column_hidden(&tc.name) { continue; }
                     out_cols.push(tc.clone());
                     specs.push(OutSpec::Direct(i));
                 }
@@ -6676,6 +7842,7 @@ fn emit_output_clause_ex(
                     0
                 };
                 for i in 0..meta.columns.len() {
+                    if meta.column_hidden(&meta.columns[i].name) { continue; }
                     out_cols.push(col_types[offset + i].clone());
                     specs.push(OutSpec::Direct(offset + i));
                 }
@@ -6686,9 +7853,12 @@ fn emit_output_clause_ex(
                     Expr::CompoundIdentifier(p) => p.last().cloned().unwrap_or_default(),
                     _ => String::new(),
                 });
+                let clr_type = type_context.as_ref().map(|ctx| eval::udt_expr_type(engine, session, ctx, expr)).transpose()?.flatten();
                 out_cols.push(TypedColumn {
                     name,
-                    sql_type: SqlType::NVarChar { max: None },
+                    sql_type: clr_type.map_or_else(|| query::infer_known_col_type(expr, &bindings, &col_types)
+                        .filter(|ty| matches!(ty, SqlType::ClrUdt(_))).unwrap_or(SqlType::NVarChar { max: None }),
+                        |ty| SqlType::ClrUdt(Box::new(ty))),
                     nullable: true,
                 });
                 specs.push(OutSpec::Expr(expr.clone()));
@@ -6696,6 +7866,7 @@ fn emit_output_clause_ex(
             _ => {}
         }
     }
+    if n == 0 && !out_cols.iter().any(|col| matches!(col.sql_type, SqlType::ClrUdt(_))) { return Ok(()); }
 
     let empty_ctes = CteMap::new();
     let mut out_rows = Vec::with_capacity(n);
@@ -6704,12 +7875,14 @@ fn emit_output_clause_ex(
             .get(i)
             .cloned()
             .unwrap_or_else(|| vec![SqlValue::Null; meta.columns.len()]);
+        vals.resize(meta.columns.len(), SqlValue::Null);
         vals.extend(
             deleted
                 .get(i)
                 .cloned()
                 .unwrap_or_else(|| vec![SqlValue::Null; meta.columns.len()]),
         );
+        vals.resize(2 * meta.columns.len(), SqlValue::Null);
         let rctx = RowContext {
             columns: bindings.clone(),
             values: vals.clone(),
@@ -6737,7 +7910,9 @@ fn emit_output_clause_ex(
 
     // Refine column types from runtime values (widened so TDS max_len accommodates all rows)
     for (ci, tc) in out_cols.iter_mut().enumerate() {
-        tc.sql_type = query::infer_column_type_from_rows(&out_rows, ci, tc.sql_type.clone());
+        if !matches!(tc.sql_type, SqlType::ClrUdt(_)) {
+            tc.sql_type = query::infer_column_type_from_rows(&out_rows, ci, tc.sql_type.clone());
+        }
     }
 
     if let Some(ref into_tbl) = output.into_table {
@@ -6746,12 +7921,14 @@ fn emit_output_clause_ex(
         // `varchar`, e `'abcdef'` entrava em `varchar(3)` (NEO4B r18).
         let to_dest = |dm: &TableMeta, rows: Vec<Vec<SqlValue>>| -> CasResult<Vec<Vec<SqlValue>>> {
             let idx: Vec<usize> = if output.into_columns.is_empty() {
-                (0..dm.columns.len()).collect()
+                dm.columns.iter().enumerate().filter(|(_, col)| dm.ledger_generated(&col.name).is_none() && !dm.ledger_column_dropped(&col.name))
+                    .map(|(i, _)| i).collect()
             } else {
                 output
                     .into_columns
                     .iter()
                     .map(|c| {
+                        ledger::writable_column(dm, c)?;
                         dm.columns.iter().position(|m| m.name.eq_ignore_ascii_case(c)).ok_or_else(|| CasError::Sql {
                             number: 207,
                             message: format!("Invalid column name '{}'.", c),
@@ -6765,25 +7942,41 @@ fn emit_output_clause_ex(
                     message: "The column reference \"inserted\" or \"deleted\" in the OUTPUT INTO clause does not match the number of columns of the target table.".into(),
                 });
             }
+            if check_clr {
+                for (&i, source) in idx.iter().zip(&out_cols) {
+                    if let SqlType::ClrUdt(source) = &source.sql_type {
+                        let col = &dm.columns[i];
+                        eval::check_clr_assignment(source, &col.type_name, col.clr_type.as_ref(), true)?;
+                    }
+                }
+            }
             rows.into_iter()
                 .map(|r| {
                     let mut full = vec![SqlValue::Null; dm.columns.len()];
                     for (v, &i) in r.into_iter().zip(&idx) {
+                        if let Some(udt) = &dm.columns[i].clr_type {
+                            full[i] = clr::coerce_udt(engine, session, udt, v)?;
+                            continue;
+                        }
                         let ty = parse_sql_type_str(&dm.columns[i].type_name);
                         if !v.is_null() {
-                            check_truncation(dm, &dm.columns[i].name, &v, &ty)?;
-                            full[i] = implicit_convert(&v, &ty)?;
+                            check_truncation(dm, &dm.columns[i], &v, &ty)?;
+                            full[i] = column_convert(&dm.columns[i], &v, &ty)?;
                         }
                     }
                     Ok(full)
                 })
                 .collect()
         };
-        let raw = into_tbl.name();
-        if into_tbl.parts.len() == 1 && (raw.starts_with('#') || raw.starts_with('@')) {
-            let tkey = raw.to_ascii_lowercase();
-            if let Some((dm, _)) = session.temp_tables.get(&tkey) {
+        if let Some(tkey) = temp_destination {
+                if let Some((dm, existing)) = session.temp_tables.get(&tkey) {
                 let conv = to_dest(dm, out_rows)?;
+                if conv.is_empty() { return Ok(()); }
+                validate_temp_keys(engine, session, dm, existing.iter().chain(&conv))?;
+                ensure_not_interrupted(engine, session)?;
+                let len = existing.len();
+                let object_id = dm.object_id;
+                session.remember_temp_output(&tkey, len, object_id, conv.len());
                 session.temp_tables.get_mut(&tkey).unwrap().1.extend(conv);
             }
         } else {
@@ -6794,7 +7987,9 @@ fn emit_output_clause_ex(
                 cat.get_table_in_db(&db, &schema, &name).cloned()
             };
             if let Some(cm) = cat_meta {
+                check_clustered_access(&cm)?;
                 let mut out_rows = to_dest(&cm, out_rows)?;
+                if out_rows.is_empty() { return Ok(()); }
                 // Colunas fora da lista recebem IDENTITY e DEFAULT, como num INSERT: nulas, repetiriam a chave no índice.
                 for (i, col) in cm.columns.iter().enumerate() {
                     if output.into_columns.is_empty() || output.into_columns.iter().any(|c| c.eq_ignore_ascii_case(&col.name)) {
@@ -6809,8 +8004,10 @@ fn emit_output_clause_ex(
                         } else {
                             continue;
                         };
-                        if !value.is_null() {
-                            row[i] = implicit_convert(&value, &parse_sql_type_str(&col.type_name))?;
+                        if let Some(udt) = &col.clr_type {
+                            row[i] = clr::coerce_udt(engine, session, udt, value)?;
+                        } else if !value.is_null() {
+                            row[i] = column_convert(col, &value, &parse_sql_type_str(&col.type_name))?;
                         }
                     }
                 }
@@ -6818,8 +8015,9 @@ fn emit_output_clause_ex(
                 with_dml_txn(engine, session, |tid, sess| {
                     let mode = if cassql_core::det::is_active() { LockMode::Exclusive } else { LockMode::IntentExclusive };
                     lock_wait(engine, sess, tid, LockResource::Table(cm.storage_key.clone()), mode)?;
+                    check_dml_index_state(engine, &cm)?;
                     let keys = row_keys(engine, &cm);
-                    for row in &out_rows {
+                    for row in &mut out_rows {
                         lock_row_keys(engine, sess, tid, &keys, None, Some(row))?;
                         validate_row_constraints(engine, sess, &cm, row, None)?;
                         insert_indexed_row(engine, tid, &cm.storage_key, row)?;
@@ -6873,6 +8071,9 @@ fn session_allowed_restricted_user(engine: &Engine, session: &SessionState, db: 
 /// O banco gravado pela instrução precisa estar aberto e aceitar gravação. Ele pode não ser o atual: nome de três partes ou sinônimo.
 /// ALTER DATABASE e RESTORE ficam de fora: são eles que tiram o banco desse estado.
 fn check_write_targets(engine: &Engine, session: &SessionState, stmt: &Statement) -> CasResult<()> {
+    if let Statement::Clr(stmt) = stmt {
+        return check_writable(engine, session, clr::ddl_database(&session.current_db, stmt));
+    }
     let output = |output: &Option<OutputClause>| output.as_ref().and_then(|output| output.into_table.clone());
     // Gravação de linhas segue o sinônimo, como em quem a executa.
     let rows = match stmt {
@@ -6890,6 +8091,14 @@ fn check_write_targets(engine: &Engine, session: &SessionState, stmt: &Statement
             Statement::Delete { .. } => Some(CatTriggerEvent::Delete),
             _ => None,
         };
+        if matches!(stmt, Statement::TruncateTable { .. }) && !session_object(&table) {
+            let cat = engine.catalog.lock().unwrap();
+            let (db, schema, name) = resolve_object_with_synonym(&cat, &session.current_db, &table);
+            if cat.get_table_in_db(&db, &schema, &name).and_then(|table| table.ledger.as_ref())
+                .is_some_and(|ledger| ledger.kind == cassql_catalog::LedgerType::History || ledger.dropped) {
+                return Err(ledger::error(13545, format!("TRUNCATE TABLE não é permitido no histórico nem na tabela Ledger removida '{name}'.")));
+            }
+        }
         check_write_target(engine, session, &table, event)?;
         return into.map_or(Ok(()), |into| check_write_target(engine, session, &into, None));
     }
@@ -6909,12 +8118,27 @@ fn check_write_targets(engine: &Engine, session: &SessionState, stmt: &Statement
             || permissions.iter().all(|name| name.parse::<cassql_auth::Permission>().is_ok_and(|item| item.is_server_level())) => return Ok(()),
         Statement::CryptoDdl { verb, .. } if !matches!(verb.as_str(), "CREATE" | "ALTER" | "DROP") => return Ok(()),
         Statement::CreateSchema { .. } | Statement::DropSchema { .. } | Statement::DropIndex { table: None, .. } | Statement::EnableDisableTrigger { on: None, .. }
-        | Statement::CreateUser { .. } | Statement::AlterUser { .. } | Statement::DropUser { .. } | Statement::CreateRole { .. } | Statement::AlterRole { .. }
+        | Statement::AlterAuthorization { schema: Some(_), .. } | Statement::CreateUser { .. } | Statement::AlterUser { .. } | Statement::DropUser { .. } | Statement::CreateRole { .. } | Statement::AlterRole { .. }
         | Statement::DropRole { .. } | Statement::Permission { .. } | Statement::CryptoDdl { .. } => return check_writable(engine, session, &session.current_db),
         _ => return Ok(()),
     };
-    for name in names.into_iter().filter(|name| !session_object(name)) { check_writable(engine, session, name.database().unwrap_or(&session.current_db))?; }
+    for name in names.into_iter().filter(|name| !session_object(name)) {
+        let db = name.database().unwrap_or(&session.current_db);
+        check_writable(engine, session, db)?;
+        if let Some(table) = engine.catalog.lock().unwrap().get_table_in_db(db, name.schema().unwrap_or("dbo"), name.name()) {
+            // No ALTER TABLE, `alter_table` confere a Ledger depois do 37375.
+            if !(matches!(stmt, Statement::AlterTable { .. }) && table.ledger.is_some() || ledger_guarded_ddl(table, stmt)) {
+                table.ensure_user_writable()?;
+            }
+        }
+    }
     Ok(())
+}
+
+/// Na Ledger, índice e `ENABLE/DISABLE TRIGGER` quem confere é `guard_ddl`, que vale também para o histórico e a removida.
+fn ledger_guarded_ddl(table: &TableMeta, stmt: &Statement) -> bool {
+    table.ledger.is_some() && matches!(stmt, Statement::CreateIndex { .. } | Statement::DropIndex { .. } | Statement::AlterIndex { .. }
+        | Statement::EnableDisableTrigger { .. })
 }
 
 /// Tabela ou procedure temporária e variável de tabela: ficam na sessão, e não num banco.
@@ -6927,7 +8151,10 @@ fn check_write_target(engine: &Engine, session: &SessionState, target: &ObjectNa
     let (database, view) = {
         let cat = engine.catalog.lock().unwrap();
         let (db, schema, name) = resolve_object_with_synonym(&cat, &session.current_db, target);
-        let view = match (cat.get_table_in_db(&db, &schema, &name), cat.get_view_in_db(&db, &schema, &name)) {
+        ledger::check_view_dml(&cat, &db, &schema, &name)?;
+        let table = cat.get_table_in_db(&db, &schema, &name);
+        if let Some(table) = table { table.ensure_user_writable()?; }
+        let view = match (table, cat.get_view_in_db(&db, &schema, &name)) {
             (None, Some(view)) => {
                 let instead_of = cat.list_triggers_for_table(&db, &schema, &view.name).iter().any(|t| {
                     !t.is_disabled && t.timing == CatTriggerTiming::InsteadOf && event.as_ref().is_some_and(|event| t.events.contains(event))
@@ -6942,8 +8169,11 @@ fn check_write_target(engine: &Engine, session: &SessionState, target: &ObjectNa
     check_database_open(engine, session, &database, false)?;
     let Some(Statement::Query(q)) = parse_sql(&definition)?.into_iter().next() else { return Ok(()) };
     let Some((_, base)) = query::simple_view(&q).filter(|_| !instead_of) else { return Ok(()) };
-    let database = resolve_object_with_synonym(&engine.catalog.lock().unwrap(), &database, base).0;
-    check_writable(engine, session, &database)
+    let cat = engine.catalog.lock().unwrap();
+    let (db, schema, name) = resolve_object_with_synonym(&cat, &database, base);
+    if let Some(table) = cat.get_table_in_db(&db, &schema, &name) { table.ensure_user_writable()?; }
+    drop(cat);
+    check_writable(engine, session, &db)
 }
 
 /// Recusa gravação em banco fechado ou em READ_ONLY. O catálogo é a fonte: a cópia de `admin` só é carregada no primeiro lote.
@@ -7126,6 +8356,9 @@ fn exec_view_dml(
         created_at_ms: 0,
         modified_at_ms: 0,
         partition_map: None,
+        queue: None,
+        ledger: None,
+        internal: false,
     };
 
     if instead_of {
@@ -7189,7 +8422,7 @@ fn exec_view_dml(
                 let bindings: Vec<ColumnBinding> = view_meta
                     .columns
                     .iter()
-                    .map(|c| ColumnBinding { table_alias: alias.clone().or(Some(vname.clone())), column_name: c.name.clone() })
+                    .map(|c| ColumnBinding { table_alias: alias.clone().or(Some(vname.clone())), column_name: c.name.clone(), unicode: unicode_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new), })
                     .collect();
                 let mut news = Vec::new();
                 for old in &rs.rows {
@@ -7504,7 +8737,7 @@ fn check_view_option(
     let bindings: Vec<ColumnBinding> = meta
         .columns
         .iter()
-        .map(|c| ColumnBinding { table_alias: Some(meta.name.clone()), column_name: c.name.clone() })
+        .map(|c| ColumnBinding { table_alias: Some(meta.name.clone()), column_name: c.name.clone(), unicode: unicode_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new), })
         .collect();
     for e in written {
         let (UndoEntry::Insert { table, page_id, slot_id }
@@ -7705,15 +8938,13 @@ fn fire_triggers(
     let mut run_res = Ok(());
     let set_scope = session.set_scope_save(); // RT2
     for trig in matching {
-        let stmts = match parse_sql(&preprocess_sql(&trig.body_sql)) {
-            Ok(s) => s,
-            Err(e) => {
-                run_res = Err(e);
-                break;
-            }
-        };
         if let Err(e) = sec::in_module(engine, session, &trig.database, &trig.definition_sql, |s| {
-            procedural::exec_statements(engine, s, &stmts, Some(&trig.body_sql), out)
+            if trig.external.is_some() {
+                clr::trigger(engine, s, &trig, meta, event, out)
+            } else {
+                let stmts = parse_sql(&preprocess_sql(&trig.body_sql))?;
+                procedural::exec_statements(engine, s, &stmts, Some(&trig.body_sql), out).map(|_| ())
+            }
         }) {
             run_res = Err(e);
             break;
@@ -7748,7 +8979,7 @@ fn convert_ref_action(a: Option<AstRefAction>) -> CatRefAction {
 }
 
 /// CAT2: columns declared with a user-defined alias type (`c tipo1 [NULL]`) take the alias base type and nullability.
-pub(crate) fn apply_alias_types(cat: &CatalogManager, db: &str, ast_cols: &[AstColumnDef], cols: &mut [ColumnMeta]) {
+pub(crate) fn apply_alias_types(cat: &CatalogManager, db: &str, ast_cols: &[AstColumnDef], cols: &mut [ColumnMeta]) -> CasResult<()> {
     for (ac, cm) in ast_cols.iter().zip(cols.iter_mut()) {
         if let Some(AstDataType::Custom(o)) = &ac.data_type {
             if let Some(ut) = cat.find_user_type(db, o.schema(), o.name()) {
@@ -7759,6 +8990,8 @@ pub(crate) fn apply_alias_types(cat: &CatalogManager, db: &str, ast_cols: &[AstC
             }
         }
     }
+    ledger::infer_computed(cat, db, &[], ast_cols, cols);
+    Ok(())
 }
 
 /// Collation a gravar: vazia, a coluna de texto herda a do banco.
@@ -8052,6 +9285,9 @@ pub fn build_temp_table_meta(
         created_at_ms: 0,
         modified_at_ms: 0,
         partition_map: None,
+        queue: None,
+        ledger: None,
+        internal: false,
     }
 }
 
@@ -8080,38 +9316,79 @@ fn exec_create_table(
     name: &ObjectName,
     columns: &[AstColumnDef],
     constraints: &[TableConstraint],
+    options: Option<&cassql_sql_parser::LedgerOptions>,
     out: &mut ExecResult,
 ) -> CasResult<()> {
     let raw_name = name.name();
+    let db = name.database().unwrap_or(&session.current_db).to_string();
+    let defaults = cassql_sql_parser::LedgerOptions::default();
+    let default_ledger = !session_object(name) && ledger::database_enabled(&engine.catalog.lock().unwrap(), &db);
+    if default_ledger && options.is_some_and(|opt| opt.disabled) {
+        return Err(ledger::error(37420, "LEDGER = OFF não é permitido em um banco Ledger."));
+    }
+    let options = options.filter(|opt| !opt.disabled).or(default_ledger.then_some(&defaults));
+    if options.is_none() && columns.iter().any(|col| col.generated.is_some()) {
+        ledger::local_only()?;
+        return Err(ledger::error(37360, "Colunas GENERATED ALWAYS de Ledger requerem uma tabela Ledger."));
+    }
     if name.parts.len() == 1 && raw_name.starts_with('#') {
+        if options.is_some() { return Err(ledger::error(37378, "Ledger não é permitido em tempdb.")); }
         let key = raw_name.to_ascii_lowercase();
-        if session.temp_tables.contains_key(&key) {
+        if session.temp_tables.contains_key(&key) && (key.starts_with("##") || session.temp_owner(&key) == session.temp_state.scopes.len()) {
             // RT2: #temp duplicada na sessao => 2714
             return Err(CasError::Sql {
                 number: 2714,
                 message: format!("There is already an object named '{}' in the database.", raw_name),
             });
         }
-        let meta = build_temp_table_meta(raw_name, columns, constraints, "tempdb");
-        session.temp_tables.insert(key, (meta, Vec::new()));
+        let mut meta = build_temp_table_meta(raw_name, columns, constraints, "tempdb");
+        apply_alias_types(&engine.catalog.lock().unwrap(), &db, columns, &mut meta.columns)?;
+        check_clr_defaults(engine, session, &db, &meta.columns)?;
+        for ty in meta.columns.iter().filter_map(|col| col.clr_type.as_ref()) { clr::authorize_type(engine, session, ty)?; }
+        validate_udt_keys(raw_name, &meta.columns, &meta.constraints)?;
+        session.create_temp_table(key, meta, Vec::new());
         out.message = format!("Temp table '{}' created.", raw_name);
         return Ok(());
     }
 
-    let db = name.database().unwrap_or(&session.current_db).to_string();
     let schema = name.schema().unwrap_or("dbo").to_string();
+    if options.is_some() {
+        ledger::local_only()?;
+        ledger::check_enable(engine, session, &db)?;
+    }
     let (mut cols, cons) = convert_column_defs(&schema, raw_name, columns, constraints);
+    if cassql_catalog::has_clr_types() && cols.iter().any(|col| col.default_expr.is_some()) {
+        let mut default_types = cols.clone();
+        apply_alias_types(&engine.catalog.lock().unwrap(), &db, columns, &mut default_types)?;
+        check_clr_defaults(engine, session, &db, &default_types)?;
+    }
     let table_name = (db.clone(), schema.clone(), raw_name.to_string());
     let mut pending_names = vec![table_name.clone()];
     pending_names.extend(cons.iter().filter(|c| !c.is_system_named).map(|c| (db.clone(), schema.clone(), c.name.clone())));
+    ledger::reject_star_checksum(&cols)?;
+    let parent_keys = |cat: &CatalogManager| cons.iter().filter_map(|constraint| match &constraint.kind {
+        ConstraintKind::ForeignKey { ref_schema, ref_table, .. } => cat.storage_key_for(&db, ref_schema, ref_table),
+        _ => None,
+    }).collect::<BTreeSet<_>>();
     let (_locks, mut cat) = loop {
         let locks = lock_objects(engine, session, &pending_names, |_| Vec::new())?;
+        let parents = if let Some(tid) = session.current_txn.or(locks.own).filter(|_| !cassql_core::det::is_active()) {
+            let keys = parent_keys(&engine.catalog.lock().unwrap());
+            let locked = keys.iter().try_for_each(|key| lock_wait(engine, session, tid, LockResource::Table(key.clone()), LockMode::Shared));
+            if matches!(locked, Err(CasError::Sql { number: STALE_TABLE, .. })) { continue; }
+            locked?;
+            keys
+        } else { BTreeSet::new() };
         if sec::permissions_outdated(engine, session) {
-            sec::check_stmt(engine, session, &Statement::CreateTable { name: name.clone(), columns: columns.to_vec(), constraints: constraints.to_vec() })?;
+            sec::check_stmt(engine, session, &Statement::CreateTable { name: name.clone(), columns: columns.to_vec(), constraints: constraints.to_vec(), ledger: None })?;
+        }
+        if let Some(options) = options {
+            ledger::check_create_schemas(engine, session, &db, &schema, options)?;
         }
         forget_permissions(engine, session.current_txn, std::slice::from_ref(&table_name))?;
         let cat = engine.catalog.lock().unwrap();
         if cassql_core::det::is_active() { break (locks, cat); }
+        if !parent_keys(&cat).is_subset(&parents) { continue; }
         let planned = cat.prepare_table_constraints(&db, &schema, raw_name, &cols, cons.clone())?;
         let missing: Vec<_> = planned.iter().filter(|c| c.is_system_named && !pending_names.iter().any(|(_, _, n)| n.eq_ignore_ascii_case(&c.name)))
             .map(|c| (db.clone(), schema.clone(), c.name.clone())).collect();
@@ -8123,7 +9400,26 @@ fn exec_create_table(
     let pre_snap = session
         .current_txn
         .map(|_| cat.ddl_capture(&db, &schema, raw_name));
-    apply_alias_types(&cat, &db, columns, &mut cols); // CAT2
+    apply_alias_types(&cat, &db, columns, &mut cols)?; // CAT2
+    for ty in cols.iter().filter_map(|col| col.clr_type.as_ref()) { clr::authorize_type_in(engine, session, &cat, ty)?; }
+    validate_udt_keys(raw_name, &cols, &cons)?;
+    validate_udt_fks(&cat, (&db, &schema, raw_name), &cols, &cons)?;
+    let ledger = if let Some(options) = options {
+        if cat.get_database(&db).is_some_and(|db| db.is_system) {
+            return Err(ledger::error(37378, "Ledger não é permitido em bancos de sistema."));
+        }
+        if options.append_only && options.system_versioning == Some(true) {
+            return Err(ledger::error(37350, "SYSTEM_VERSIONING e APPEND_ONLY são incompatíveis."));
+        }
+        if !options.append_only && options.system_versioning == Some(false) {
+            return Err(ledger::error(37349, "SYSTEM_VERSIONING = OFF exige APPEND_ONLY = ON."));
+        }
+        ledger::computed_types(&cat, &db, &schema, raw_name, columns, &mut cols)?;
+        let ledger = ledger::prepare_columns(columns, &mut cols, options)?;
+        ledger::validate_constraints(&cat, &db, &schema, raw_name, &cols, &cons, &ledger)?;
+        cat.storage().ensure_new_format()?;
+        Some(ledger)
+    } else { None };
     let tid = session.current_txn;
     let raft = cassql_core::det::is_active();
     let undo = |snap| UndoEntry::Ddl { snaps: vec![snap], rows: Vec::new() };
@@ -8168,13 +9464,18 @@ fn exec_create_table(
                 col_idxs,
                 kind,
             );
-            let _ = cat.storage().create_index(smeta);
+            let result = cat.storage().create_index(smeta);
+            if ledger.is_some() { result?; }
         }
     }
 
     if let (Some(tid), Some(snap)) = (tid.filter(|_| raft), pre_snap) {
         log_new_table(engine, tid, &cat, &meta)?;
         engine.txn.lock().unwrap().record_undo(tid, undo(snap))?;
+    }
+
+    if let (Some(tid), Some(ledger), Some(options)) = (tid, ledger, options) {
+        ledger::finish_create(engine, &mut cat, tid, meta, ledger, options)?;
     }
 
     out.message = format!("Table '{}' created.", raw_name);
@@ -8188,21 +9489,75 @@ fn exec_alter_table(
     actions: &[AlterTableAction],
     out: &mut ExecResult,
 ) -> CasResult<()> {
+    if actions.iter().any(|action| matches!(action, AlterTableAction::AddColumn { column: col, .. } if col.generated.is_some())) {
+        ledger::local_only()?;
+        return Err(ledger::error(37360, "Não é permitido adicionar coluna GENERATED ALWAYS de Ledger."));
+    }
     let db = name.database().unwrap_or(&session.current_db).to_string();
     let schema = name.schema().unwrap_or("dbo").to_string();
     let tbl_name = name.name();
+    for action in actions {
+        match action {
+            AlterTableAction::AddColumn { column, .. } if cassql_catalog::has_clr_types() => {
+                let defs = std::slice::from_ref(column);
+                let (mut cols, _) = convert_column_defs(&schema, tbl_name, defs, &[]);
+                if cols.iter().any(|col| col.default_expr.is_some()) {
+                    apply_alias_types(&engine.catalog.lock().unwrap(), &db, defs, &mut cols)?;
+                    check_clr_defaults(engine, session, &db, &cols)?;
+                }
+            }
+            AlterTableAction::AddConstraint { constraint: TableConstraint::Default { for_column, expr, .. }, .. }
+                if cassql_catalog::has_clr_types() => {
+                    let column = |table: &TableMeta| table.columns.iter().find(|col| col.name.eq_ignore_ascii_case(for_column)).cloned();
+                    let col = if name.parts.len() == 1 && tbl_name.starts_with('#') {
+                        session.temp_tables.get(&tbl_name.to_ascii_lowercase()).and_then(|(table, _)| column(table))
+                    } else {
+                        engine.catalog.lock().unwrap().get_table_in_db(&db, &schema, tbl_name).and_then(column)
+                    };
+                    if let Some(mut col) = col {
+                        col.default_expr = Some(expr_to_sql(expr));
+                        check_clr_defaults(engine, session, &db, &[col])?;
+                    }
+                }
+            AlterTableAction::Switch(target) => {
+                let cat = engine.catalog.lock().unwrap();
+                for object in [name, target] {
+                    if cat.get_table_in_db(object.database().unwrap_or(&session.current_db), object.schema().unwrap_or("dbo"), object.name())
+                        .is_some_and(|table| table.ledger.is_some()) {
+                        ledger::local_only()?;
+                        return Err(ledger::error(37382, "SWITCH não é permitido em tabelas Ledger ou históricos."));
+                    }
+                }
+            }
+            AlterTableAction::SetLedger => {
+                ledger::local_only()?;
+                return Err(ledger::error(37446, "Não é permitido alterar a propriedade LEDGER."));
+            }
+            AlterTableAction::SetSystemVersioning if engine.catalog.lock().unwrap().get_table_in_db(&db, &schema, tbl_name).is_some_and(|table| table.ledger.is_some()) => {
+                return Err(ledger::error(37356, "Não é permitido alterar SYSTEM_VERSIONING em tabelas Ledger."));
+            }
+            _ => {}
+        }
+    }
 
     // `#temp` vive na sessão, não no catálogo: antes todo `ALTER TABLE #t` dava 208 (NEO5B r19).
-    // ponytail: só ADD/DROP de coluna e de constraint; ALTER COLUMN, CHECK/NOCHECK e REBUILD em `#temp` seguem dando 208.
+    // ALTER COLUMN em #temp só muda a nulidade de coluna CLR; CHECK/NOCHECK e REBUILD seguem dando 208.
     let key = tbl_name.to_ascii_lowercase();
     if let Some((mut meta, mut rows)) = (name.parts.len() == 1 && tbl_name.starts_with('#'))
         .then(|| session.temp_tables.get(&key).cloned()).flatten()
     {
         for act in actions {
             match act {
-                AlterTableAction::AddColumn(cdef) => {
-                    let (cols, cons) = convert_column_defs("dbo", tbl_name, std::slice::from_ref(cdef), &[]);
+                AlterTableAction::AddColumn { column: cdef, with_values } => {
+                    let (mut cols, cons) = convert_column_defs("dbo", tbl_name, std::slice::from_ref(cdef), &[]);
+                    ledger::infer_computed(&engine.catalog.lock().unwrap(), &db, &meta.columns, std::slice::from_ref(cdef), &mut cols);
                     let Some(mut col) = cols.into_iter().next() else { continue };
+                    if let Some(AstDataType::Custom(name)) = &cdef.data_type {
+                        let cat = engine.catalog.lock().unwrap();
+                        if let Some(ty) = cat.find_user_type(&session.current_db, name.schema(), name.name()).filter(|ty| ty.clr.is_some()) {
+                            col.apply_user_type(ty, false);
+                        }
+                    }
                     col.normalize_type_metadata(DEFAULT_COLLATION);
                     if meta.columns.iter().any(|c| c.name.eq_ignore_ascii_case(&col.name)) {
                         return Err(CasError::Sql {
@@ -8210,9 +9565,21 @@ fn exec_alter_table(
                             message: format!("Column names in each table must be unique. Column name '{}' in table '{}' is specified more than once.", col.name, tbl_name),
                         });
                     }
+                    if let Some(expr) = &col.computed_expr {
+                        let bindings = update_clr_bindings(&meta, &meta.name);
+                        for row in &mut rows {
+                            ensure_not_interrupted(engine, session)?;
+                            let ctx = RowContext { columns: bindings.clone(), values: row.clone(), outer: None };
+                            let value = eval_sql_scalar_expr(engine, session, expr, &ctx)?;
+                            row.push(ledger::computed_value(&col, value)?);
+                        }
+                        meta.columns.push(col);
+                        meta.constraints.extend(cons);
+                        continue;
+                    }
                     // linhas existentes: o DEFAULT só entra em coluna NOT NULL (sem `WITH VALUES`, como no SQL Server)
                     let fill = match (&col.default_expr, col.nullable) {
-                        (Some(d), false) => eval_sql_scalar_expr(engine, session, d, &RowContext::empty())?,
+                        (Some(d), _) if *with_values || !col.nullable => eval_sql_scalar_expr(engine, session, d, &RowContext::empty())?,
                         (None, false) if !rows.is_empty() => {
                             return Err(CasError::Sql {
                                 number: 4901,
@@ -8221,9 +9588,26 @@ fn exec_alter_table(
                         }
                         _ => SqlValue::Null,
                     };
+                    let fill = if let Some(ty) = &col.clr_type { clr::coerce_udt(engine, session, ty, fill)? } else { fill };
+                    if !col.nullable && fill.is_null() && !rows.is_empty() { return alter_error(515, format!("A coluna '{}' não aceita NULL.", col.name)); }
+                    validate_udt_keys(tbl_name, std::slice::from_ref(&col), &cons)?;
                     meta.columns.push(col);
                     meta.constraints.extend(cons);
                     rows.iter_mut().for_each(|r| r.push(fill.clone()));
+                }
+                AlterTableAction::AlterColumn { name, data_type: AstDataType::Custom(ty), collation: None, nullable }
+                    if meta.columns.iter().any(|col| col.name.eq_ignore_ascii_case(name) && col.clr_type.is_some()) => {
+                    let index = meta.columns.iter().position(|col| col.name.eq_ignore_ascii_case(name)).unwrap();
+                    let col = &mut meta.columns[index];
+                    let Some(ty) = clr::find_udt(engine, &session.current_db, ty).filter(|ty| Some(ty) == col.clr_type.as_ref())
+                        else { return Err(clr::udt_value_unavailable()) };
+                    clr::authorize_type(engine, session, &ty)?;
+                    let nullable = nullable.unwrap_or(true);
+                    if nullable && col.is_pk { return alter_error(4922, format!("A chave primária '{}' não aceita NULL.", col.name)); }
+                    if !nullable && rows.iter().any(|row| row.get(index).is_none_or(SqlValue::is_null)) {
+                        return alter_error(515, format!("A coluna '{}' não aceita NULL.", col.name));
+                    }
+                    col.nullable = nullable;
                 }
                 AlterTableAction::AddConstraint { constraint, validate } => {
                     let mut con = convert_table_constraint("dbo", tbl_name, 0, constraint);
@@ -8269,6 +9653,7 @@ fn exec_alter_table(
                 }
             }
         }
+        session.remember_temp_table(&key);
         session.temp_tables.insert(key, (meta, rows));
         out.message = format!("Temp table '{}' altered.", tbl_name);
         return Ok(());
@@ -8281,6 +9666,30 @@ fn exec_alter_table(
 
 fn alter_error<T>(number: i32, message: String) -> CasResult<T> {
     Err(CasError::Sql { number, message })
+}
+
+fn check_clustered_column_ddl(table: &TableMeta, actions: &[AlterTableAction]) -> CasResult<()> {
+    if let Some(index) = table.disabled_clustered_index().filter(|_| actions.iter().any(|action|
+        matches!(action, AlterTableAction::AddColumn { .. } | AlterTableAction::AlterColumn { .. }))) {
+        return alter_error(1974, format!("Cannot perform the specified operation on table '{}' because its clustered index '{}' is disabled.", table.name, index.name));
+    }
+    Ok(())
+}
+
+fn check_fk_enables(cat: &CatalogManager, table: &TableMeta, actions: &[AlterTableAction]) -> CasResult<()> {
+    for action in actions {
+        if let AlterTableAction::CheckConstraint { names, enable: true, .. } = action {
+            for constraint in table.constraints.iter().filter(|c| names.is_empty() || names.iter().any(|name| c.name.eq_ignore_ascii_case(name))) {
+                if let ConstraintKind::ForeignKey { ref_schema, ref_table, .. } = &constraint.kind {
+                    if cat.get_table_in_db(&table.database, ref_schema, ref_table)
+                        .and_then(|parent| foreign_key_index(parent, constraint)).is_some_and(|index| index.is_disabled) {
+                        return alter_error(4916, "Could not enable or disable the constraint. See previous errors.".into());
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn alter_constraint_error(error: CasError, table: &TableMeta, constraint: &ConstraintMeta) -> CasError {
@@ -8299,7 +9708,7 @@ fn alter_constraint_error(error: CasError, table: &TableMeta, constraint: &Const
 
 /// O que uma ação faz com cada linha. `TableMeta` é a definição logo depois da ação.
 enum AlterStep {
-    Add(TableMeta),
+    Add(TableMeta, bool),
     Drop(usize),
     Convert(usize, TableMeta),
 }
@@ -8318,7 +9727,41 @@ fn alter_table(
     let find = |cat: &CatalogManager| {
         cat.get_table_in_db(db, schema, name).cloned().ok_or_else(|| CasError::NotFound(format!("table '{schema}.{name}'")))
     };
-    let by_row = actions.iter().any(|act| matches!(act, AlterTableAction::AddColumn(_) | AlterTableAction::AlterColumn { .. }
+    if engine.catalog.lock().unwrap().get_table_in_db(db, schema, name).is_some_and(|table| table.ledger.is_some()) {
+        let names = [(db.to_owned(), schema.to_owned(), name.to_owned())];
+        let _locks = lock_objects(engine, session, &names, |cat| cat.storage_key_for(db, schema, name).into_iter().collect())?;
+        if sec::permissions_outdated(engine, session) {
+            sec::check_stmt(engine, session, &Statement::AlterTable { name: cited.clone(), actions: actions.to_vec() })?;
+        }
+        let table = {
+            let cat = engine.catalog.lock().unwrap();
+            let table = find(&cat)?;
+            if table.ledger.as_ref().is_some_and(|ledger| ledger.dropped && ledger.kind != cassql_catalog::LedgerType::History) {
+                return Err(ledger::error(37427, format!("Objeto Ledger '{name}' removido.")));
+            }
+            if table.ledger.as_ref().is_some_and(|ledger| ledger.kind == cassql_catalog::LedgerType::History) {
+                // O SQL Server aceita e não faz nada: o histórico não tem gatilho.
+                if matches!(actions, [AlterTableAction::EnableTrigger { names, enable: false }] if names.is_empty()) {
+                    return Ok(());
+                }
+                if actions.iter().any(|action| matches!(action, AlterTableAction::AddConstraint {
+                    constraint: TableConstraint::PrimaryKey { .. } | TableConstraint::Unique { .. } | TableConstraint::Check { .. }, .. })) {
+                    return Err(ledger::error(37375, format!("Não é permitido adicionar PRIMARY KEY, UNIQUE ou CHECK ao histórico Ledger '{name}'.")));
+                }
+                if actions.iter().any(|action| matches!(action, AlterTableAction::AddColumn { .. })) {
+                    return Err(ledger::error(13550, format!("Não é permitido adicionar coluna ao histórico Ledger '{name}'.")));
+                }
+            }
+            table.ensure_user_writable()?;
+            check_clustered_column_ddl(&table, actions)?;
+            table
+        };
+        if table.ledger.is_some() {
+            ledger::local_only()?;
+            return ledger::alter_table(engine, session, tid, table, actions);
+        }
+    }
+    let by_row = actions.iter().any(|act| matches!(act, AlterTableAction::AddColumn { .. } | AlterTableAction::AlterColumn { .. }
         | AlterTableAction::DropColumn(_) | AlterTableAction::DropColumnIfExists(_)));
     let validates_rows = actions.iter().any(|act| matches!(act,
         AlterTableAction::AddConstraint { constraint: TableConstraint::PrimaryKey { .. } | TableConstraint::Unique { .. }, .. }
@@ -8332,7 +9775,7 @@ fn alter_table(
                     let c = convert_table_constraint(schema, name, 0, constraint);
                     if !c.is_system_named { names.insert(c.name.to_ascii_lowercase()); }
                 }
-                AlterTableAction::AddColumn(column) => {
+                AlterTableAction::AddColumn { column, .. } => {
                     let (_, constraints) = convert_column_defs(schema, name, std::slice::from_ref(column), &[]);
                     names.extend(constraints.into_iter().filter(|c| !c.is_system_named).map(|c| c.name.to_ascii_lowercase()));
                 }
@@ -8363,6 +9806,7 @@ fn alter_table(
             if old.storage_key != key {
                 continue;
             }
+            check_clustered_column_ddl(&old, actions)?;
             let before = cat.ddl_capture(db, schema, name);
             if let [AlterTableAction::EnableTrigger { names, enable }] = actions {
                 let triggers = cat.list_triggers_for_table(db, schema, name);
@@ -8371,11 +9815,26 @@ fn alter_table(
                         .try_for_each(|t| cat.set_trigger_disabled(db, &t.schema, &t.name, !*enable))
                 });
             }
+            if let [AlterTableAction::Rebuild] = actions {
+                return rebuild_table_indexes(engine, session, tid, &mut cat, old, before);
+            }
             let stored = if by_row || validates_rows { cat.storage_ref().scan_rows(&old.storage_key)? } else { Vec::new() };
             let planned = cat.plan_table_change(&old, |cat| plan_alter(cat, &old, actions, !stored.is_empty()))?;
             (old, before, stored, planned)
         };
         let (mut meta, steps) = planned;
+        validate_udt_fks(&engine.catalog.lock().unwrap(), (db, schema, name), &meta.columns, &meta.constraints)?;
+        for step in &steps {
+            let (column, table) = match step {
+                AlterStep::Add(table, _) => (table.columns.last(), table),
+                AlterStep::Convert(index, table) => (table.columns.get(*index), table),
+                AlterStep::Drop(_) => continue,
+            };
+            if let Some(ty) = column.and_then(|column| column.clr_type.as_ref()) {
+                if !ty.database.eq_ignore_ascii_case(&table.database) { return Err(clr::udt_value_unavailable()); }
+                clr::authorize_type(engine, session, ty)?;
+            }
+        }
         let added: Vec<_> = meta.constraints.iter().filter(|c| old.constraints.iter().all(|o| o.object_id != c.object_id))
             .map(|c| (c.name.clone(), c.is_system_named)).collect();
         let mut names: BTreeSet<_> = added.iter().filter(|(_, generated)| *generated).map(|(name, _)| name.to_ascii_lowercase()).collect();
@@ -8414,9 +9873,13 @@ fn alter_table(
                         if names.is_empty() || names.iter().any(|n| n.eq_ignore_ascii_case(&c.name)))))
         });
         let mut parents = BTreeMap::new();
-        for c in &to_check.constraints {
+        for c in meta.constraints.iter().filter(|c| old.constraints.iter().all(|prior| prior.object_id != c.object_id)
+            || to_check.constraints.iter().any(|checked| checked.object_id == c.object_id)
+            || actions.iter().any(|action| matches!(action, AlterTableAction::CheckConstraint { names, enable: true, .. }
+                if names.is_empty() || names.iter().any(|name| c.name.eq_ignore_ascii_case(name))))) {
             if let ConstraintKind::ForeignKey { ref_schema, ref_table, .. } = &c.kind {
                 let key = engine.catalog.lock().unwrap().get_table_in_db(db, ref_schema, ref_table)
+                    .filter(|table| !table.internal && table.queue.is_none())
                     .map(|t| t.storage_key.clone()).ok_or_else(|| CasError::Sql {
                         number: 547,
                         message: format!("FOREIGN KEY '{}' references missing table '{}.{}'.", c.name, ref_schema, ref_table),
@@ -8460,6 +9923,20 @@ fn alter_table(
             cat.get_table_in_db(db, schema, table).is_none_or(|t| t.storage_key != *key)) {
             continue;
         }
+        check_fk_enables(&cat, &meta, actions)?;
+        for c in meta.constraints.iter().filter(|c| old.constraints.iter().all(|prior| prior.object_id != c.object_id)) {
+            if let ConstraintKind::ForeignKey { ref_schema, ref_table, .. } = &c.kind {
+                if cat.get_table_in_db(db, ref_schema, ref_table).and_then(|parent| foreign_key_index(parent, c))
+                    .is_some_and(|index| index.is_disabled) {
+                    return alter_error(1776, format!("Chave candidata habilitada não encontrada em '{ref_schema}.{ref_table}'."));
+                }
+            }
+        }
+        // Uma FK de outra tabela pode ter entrado enquanto o ALTER calculava o plano fora do catálogo.
+        for constraint in old.constraints.iter().filter(|c| meta.constraints.iter().all(|n| n.object_id != c.object_id)) {
+            check_drop_key(constraint, referencing_foreign_keys(&cat, (db, schema, name))
+                .filter(|(source, ..)| source.object_id != old.object_id))?;
+        }
         for (constraint, generated) in added {
             if cat.constraint_name_taken_elsewhere(db, schema, name, &constraint) {
                 if generated {
@@ -8502,7 +9979,14 @@ fn alter_table(
             let _ = cat.storage().drop_table(&meta.storage_key);
             return Err(error);
         }
-        cat.replace_table(meta.clone())?;
+        let drops = steps.iter().filter_map(|step| match step {
+            AlterStep::Drop(index) => Some(*index),
+            _ => None,
+        });
+        if let Err(error) = cat.replace_table_with_dropped_columns(meta.clone(), drops) {
+            let _ = cat.storage().drop_table(&meta.storage_key);
+            return Err(error);
+        }
         if !old.columns.iter().any(|col| col.is_identity) {
             if let Some(col) = meta.columns.iter().find(|col| col.is_identity && col.identity_has_generated) {
                 cat.reseed_identity(db, schema, name, col.identity_current)?;
@@ -8547,8 +10031,193 @@ fn duplicate_key_error<T>(table: &TableMeta, index: &str) -> CasResult<T> {
         table.schema, table.name))
 }
 
+fn index_filter(table: &TableMeta, index: &IndexCatalogMeta) -> CasResult<IndexFilter> {
+    let Some(sql) = index.filter_expr.as_deref() else { return Ok(IndexFilter::default()); };
+    let parsed = parse_sql(&format!("SELECT {sql}"))?;
+    if let [Statement::Query(query)] = parsed.as_slice() {
+        if let SetExpr::Select(select) = &query.body {
+            if let [SelectItem::Expr { expr, .. }] = select.projection.as_slice() {
+                return IndexFilter::compile(table, expr);
+            }
+        }
+    }
+    alter_error(10609, format!("Filtro inválido no índice '{}'.", index.name))
+}
+
+fn check_index_keys(engine: &Engine, session: &SessionState, cat: &CatalogManager, table: &TableMeta,
+    indexes: impl Iterator<Item = IndexCatalogMeta>,
+) -> CasResult<()> {
+    let mut keys = indexes.filter(|index| index.is_unique).map(|index| {
+        let cols = index.columns.iter().map(|col| col.name.clone()).collect::<Vec<_>>();
+        let cols = positions(table, &cols);
+        let collations = if index.is_primary_key || index.is_unique_constraint { Vec::new() } else { index_collations(table, &cols) };
+        Ok((index_filter(table, &index)?, cols, collations, index.name, HashSet::new()))
+    }).collect::<CasResult<Vec<_>>>()?;
+    if keys.is_empty() { return Ok(()); }
+    cat.storage_ref().for_each_row(&table.storage_key, |_, raw| {
+        ensure_not_interrupted(engine, session)?;
+        let row = ledger::decode_row(table, raw)?;
+        for (filter, cols, collations, name, seen) in &mut keys {
+            if filter.includes(&row) && !seen.insert(perf_key_bytes_collated(&row, cols, session.collation, collations)) {
+                return duplicate_key_error(table, name);
+            }
+        }
+        Ok(())
+    })
+}
+
+fn foreign_key_index<'a>(parent: &'a TableMeta, constraint: &ConstraintMeta) -> Option<&'a IndexCatalogMeta> {
+    let ConstraintKind::ForeignKey { ref_schema, ref_table, ref_columns, .. } = &constraint.kind else { return None };
+    if ref_schema.eq_ignore_ascii_case(&parent.schema) && ref_table.eq_ignore_ascii_case(&parent.name) {
+        return parent.referenced_index(ref_columns);
+    }
+    None
+}
+
+fn set_index_state(table: &mut TableMeta, name: Option<&str>, disabled: bool) {
+    for index in table.indexes.iter_mut().filter(|index| name.is_none_or(|name| index.name.eq_ignore_ascii_case(name))) {
+        index.is_disabled = disabled;
+        if index.is_primary_key || index.is_unique_constraint {
+            if let Some(constraint) = table.constraints.iter_mut().find(|constraint| constraint.name.eq_ignore_ascii_case(&index.name)) {
+                constraint.is_disabled = disabled;
+            }
+        }
+    }
+}
+
+fn rebuild_disabled_indexes(engine: &Engine, session: &SessionState, cat: &CatalogManager, table: &mut TableMeta,
+    name: Option<&str>,
+) -> CasResult<()> {
+    check_index_keys(engine, session, cat, table, table.indexes.iter().filter(|index| index.is_disabled
+        && name.is_none_or(|name| index.name.eq_ignore_ascii_case(name))).cloned())?;
+    set_index_state(table, name, false);
+    Ok(())
+}
+
+fn rebuild_table_indexes(engine: &Engine, session: &SessionState, tid: TxnId, cat: &mut CatalogManager,
+    mut table: TableMeta, before: Vec<u8>,
+) -> CasResult<()> {
+    if table.indexes.iter().any(|index| index.is_disabled) {
+        rebuild_disabled_indexes(engine, session, cat, &mut table, None)?;
+        let key = table.storage_key.clone();
+        with_catalog_undo(engine, Some(tid), cat, |_| vec![before], |cat| {
+            sync_indexes(cat, &table)?;
+            cat.replace_table(table)
+        })?;
+        engine.perf_keys.lock().unwrap().retain(|_, keys| keys.table != key);
+    }
+    Ok(())
+}
+
+fn exec_alter_index(engine: &Engine, session: &SessionState, name: Option<&str>, object: &ObjectName, action: &str,
+    out: &mut ExecResult,
+) -> CasResult<()> {
+    out.message = "Index altered.".into();
+    if action == "STATISTICS" { return Ok(()); }
+    if cassql_core::det::is_active() {
+        return alter_error(40510, "ALTER INDEX não é suportado no cluster Raft.".into());
+    }
+    if session_object(object) {
+        return alter_error(40517, "ALTER INDEX não é suportado em tabelas temporárias.".into());
+    }
+    let db = object.database().unwrap_or(&session.current_db);
+    let schema = object.schema().unwrap_or("dbo");
+    let mut cat = engine.catalog.lock().unwrap();
+    let table = cat.get_table_in_db(db, schema, object.name()).cloned().ok_or_else(|| CasError::Sql {
+        number: 1088, message: format!("Cannot find the object \"{}\" because it does not exist or you do not have permissions.", object.full_name()),
+    })?;
+    let index = name.map(|name| table.indexes.iter().find(|index| index.name.eq_ignore_ascii_case(name)).ok_or_else(|| CasError::Sql {
+        number: 2727, message: format!("Cannot find index '{name}'."),
+    })).transpose()?;
+    if let Some(index) = index {
+        if index.is_disabled && matches!(action, "REORGANIZE" | "SET") {
+            return alter_error(1973, format!("Cannot perform the specified operation on disabled index '{}' on table '{}'.", index.name, object.full_name()));
+        }
+        if action == "REBUILD" && !index.is_clustered && table.disabled_clustered_index().is_some() {
+            return alter_error(1987, format!("Cannot alter nonclustered index '{}' on table '{}' because its clustered index is disabled.", index.name, object.full_name()));
+        }
+    }
+    let mut changed = table.clone();
+    let mut children = Vec::new();
+    let mut warnings = Vec::new();
+    match action {
+        "DISABLE" => {
+            let clustered = index.map_or_else(|| table.indexes.iter().any(|idx| idx.is_clustered), |idx| idx.is_clustered);
+            set_index_state(&mut changed, name.filter(|_| !clustered), true);
+            if changed != table {
+                let child_keys = |cat: &CatalogManager| cat.tables_in_db(db).filter(|child| child.object_id != table.object_id
+                    && child.constraints.iter().any(|c| foreign_key_index(&changed, c).is_some_and(|idx| idx.is_disabled)))
+                    .map(|child| child.storage_key.clone()).collect::<BTreeSet<_>>();
+                let tid = session.current_txn.expect("ALTER INDEX DISABLE usa transação");
+                let mut locked = BTreeSet::new();
+                loop {
+                    let keys = child_keys(&cat);
+                    if keys.is_subset(&locked) {
+                        children.extend(keys.iter().filter_map(|key| cat.find_table_by_storage_key(key)).filter_map(|child| {
+                            let mut next = child.clone();
+                            disable_foreign_keys(&changed, &mut next, &mut warnings);
+                            (next.constraints != child.constraints).then_some(next)
+                        }));
+                        break;
+                    }
+                    drop(cat);
+                    for key in keys.difference(&locked) {
+                        match lock_wait(engine, session, tid, LockResource::Table(key.clone()), LockMode::Exclusive) {
+                            Err(CasError::Sql { number: STALE_TABLE, .. }) => return alter_error(1222, "A tabela dependente mudou durante ALTER INDEX. Repita o comando.".into()),
+                            result => result?,
+                        }
+                    }
+                    if sec::permissions_outdated(engine, session) {
+                        sec::check_stmt(engine, session, &Statement::AlterIndex { name: name.map(str::to_owned), table: object.clone(), action: action.into() })?;
+                    }
+                    locked.extend(keys);
+                    cat = engine.catalog.lock().unwrap();
+                }
+                let mut own = changed.clone();
+                disable_foreign_keys(&changed, &mut own, &mut warnings);
+                changed = own;
+                if clustered {
+                    warnings.extend(table.indexes.iter().filter(|index| !index.is_clustered && !index.is_disabled).map(|index| format!(
+                        "Warning: Index '{}' on table '{}' was disabled as a result of disabling the clustered index on the table.", index.name, table.name)));
+                }
+            }
+        }
+        "REBUILD" => rebuild_disabled_indexes(engine, session, &cat, &mut changed, name)?,
+        "REORGANIZE" => {},
+        _ => return Ok(()),
+    }
+    if changed != table {
+        let capture = |cat: &CatalogManager| std::iter::once(&changed).chain(&children)
+            .map(|table| cat.ddl_capture(db, &table.schema, &table.name)).collect();
+        with_catalog_undo(engine, session.current_txn, &mut cat, capture, |cat| {
+            cat.replace_table(changed.clone())?;
+            for child in children.iter().cloned() { cat.replace_table(child)?; }
+            sync_indexes(cat, &changed)
+        })?;
+        drop(cat);
+        engine.perf_keys.lock().unwrap().retain(|_, keys| keys.table != table.storage_key);
+        for warning in warnings { out.push_info(warning); }
+    } else if matches!(action, "REBUILD" | "REORGANIZE") {
+        // ponytail: a reconstrução refaz as B-Trees habilitadas da tabela; não compacta páginas.
+        cat.storage().rebuild_indexes_from_heap(Some(&BTreeSet::from([table.storage_key])))?;
+    }
+    Ok(())
+}
+
+fn disable_foreign_keys(parent: &TableMeta, child: &mut TableMeta, warnings: &mut Vec<String>) {
+    for constraint in child.constraints.iter_mut().filter(|c| !c.is_disabled || !c.is_not_trusted) {
+        if let Some(index) = foreign_key_index(parent, constraint).filter(|index| index.is_disabled) {
+            constraint.is_disabled = true;
+            constraint.is_not_trusted = true;
+            warnings.push(format!("Warning: Foreign key '{}' on table '{}' referencing table '{}' was disabled as a result of disabling the index '{}'.",
+                constraint.name, child.name, parent.name, index.name));
+        }
+    }
+}
+
 /// PRIMARY KEY e UNIQUE que `after` ganhou valem também para as linhas que já existem, comparadas como no INSERT.
 fn check_new_keys(before: &TableMeta, after: &TableMeta, rows: &[Vec<SqlValue>], collation: Collation) -> CasResult<()> {
+    validate_udt_keys(&after.name, &after.columns, &after.constraints)?;
     for c in after.constraints.iter().filter(|c| before.constraints.iter().all(|o| o.object_id != c.object_id)) {
         let (ConstraintKind::PrimaryKey { columns, .. } | ConstraintKind::Unique { columns, .. }) = &c.kind else { continue };
         let cols = positions(after, columns);
@@ -8559,11 +10228,44 @@ fn check_new_keys(before: &TableMeta, after: &TableMeta, rows: &[Vec<SqlValue>],
             return alter_error(1913, format!("The operation failed because an index or statistics with name '{}' already exists on table '{}.{}'.", c.name, after.schema, after.name));
         }
         let mut seen = HashSet::new();
-        if !rows.iter().all(|row| seen.insert(perf_key_bytes(row, &cols, collation))) {
+        let collations = index_collations(after, &cols);
+        if !rows.iter().all(|row| seen.insert(perf_key_bytes_collated(row, &cols, collation, &collations))) {
             return duplicate_key_error(after, &c.name);
         }
     }
     Ok(())
+}
+
+fn referencing_foreign_keys<'a>(cat: &'a CatalogManager, (db, schema, name): (&'a str, &'a str, &'a str))
+    -> impl Iterator<Item = (&'a TableMeta, &'a ConstraintMeta, &'a [String])>
+{
+    cat.tables_in_db(db).filter(|t| !t.ledger.as_ref().is_some_and(|l| l.dropped)).flat_map(move |table| {
+        table.constraints.iter().filter_map(move |fk| match &fk.kind {
+            ConstraintKind::ForeignKey { ref_schema, ref_table, ref_columns, .. }
+                if ref_schema.eq_ignore_ascii_case(schema) && ref_table.eq_ignore_ascii_case(name) => Some((table, fk, ref_columns.as_slice())),
+            _ => None,
+        })
+    })
+}
+
+fn check_drop_key<'a>(constraint: &ConstraintMeta, mut references: impl Iterator<Item = (&'a TableMeta, &'a ConstraintMeta, &'a [String])>) -> CasResult<()> {
+    let (ConstraintKind::PrimaryKey { columns, .. } | ConstraintKind::Unique { columns, .. }) = &constraint.kind else { return Ok(()) };
+    let primary = matches!(constraint.kind, ConstraintKind::PrimaryKey { .. });
+    if let Some((table, fk, _)) = references.find(|(_, _, ref_columns)| primary && ref_columns.is_empty()
+        || ref_columns.len() == columns.len() && ref_columns.iter().all(|a| columns.iter().any(|b| a.eq_ignore_ascii_case(b)))) {
+        return alter_error(3725, format!("The constraint '{}' is being referenced by table '{}', foreign key constraint '{}'.", constraint.name, table.name, fk.name));
+    }
+    Ok(())
+}
+
+fn drop_table_constraint(cat: &mut CatalogManager, (db, schema, name): (&str, &str, &str), constraint: &str, if_exists: bool) -> CasResult<()> {
+    let table = cat.get_table_in_db(db, schema, name).unwrap();
+    if let Some(found) = table.constraints.iter().find(|c| c.name.eq_ignore_ascii_case(constraint)) {
+        check_drop_key(found, referencing_foreign_keys(cat, (db, schema, name)))?;
+    } else if if_exists {
+        return Ok(());
+    }
+    cat.drop_constraint_in_db(db, schema, name, constraint)
 }
 
 /// Aplica as ações à definição, em `plan_table_change`, e diz o que cada uma faz com as linhas.
@@ -8578,9 +10280,11 @@ fn plan_alter(
     let mut steps = Vec::new();
     for act in actions {
         match act {
-            AlterTableAction::AddColumn(cdef) => {
+            AlterTableAction::AddColumn { column: cdef, with_values } => {
                     let (mut cols, cons) = convert_column_defs(schema, name, std::slice::from_ref(cdef), &[]);
-                apply_alias_types(cat, db, std::slice::from_ref(cdef), &mut cols); // CAT2
+                ledger::reject_star_checksum(&cols)?;
+                apply_alias_types(cat, db, std::slice::from_ref(cdef), &mut cols)?; // CAT2
+                ledger::infer_computed(cat, db, &current(cat).columns, std::slice::from_ref(cdef), &mut cols);
                 let Some(mut col) = cols.into_iter().next() else { continue };
                 if col.is_identity && current(cat).columns.iter().any(|c| c.is_identity) {
                     return alter_error(2744, format!("Multiple identity columns specified for table '{name}'. Only one identity column per table is allowed."));
@@ -8596,7 +10300,7 @@ fn plan_alter(
                 for con in cons {
                     cat.add_constraint_in_db(db, schema, name, con)?;
                 }
-                steps.push(AlterStep::Add(current(cat)));
+                steps.push(AlterStep::Add(current(cat), *with_values));
             }
             AlterTableAction::AlterColumn { name: cname, data_type, collation, nullable } => {
                 let meta = current(cat);
@@ -8606,17 +10310,19 @@ fn plan_alter(
                 if meta.columns[index].computed_expr.is_some() {
                     return alter_error(4928, format!("Cannot alter column '{cname}' because it is 'COMPUTED'."));
                 }
-                let ast = AstColumnDef { name: cname.clone(), data_type: Some(data_type.clone()), computed: None, constraints: Vec::new() };
+                let ast = AstColumnDef { name: cname.clone(), data_type: Some(data_type.clone()), computed: None, constraints: Vec::new(), generated: None };
                 let mut col = ColumnMeta::new(cname, data_type_to_string(data_type), nullable.unwrap_or(true), false);
                 col.collation = declared_collation(collation.as_ref());
-                apply_alias_types(cat, db, &[ast], std::slice::from_mut(&mut col));
+                apply_alias_types(cat, db, &[ast], std::slice::from_mut(&mut col))?;
                 col.normalize_type_metadata(&cat.get_database(db).map_or(DEFAULT_COLLATION.to_string(), |d| d.collation_name.clone()));
                 let old = &meta.columns[index];
-                let retyped = !col.type_name.eq_ignore_ascii_case(&old.type_name)
-                    || (cassql_catalog::is_character_type(&col.type_name) && !col.collation.eq_ignore_ascii_case(&old.collation));
-                if (meta.columns[index].is_pk && col.nullable) || (retyped && column_in_use(cat, &meta, cname, false)) {
+                if col.clr_type != old.clr_type || (col.clr_type.is_some() && collation.is_some()) {
+                    return Err(clr::udt_value_unavailable());
+                }
+                if old.is_pk && col.nullable {
                     return alter_error(4922, format!("ALTER TABLE ALTER COLUMN {cname} failed because one or more objects access this column."));
                 }
+                check_alter_column(cat, &meta, old, &col)?;
                 cat.alter_table_alter_column_in_db(db, schema, name, col)?;
                 steps.push(AlterStep::Convert(index, current(cat)));
             }
@@ -8629,7 +10335,7 @@ fn plan_alter(
                         }
                         return alter_error(4924, format!("ALTER TABLE DROP COLUMN failed because column '{cname}' does not exist in table '{name}'."));
                     };
-                    if column_in_use(cat, &meta, cname, true) {
+                    if column_in_use(cat, &meta, cname, None).is_some() {
                         return alter_error(4922, format!("ALTER TABLE DROP COLUMN {cname} failed because one or more objects access this column."));
                     }
                     if meta.columns.len() == 1 {
@@ -8644,14 +10350,9 @@ fn plan_alter(
                 constraint.is_not_trusted = !validate && matches!(constraint.kind, ConstraintKind::Check { .. } | ConstraintKind::ForeignKey { .. });
                 cat.add_constraint_in_db(db, schema, name, constraint)?;
             }
-            AlterTableAction::DropConstraint(cons) => {
+            AlterTableAction::DropConstraint(cons) | AlterTableAction::DropConstraintIfExists(cons) => {
                 for c in cons {
-                    cat.drop_constraint_in_db(db, schema, name, c)?;
-                }
-            }
-            AlterTableAction::DropConstraintIfExists(cons) => {
-                for c in cons {
-                    let _ = cat.drop_constraint_in_db(db, schema, name, c);
+                    drop_table_constraint(cat, (db, schema, name), c, matches!(act, AlterTableAction::DropConstraintIfExists(_)))?;
                 }
             }
             AlterTableAction::CheckConstraint { names, enable, validate } => {
@@ -8659,6 +10360,9 @@ fn plan_alter(
                 let eligible = |c: &ConstraintMeta| matches!(c.kind, ConstraintKind::ForeignKey { .. } | ConstraintKind::Check { .. });
                 if let Some(n) = names.iter().find(|n| !table.constraints.iter().any(|c| eligible(c) && c.name.eq_ignore_ascii_case(n))) {
                     return alter_error(4917, format!("Constraint '{n}' does not exist."));
+                }
+                if *enable {
+                    check_fk_enables(cat, &table, std::slice::from_ref(act))?;
                 }
                 for c in table.constraints.iter_mut().filter(|c| eligible(c) && (names.is_empty() || names.iter().any(|n| n.eq_ignore_ascii_case(&c.name)))) {
                     c.is_disabled = !enable;
@@ -8668,33 +10372,74 @@ fn plan_alter(
                 }
                 cat.replace_table(table)?;
             }
-            // ENABLE/DISABLE TRIGGER vem sozinho e já foi tratado; REBUILD não muda nada.
-            AlterTableAction::EnableTrigger { .. } | AlterTableAction::Rebuild => {}
+            // ENABLE/DISABLE TRIGGER e REBUILD vêm sozinhos e já foram tratados.
+            AlterTableAction::EnableTrigger { .. } | AlterTableAction::Rebuild | AlterTableAction::Switch(_)
+            | AlterTableAction::SetSystemVersioning | AlterTableAction::SetLedger | AlterTableAction::SetOptions => {}
         }
     }
     Ok((current(cat), steps))
 }
 
-/// Objetos que impedem mexer na coluna. Trocar o tipo refaz as chaves e os índices da própria tabela (`dropping` = false),
-/// mas não o valor correspondente na outra ponta da FK, nem o que uma expressão calculou ou garantiu com o tipo antigo.
-fn column_in_use(cat: &CatalogManager, meta: &TableMeta, column: &str, dropping: bool) -> bool {
+/// O que o ALTER COLUMN muda, no que pesa para quem depende da coluna.
+struct ColumnChange {
+    /// Outro tipo, tamanho ou collation.
+    retyped: bool,
+    /// `varchar`, `nvarchar` ou `varbinary` que só cresceu, sem chegar a `max`: o CHECK aceita.
+    grown: bool,
+    /// Outro tipo base: o DEFAULT recusa.
+    base: bool,
+    /// PRIMARY KEY, UNIQUE e índice recusam.
+    key: bool,
+}
+
+/// Regras medidas no SQL Server 2025.
+fn check_alter_column(cat: &CatalogManager, meta: &TableMeta, old: &ColumnMeta, new: &ColumnMeta) -> CasResult<()> {
+    let base = |ty: &str| ty.split('(').next().unwrap_or_default().trim().to_ascii_lowercase();
+    let other_base = base(&old.type_name) != base(&new.type_name);
+    let recollated = cassql_catalog::is_character_type(&new.type_name) && !new.collation.eq_ignore_ascii_case(&old.collation);
+    let variable = !other_base && matches!(base(&old.type_name).as_str(), "varchar" | "nvarchar" | "varbinary");
+    let to_max = variable && new.max_length == -1 && old.max_length != -1;
+    let shrunk = variable && new.max_length != -1 && (old.max_length == -1 || new.max_length < old.max_length);
+    let mut change = ColumnChange {
+        retyped: recollated || !new.type_name.eq_ignore_ascii_case(&old.type_name),
+        grown: variable && !recollated && !to_max && !shrunk,
+        base: other_base,
+        key: false,
+    };
+    change.key = change.retyped && !change.grown || old.nullable && !new.nullable;
+    match column_in_use(cat, meta, &old.name, Some(&change)) {
+        Some(object) => alter_error(4922, format!(
+            "ALTER TABLE ALTER COLUMN {} failed because one or more objects access this column. The object '{object}' is dependent on it.", new.name)),
+        None => Ok(()),
+    }
+}
+
+/// Objeto que impede mexer na coluna; sem `change` é o DROP COLUMN. Coluna calculada e filtro de índice impedem sempre.
+fn column_in_use(cat: &CatalogManager, meta: &TableMeta, column: &str, change: Option<&ColumnChange>) -> Option<String> {
     let named = |list: &[String]| list.iter().any(|n| n.eq_ignore_ascii_case(column));
     // Pelo texto de cada palavra: um nome de função igual ao da coluna também conta.
     let mentions = |sql: &str| tokenize_spanned(sql).is_ok_and(|toks| toks.iter().any(|t| {
         sql.get(t.span.offset..t.span.offset + t.span.len)
             .is_some_and(|word| word.trim_matches(['[', ']', '"']).eq_ignore_ascii_case(column))
     }));
-    meta.constraints.iter().any(|c| match &c.kind {
-        ConstraintKind::PrimaryKey { columns, .. } | ConstraintKind::Unique { columns, .. } => dropping && named(columns),
-        ConstraintKind::ForeignKey { columns, .. } => named(columns),
-        ConstraintKind::Check { expr_sql } => mentions(expr_sql),
-        ConstraintKind::Default { .. } => false,
-    }) || meta.columns.iter().any(|c| c.computed_expr.as_deref().is_some_and(mentions) && !c.name.eq_ignore_ascii_case(column))
-        || meta.indexes.iter().any(|i| {
-            i.filter_expr.as_deref().is_some_and(mentions)
-                || (dropping && (named(&i.include_columns) || i.columns.iter().any(|c| c.name.eq_ignore_ascii_case(column))))
-        })
-        || cat.tables_in_db(&meta.database).flat_map(|t| &t.constraints).any(|c| match &c.kind {
+    let key = change.is_none_or(|c| c.key);
+    let retyped = change.is_none_or(|c| c.retyped);
+    let constraint = meta.constraints.iter().find(|c| match &c.kind {
+        ConstraintKind::PrimaryKey { columns, .. } | ConstraintKind::Unique { columns, .. } => key && named(columns),
+        ConstraintKind::ForeignKey { columns, .. } => retyped && named(columns),
+        ConstraintKind::Check { expr_sql } => retyped && !change.is_some_and(|c| c.grown) && mentions(expr_sql),
+        ConstraintKind::Default { column: target, .. } => change.is_some_and(|c| c.base) && target.eq_ignore_ascii_case(column),
+    }).map(|c| c.name.clone());
+    constraint
+        .or_else(|| meta.columns.iter()
+            .find(|c| c.computed_expr.as_deref().is_some_and(mentions) && !c.name.eq_ignore_ascii_case(column))
+            .map(|c| c.name.clone()))
+        .or_else(|| meta.indexes.iter()
+            .find(|i| i.filter_expr.as_deref().is_some_and(mentions)
+                || key
+                    && (named(&i.include_columns) || i.columns.iter().any(|c| c.name.eq_ignore_ascii_case(column))))
+            .map(|i| i.name.clone()))
+        .or_else(|| cat.tables_in_db(&meta.database).flat_map(|t| &t.constraints).find(|c| retyped && match &c.kind {
             ConstraintKind::ForeignKey { ref_schema, ref_table, ref_columns, .. } => {
                 ref_schema.eq_ignore_ascii_case(&meta.schema) && ref_table.eq_ignore_ascii_case(&meta.name)
                     && if ref_columns.is_empty() {
@@ -8704,7 +10449,7 @@ fn column_in_use(cat: &CatalogManager, meta: &TableMeta, column: &str, dropping:
                     }
             }
             _ => false,
-        })
+        }).map(|c| c.name.clone()))
 }
 
 /// Leva as linhas ao formato novo e devolve se alguma mudou. `meta` recebe o contador da coluna IDENTITY criada.
@@ -8723,15 +10468,15 @@ fn apply_alter_steps(
                 rewrite = true;
                 continue;
             }
-            AlterStep::Add(after) => (after.columns.len() - 1, after),
+            AlterStep::Add(after, _) => (after.columns.len() - 1, after),
             AlterStep::Convert(index, after) => (*index, after),
         };
-        let adding = matches!(step, AlterStep::Add(_));
+        let adding = matches!(step, AlterStep::Add(..));
         rewrite |= adding;
         let col = &after.columns[index];
         let ty = parse_sql_type_str(&col.type_name);
         let bindings: Vec<ColumnBinding> = after.columns.iter()
-            .map(|c| ColumnBinding { table_alias: Some(after.name.clone()), column_name: c.name.clone() })
+            .map(|c| ColumnBinding { table_alias: Some(after.name.clone()), column_name: c.name.clone(), unicode: unicode_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new), })
             .collect();
         let mut next_id = Some(col.identity_seed);
         for row in rows.iter_mut() {
@@ -8742,7 +10487,7 @@ fn apply_alter_steps(
                 row[index].clone()
             } else if let Some(expr) = &col.computed_expr {
                 let ctx = RowContext { columns: bindings.clone(), values: row.clone(), outer: None };
-                row[index] = eval_sql_scalar_expr(engine, session, expr, &ctx)?;
+                row[index] = ledger::computed_value(col, eval_sql_scalar_expr(engine, session, expr, &ctx)?)?;
                 continue;
             } else if col.is_identity {
                 let Some(id) = next_id else {
@@ -8756,11 +10501,14 @@ fn apply_alter_steps(
                 SqlValue::I64(id)
             } else {
                 // Sem WITH VALUES, a coluna anulável começa em NULL mesmo com DEFAULT, como no SQL Server.
-                match col.default_expr.as_deref().filter(|_| !col.nullable) {
+                match col.default_expr.as_deref().filter(|_| !col.nullable || matches!(step, AlterStep::Add(_, true))) {
                     Some(default) => eval_sql_scalar_expr(engine, session, default, &RowContext::empty())?,
                     None => SqlValue::Null,
                 }
             };
+            let value = if let Some(udt) = &col.clr_type {
+                if adding { clr::coerce_udt(engine, session, udt, value)? } else { value }
+            } else { value };
             if value.is_null() {
                 if !col.nullable {
                     return alter_error(515, format!(
@@ -8769,15 +10517,19 @@ fn apply_alter_steps(
                 }
                 continue;
             }
+            if col.clr_type.is_some() {
+                row[index] = value;
+                continue;
+            }
             // O texto inteiro precisa caber, também quando o valor não era texto.
             let text = match ty {
                 SqlType::VarChar { max: Some(_) } | SqlType::Char { .. } => Some(SqlType::VarChar { max: None }),
                 SqlType::NVarChar { max: Some(_) } | SqlType::NChar { .. } => Some(SqlType::NVarChar { max: None }),
                 _ => None,
             };
-            let whole = text.map(|text| implicit_convert(&value, &text)).transpose()?;
-            check_truncation(after, &col.name, whole.as_ref().unwrap_or(&value), &ty)?;
-            let converted = implicit_convert(&eval::check_native_type(&col.type_name, value.clone())?, &ty)?;
+            let whole = text.map(|text| column_convert(col, &value, &text)).transpose()?;
+            check_truncation(after, col, whole.as_ref().unwrap_or(&value), &ty)?;
+            let converted = column_convert(col, &eval::check_native_type(&col.type_name, value.clone())?, &ty)?;
             rewrite |= converted != value;
             row[index] = converted;
         }
@@ -8820,6 +10572,7 @@ fn exec_drop_table(
         let raw_name = obj.name();
         if obj.parts.len() == 1 && raw_name.starts_with('#') {
             let key = raw_name.to_ascii_lowercase();
+            session.remember_temp_table(&key);
             if session.temp_tables.remove(&key).is_none() && !if_exists {
                 return Err(CasError::Sql {
                     number: 3701,
@@ -8831,7 +10584,7 @@ fn exec_drop_table(
         let db = obj.database().unwrap_or(&session.current_db).to_string();
         let schema = obj.schema().unwrap_or("dbo").to_string();
         let mut cat = engine.catalog.lock().unwrap();
-        if !cat.table_exists_in_db(&db, &schema, raw_name) {
+        let Some(table) = cat.get_table_in_db(&db, &schema, raw_name) else {
             if if_exists {
                 continue;
             }
@@ -8842,6 +10595,15 @@ fn exec_drop_table(
                     obj.full_name()
                 ),
             });
+        };
+        if table.ledger.is_some() {
+            let tid = session.current_txn.ok_or_else(|| CasError::Storage("DROP Ledger fora de uma transação.".into()))?;
+            let table = table.clone();
+            ledger::drop_table(engine, &mut cat, tid, table)?;
+            continue;
+        }
+        if referencing_foreign_keys(&cat, (&db, &schema, raw_name)).any(|(source, ..)| source.object_id != table.object_id) {
+            return alter_error(3726, format!("Could not drop object '{schema}.{raw_name}' because it is referenced by a FOREIGN KEY constraint."));
         }
         if let Some(tid) = session.current_txn {
             if let Some(tmeta) = cat.get_table_in_db(&db, &schema, raw_name).cloned() {
@@ -8870,6 +10632,7 @@ fn exec_create_index(
     session: &mut SessionState,
     unique: bool,
     clustered: Option<bool>,
+    drop_existing: bool,
     name: &str,
     table: &ObjectName,
     columns: &[OrderByExpr],
@@ -8885,6 +10648,9 @@ fn exec_create_index(
     // ponytail: o índice só é registrado no metadado da tabela temporária; as linhas ficam em memória sem B-Tree
     // e UNIQUE não é imposto. Subir para índice real se alguém depender de unicidade em #temp.
     if table.parts.len() == 1 && (tbl_name.starts_with('#') || tbl_name.starts_with('@')) {
+        if drop_existing {
+            return alter_error(40517, "DROP_EXISTING não é suportado em índices de tabelas temporárias.".into());
+        }
         let key = tbl_name.to_ascii_lowercase();
         let Some((tmeta, _)) = session.temp_tables.get_mut(&key) else {
             return Err(CasError::Sql {
@@ -8904,6 +10670,9 @@ fn exec_create_index(
                     number: 1911,
                     message: format!("Column '{}' does not exist in table '{}'.", cname, tbl_name),
                 });
+            }
+            if let Some(col) = tmeta.columns.iter().find(|col| col.name.eq_ignore_ascii_case(&cname)) {
+                check_udt_key(tbl_name, col)?;
             }
             icols.push(IndexColumnMeta { name: cname, is_descending: o.asc == Some(false) });
         }
@@ -8948,13 +10717,23 @@ fn exec_create_index(
         .collect();
 
     let mut cat = engine.catalog.lock().unwrap();
-    let tbl_meta = cat
+    let mut tbl_meta = cat
         .get_table_in_db(&db, &schema, tbl_name)
         .cloned()
         .ok_or_else(|| CasError::Sql {
             number: 1088,
             message: format!("Cannot find the object \"{}\".", table.full_name()),
         })?;
+
+    if clustered != Some(true) && tbl_meta.disabled_clustered_index().is_some() {
+        return alter_error(1987, format!("Cannot create nonclustered index '{name}' on table '{}' because its clustered index is disabled.", table.full_name()));
+    }
+    let existing = tbl_meta.indexes.iter().position(|index| index.name.eq_ignore_ascii_case(name));
+    let replacing = match (drop_existing, existing) {
+        (true, None) => return alter_error(7999, format!("Could not find any index named '{name}' for table '{}'.", table.full_name())),
+        (false, Some(_)) => return alter_error(1913, format!("The operation failed because an index or statistics with name '{name}' already exists on table '{}.{}'.", tbl_meta.schema, tbl_meta.name)),
+        (_, existing) => existing,
+    };
 
     let col_names: Vec<String> = idx_cols.iter().map(|c| c.name.clone()).collect();
     let col_idxs: Vec<usize> = col_names
@@ -8970,10 +10749,15 @@ fn exec_create_index(
                 })
         })
         .collect::<CasResult<_>>()?;
+    for &index in &col_idxs { check_udt_key(tbl_name, &tbl_meta.columns[index])?; }
 
     let filter = where_clause.map(|expr| IndexFilter::compile(&tbl_meta, expr)).transpose()?.unwrap_or_default();
     if unique {
-        let collations = index_collations(&tbl_meta, &col_idxs);
+        let constraint = replacing.is_some_and(|pos| {
+            let index = &tbl_meta.indexes[pos];
+            index.is_primary_key || index.is_unique_constraint
+        });
+        let collations = if constraint { Vec::new() } else { index_collations(&tbl_meta, &col_idxs) };
         let mut keys = HashSet::new();
         for record in cat.storage_ref().scan_rows(&tbl_meta.storage_key)? {
             ensure_not_interrupted(engine, session)?;
@@ -8984,7 +10768,7 @@ fn exec_create_index(
         }
     }
 
-    let cat_idx = IndexCatalogMeta {
+    let mut cat_idx = IndexCatalogMeta {
         index_id: 0,
         database: db.clone(),
         schema: tbl_meta.schema.clone(),
@@ -8999,6 +10783,41 @@ fn exec_create_index(
         filter_expr: where_clause.map(expr_to_sql),
         is_disabled: false,
     };
+    if let Some(pos) = replacing {
+        let old = &tbl_meta.indexes[pos];
+        if old.is_clustered && !cat_idx.is_clustered {
+            return alter_error(1907, format!("Cannot recreate clustered index '{name}' as a nonclustered index."));
+        }
+        if cat_idx.is_clustered && !old.is_clustered && tbl_meta.indexes.iter().any(|index| index.is_clustered) {
+            return alter_error(1902, format!("Cannot create more than one clustered index on table '{}.{}'.", tbl_meta.schema, tbl_meta.name));
+        }
+        let same_key = old.is_unique == cat_idx.is_unique && old.filter_expr == cat_idx.filter_expr
+            && old.columns.len() == cat_idx.columns.len() && old.columns.iter().zip(&cat_idx.columns)
+                .all(|(a, b)| a.name.eq_ignore_ascii_case(&b.name));
+        let constraint = old.is_primary_key || old.is_unique_constraint;
+        if constraint && (!same_key || old.is_clustered != cat_idx.is_clustered || old.columns.iter().zip(&cat_idx.columns)
+            .any(|(a, b)| a.is_descending != b.is_descending)) {
+            return alter_error(1907, format!("Cannot recreate index '{name}'. The new index definition does not match the constraint it enforces."));
+        }
+        if !same_key && cat.tables_in_db(&db).flat_map(|child| &child.constraints)
+            .any(|c| foreign_key_index(&tbl_meta, c).is_some_and(|index| index.index_id == old.index_id)) {
+            return alter_error(3723, format!("O índice '{name}' é usado por uma chave estrangeira."));
+        }
+        cat_idx.index_id = if cat_idx.is_clustered { 1 } else { old.index_id };
+        cat_idx.name.clone_from(&old.name);
+        cat_idx.is_primary_key = old.is_primary_key;
+        cat_idx.is_unique_constraint = old.is_unique_constraint;
+        tbl_meta.indexes[pos] = cat_idx;
+        set_index_state(&mut tbl_meta, Some(name), false);
+        with_catalog_undo(engine, session.current_txn, &mut cat, |cat| vec![cat.ddl_capture(&db, &schema, tbl_name)], |cat| {
+            sync_indexes(cat, &tbl_meta)?;
+            cat.replace_table(tbl_meta.clone())
+        })?;
+        drop(cat);
+        engine.perf_keys.lock().unwrap().retain(|_, keys| keys.table != tbl_meta.storage_key);
+        out.message = format!("Index '{name}' created.");
+        return Ok(());
+    }
     // Build and populate real B-Tree index over all existing rows in StorageManager!
     let storage_index = tbl_meta.storage_index(&cat_idx);
     let built = with_catalog_undo(engine, None, &mut cat, |cat| vec![cat.ddl_capture(&db, &schema, tbl_name)], |cat| {
@@ -9023,6 +10842,38 @@ fn exec_create_index(
     Ok(())
 }
 
+fn check_udt_key(table: &str, column: &ColumnMeta) -> CasResult<()> {
+    if column.clr_type.as_ref().is_some_and(|ty| !ty.byte_ordered || ty.maximum == -1) {
+        return Err(CasError::Sql { number: 1919, message: format!(
+            "A coluna '{}' da tabela '{table}' tem um tipo inválido para chave de índice.", column.name) });
+    }
+    Ok(())
+}
+
+fn validate_udt_keys(table: &str, columns: &[ColumnMeta], constraints: &[ConstraintMeta]) -> CasResult<()> {
+    for col in columns.iter().filter(|col| col.clr_type.is_some()) {
+        let keyed = col.is_pk || constraints.iter().any(|constraint| match &constraint.kind {
+            ConstraintKind::PrimaryKey { columns, .. } | ConstraintKind::Unique { columns, .. }
+            | ConstraintKind::ForeignKey { columns, .. } => columns.iter().any(|name| name.eq_ignore_ascii_case(&col.name)),
+            _ => false,
+        });
+        if keyed { check_udt_key(table, col)?; }
+    }
+    Ok(())
+}
+
+fn validate_udt_fks(cat: &CatalogManager, (db, schema, table): (&str, &str, &str), cols: &[ColumnMeta], constraints: &[ConstraintMeta]) -> CasResult<()> {
+    for constraint in constraints {
+        let ConstraintKind::ForeignKey { columns, ref_schema, ref_table, ref_columns, .. } = &constraint.kind else { continue };
+        if ref_schema.eq_ignore_ascii_case(schema) && ref_table.eq_ignore_ascii_case(table) {
+            check_udt_fk(table, cols, columns, table, cols, ref_columns)?;
+        } else if let Some(parent) = cat.get_table_in_db(db, ref_schema, ref_table) {
+            check_udt_fk(table, cols, columns, &parent.name, &parent.columns, ref_columns)?;
+        }
+    }
+    Ok(())
+}
+
 fn exec_drop_index(
     engine: &Engine,
     session: &SessionState,
@@ -9043,6 +10894,9 @@ fn exec_drop_index(
     let tbl_name = tbl_obj.name();
 
     if let Some(tbl_meta) = cat.get_table_in_db(&db, &schema, tbl_name).cloned() {
+        if tbl_meta.ledger.is_some() && tbl_meta.indexes.iter().any(|i| i.name.eq_ignore_ascii_case(name) && (i.is_primary_key || i.is_unique_constraint)) {
+            return Err(CasError::Sql { number: 3723, message: format!("An explicit DROP INDEX is not allowed on index '{name}'. It is being used for constraint enforcement.") });
+        }
         // O nome não diferencia maiúsculas, mas a chave do índice no armazenamento sim: o que sobrasse lá seguiria recusando
         // duplicatas. Alcança também a sobra de versões anteriores, que o catálogo já não lista.
         let full = format!("{}::{}", tbl_meta.storage_key, name).to_lowercase();
@@ -9050,7 +10904,6 @@ fn exec_drop_index(
         // Recusado por um arquivo preso, nada muda: o catálogo volta a listar o índice.
         if let Err(e) = cat.drop_index_in_db(&db, &schema, tbl_name, name) {
             if !matches!(e, CasError::Sql { number: 3701, .. }) {
-                let _ = cat.replace_table(tbl_meta);
                 return Err(e);
             }
             if !if_exists && stored.is_empty() {
@@ -9145,6 +10998,11 @@ fn exec_create_or_alter_view(
         cat.alter_view_in_db(&db, &schema, name.name(), &def_sql, None)?;
         out.message = format!("View '{}' altered.", name.full_name());
     } else {
+        if !cat.object_name_taken(&db, &schema, name.name()) {
+            for trigger in cat.list_triggers_for_table(&db, &schema, name.name()) {
+                drop_permissions(engine, session.current_txn, &db, PermClass::Object, &format!("{}.{}", trigger.schema, trigger.name))?;
+            }
+        }
         cat.create_view_in_db(&db, &schema, name.name(), &def_sql, Vec::new())?;
         out.message = format!("View '{}' created.", name.full_name());
     }
@@ -9159,6 +11017,7 @@ fn exec_create_or_alter_proc(
     is_alter: bool,
     name: &ObjectName,
     params: &[ProcParam],
+    external: Option<&cassql_sql_parser::ExternalName>,
     raw_sql: Option<&str>,
     out: &mut ExecResult,
 ) -> CasResult<()> {
@@ -9167,12 +11026,19 @@ fn exec_create_or_alter_proc(
     let body_sql = extract_body_after_as(raw_sql);
     let full_def = raw_sql.unwrap_or(&body_sql).trim().to_string();
     sec::check_module_user(engine, session, &db, &full_def)?;
+    if external.is_some() { clr::validate_defaults(params)?; }
+    let params = convert_proc_params(params);
+    let external = external.map(|ext| {
+        if name.name().starts_with('#') { return Err(CasError::Sql { number: 40517, message: "Procedures CLR temporárias não são suportadas.".into() }); }
+        clr::bind_procedure(engine, session, &db, ext, &params)
+    }).transpose()?;
     let pmeta = ProcedureMeta {
+        external,
         object_id: 0,
         database: db.clone(),
         schema: schema.clone(),
         name: name.name().to_string(),
-        params: convert_proc_params(params),
+        params,
         body_sql,
         definition_sql: full_def,
         created_at_ms: 0,
@@ -9196,6 +11062,14 @@ fn exec_create_or_alter_proc(
     }
     let mut cat = engine.catalog.lock().unwrap();
     let exists = cat.get_procedure_in_db(&db, &schema, name.name()).is_some();
+    if pmeta.external.is_some() {
+        let change = |cat: &mut CatalogManager| if is_alter || (or_alter && exists) {
+            cat.alter_procedure_in_db(&db, pmeta).map(|_| ())
+        } else { cat.create_procedure_in_db(&db, pmeta).map(|_| ()) };
+        with_catalog_undo(engine, session.current_txn, &mut cat, |cat| vec![cat.ddl_capture_beside_table(&db, &schema, name.name())], change)?;
+        out.message = format!("Procedure CLR '{}' registrada.", name.full_name());
+        return Ok(());
+    }
     if is_alter || (or_alter && exists) {
         cat.alter_procedure_in_db(&db, pmeta)?;
         out.message = format!("Procedure '{}' altered.", name.full_name());
@@ -9209,12 +11083,15 @@ fn exec_create_or_alter_proc(
 #[allow(clippy::too_many_arguments)]
 fn exec_create_or_alter_func(
     engine: &Engine,
-    session: &SessionState,
+    session: &mut SessionState,
     or_alter: bool,
     is_alter: bool,
     name: &ObjectName,
     params: &[ProcParam],
     returns: &FunctionReturn,
+    external: Option<&cassql_sql_parser::ExternalName>,
+    null_on_null_input: bool,
+    body: &[Statement],
     raw_sql: Option<&str>,
     out: &mut ExecResult,
 ) -> CasResult<()> {
@@ -9222,19 +11099,37 @@ fn exec_create_or_alter_func(
     let schema = name.schema().unwrap_or("dbo").to_string();
     let body_sql = extract_body_after_as(raw_sql);
     let full_def = raw_sql.unwrap_or(&body_sql).trim().to_string();
-    let (kind, return_type) = match returns {
-        FunctionReturn::Scalar(dt) => (FunctionKind::Scalar, data_type_to_string(dt)),
-        FunctionReturn::Table => (FunctionKind::InlineTable, "TABLE".into()),
-        FunctionReturn::TableVar { .. } => (FunctionKind::MultiStatementTable, "TABLE".into()),
+    let (kind, return_type, return_columns) = match returns {
+        FunctionReturn::Scalar(dt) => (FunctionKind::Scalar, data_type_to_string(dt), Vec::new()),
+        FunctionReturn::Table => (FunctionKind::InlineTable, "TABLE".into(), Vec::new()),
+        FunctionReturn::TableVar { .. } => (FunctionKind::MultiStatementTable, "TABLE".into(), Vec::new()),
+        FunctionReturn::ClrTable { columns } => (FunctionKind::InlineTable, "TABLE".into(), columns.iter().map(|(name, ty)| ColumnMeta {
+            name: name.clone(), type_name: data_type_to_string(ty), nullable: true, ..ColumnMeta::default()
+        }).collect()),
     };
     sec::check_module_user(engine, session, &db, &full_def)?;
+    if external.is_some() { clr::validate_defaults(params)?; }
+    let params = convert_proc_params(params);
+    if external.is_none() && kind == FunctionKind::Scalar {
+        clr::check_function_returns(engine, session, &db, &params, &return_type, body)?;
+    }
+    let external = external.map(|external| {
+        if matches!(returns, FunctionReturn::ClrTable { .. }) {
+            clr::bind_table(engine, session, &db, external, &params, &return_columns)
+        } else {
+            clr::bind_scalar(engine, session, &db, external, &params, &return_type)
+        }
+    }).transpose()?;
     let fmeta = FunctionMeta {
+        null_on_null_input: external.as_ref().and(null_on_null_input.then_some(true)),
+        external,
+        return_columns,
         object_id: 0,
         database: db.clone(),
         schema: schema.clone(),
         name: name.name().to_string(),
         kind,
-        params: convert_proc_params(params),
+        params,
         return_type,
         body_sql,
         definition_sql: full_def,
@@ -9243,6 +11138,17 @@ fn exec_create_or_alter_func(
     };
     let mut cat = engine.catalog.lock().unwrap();
     let exists = cat.get_function_in_db(&db, &schema, name.name()).is_some();
+    if exists && (is_alter || or_alter) {
+        ledger::check_function_in_use(&cat, &db, &schema, name.name(), 3729)?;
+    }
+    if fmeta.external.is_some() {
+        let change = |cat: &mut CatalogManager| if is_alter || (or_alter && exists) {
+            cat.alter_function_in_db(&db, fmeta).map(|_| ())
+        } else { cat.create_function_in_db(&db, fmeta).map(|_| ()) };
+        with_catalog_undo(engine, session.current_txn, &mut cat, |cat| vec![cat.ddl_capture_beside_table(&db, &schema, name.name())], change)?;
+        out.message = format!("Função CLR '{}' registrada.", name.full_name());
+        return Ok(());
+    }
     if is_alter || (or_alter && exists) {
         cat.alter_function_in_db(&db, fmeta)?;
         out.message = format!("Function '{}' altered.", name.full_name());
@@ -9253,16 +11159,59 @@ fn exec_create_or_alter_func(
     Ok(())
 }
 
+/// 134 e 10700 já no `CREATE`/`ALTER FUNCTION`; a função gravada antes disso é recusada só na chamada.
+fn check_table_params(engine: &Engine, session: &SessionState, params: &[ProcParam], returns: &FunctionReturn,
+    body: &[Statement]) -> CasResult<()> {
+    let names: Vec<&str> = params.iter().filter(|p| p.readonly).map(|p| p.name.as_str()).collect();
+    if names.is_empty() { return Ok(()); }
+    let declared = |name: &str| if names.iter().any(|p| p.eq_ignore_ascii_case(name)) {
+        Err(CasError::Sql { number: 134, message: format!("A variável '{}' já foi declarada.", name) })
+    } else { Ok(()) };
+    if let FunctionReturn::TableVar { name, .. } = returns { declared(name)?; }
+    let mut pending: Vec<&Statement> = body.iter().collect();
+    while let Some(statement) = pending.pop() {
+        let (target, output) = match statement {
+            Statement::Block(body) => { pending.extend(body); continue; }
+            Statement::TryCatch { try_body, catch_body } => { pending.extend(try_body.iter().chain(catch_body)); continue; }
+            Statement::If { then_branch, else_branch, .. } => {
+                pending.push(then_branch);
+                pending.extend(else_branch.as_deref());
+                continue;
+            }
+            Statement::While { body, .. } => { pending.push(body); continue; }
+            Statement::Declare { items } => {
+                for item in items {
+                    let (cassql_sql_parser::DeclareItem::Var { name, .. } | cassql_sql_parser::DeclareItem::TableVar { name, .. }) = item;
+                    declared(name)?;
+                }
+                continue;
+            }
+            Statement::Insert { table, output, .. } | Statement::Merge { target: table, output, .. } => (table.clone(), output),
+            Statement::Update { ctes, target, from, output, .. } | Statement::Delete { ctes, target, from, output, .. } => {
+                (dml_target(engine, session, ctes, target, from)?.0, output)
+            }
+            _ => continue,
+        };
+        for name in std::iter::once(&target).chain(output.as_ref().and_then(|out| out.into_table.as_ref())) {
+            if name.parts.len() == 1 && names.iter().any(|p| p.eq_ignore_ascii_case(name.name())) {
+                return Err(CasError::Sql { number: 10700, message: format!("O parâmetro de tabela '{}' é READONLY.", name.name()) });
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn exec_create_or_alter_trigger(
     engine: &Engine,
-    session: &SessionState,
+    session: &mut SessionState,
     or_alter: bool,
     is_alter: bool,
     name: &ObjectName,
     table: &ObjectName,
     timing: AstTriggerTiming,
     events: &[AstTriggerEvent],
+    external: Option<&cassql_sql_parser::ExternalName>,
     raw_sql: Option<&str>,
     out: &mut ExecResult,
 ) -> CasResult<()> {
@@ -9283,7 +11232,9 @@ fn exec_create_or_alter_trigger(
         })
         .collect();
     sec::check_module_user(engine, session, &db, &full_def)?;
+    let external = external.map(|external| clr::bind_trigger(engine, session, &db, external)).transpose()?;
     let tmeta = TriggerMeta {
+        external,
         object_id: 0,
         database: db.clone(),
         schema: schema.clone(),
@@ -9299,10 +11250,47 @@ fn exec_create_or_alter_trigger(
         modified_at_ms: 0,
     };
     let mut cat = engine.catalog.lock().unwrap();
-    let exists = cat.get_trigger_in_db(&db, &schema, name.name()).is_some();
+    // Como no SQL Server, a tabela é conferida antes do gatilho.
+    if !cat.table_exists_in_db(&db, &tmeta.table_schema, &tmeta.table_name)
+        && cat.get_view_in_db(&db, &tmeta.table_schema, &tmeta.table_name).is_none()
+    {
+        return Err(CasError::Sql {
+            number: 8197,
+            message: format!("The object '{}.{}' does not exist or is invalid for this operation.", tmeta.table_schema, tmeta.table_name),
+        });
+    }
+    let parent = cat.get_trigger_in_db(&db, &schema, name.name()).map(|t| (t.table_schema.clone(), t.table_name.clone()));
+    let exists = parent.is_some();
+    if is_alter && !exists {
+        let message = format!("Invalid object name '{}'.", name.full_name());
+        session.raised = Some(CatchErrorInfo { number: 208, message: message.clone(), severity: 16, state: 6, procedure: None, line: 1 });
+        return Err(CasError::Sql { number: 208, message });
+    }
+    if (is_alter || or_alter) && parent.is_some_and(|(s, t)| {
+        !(s.eq_ignore_ascii_case(&tmeta.table_schema) && t.eq_ignore_ascii_case(&tmeta.table_name))
+    }) {
+        return Err(CasError::Sql {
+            number: 2110,
+            message: format!(
+                "Cannot alter trigger '{}' on '{}' because this trigger does not belong to this object. Specify the correct trigger name or the correct target object name.",
+                name.full_name(), table.full_name()
+            ),
+        });
+    }
+    if tmeta.external.is_some() {
+        let change = |cat: &mut CatalogManager| {
+            if is_alter || (or_alter && exists) {
+                cat.alter_trigger_in_db(&db, tmeta).map(|_| ())
+            } else {
+                cat.create_trigger_in_db(&db, tmeta).map(|_| ())
+            }
+        };
+        with_catalog_undo(engine, session.current_txn, &mut cat, |cat| vec![cat.ddl_capture_beside_table(&db, &schema, name.name())], change)?;
+        out.message = format!("Gatilho CLR '{}' registrado.", name.full_name());
+        return Ok(());
+    }
     if is_alter || (or_alter && exists) {
-        let _ = cat.drop_trigger_in_db(&db, &schema, name.name());
-        cat.create_trigger_in_db(&db, tmeta)?;
+        cat.alter_trigger_in_db(&db, tmeta)?;
         out.message = format!("Trigger '{}' altered.", name.full_name());
     } else {
         cat.create_trigger_in_db(&db, tmeta)?;
@@ -9588,7 +11576,7 @@ fn exec_backup(
             UndoEntry::Insert { table, .. } | UndoEntry::Update { table, .. } | UndoEntry::Delete { table, .. } => Some(table),
             _ => None,
         }).collect();
-        for key in cat.tables_in_db(&canon).map(|t| &t.storage_key).filter(|key| changed.contains(key)) {
+        for key in cat.all_tables_in_db(&canon).map(|t| &t.storage_key).filter(|key| changed.contains(key)) {
             let rows = cat.storage_ref().scan_rows_with_ids(key)?;
             opts.committed_rows.insert(key.clone(), confirmed_rows(rows, &open, key));
         }
@@ -9681,6 +11669,19 @@ fn bak_lsn(v: u64) -> SqlValue {
     SqlValue::Decimal { value: v as i128, scale: 0 }
 }
 
+fn restore_broker_option(options: &[RestoreOption]) -> CasResult<Option<cassql_catalog::BrokerDatabaseOption>> {
+    let mut mode = None;
+    for option in options {
+        let RestoreOption::Custom(name, _) = option else { continue };
+        let Some(value) = cassql_catalog::BrokerDatabaseOption::parse(name) else { continue };
+        broker::reject_cluster()?;
+        if value == cassql_catalog::BrokerDatabaseOption::Disable || mode.replace(value).is_some() {
+            return Err(CasError::Sql { number: 102, message: format!("Opção do Service Broker inválida no RESTORE: '{name}'.") });
+        }
+    }
+    Ok(mode)
+}
+
 fn exec_restore(
     engine: &Engine,
     session: &SessionState,
@@ -9704,11 +11705,14 @@ fn exec_restore(
         wal.flush()?;
         Ok(cat.storage_ref().buffer_pool_stats().capacity)
     };
-    let install = |cat: &mut CatalogManager, mut restored: CatalogManager| {
+    let install = |cat: &mut CatalogManager, mut restored: CatalogManager| -> CasResult<()> {
+        clr::clear(engine);
         set_wal_hook(restored.storage(), &engine.wal);
+        restored.storage().set_page_reuse(true);
         // Com tabela ilegível o marcador de índices continua, e o Drop regravaria o catálogo antigo por cima do restaurado.
         cat.storage().require_recovery();
         *cat = restored;
+        ledger::reload(engine, cat)
     };
     // BAK: `RESTORE DATABASE x [WITH RECOVERY]` without FROM => bring a RESTORING/STANDBY database ONLINE
     if from_disk.is_empty() && matches!(kind, RestoreKind::Database | RestoreKind::Log) {
@@ -9726,12 +11730,23 @@ fn exec_restore(
                 message: format!("RESTORE cannot continue: database '{}' does not exist.", db),
             });
         };
+        let _broker_pause = broker::pause_activation(engine, session, &canon)?;
+        let broker_option = restore_broker_option(options)?;
         {
             let mut cat_guard = engine.catalog.lock().unwrap();
             let capacity = prepare(&mut cat_guard)?;
-            cassql_backup::complete_recovery_db(&engine.data_dir, &canon)?;
-            let restored = CatalogManager::open_for_restore(engine.data_dir.clone(), capacity)?;
-            install(&mut cat_guard, restored);
+            let restored = if let Some(option) = broker_option {
+                let result = cassql_backup::engine::complete_recovery_with_broker(&engine.data_dir, &canon, option, capacity);
+                if let Err(CasError::Sql { number: 3414, message }) = &result {
+                    cat_guard.storage().require_recovery();
+                    engine.wal.lock().unwrap().require_recovery(message.clone());
+                }
+                result?.1
+            } else {
+                cassql_backup::complete_recovery_db(&engine.data_dir, &canon)?;
+                CatalogManager::open_for_restore(engine.data_dir.clone(), capacity)?
+            };
+            install(&mut cat_guard, restored)?;
         }
         {
             let mut adm = engine.admin.lock().unwrap();
@@ -10015,6 +12030,7 @@ fn exec_restore(
                 is_log_restore: kind == RestoreKind::Log,
                 require_checksum: with_checksum,
                 user_name: session.login_name.clone(),
+                broker: restore_broker_option(options)?,
                 extra_sources: extra_sources.clone(),
                 ..Default::default()
             };
@@ -10059,7 +12075,13 @@ fn exec_restore(
             }
 
             // BAK: RESTORE over a database other sessions are using is 3101 (RT keeps the usage registry).
-            if let Some(n) = database {
+            let inferred_database = if database.is_none() {
+                restore_headeronly(path)?.into_iter().find(|header| header.position == opts.file_number)
+                    .map(|header| header.database_name)
+            } else { None };
+            let restore_target = database.or(inferred_database.as_deref());
+            let _broker_pause = restore_target.map(|db| broker::pause_activation(engine, session, db)).transpose()?;
+            if let Some(n) = restore_target {
                 let me = session.session_id as i32;
                 let busy = engine
                     .diag
@@ -10116,7 +12138,7 @@ fn exec_restore(
                     engine.wal.lock().unwrap().require_recovery(message.clone());
                 }
                 let (rep, model_catalog) = restored?;
-                install(&mut cat_guard, model_catalog);
+                install(&mut cat_guard, model_catalog)?;
                 // O acesso passa a ser o do banco restaurado (STANDBY é READ_ONLY), não o do que estava no lugar dele.
                 if let Some(d) = cat_guard.get_database(&rep.db_name) {
                     let access = cassql_admin::DbAccess { read_only: d.is_read_only, user_access: d.user_access.clone(), collation: None };
@@ -10265,6 +12287,312 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// `ALTER` e `CREATE OR ALTER` mantêm o gatilho desativado, o id e as propriedades; recusado, o antigo fica.
+    #[test]
+    fn corr_alter_trigger_mantem_desativado() {
+        let dir = temp_engine_dir("trigger_alter");
+        let mut e = Engine::open(dir.clone()).unwrap();
+        let mut rodar = |sql: &str| e.execute(sql).unwrap_or_else(|erro| panic!("{sql}: {erro}"));
+        rodar("CREATE TABLE dbo.t(id int)");
+        rodar("CREATE TABLE dbo.log(id int)");
+        rodar("CREATE TRIGGER dbo.tr ON dbo.t AFTER INSERT AS INSERT dbo.log VALUES (1)");
+        rodar("DISABLE TRIGGER dbo.tr ON dbo.t");
+        rodar("EXEC sp_addextendedproperty 'Desc', 'x', 'SCHEMA', 'dbo', 'TABLE', 'tr'");
+        let estado = "SELECT object_id, create_date, CAST(is_disabled AS INT) FROM sys.triggers WHERE name = 'tr'";
+        let antes = rodar(estado).rows;
+        rodar("ALTER TRIGGER dbo.tr ON dbo.t AFTER INSERT AS INSERT dbo.log VALUES (2)");
+        rodar("CREATE OR ALTER TRIGGER dbo.tr ON dbo.t AFTER INSERT AS INSERT dbo.log VALUES (3)");
+        assert!(e.execute("ALTER TRIGGER dbo.tr ON dbo.nao_existe AFTER INSERT AS INSERT dbo.log VALUES (4)").is_err());
+        assert_eq!(e.execute(estado).unwrap().rows, antes);
+        assert_eq!(e.execute("SELECT COUNT(*) FROM sys.extended_properties WHERE major_id = OBJECT_ID('dbo.tr')").unwrap().rows[0][0], "1");
+        e.execute("INSERT dbo.t VALUES (1)").unwrap();
+        assert_eq!(e.execute("SELECT COUNT(*) FROM dbo.log").unwrap().rows[0][0], "0");
+        drop(e);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `ALTER` em outra tabela ou de gatilho ausente é recusado com o erro do SQL Server, sem mudar nada.
+    #[test]
+    fn corr_alter_trigger_alvo_errado_ou_ausente() {
+        let dir = temp_engine_dir("trigger_alvo");
+        let e = Engine::open(dir.clone()).unwrap();
+        let mut sessao = e.new_session();
+        for sql in ["CREATE TABLE dbo.ga(id int)", "CREATE TABLE dbo.gb(id int)",
+            "CREATE TRIGGER dbo.tr1 ON dbo.ga AFTER INSERT AS SELECT 1"] {
+            e.execute_in_session_strict(&mut sessao, sql).unwrap_or_else(|erro| panic!("{sql}: {erro}"));
+        }
+        for verbo in ["ALTER", "CREATE OR ALTER"] {
+            let sql = format!("{verbo} TRIGGER dbo.tr1 ON dbo.gb AFTER INSERT AS SELECT 2");
+            let erro = e.execute_in_session_strict(&mut sessao, &sql).unwrap_err();
+            let (numero, _, nivel, _) = classify_error(&erro);
+            assert_eq!((numero, nivel), (2110, 15), "{erro}");
+        }
+        let erro = e.execute_in_session_strict(&mut sessao, "ALTER TRIGGER dbo.ausente ON dbo.ga AFTER INSERT AS SELECT 3").unwrap_err();
+        let erro = exec_error_from(&mut sessao, &erro);
+        assert_eq!((erro.number, erro.severity, erro.state), (208, 16, 6));
+        for (verbo, gatilho) in [("ALTER", "tr1"), ("CREATE OR ALTER", "tr1"), ("ALTER", "ausente"), ("CREATE", "tr9")] {
+            let sql = format!("{verbo} TRIGGER dbo.{gatilho} ON dbo.naoha AFTER INSERT AS SELECT 4");
+            let erro = e.execute_in_session_strict(&mut sessao, &sql).unwrap_err();
+            let (numero, estado, nivel, _) = classify_error(&erro);
+            assert_eq!((numero, nivel, estado), (8197, 16, 4), "{sql}: {erro}");
+        }
+        let rows = e.execute_in_session_strict(&mut sessao, "SELECT name, OBJECT_NAME(parent_id) FROM sys.triggers").unwrap().rows;
+        assert_eq!(rows, [["tr1", "ga"]]);
+        drop(e);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A descrição segue a coluna, some com o objeto, volta no ROLLBACK e sobrevive ao ALTER.
+    #[test]
+    fn corr_propriedades_seguem_coluna_e_objeto() {
+        let dir = temp_engine_dir("props_objeto");
+        let mut e = Engine::open(dir.clone()).unwrap();
+        let mut rodar = |sql: &str| e.execute(sql).unwrap_or_else(|erro| panic!("{sql}: {erro}"));
+        rodar("CREATE SCHEMA app");
+        rodar("CREATE TABLE dbo.t(a int, b int, c int)");
+        rodar("CREATE VIEW dbo.v AS SELECT 1 AS x");
+        rodar("CREATE PROCEDURE dbo.p AS SELECT 1");
+        rodar("CREATE FUNCTION dbo.f() RETURNS int AS BEGIN RETURN 1 END");
+        for col in ["a", "b", "c"] {
+            rodar(&format!("EXEC sp_addextendedproperty 'Desc', '{col}', 'SCHEMA', 'dbo', 'TABLE', 't', 'COLUMN', '{col}'"));
+        }
+        for (tipo, nome) in [("VIEW", "v"), ("PROCEDURE", "p"), ("FUNCTION", "f")] {
+            rodar(&format!("EXEC sp_addextendedproperty 'Desc', '{nome}', 'SCHEMA', 'dbo', '{tipo}', '{nome}'"));
+        }
+        rodar("EXEC sp_addextendedproperty 'Desc', 's', 'SCHEMA', 'app'");
+        let todas = "SELECT class, major_id, minor_id, CAST(value AS varchar(10)) FROM sys.extended_properties ORDER BY class, major_id, minor_id";
+        let antes = rodar(todas).rows;
+
+        let ids = "SELECT OBJECT_ID('dbo.v'), OBJECT_ID('dbo.p'), OBJECT_ID('dbo.f')";
+        let ids_antes = rodar(ids).rows;
+        rodar("ALTER VIEW dbo.v AS SELECT 2 AS x");
+        rodar("CREATE OR ALTER PROCEDURE dbo.p AS SELECT 2");
+        rodar("ALTER FUNCTION dbo.f() RETURNS int AS BEGIN RETURN 2 END");
+        assert_eq!(rodar(ids).rows, ids_antes);
+        assert_eq!(rodar(todas).rows, antes);
+
+        let drops = ["ALTER TABLE dbo.t DROP COLUMN b", "DROP TABLE dbo.t", "DROP VIEW dbo.v", "DROP PROCEDURE dbo.p",
+            "DROP FUNCTION dbo.f", "DROP SCHEMA app"];
+        for sql in drops {
+            rodar("BEGIN TRANSACTION");
+            rodar(sql);
+            assert_ne!(rodar(todas).rows, antes, "{sql}");
+            rodar("ROLLBACK");
+            assert_eq!(rodar(todas).rows, antes, "{sql}");
+        }
+
+        rodar(drops[0]);
+        let colunas = "SELECT minor_id, CAST(value AS varchar(10)) FROM sys.extended_properties WHERE major_id = OBJECT_ID('dbo.t') ORDER BY minor_id";
+        assert_eq!(rodar(colunas).rows, [["1", "a"], ["2", "c"]]);
+        for sql in &drops[1..] {
+            rodar(sql);
+        }
+        assert_eq!(rodar("SELECT COUNT(*) FROM sys.extended_properties").rows[0][0], "0");
+        drop(e);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn corr_rename_mantem_id_e_propriedades() {
+        let dir = temp_engine_dir("rename_props");
+        let e = Engine::open(dir.clone()).unwrap();
+        let mut sessao = e.new_session();
+        let mut rodar = |sql: &str| e.execute_in_session_strict(&mut sessao, sql);
+        for sql in ["CREATE SCHEMA app", "CREATE TABLE dbo.t(a int, b int)",
+            "CREATE VIEW dbo.v AS SELECT 1 AS v", "CREATE PROCEDURE dbo.p AS SELECT 1",
+            "CREATE FUNCTION dbo.f() RETURNS int AS BEGIN RETURN 1 END",
+            "CREATE TRIGGER dbo.tr ON dbo.t AFTER INSERT AS SELECT 1", "DISABLE TRIGGER dbo.tr ON dbo.t",
+            "EXEC sp_addextendedproperty 'Desc', 'b', 'SCHEMA', 'dbo', 'TABLE', 't', 'COLUMN', 'b'"] {
+            rodar(sql).unwrap_or_else(|erro| panic!("{sql}: {erro}"));
+        }
+        for (tipo, nome) in [("TABLE", "t"), ("VIEW", "v"), ("PROCEDURE", "p"), ("FUNCTION", "f"), ("TRIGGER", "tr")] {
+            rodar(&format!("EXEC sp_addextendedproperty 'Desc', '{nome}', 'SCHEMA', 'dbo', '{tipo}', '{nome}'")).unwrap();
+        }
+        let props = "SELECT major_id, minor_id, CAST(value AS varchar(10)) FROM sys.extended_properties ORDER BY major_id, minor_id";
+        let objetos = "SELECT name, object_id, create_date FROM sys.objects WHERE LOWER(name) IN ('t', 'v', 'p', 'f', 'tr', 'v2', 'p2', 'f2', 'tr2', 't2') ORDER BY object_id";
+        let modulos = "SELECT object_id, definition FROM sys.sql_modules ORDER BY object_id";
+        let gatilho = "SELECT object_id, parent_id, CAST(is_disabled AS INT) FROM sys.triggers";
+        let props_antes = rodar(props).unwrap().rows;
+        assert_eq!(props_antes.len(), 6);
+        let objetos_antes = rodar(objetos).unwrap().rows;
+        let modulos_antes = rodar(modulos).unwrap().rows;
+        let gatilho_antes = rodar(gatilho).unwrap().rows;
+        assert_eq!(gatilho_antes[0][2], "1");
+
+        for (nome, novo) in [("v", "v2"), ("p", "p2"), ("f", "f2"), ("tr", "tr2")] {
+            rodar("BEGIN TRANSACTION").unwrap();
+            let erro = rodar(&format!("EXEC sp_rename 'dbo.{nome}', 't'")).unwrap_err();
+            assert!(matches!(erro, CasError::Sql { number: 15335, .. }), "{erro}");
+            assert_eq!(rodar(objetos).unwrap().rows, objetos_antes);
+            assert_eq!(rodar(props).unwrap().rows, props_antes);
+            rodar(&format!("EXEC sp_rename 'dbo.{nome}', '{novo}'")).unwrap();
+            let maiusculo = novo.to_ascii_uppercase();
+            rodar(&format!("EXEC sp_rename 'dbo.{novo}', '{maiusculo}'")).unwrap();
+            let mut esperados = objetos_antes.clone();
+            let objeto = esperados.iter_mut().find(|row| row[0] == nome).unwrap();
+            objeto[0] = maiusculo.clone();
+            let id = objeto[1].clone();
+            assert_eq!(rodar(objetos).unwrap().rows, esperados);
+            let definicoes = rodar(modulos).unwrap().rows;
+            let definicao = &definicoes.iter().find(|row| row[0] == id).unwrap()[1];
+            assert!(definicao.contains(&format!("dbo.[{maiusculo}]")) || definicao.contains(&format!("[dbo].[{maiusculo}]")), "{definicao}");
+            assert_eq!(rodar(props).unwrap().rows, props_antes);
+            assert_eq!(rodar(gatilho).unwrap().rows, gatilho_antes);
+            if nome == "v" {
+                assert_eq!(rodar("SELECT v FROM dbo.V2").unwrap().rows, [["1"]]);
+            }
+            rodar("ROLLBACK").unwrap();
+            assert_eq!(rodar(objetos).unwrap().rows, objetos_antes);
+            assert_eq!(rodar(modulos).unwrap().rows, modulos_antes);
+            assert_eq!(rodar(props).unwrap().rows, props_antes);
+        }
+
+        let id_tabela = rodar("SELECT OBJECT_ID('dbo.t')").unwrap().rows;
+        for sql in ["EXEC sp_rename 'dbo.t.b', 'c', 'COLUMN'", "EXEC sp_rename 'dbo.t', 't2'", "ALTER SCHEMA app TRANSFER dbo.t2"] {
+            rodar(sql).unwrap();
+            assert_eq!(rodar(props).unwrap().rows, props_antes);
+        }
+        assert_eq!(rodar("SELECT OBJECT_ID('app.t2')").unwrap().rows, id_tabela);
+        assert_eq!(rodar("SELECT name FROM sys.columns WHERE object_id = OBJECT_ID('app.t2') AND column_id = 2").unwrap().rows, [["c"]]);
+
+        let trava = dir.join("catalog_meta.json.tmp");
+        rodar("BEGIN TRANSACTION").unwrap();
+        std::fs::create_dir(&trava).unwrap();
+        let falhou = rodar("ALTER TABLE app.t2 DROP COLUMN a").is_err();
+        std::fs::remove_dir(trava).unwrap();
+        assert!(falhou);
+        assert_eq!(rodar(props).unwrap().rows, props_antes);
+        rodar("ROLLBACK").unwrap();
+        assert_eq!(rodar(props).unwrap().rows, props_antes);
+        drop(e);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn corr_mover_visao_mantem_gatilho_instead_of() {
+        let dir = temp_engine_dir("mover_visao_gatilho");
+        let e = Engine::open(dir.clone()).unwrap();
+        let mut sessao = e.new_session();
+        let mut rodar = |sql: &str| e.execute_in_session_strict(&mut sessao, sql);
+        for sql in ["CREATE SCHEMA app", "CREATE TABLE dbo.t (id int)", "CREATE TABLE dbo.diario (id int)",
+            "CREATE VIEW dbo.v AS SELECT id FROM dbo.t",
+            "CREATE TRIGGER dbo.anotar ON dbo.v INSTEAD OF INSERT AS INSERT dbo.diario SELECT id FROM inserted"] {
+            rodar(sql).unwrap();
+        }
+        let trava = dir.join("catalog_meta.json.tmp");
+        let consulta = "SELECT id FROM dbo.diario ORDER BY id";
+        let mut esperados = Vec::new();
+        for (ddl, origem, destino, valor) in [("EXEC sp_rename 'dbo.v', 'copia'", "dbo.v", "dbo.copia", 1),
+            ("ALTER SCHEMA app TRANSFER dbo.copia", "dbo.copia", "app.copia", 4)] {
+            std::fs::create_dir(&trava).unwrap();
+            let erro = rodar(ddl);
+            std::fs::remove_dir(&trava).unwrap();
+            assert!(erro.is_err(), "{ddl}");
+            rodar(&format!("INSERT {origem} VALUES ({valor})")).unwrap();
+            esperados.push(vec![valor.to_string()]);
+            assert_eq!(rodar(consulta).unwrap().rows, esperados);
+
+            rodar("BEGIN TRAN").unwrap();
+            rodar(ddl).unwrap();
+            rodar(&format!("INSERT {destino} VALUES (99)")).unwrap();
+            assert_eq!(rodar(consulta).unwrap().rows.last().unwrap(), &["99"]);
+            rodar("ROLLBACK").unwrap();
+            rodar(&format!("INSERT {origem} VALUES ({})", valor + 1)).unwrap();
+            esperados.push(vec![(valor + 1).to_string()]);
+            assert_eq!(rodar(consulta).unwrap().rows, esperados);
+
+            rodar(ddl).unwrap();
+            rodar(&format!("INSERT {destino} VALUES ({})", valor + 2)).unwrap();
+            esperados.push(vec![(valor + 2).to_string()]);
+            assert_eq!(rodar(consulta).unwrap().rows, esperados);
+        }
+        assert_eq!(rodar("SELECT COUNT(*) FROM dbo.t").unwrap().rows, [["0"]]);
+        drop(e);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn corr_drop_view_remove_gatilhos_com_propriedades_e_permissoes() {
+        let dir = temp_engine_dir("drop_visao_gatilhos");
+        let e = Engine::open(dir.clone()).unwrap();
+        let mut sessao = e.new_session();
+        let mut rodar = |sql: &str| e.execute_in_session_strict(&mut sessao, sql);
+        for sql in ["CREATE TABLE dbo.t (id int)", "CREATE TABLE dbo.diario (id int)", "CREATE VIEW dbo.v AS SELECT id FROM dbo.t",
+            "CREATE TRIGGER dbo.anotar ON dbo.v INSTEAD OF INSERT AS INSERT dbo.diario SELECT id FROM inserted",
+            "CREATE TRIGGER dbo.editar ON dbo.v INSTEAD OF UPDATE AS SELECT 1",
+            "ALTER VIEW dbo.v AS SELECT id FROM dbo.t", "CREATE OR ALTER VIEW dbo.v AS SELECT id FROM dbo.t",
+            "CREATE USER leitor WITHOUT LOGIN", "GRANT SELECT ON dbo.v TO leitor",
+            "EXEC sp_addextendedproperty 'Desc', 'v', 'SCHEMA', 'dbo', 'VIEW', 'v'",
+            "EXEC sp_addextendedproperty 'Desc', 'a', 'SCHEMA', 'dbo', 'TRIGGER', 'anotar'",
+            "EXEC sp_addextendedproperty 'Desc', 'e', 'SCHEMA', 'dbo', 'TRIGGER', 'editar'"] {
+            rodar(sql).unwrap_or_else(|erro| panic!("{sql}: {erro}"));
+        }
+        e.auth.grant("master", "leitor", Some("dbo.anotar"), cassql_auth::Permission::Control, false).unwrap();
+        let permissoes = || ["dbo.v", "dbo.anotar"].map(|nome| e.auth.has_permissions("master", PermClass::Object, nome));
+        let props = "SELECT major_id, CAST(value AS varchar(10)) FROM sys.extended_properties ORDER BY major_id";
+        let gatilhos = "SELECT name, object_id FROM sys.triggers ORDER BY object_id";
+        let visao = "SELECT OBJECT_ID('dbo.v')";
+        let antes = rodar(props).unwrap().rows;
+        let ids = rodar(gatilhos).unwrap().rows;
+        let id_visao = rodar(visao).unwrap().rows;
+        assert_eq!(antes.len(), 3);
+        assert_eq!(ids.len(), 2);
+        assert_eq!(permissoes(), [true; 2]);
+
+        let trava = dir.join("catalog_meta.json.tmp");
+        std::fs::create_dir(&trava).unwrap();
+        let erro = rodar("DROP VIEW dbo.v");
+        std::fs::remove_dir(&trava).unwrap();
+        assert!(erro.is_err());
+        assert_eq!(rodar(gatilhos).unwrap().rows, ids);
+        assert_eq!(rodar(props).unwrap().rows, antes);
+        assert_eq!(rodar(visao).unwrap().rows, id_visao);
+        assert_eq!(permissoes(), [true; 2]);
+
+        rodar("BEGIN TRAN; DROP VIEW dbo.v").unwrap();
+        assert!(rodar(gatilhos).unwrap().rows.is_empty());
+        assert!(rodar(props).unwrap().rows.is_empty());
+        assert_eq!(permissoes(), [false; 2]);
+        rodar("ROLLBACK; INSERT dbo.v VALUES (1)").unwrap();
+        assert_eq!(rodar("SELECT id FROM dbo.diario").unwrap().rows, [["1"]]);
+        assert_eq!(rodar(gatilhos).unwrap().rows, ids);
+        assert_eq!(rodar(props).unwrap().rows, antes);
+        assert_eq!(permissoes(), [true; 2]);
+        rodar("DROP VIEW dbo.v").unwrap();
+        rodar("CREATE VIEW dbo.v AS SELECT id FROM dbo.t").unwrap();
+        assert!(rodar(gatilhos).unwrap().rows.is_empty());
+        assert!(rodar(props).unwrap().rows.is_empty());
+        assert_eq!(permissoes(), [false; 2]);
+        drop(e);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn corr_criar_visao_nao_reativa_gatilho_orfao_de_catalogo_antigo() {
+        let dir = temp_engine_dir("orfao_visao_gatilho");
+        let mut e = Engine::open(dir.clone()).unwrap();
+        e.execute("CREATE TABLE dbo.t (id int); CREATE TABLE dbo.diario (id int)").unwrap();
+        e.execute("CREATE VIEW dbo.v AS SELECT id FROM dbo.t").unwrap();
+        e.execute("CREATE TRIGGER dbo.anotar ON dbo.v INSTEAD OF INSERT AS INSERT dbo.diario SELECT id FROM inserted").unwrap();
+        e.execute("EXEC sp_addextendedproperty 'Desc', 'a', 'SCHEMA', 'dbo', 'TRIGGER', 'anotar'").unwrap();
+        drop(e);
+
+        let arquivo = dir.join("catalog_meta.json");
+        let mut catalogo: serde_json::Value = serde_json::from_slice(&std::fs::read(&arquivo).unwrap()).unwrap();
+        assert!(catalogo["views"].as_object_mut().unwrap().remove("master.dbo.v").is_some());
+        std::fs::write(&arquivo, serde_json::to_vec(&catalogo).unwrap()).unwrap();
+
+        let mut e = Engine::open(dir.clone()).unwrap();
+        e.execute("CREATE VIEW dbo.v AS SELECT id FROM dbo.t").unwrap();
+        e.execute("INSERT dbo.v VALUES (1)").unwrap();
+        assert!(e.execute("SELECT id FROM dbo.diario").unwrap().rows.is_empty());
+        assert_eq!(e.execute("SELECT id FROM dbo.t").unwrap().rows, [["1"]]);
+        assert_eq!(e.execute("SELECT COUNT(*) FROM sys.triggers").unwrap().rows, [["0"]]);
+        assert_eq!(e.execute("SELECT COUNT(*) FROM sys.extended_properties").unwrap().rows, [["0"]]);
+        drop(e);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// O backup cifrado volta com o certificado citado nele; sem o certificado, nada muda no banco.
     #[test]
     fn corr_backup_cifrado_e_restaurado() {
@@ -10293,6 +12621,44 @@ mod tests {
         e.execute("CREATE CERTIFICATE ce WITH SUBJECT='x'").unwrap();
         assert!(e.execute(&format!("RESTORE DATABASE c FROM DISK = '{full}' WITH REPLACE")).is_err());
         assert_eq!(linhas(&mut e), "2");
+        drop(e);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Tipos e propriedades estendidas vão no backup completo e no de log, com outro nome de banco e com `REPLACE`.
+    #[test]
+    fn corr_backup_leva_tipos_e_propriedades() {
+        let dir = temp_engine_dir("bak_tipos");
+        let mut e = Engine::open(dir.clone()).unwrap();
+        let (full, log) = (dir.join("c.bak").display().to_string(), dir.join("c.trn").display().to_string());
+        let mut rodar = |sql: &str| e.execute(sql).unwrap_or_else(|erro| panic!("{sql}: {erro}"));
+        for sql in ["CREATE DATABASE c", "USE c", "CREATE SCHEMA app", "CREATE TABLE dbo.t(id int)", "CREATE TYPE dbo.codigo FROM varchar(10) NOT NULL",
+            "CREATE TYPE dbo.lista AS TABLE (id int)", "CREATE PROCEDURE dbo.p @l dbo.lista READONLY AS SELECT COUNT(*) FROM @l",
+            "EXEC sp_addextendedproperty 'Desc', 'tabela', 'SCHEMA', 'dbo', 'TABLE', 't'",
+            "EXEC sp_addextendedproperty 'Desc', 'coluna', 'SCHEMA', 'dbo', 'TABLE', 't', 'COLUMN', 'id'",
+            "EXEC sp_addextendedproperty 'Desc', 'schema', 'SCHEMA', 'app'"] {
+            rodar(sql);
+        }
+        rodar(&format!("BACKUP DATABASE c TO DISK = '{full}'"));
+        rodar("CREATE TYPE dbo.depois FROM int");
+        rodar("EXEC sp_addextendedproperty 'Depois', 'log'");
+        rodar(&format!("BACKUP LOG c TO DISK = '{log}'"));
+        rodar("USE master");
+        let consulta = "SELECT COUNT(*) FROM sys.extended_properties p WHERE (class = 1 AND major_id = OBJECT_ID('dbo.t')) \
+            OR (class = 3 AND major_id = SCHEMA_ID('app'))";
+        for replace in ["", " WITH REPLACE"] {
+            rodar(&format!("RESTORE DATABASE d FROM DISK = '{full}'{replace}"));
+            rodar("USE d");
+            assert_eq!(rodar(consulta).rows[0][0], "3");
+            assert_eq!(rodar("DECLARE @l dbo.lista; INSERT @l VALUES (1); EXEC dbo.p @l").rows[0][0], "1");
+            assert_eq!(rodar("SELECT COUNT(*) FROM sys.types WHERE name IN ('codigo', 'lista', 'depois')").rows[0][0], "2");
+            rodar("USE master");
+        }
+        rodar(&format!("RESTORE DATABASE d FROM DISK = '{full}' WITH REPLACE, NORECOVERY"));
+        rodar(&format!("RESTORE LOG d FROM DISK = '{log}'"));
+        rodar("USE d");
+        assert_eq!(rodar("SELECT COUNT(*) FROM sys.types WHERE name IN ('codigo', 'lista', 'depois')").rows[0][0], "3");
+        assert_eq!(rodar("SELECT COUNT(*) FROM sys.extended_properties").rows[0][0], "4");
         drop(e);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -12216,6 +14582,180 @@ mod tests {
     }
 
     #[test]
+    fn variaveis_de_tabela_ficam_no_escopo_da_funcao() {
+        let eng = Engine::open(temp_engine_dir("escopo_tabela_funcao")).unwrap();
+        let mut s = eng.new_session();
+        let mut run = |sql| eng.execute_in_session_strict(&mut s, sql).unwrap().rows;
+        run("CREATE TYPE dbo.lista AS TABLE(id int)");
+        run("CREATE FUNCTION dbo.rec(@a dbo.lista READONLY, @n int) RETURNS int AS BEGIN
+            IF @n = 0 RETURN 0; RETURN (SELECT COUNT(*) FROM @a WHERE id <= @n) + dbo.rec(@a, @n - 1); END");
+        run("CREATE FUNCTION dbo.aninhada(@b dbo.lista READONLY, @n int) RETURNS int AS BEGIN RETURN dbo.rec(@b, @n); END");
+        run("CREATE FUNCTION dbo.falha(@b dbo.lista READONLY, @n int) RETURNS int AS BEGIN
+            DECLARE @a TABLE(id int); INSERT @a VALUES (77); SET @n = 99; RETURN (SELECT COUNT(*) FROM @b) / 0; END");
+        run("CREATE FUNCTION dbo.linha(@l dbo.lista READONLY, @n int) RETURNS TABLE AS RETURN
+            (SELECT (SELECT COUNT(*) FROM @l WHERE id <= @n) AS n)");
+        run("CREATE FUNCTION dbo.multi(@l dbo.lista READONLY, @n int) RETURNS @r TABLE(n int) AS BEGIN
+            INSERT @r SELECT (SELECT COUNT(*) FROM @l WHERE id <= @n); RETURN; END");
+        run("DECLARE @a dbo.lista, @b dbo.lista, @n int = 42; INSERT @a VALUES (1),(2),(3); INSERT @b VALUES (5),(6);
+            DECLARE @r TABLE(n int); INSERT @r VALUES (99)");
+        assert_eq!(run("SELECT id, dbo.aninhada(@a,id) FROM @a ORDER BY id"), [["1", "1"], ["2", "3"], ["3", "6"]]);
+        assert_eq!(run("BEGIN TRY SELECT dbo.falha(@b,@n); END TRY BEGIN CATCH
+            SELECT ERROR_NUMBER(), @n, (SELECT SUM(id) FROM @a), (SELECT SUM(id) FROM @b); END CATCH"), [["8134", "42", "6", "11"]]);
+        assert_eq!(run("SELECT a.id, f.n, g.n FROM @a a CROSS APPLY dbo.linha(@a,a.id) f
+            CROSS APPLY dbo.multi(@a,a.id) g ORDER BY a.id"), [["1", "1", "1"], ["2", "2", "2"], ["3", "3", "3"]]);
+        assert_eq!(run("SELECT n FROM @r"), [["99"]]);
+    }
+
+    #[test]
+    fn parametro_de_tabela_da_funcao_e_somente_leitura() {
+        let eng = Engine::open(temp_engine_dir("tabela_funcao_readonly")).unwrap();
+        let mut s = eng.new_session();
+        eng.execute_in_session_strict(&mut s, "CREATE TYPE dbo.lista AS TABLE(id int);
+            DECLARE @l dbo.lista; INSERT @l VALUES (1)").unwrap();
+        for (index, dml) in ["INSERT @p VALUES (2)", "UPDATE a SET id = 2 FROM @p a", "DELETE FROM @p",
+            "MERGE @p AS a USING (VALUES(1)) AS b(id) ON a.id=b.id WHEN MATCHED THEN DELETE;",
+            "DECLARE @q TABLE(id int); INSERT @q OUTPUT inserted.id INTO @p VALUES (2)"].into_iter().enumerate() {
+            let ddl = format!("CREATE FUNCTION dbo.f{index}(@p dbo.lista READONLY) RETURNS int AS BEGIN {dml}; RETURN 0; END");
+            let err = eng.execute_in_session_strict(&mut s, &ddl).unwrap_err();
+            assert!(matches!(err, CasError::Sql { number: 10700, .. }), "{dml}: {err:?}");
+        }
+        assert_eq!(eng.execute_in_session_strict(&mut s, "INSERT @l VALUES (3); SELECT id FROM @l ORDER BY id").unwrap().rows,
+            [["1"], ["3"]]);
+    }
+
+    #[test]
+    fn atribuicao_por_linha_calcula_a_subconsulta_uma_vez() {
+        let mut eng = Engine::open(temp_engine_dir("atribuicao_subconsulta")).unwrap();
+        eng.execute("CREATE TABLE t(id int PRIMARY KEY); INSERT t VALUES (1),(2),(3)").unwrap();
+        let r = eng.execute("DECLARE @x int = 1; SELECT @x = @x + (SELECT COUNT(*) FROM t WHERE id <= @x) FROM t; SELECT @x").unwrap();
+        assert_eq!(r.rows, [["4"]]);
+        let r = eng.execute("DECLARE @y int = 0; UPDATE t SET @y = @y + (SELECT COUNT(*) FROM t WHERE id <= @y + 1); SELECT @y").unwrap();
+        assert_eq!(r.rows, [["3"]]);
+        for (ddl, t) in [("CREATE TABLE #t(id int)", "#t"), ("DECLARE @t TABLE(id int)", "@t")] {
+            let r = eng.execute(&format!("{ddl}; INSERT {t} VALUES (1),(2),(3); DECLARE @y int = 0;
+                UPDATE {t} SET @y = @y + (SELECT COUNT(*) FROM {t} WHERE id <= @y + 1); SELECT @y")).unwrap();
+            assert_eq!(r.rows, [["3"]], "{t}");
+        }
+    }
+
+    #[test]
+    fn subconsulta_com_newid_da_um_valor_por_linha() {
+        let mut eng = Engine::open(temp_engine_dir("subconsulta_newid")).unwrap();
+        eng.execute("CREATE TABLE t(id int); INSERT t VALUES (1),(2),(3); CREATE TABLE g(g uniqueidentifier)").unwrap();
+        for sub in ["(SELECT NEWID())", "(SELECT TOP 1 newid() FROM t)", "(SELECT (SELECT NEWID()))",
+            "(SELECT CRYPT_GEN_RANDOM(16))"] {
+            let r = eng.execute(&format!("SELECT COUNT(DISTINCT v) FROM (SELECT {sub} AS v FROM t) q")).unwrap();
+            assert_eq!(r.rows, [["3"]], "{sub}");
+        }
+        let r = eng.execute("INSERT g SELECT (SELECT NEWID()) FROM t; SELECT COUNT(DISTINCT g) FROM g").unwrap();
+        assert_eq!(r.rows, [["3"]]);
+    }
+
+    #[test]
+    fn mesma_variavel_de_tabela_em_dois_parametros() {
+        let eng = Engine::open(temp_engine_dir("tabela_em_dois_parametros")).unwrap();
+        let mut s = eng.new_session();
+        let mut run = |sql| eng.execute_in_session_strict(&mut s, sql).map(|r| r.rows).unwrap();
+        run("CREATE TYPE dbo.lista AS TABLE(id int); DECLARE @l dbo.lista; INSERT @l VALUES (1),(2)");
+        run("CREATE FUNCTION dbo.f(@a dbo.lista READONLY, @b dbo.lista READONLY) RETURNS int AS BEGIN
+            RETURN (SELECT COUNT(*) FROM @a) * 10 + (SELECT COUNT(*) FROM @b); END");
+        assert_eq!(run("SELECT dbo.f(@l, @l)"), [["22"]]);
+        assert_eq!(run("SELECT COUNT(*) FROM @l"), [["2"]]);
+    }
+
+    #[test]
+    fn funcao_nao_pode_redeclarar_um_parametro_de_tabela() {
+        let eng = Engine::open(temp_engine_dir("parametro_de_tabela_redeclarado")).unwrap();
+        let mut s = eng.new_session();
+        let mut run = |sql| eng.execute_in_session_strict(&mut s, sql).map(|r| r.rows);
+        run("CREATE TYPE dbo.lista AS TABLE(id int); DECLARE @l dbo.lista; INSERT @l VALUES (1)").unwrap();
+        for (ddl, call) in [
+            ("CREATE FUNCTION dbo.f(@p dbo.lista READONLY) RETURNS int AS BEGIN DECLARE @p dbo.lista; RETURN 0; END", "SELECT dbo.f(@l)"),
+            ("CREATE FUNCTION dbo.g(@p dbo.lista READONLY) RETURNS @p TABLE(id int) AS BEGIN RETURN; END", "SELECT id FROM dbo.g(@l)"),
+            ("CREATE FUNCTION dbo.h(@p dbo.lista READONLY, @p dbo.lista READONLY) RETURNS int AS BEGIN RETURN 0; END", "SELECT dbo.h(@l,@l)"),
+        ] {
+            let created = run(ddl);
+            // parâmetro repetido ainda é recusado só na chamada
+            assert_eq!(created.is_ok(), call.contains("dbo.h("), "{call}");
+            let error = created.and_then(|_| run(call)).unwrap_err();
+            assert!(matches!(error, CasError::Sql { number: 134, .. }), "{call}: {error:?}");
+            assert_eq!(run("SELECT id FROM @l").unwrap(), [["1"]]);
+        }
+    }
+
+    #[test]
+    fn update_le_a_tabela_antes_de_gravar_a_primeira_linha() {
+        let mut eng = Engine::open(temp_engine_dir("update_subconsulta_antes_gravacao")).unwrap();
+        let result = eng.execute("CREATE TABLE t(id int PRIMARY KEY, n int); INSERT t VALUES (1,1),(2,2),(3,3);
+            UPDATE t SET n = (SELECT SUM(i.n) FROM t i WHERE i.id <= t.id) + (SELECT SUM(n) FROM t);
+            SELECT n FROM t ORDER BY id").unwrap();
+        assert_eq!(result.rows, [["7"], ["9"], ["12"]]);
+    }
+
+    #[test]
+    fn merge_le_a_tabela_antes_de_gravar_a_primeira_acao() {
+        let mut eng = Engine::open(temp_engine_dir("merge_subconsulta_antes_gravacao")).unwrap();
+        let result = eng.execute("CREATE TABLE t(id int PRIMARY KEY, n int); INSERT t VALUES (1,1),(2,2),(3,3);
+            MERGE t AS a USING (VALUES (2),(4)) AS b(id) ON a.id = b.id
+            WHEN MATCHED THEN DELETE
+            WHEN NOT MATCHED BY TARGET THEN INSERT VALUES (b.id, (SELECT SUM(n) FROM t))
+            WHEN NOT MATCHED BY SOURCE AND a.id = 3 THEN UPDATE SET n = (SELECT SUM(n) FROM t);
+            SELECT id, n FROM t ORDER BY id").unwrap();
+        assert_eq!(result.rows, [["1", "1"], ["3", "6"], ["4", "6"]]);
+    }
+
+    #[test]
+    fn subconsultas_nao_consumem_valores_de_sequencia() {
+        let eng = Engine::open(temp_engine_dir("sequencia_subconsulta")).unwrap();
+        let mut s = eng.new_session();
+        eng.execute_in_session_strict(&mut s, "CREATE SEQUENCE dbo.s START WITH 10").unwrap();
+        for sql in ["SELECT (SELECT NEXT VALUE FOR dbo.s)",
+            "SELECT * FROM (SELECT NEXT VALUE FOR dbo.s AS n) t",
+            "WITH t AS (SELECT NEXT VALUE FOR dbo.s AS n) SELECT n FROM t"] {
+            let error = eng.execute_in_session_strict(&mut s, sql).unwrap_err();
+            assert!(matches!(error, CasError::Sql { number: 11719, .. }), "{sql}: {error:?}");
+        }
+        assert_eq!(eng.execute_in_session_strict(&mut s, "SELECT NEXT VALUE FOR dbo.s").unwrap().rows, [["10"]]);
+    }
+
+    #[test]
+    fn subconsultas_em_gatilho_visao_e_cte_usam_o_escopo_correto() {
+        let mut eng = Engine::open(temp_engine_dir("subconsulta_modulos")).unwrap();
+        eng.execute("CREATE TABLE t(id int PRIMARY KEY); INSERT t VALUES (1),(2),(3); CREATE TABLE audit(n int)").unwrap();
+        eng.execute("CREATE FUNCTION dbo.fn_ate(@id int) RETURNS int AS BEGIN
+            RETURN (SELECT COUNT(*) FROM t WHERE id <= @id); END").unwrap();
+        eng.execute("CREATE VIEW dbo.v AS SELECT id, dbo.fn_ate(id) AS n FROM t").unwrap();
+        let r = eng.execute("WITH c AS (SELECT id, n FROM dbo.v) SELECT id, n, dbo.fn_ate(id) FROM c ORDER BY id").unwrap();
+        assert_eq!(r.rows, [["1", "1", "1"], ["2", "2", "2"], ["3", "3", "3"]]);
+        eng.execute("CREATE TRIGGER dbo.tr ON t AFTER DELETE AS BEGIN
+            INSERT audit SELECT (SELECT COUNT(*) FROM deleted) * 10 + (SELECT COUNT(*) FROM t); END").unwrap();
+        let r = eng.execute("DELETE FROM t WHERE id < (SELECT MAX(id) FROM t); SELECT n FROM audit").unwrap();
+        assert_eq!(r.rows, [["21"]]);
+    }
+
+    #[test]
+    fn subconsulta_rele_cte_correlacionada_no_apply() {
+        let mut eng = Engine::open(temp_engine_dir("subconsulta_cte_apply")).unwrap();
+        let r = eng.execute("CREATE TABLE t(id int PRIMARY KEY); INSERT t VALUES (1),(2),(3);
+            SELECT o.id, a.n FROM t o CROSS APPLY
+            (WITH c AS (SELECT o.id AS n) SELECT (SELECT n FROM c) AS n) a ORDER BY o.id").unwrap();
+        assert_eq!(r.rows, [["1", "1"], ["2", "2"], ["3", "3"]]);
+        let r = eng.execute("SELECT o.id, (WITH c AS (SELECT o.id AS n) SELECT (SELECT n FROM c)) FROM t o ORDER BY o.id").unwrap();
+        assert_eq!(r.rows, [["1", "1"], ["2", "2"], ["3", "3"]]);
+    }
+
+    #[test]
+    fn visao_com_funcao_nao_herda_cte_da_consulta() {
+        let mut eng = Engine::open(temp_engine_dir("visao_escopo_cte")).unwrap();
+        eng.execute("CREATE TABLE t(id int PRIMARY KEY); INSERT t VALUES (1),(2),(3)").unwrap();
+        eng.execute("CREATE FUNCTION dbo.fn_ate(@id int) RETURNS int AS BEGIN
+            RETURN (SELECT COUNT(*) FROM t WHERE id <= @id); END").unwrap();
+        eng.execute("CREATE VIEW dbo.v AS SELECT id, dbo.fn_ate(id) AS n FROM t").unwrap();
+        let r = eng.execute("WITH t AS (SELECT 99 AS id) SELECT v.id, v.n FROM dbo.v v CROSS JOIN t ORDER BY v.id").unwrap();
+        assert_eq!(r.rows, [["1", "1"], ["2", "2"], ["3", "3"]]);
+    }
+
+    #[test]
     fn test_stored_procedures_output_params_try_catch_udfs_sequences_and_triggers() {
         let dir = temp_engine_dir("proc_triggers");
         let mut eng = Engine::open(dir.clone()).unwrap();
@@ -13436,7 +15976,7 @@ mod tests {
                 [["1", "1"], ["2", "2"]]);
             let saida = format!("DECLARE @saida TABLE(v tinyint); MERGE {tabela} t USING (SELECT 1 AS id) s ON t.id=s.id \
                 WHEN MATCHED THEN UPDATE SET v=300 OUTPUT inserted.v INTO @saida;");
-            assert_eq!(classify_error(&e.execute_in_session_strict(&mut s, &saida).unwrap_err()).0, 8115);
+            assert_eq!(classify_error(&e.execute_in_session_strict(&mut s, &saida).unwrap_err()).0, 220);
             assert_eq!(e.execute_in_session_strict(&mut s, &format!("SELECT * FROM {tabela} ORDER BY id")).unwrap().rows,
                 [["1", "1"], ["2", "2"]]);
             e.close_session(&mut s);

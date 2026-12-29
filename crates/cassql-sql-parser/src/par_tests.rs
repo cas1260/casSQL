@@ -236,6 +236,11 @@ const SYNTAX: &[&str] = &[
     "ALTER SCHEMA s TRANSFER dbo.t",
     "CREATE TYPE dbo.tp FROM varchar(10) NOT NULL",
     "CREATE TYPE dbo.tp FROM int",
+    "CREATE TYPE dbo.Ponto EXTERNAL NAME Exemplo.[Exemplo.Ponto]",
+    "CREATE TYPE dbo.Ponto EXTERNAL NAME Exemplo",
+    "SELECT dbo.t.p, p.Deslocado(2).X, dbo.Ponto::De(1, 2).Y FROM dbo.t",
+    "UPDATE dbo.t SET p.X = 2, p.Mover(1)",
+    "SET @p.X = 2; SET @p.Mover(1)",
     "CREATE TYPE dbo.tvp AS TABLE (a int NOT NULL, b varchar(10), PRIMARY KEY (a))",
     "CREATE LOGIN l WITH PASSWORD = 'x', DEFAULT_DATABASE = d, CHECK_POLICY = OFF",
     "CREATE LOGIN l WITH PASSWORD = 'x' MUST_CHANGE, CHECK_EXPIRATION = ON",
@@ -872,14 +877,11 @@ fn ledger_ligado_e_recusado() {
         "CREATE TABLE t (id int) WITH (LEDGER = ON (APPEND_ONLY = ON))",
         "CREATE TABLE t (id int) WITH (SYSTEM_VERSIONING = ON, LEDGER = ON)",
         "CREATE TABLE t (id int) WITH LEDGER = ON",
-        "CREATE DATABASE d WITH LEDGER = ON",
     ] {
         let statements = parse_sql(sql).unwrap();
-        assert!(matches!(&statements[0], Statement::Throw {
-            error_number: Some(Expr::Literal(Literal::Int(40000))),
-            message: Some(Expr::Literal(Literal::String(message))), ..
-        } if message.contains("LEDGER = ON")), "{sql}: {statements:?}");
+        assert!(matches!(&statements[0], Statement::CreateTable { ledger: Some(_), .. }), "{sql}: {statements:?}");
     }
+    assert!(matches!(&parse_sql("CREATE DATABASE d WITH LEDGER = ON").unwrap()[0], Statement::CreateDatabase { ledger: true, .. }));
     assert!(matches!(&parse_sql("CREATE TABLE ledger (ledger int) WITH (LEDGER = OFF)").unwrap()[0], Statement::CreateTable { .. }));
     assert!(matches!(&parse_sql("CREATE DATABASE ledger WITH LEDGER = OFF").unwrap()[0], Statement::CreateDatabase { .. }));
 }

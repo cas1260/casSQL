@@ -6,7 +6,7 @@ use crate::tokens::{
     TYPE_DATETIMEOFFSET, TYPE_DATETIM4, TYPE_DATETIMN, TYPE_DECIMALN, TYPE_FLT4, TYPE_FLT8,
     TYPE_FLTN, TYPE_GUID, TYPE_INT1, TYPE_INT2, TYPE_INT4, TYPE_INT8, TYPE_INTN, TYPE_MONEY,
     TYPE_MONEY4, TYPE_MONEYN, TYPE_NCHAR, TYPE_NULL, TYPE_NUMERICN, TYPE_NVARCHAR, TYPE_SSVARIANT,
-    TYPE_JSON, TYPE_TIME, TYPE_VECTOR, TYPE_XML,
+    TYPE_JSON, TYPE_TIME, TYPE_UDT, TYPE_VECTOR, TYPE_XML,
 };
 use cassql_core::{CasError, CasResult, IsolationLevel};
 use cassql_types::{SqlType, SqlValue};
@@ -365,6 +365,47 @@ impl<'a> WireReader<'a> {
             out.extend_from_slice(chunk);
         }
         Ok(Some(out))
+    }
+
+    fn read_udt_name(&mut self) -> CasResult<String> {
+        let length = usize::from(self.read_u8()?);
+        let raw = self.read_bytes(length * 2)?;
+        let units = raw.as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes);
+        let name = char::decode_utf16(units).collect::<Result<String, _>>().map_err(|_| CasError::Protocol("Nome UDT inválido.".into()))?;
+        if length > 128 || name.contains('\0') { return Err(CasError::Protocol("Nome UDT inválido.".into())); }
+        Ok(name)
+    }
+
+    /// TYPE_INFO de UDT em RPC: banco, schema e nome.
+    fn read_udt_type(&mut self) -> CasResult<cassql_types::ClrUdtType> {
+        let database = self.read_udt_name()?;
+        let schema = self.read_udt_name()?;
+        let name = self.read_udt_name()?;
+        if name.is_empty() { return Err(CasError::Protocol("Nome UDT ausente.".into())); }
+        Ok(cassql_types::ClrUdtType { database, schema, name, assembly_qualified_name: String::new(), maximum: -1, byte_ordered: false })
+    }
+
+    fn read_udt_plp(&mut self) -> CasResult<SqlValue> {
+        const UNKNOWN: u64 = u64::MAX - 1;
+        let total = self.read_u64_le()?;
+        if total == u64::MAX { return Ok(SqlValue::Null); }
+        if total != UNKNOWN && total > 64 * 1024 * 1024 - 32 {
+            return Err(CasError::Protocol("O valor UDT excede o limite CLR.".into()));
+        }
+        let mut bytes = Vec::new();
+        loop {
+            let size = self.read_u32_le()? as usize;
+            if size == 0 { break; }
+            let length = bytes.len().saturating_add(size);
+            if length > 64 * 1024 * 1024 - 32 || length as u64 > total {
+                return Err(CasError::Protocol("Tamanho PLP inválido no parâmetro UDT.".into()));
+            }
+            bytes.extend_from_slice(self.read_bytes(size)?);
+        }
+        if total != UNKNOWN && bytes.len() as u64 != total {
+            return Err(CasError::Protocol("Tamanho PLP inválido no parâmetro UDT.".into()));
+        }
+        Ok(SqlValue::Bytes(bytes))
     }
 }
 
@@ -860,6 +901,10 @@ fn decode_typed_param(reader: &mut WireReader<'_>) -> CasResult<(SqlType, SqlVal
             };
             Ok((sql_type, val))
         }
+        TYPE_UDT => {
+            let ty = reader.read_udt_type()?;
+            Ok((SqlType::ClrUdt(Box::new(ty)), reader.read_udt_plp()?))
+        }
         // TYP: XMLTYPE (0xF1): schema-present byte (+ db/owner/collection when 1), then PLP UTF-16LE.
         TYPE_XML => {
             if reader.read_u8()? != 0 {
@@ -965,7 +1010,7 @@ fn decode_typed_param(reader: &mut WireReader<'_>) -> CasResult<(SqlType, SqlVal
 /// CAT2: TDS TVP type id (MS-TDS 2.2.5.5.5.5).
 const TYPE_TVP: u8 = 0xF3;
 /// CAT2: prefix of the byte blob that carries decoded TVP rows to the executor.
-/// Layout: magic, u16 ncols (LE), then per row `0x01` + ncols cells, `0x00` end; cell = flag(0 null/1 value) + u32 len + UTF-8 text.
+/// Layout: magic, u16 ncols (LE), per CLR column `0x02` + u16 index + database, schema, name (u16 len + UTF-8; its cells are raw bytes), then per row `0x01` + ncols cells, `0x00` end; cell = flag(0 null/1 value) + u32 len + UTF-8 text.
 /// ponytail: cells travel as text (`to_string_repr`); the executor converts them to the table type column types.
 pub const TVP_MAGIC: &[u8] = b"\x01CASTVP\x01";
 
@@ -1002,13 +1047,22 @@ fn decode_tvp_param(reader: &mut WireReader<'_>) -> CasResult<(SqlType, SqlValue
     }
     blob.extend_from_slice(&ncols.to_le_bytes());
     let mut col_infos: Vec<Vec<u8>> = Vec::with_capacity(ncols as usize);
-    for _ in 0..ncols {
+    for index in 0..ncols {
         let _user_type = reader.read_u32_le()?;
         let _flags = reader.read_u16_le()?;
         let tid = reader.read_u8()?;
-        let n = tvp_type_info_len(tid)?;
         let mut ti = vec![tid];
-        ti.extend_from_slice(reader.read_bytes(n)?);
+        if tid == TYPE_UDT {
+            let ty = reader.read_udt_type()?;
+            blob.push(2);
+            blob.extend_from_slice(&index.to_le_bytes());
+            for part in [ty.database, ty.schema, ty.name] {
+                blob.extend_from_slice(&(part.len() as u16).to_le_bytes());
+                blob.extend_from_slice(part.as_bytes());
+            }
+        } else {
+            ti.extend_from_slice(reader.read_bytes(tvp_type_info_len(tid)?)?);
+        }
         let _col_name = reader.read_b_varchar()?;
         col_infos.push(ti);
     }
@@ -1038,6 +1092,17 @@ fn decode_tvp_param(reader: &mut WireReader<'_>) -> CasResult<(SqlType, SqlValue
             0x01 => {
                 blob.push(1);
                 for ti in &col_infos {
+                    if ti[0] == TYPE_UDT {
+                        match reader.read_udt_plp()? {
+                            SqlValue::Bytes(bytes) => {
+                                blob.push(1);
+                                blob.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                                blob.extend_from_slice(&bytes);
+                            }
+                            _ => blob.extend_from_slice(&[0; 5]),
+                        }
+                        continue;
+                    }
                     // Decode the cell with the regular typed-value decoder: prefix the column type info
                     // to the remaining bytes, then advance by what the value itself consumed.
                     let rest = &reader.buf[reader.pos..];
@@ -1170,7 +1235,14 @@ pub fn encode_rpc_request(req: &RpcRequest) -> Vec<u8> {
             buf.extend_from_slice(&u.to_le_bytes());
         }
         buf.push(param.status_flags);
-        encode_type_info(&mut buf, &param.sql_type);
+        if let SqlType::ClrUdt(ty) = &param.sql_type {
+            buf.push(TYPE_UDT);
+            crate::tokens::push_b_varchar(&mut buf, &ty.database);
+            crate::tokens::push_b_varchar(&mut buf, &ty.schema);
+            crate::tokens::push_b_varchar(&mut buf, &ty.name);
+        } else {
+            encode_type_info(&mut buf, &param.sql_type);
+        }
         encode_typed_value(&mut buf, &param.sql_type, &param.value);
     }
     buf

@@ -1,7 +1,8 @@
+use std::sync::Arc;
 use crate::eval::{
     apply_assign_op, eval_bool, eval_expr, expr_group_collation, expr_key, parse_sql_type_str,
     resolve_object_with_synonym, sql_type_to_string, sql_value_cmp, sql_value_eq_for_grouping,
-    sql_value_group_key, sql_value_group_key_multi, ColumnBinding, RowContext,
+    sql_value_group_key, sql_value_group_key_multi, ColumnBinding, RowContext, UnicodeText, unicode_sql_type, unicode_type,
 };
 use crate::{procedural, CteMap, Engine, ResultSet, SessionState, TypedColumn};
 use cassql_catalog::{query_system_view, ColumnMeta, TableMeta};
@@ -261,6 +262,11 @@ pub struct RelTable {
     pub bindings: Vec<ColumnBinding>,
     pub typed_cols: Vec<TypedColumn>,
     pub rows: Vec<Vec<SqlValue>>,
+    hidden: Vec<usize>,
+}
+
+fn clr_binding(ty: &SqlType) -> Option<Arc<cassql_types::ClrUdtType>> {
+    if let SqlType::ClrUdt(ty) = ty { Some(Arc::new((**ty).clone())) } else { None }
 }
 
 impl RelTable {
@@ -278,19 +284,23 @@ impl RelTable {
             .map(|c| ColumnBinding {
                 table_alias: alias.clone(),
                 column_name: c.name.clone(),
+                unicode: unicode_sql_type(&c.sql_type), clr_type: clr_binding(&c.sql_type),
             })
             .collect();
         Self {
             bindings,
             typed_cols: rs.columns,
             rows: rs.rows,
+            hidden: Vec::new(),
         }
     }
 
     pub fn apply_alias(&mut self, alias: &TableAlias) {
+        let mut names = alias.columns.iter();
         for (i, b) in self.bindings.iter_mut().enumerate() {
             b.table_alias = Some(alias.name.clone());
-            if let Some(col_rename) = alias.columns.get(i) {
+            if self.hidden.contains(&i) { continue; }
+            if let Some(col_rename) = names.next() {
                 b.column_name = col_rename.clone();
                 if let Some(tc) = self.typed_cols.get_mut(i) {
                     tc.name = col_rename.clone();
@@ -314,6 +324,7 @@ pub fn execute_query_top(
     query: &Query,
     outer_ctes: &CteMap,
 ) -> CasResult<QueryExecOutcome> {
+    let _binary_text_scope = crate::eval::BinaryTextScope::enter();
     let _subq_scope = crate::eval::SubqScope::enter();
     let mut ctes = outer_ctes.clone();
     eval_ctes(engine, session, &query.ctes, &mut ctes, None, query.max_recursion)?;
@@ -372,6 +383,10 @@ pub fn execute_query_with_outer(
     outer_ctes: &CteMap,
     outer_row: Option<&RowContext<'_>>,
 ) -> CasResult<ResultSet> {
+    // CTEs locais podem conter valores diferentes para cada linha externa.
+    let correlated_ctes = outer_row.is_some() && !query.ctes.is_empty();
+    let _isolated = correlated_ctes.then(crate::eval::SubqIsolated::enter);
+    let _scope = correlated_ctes.then(crate::eval::SubqScope::enter);
     let mut ctes = outer_ctes.clone();
     eval_ctes(engine, session, &query.ctes, &mut ctes, outer_row, query.max_recursion)?;
     let mut rs = execute_query_body(engine, session, query, &ctes, outer_row)?;
@@ -656,7 +671,7 @@ fn pad_set_values(rs: &mut ResultSet, col: usize, t: &SqlType) {
     for row in rs.rows.iter_mut() {
         match (row.get_mut(col), t) {
             (Some(SqlValue::String(s)), SqlType::Char { len } | SqlType::NChar { len }) => {
-                let n = s.chars().count();
+                let n = if matches!(t, SqlType::NChar { .. }) { cassql_types::convert::utf16_len(s) } else { s.chars().count() };
                 if n < *len {
                     s.push_str(&" ".repeat(*len - n));
                 }
@@ -696,7 +711,16 @@ fn untyped_null_cols(body: &SetExpr, ncols: usize) -> Vec<bool> {
 /// do ramo menor são completados); variant / xml are left alone. O tipo vem do TIPO declarado de cada ramo, não dos dados:
 /// ramo vazio ou só com `NULL` e tipado (`int`, `decimal(5,2)`, `date`...) converte os valores do outro ramo (ou dá
 /// 245/241/8114/8169) e dita a escala do decimal. `l_nulo`/`r_nulo` marcam o literal `NULL` sem tipo, que toma o tipo do outro.
-fn unify_set_columns(l: &mut ResultSet, r: &mut ResultSet, l_nulo: &[bool], r_nulo: &[bool]) -> CasResult<()> {
+fn coerce_udt_set_column(engine: &Engine, session: &SessionState, result: &mut ResultSet, index: usize,
+    ty: &cassql_types::ClrUdtType) -> CasResult<()> {
+    let mut values: Vec<_> = result.rows.iter_mut().map(|row| std::mem::replace(&mut row[index], SqlValue::Null)).collect();
+    crate::clr::coerce_udt_rows(engine, session, ty, &mut values)?;
+    for (row, value) in result.rows.iter_mut().zip(values) { row[index] = value; }
+    result.columns[index].sql_type = SqlType::ClrUdt(Box::new(ty.clone()));
+    Ok(())
+}
+
+fn unify_set_columns(engine: &Engine, session: &SessionState, l: &mut ResultSet, r: &mut ResultSet, l_nulo: &[bool], r_nulo: &[bool]) -> CasResult<()> {
     use cassql_types::{cast, higher_precedence};
     let is_text = |t: &SqlType| matches!(t, SqlType::Char { .. } | SqlType::VarChar { .. } | SqlType::NChar { .. } | SqlType::NVarChar { .. });
     let is_opaque = |t: &SqlType| matches!(t, SqlType::SqlVariant | SqlType::Xml | SqlType::RowVersion | SqlType::Binary { .. } | SqlType::VarBinary { .. });
@@ -710,6 +734,19 @@ fn unify_set_columns(l: &mut ResultSet, r: &mut ResultSet, l_nulo: &[bool], r_nu
         }
         if rn && !ln {
             r.columns[i].sql_type = lt;
+            continue;
+        }
+        if matches!(lt, SqlType::ClrUdt(_)) || matches!(rt, SqlType::ClrUdt(_)) {
+            match (&lt, &rt) {
+                (SqlType::ClrUdt(_), SqlType::ClrUdt(_)) if lt == rt => (),
+                (SqlType::ClrUdt(ty), SqlType::Binary { .. } | SqlType::VarBinary { .. }) => {
+                    coerce_udt_set_column(engine, session, r, i, ty)?;
+                }
+                (SqlType::Binary { .. } | SqlType::VarBinary { .. }, SqlType::ClrUdt(ty)) => {
+                    coerce_udt_set_column(engine, session, l, i, ty)?;
+                }
+                _ => return Err(crate::eval::udt_mismatch()),
+            }
             continue;
         }
         // ramo SEM linhas e com o tipo-reserva `nvarchar(max)` (expressão calculada de tipo desconhecido: `0x01`,
@@ -888,9 +925,17 @@ fn execute_set_expr(
             };
             let mut rows = Vec::with_capacity(rows_exprs.len());
             let mut col_count = 0usize;
+            let mut udt_columns = Vec::new();
+            let has_clr_types = cassql_catalog::has_clr_types();
             for r_exprs in rows_exprs {
                 let mut vals = Vec::with_capacity(r_exprs.len());
-                for e in r_exprs {
+                for (index, e) in r_exprs.iter().enumerate() {
+                    if has_clr_types && udt_columns.get(index).is_none_or(Option::is_none) {
+                        if let Some(ty) = crate::eval::udt_expr_type(engine, session, &empty_row, e)? {
+                            if index >= udt_columns.len() { udt_columns.resize_with(index + 1, || None); }
+                            udt_columns[index] = Some(SqlType::ClrUdt(Box::new(ty)));
+                        }
+                    }
                     vals.push(eval_expr(engine, session, e, &empty_row, ctes, None)?);
                 }
                 col_count = col_count.max(vals.len());
@@ -898,7 +943,8 @@ fn execute_set_expr(
             }
             let columns: Vec<TypedColumn> = (0..col_count)
                 .map(|i| {
-                    let sql_type = infer_column_type_from_rows(&rows, i, SqlType::SqlVariant);
+                    let sql_type = udt_columns.get_mut(i).and_then(Option::take)
+                        .unwrap_or_else(|| infer_column_type_from_rows(&rows, i, SqlType::SqlVariant));
                     // `VALUES (1), (2.5)`: o tipo vem da 1ª linha (int) e o 2,5 chegava como 2.
                     let sql_type = match sql_type {
                         SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::BigInt => promote_int_column(&rows, i, sql_type, true),
@@ -929,9 +975,14 @@ fn execute_set_expr(
                 });
             }
             let (l_nulo, r_nulo) = (untyped_null_cols(left, lrs.columns.len()), untyped_null_cols(right, rrs.columns.len()));
-            unify_set_columns(&mut lrs, &mut rrs, &l_nulo, &r_nulo)?;
+            unify_set_columns(engine, session, &mut lrs, &mut rrs, &l_nulo, &r_nulo)?;
             let collation = session.collation;
             let columns = lrs.columns;
+            if !matches!(op, SetOperator::UnionAll) {
+                for ty in columns.iter().filter_map(|col| clr_binding(&col.sql_type)) {
+                    crate::eval::check_udt_order(Some(&ty), "DISTINCT")?;
+                }
+            }
             let rows = match op {
                 SetOperator::UnionAll => {
                     let mut out = lrs.rows;
@@ -995,8 +1046,10 @@ fn exec_select_var_assign(
     outer_row: Option<&RowContext<'_>>,
 ) -> CasResult<usize> {
     // `SELECT @v = MAX(x), @n = COUNT(*) FROM t`: run as a normal aggregate select, then assign from its rows.
+    let known = crate::clr::aggregate_names(engine);
+    let is_aggregate = |name: &ObjectName| is_query_aggregate(name, &session.current_db, &known);
     let has_agg = sel.projection.iter().any(|i| match i {
-        SelectItem::VarAssign { expr, .. } => expr_contains_aggregate(expr),
+        SelectItem::VarAssign { expr, .. } => expr_contains_aggregate(expr, &is_aggregate),
         _ => false,
     }) || !sel.group_by.is_empty();
     if has_agg {
@@ -1013,6 +1066,14 @@ fn exec_select_var_assign(
             })
             .collect();
         let rs = execute_select(engine, session, &sel2, ctes, outer_row, &[], None)?;
+        for (item, column) in sel.projection.iter().zip(&rs.columns) {
+            if let (SelectItem::VarAssign { variable, .. }, SqlType::ClrUdt(source)) = (item, &column.sql_type) {
+                crate::procedural::check_clr_variable_assignment(session, variable, source)?;
+            }
+            if let SelectItem::VarAssign { variable, .. } = item {
+                crate::procedural::check_binary_var_assignment(session, &variable.to_ascii_lowercase(), || crate::eval::unicode_sql_type(&column.sql_type))?;
+            }
+        }
         for row in &rs.rows {
             for (idx, item) in sel.projection.iter().enumerate() {
                 if let SelectItem::VarAssign { variable, op, .. } = item {
@@ -1020,6 +1081,7 @@ fn exec_select_var_assign(
                     let key = variable.to_ascii_lowercase();
                     let cur = session.variables.get(&key).cloned().unwrap_or(SqlValue::Null);
                     let next = apply_assign_op(&cur, *op, &rhs)?;
+                    let next = crate::procedural::coerce_var_assignment(engine, session, &key, next)?;
                     session.variables.insert(key, next);
                 }
             }
@@ -1027,6 +1089,16 @@ fn exec_select_var_assign(
         return Ok(rs.rows.len());
     }
     let base = eval_from_and_where(engine, session, &sel.from, sel.where_clause.as_ref(), ctes, outer_row)?;
+    if cassql_catalog::has_clr_types() {
+        let ctx = RowContext { columns: base.bindings.clone(), values: Vec::new(), outer: outer_row };
+        for item in &sel.projection {
+            if let SelectItem::VarAssign { variable, expr, .. } = item {
+                if let Some(source) = crate::eval::udt_expr_type(engine, session, &ctx, expr)? {
+                    crate::procedural::check_clr_variable_assignment(session, variable, &source)?;
+                }
+            }
+        }
+    }
     let mut matched = 0usize;
     for row_vals in &base.rows {
         matched += 1;
@@ -1039,12 +1111,14 @@ fn exec_select_var_assign(
             if let SelectItem::VarAssign { variable, op, expr } = item {
                 let rhs = eval_expr(engine, session, expr, &rctx, ctes, None)?;
                 let key = variable.to_ascii_lowercase();
+                crate::procedural::check_binary_var_assignment(session, &key, || crate::eval::unicode_expr(engine, session, &rctx, ctes, expr))?;
                 let cur = session
                     .variables
                     .get(&key)
                     .cloned()
                     .unwrap_or(SqlValue::Null);
                 let next = apply_assign_op(&cur, *op, &rhs)?;
+                let next = crate::procedural::coerce_var_assignment(engine, session, &key, next)?;
                 session.variables.insert(key, next);
                 session.effects += 1;
             }
@@ -1091,6 +1165,7 @@ fn eval_from_with_reservation(
             bindings: Vec::new(),
             typed_cols: Vec::new(),
             rows: if keep { vec![Vec::new()] } else { Vec::new() },
+            hidden: Vec::new(),
         });
     }
 
@@ -1099,37 +1174,19 @@ fn eval_from_with_reservation(
         if let TableFactor::Table { name, alias, hints } = &from[0].relation {
             if let Some(reservation) = Reservation::new(session, hints)? {
                 let mut filtered = false;
-                let mut rel = eval_named_table(engine, session, name, alias.as_ref(), ctes, outer_row,
+                let mut rel = eval_named_table(engine, session, (name, alias.as_ref(), hints), ctes, outer_row,
                     Some((reservation, where_clause, queue, false)), &mut filtered)?;
                 if !filtered {
-                    if let Some(expr) = where_clause {
-                        let mut rows = Vec::new();
-                        for row in rel.rows {
-                            let context = RowContext { columns: rel.bindings.clone(), values: row.clone(), outer: outer_row };
-                            if eval_bool(engine, session, expr, &context, ctes, None)? { rows.push(row); }
-                        }
-                        rel.rows = rows;
-                    }
+                    if let Some(expr) = where_clause { filter_udt_where(engine, session, &mut rel, expr, ctes, outer_row)?; }
                 }
                 return Ok(rel);
             }
             if let Some(where_expr) = where_clause {
                 if let Some(mut seek_rel) =
-                    try_index_seek_table(engine, session, name, alias.as_ref(), where_expr, ctes, outer_row)?
+                    try_index_seek_table(engine, session, (name, alias.as_ref(), hints), where_expr, ctes, outer_row)?
                 {
                     // Apply full WHERE clause to filter any residual predicates
-                    let mut filtered = Vec::new();
-                    for r in seek_rel.rows {
-                        let rctx = RowContext {
-                            columns: seek_rel.bindings.clone(),
-                            values: r.clone(),
-                            outer: outer_row,
-                        };
-                        if eval_bool(engine, session, where_expr, &rctx, ctes, None)? {
-                            filtered.push(r);
-                        }
-                    }
-                    seek_rel.rows = filtered;
+                    filter_udt_where(engine, session, &mut seek_rel, where_expr, ctes, outer_row)?;
                     return Ok(seek_rel);
                 }
             }
@@ -1143,21 +1200,64 @@ fn eval_from_with_reservation(
     }
 
     if let Some(wc) = where_clause {
-        let mut filtered = Vec::new();
-        for r in combined.rows {
-            let rctx = RowContext {
-                columns: combined.bindings.clone(),
-                values: r.clone(),
-                outer: outer_row,
-            };
-            if eval_bool(engine, session, wc, &rctx, ctes, None)? {
-                filtered.push(r);
+        let plan = if let Expr::Binary { left, op: BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, right } = wc {
+            let simple = |expr: &Expr| matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Literal(_) | Expr::Variable(_));
+            (if simple(right) { crate::clr::batch_function(engine, session, left) } else { None })
+                .or_else(|| if matches!(left.as_ref(), Expr::Literal(_)) { crate::clr::batch_function(engine, session, right) } else { None })
+        } else { crate::clr::batch_function(engine, session, wc) };
+        if let Some((call, function)) = plan.filter(|_| combined.rows.len() > 1) {
+            let key = expr_key(call);
+            let mut filtered = Vec::new();
+            let mut rows = combined.rows.into_iter();
+            loop {
+                let block: Vec<_> = rows.by_ref().take(cassql_platform::clr_host::CLR_BLOCK).collect();
+                if block.is_empty() { break; }
+                let (values, error) = crate::clr::batch_values(engine, session, (call, &function), &combined.bindings,
+                    block.iter().map(|row| (row, None)), ctes, outer_row)?;
+                for (row, value) in block.into_iter().zip(values) {
+                    let ctx = RowContext { columns: combined.bindings.clone(), values: row, outer: outer_row };
+                    if eval_bool(engine, session, wc, &ctx, ctes, Some(&HashMap::from([(key.clone(), value)])))? { filtered.push(ctx.values); }
+                }
+                if let Some(error) = error { return Err(error); }
             }
+            combined.rows = filtered;
+            return Ok(combined);
         }
-        combined.rows = filtered;
+        filter_udt_where(engine, session, &mut combined, wc, ctes, outer_row)?;
     }
 
     Ok(combined)
+}
+
+fn filter_udt_where(engine: &Engine, session: &mut SessionState, rel: &mut RelTable, predicate: &Expr,
+    ctes: &CteMap, outer: Option<&RowContext<'_>>) -> CasResult<()> {
+    let mut context = RowContext { columns: rel.bindings.clone(), values: Vec::new(), outer };
+    let candidate = match predicate {
+        Expr::Binary { left, op: BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, right }
+            if matches!(right.as_ref(), Expr::Literal(_) | Expr::Variable(_)) => left.as_ref(),
+        Expr::Binary { left, op: BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, right }
+            if matches!(left.as_ref(), Expr::Literal(_) | Expr::Variable(_)) => right.as_ref(),
+        _ => predicate,
+    };
+    let batch = rel.rows.len() > 1 && crate::eval::udt_projection(engine, session, &context, candidate)?.is_some();
+    let mut rows = std::mem::take(&mut rel.rows).into_iter();
+    if batch {
+        loop {
+            let mut block: Vec<_> = rows.by_ref().take(cassql_platform::clr_host::CLR_BLOCK).map(|row| (row, HashMap::new())).collect();
+            if block.is_empty() { break; }
+            crate::eval::batch_udt_projection(engine, session, candidate, &rel.bindings, &mut block, ctes, outer)?;
+            for (values, overrides) in block {
+                context.values = values;
+                if eval_bool(engine, session, predicate, &context, ctes, Some(&overrides))? { rel.rows.push(std::mem::take(&mut context.values)); }
+            }
+        }
+    } else {
+        for values in rows {
+            context.values = values;
+            if eval_bool(engine, session, predicate, &context, ctes, None)? { rel.rows.push(std::mem::take(&mut context.values)); }
+        }
+    }
+    Ok(())
 }
 
 /// Checks if a single-table scan can use a B-Tree Index Seek for `WHERE col = literal`
@@ -1165,13 +1265,12 @@ fn eval_from_with_reservation(
 fn try_index_seek_table(
     engine: &Engine,
     session: &mut SessionState,
-    name: &ObjectName,
-    alias: Option<&TableAlias>,
+    (name, alias, hints): (&ObjectName, Option<&TableAlias>, &[String]),
     where_expr: &Expr,
     ctes: &CteMap,
     outer_row: Option<&RowContext<'_>>,
 ) -> CasResult<Option<RelTable>> {
-    if cassql_core::det::current().is_some() {
+    if crate::replica_read(session) {
         return Ok(None);
     }
     let raw_name = name.name();
@@ -1189,7 +1288,7 @@ fn try_index_seek_table(
     let meta = {
         let cat = engine.catalog.lock().unwrap();
         let (db, schema, tbl_name) = resolve_object_with_synonym(&cat, &session.current_db, name);
-        match cat.get_table_in_db(&db, &schema, &tbl_name) {
+        match cat.get_table_in_db(&db, &schema, &tbl_name).filter(|table| !table.internal) {
             Some(meta) if !cat.storage_ref().list_table_indexes(&meta.storage_key).is_empty() => meta.clone(),
             _ => return Ok(None),
         }
@@ -1202,6 +1301,9 @@ fn try_index_seek_table(
 
     let raw_rows: Vec<Vec<u8>> = {
         let mut cat = engine.catalog.lock().unwrap();
+        let Some(current) = cat.get_table_in_db(&meta.database, &meta.schema, &meta.name)
+            .filter(|current| current.storage_key == meta.storage_key) else { return Ok(None); };
+        check_index_access(current, name, hints)?;
         // RT: com outra transacao ativa na tabela a varredura (committed_scan) cuida da visibilidade; o seek leria nao confirmado.
         // Conferência, busca e leitura ficam sob a mesma trava: toda escrita passa pelo catálogo e registra o undo nele.
         if engine.txn.lock().unwrap().others_changed(session.current_txn, &meta.storage_key) {
@@ -1228,7 +1330,7 @@ fn try_index_seek_table(
                         .columns
                         .iter()
                         .find(|c| c.name.eq_ignore_ascii_case(idx_col))
-                        .map(|c| parse_sql_type_str(&c.type_name));
+                        .map(|c| c.sql_type(parse_sql_type_str));
                     let family_ok = match (lit_val, &col_ty) {
                         (_, None) => false,
                         (SqlValue::String(_), Some(t)) => matches!(
@@ -1246,7 +1348,8 @@ fn try_index_seek_table(
                     }
                     let found = match lit_val {
                         // A coluna calculada sem PERSISTED é recalculada na leitura, e o valor pode não ser o gravado na linha.
-                        SqlValue::String(_) if session.collation != Collation::default() || (meta.columns[place].computed_expr.is_some() && !meta.columns[place].is_persisted) => continue,
+                        _ if meta.columns[place].computed_expr.is_some() && !meta.columns[place].is_persisted => continue,
+                        SqlValue::String(_) if session.collation != Collation::default() => continue,
                         SqlValue::String(_) => storage.index_text_rows(&idx.name, lit_val),
                         _ => storage.index_seek(&idx.name, std::slice::from_ref(lit_val)).map(Some),
                     };
@@ -1407,6 +1510,7 @@ fn eval_apply_join(
 ) -> CasResult<RelTable> {
     let mut out_bindings = left.bindings.clone();
     let mut out_typed = left.typed_cols.clone();
+    let mut hidden = left.hidden.clone();
     let mut right_meta_set = false;
     let mut right_col_count = 0usize;
     let mut out_rows = Vec::new();
@@ -1420,6 +1524,7 @@ fn eval_apply_join(
         let rrel = eval_table_factor(engine, session, right_factor, ctes, Some(&lctx))?;
         if !right_meta_set {
             right_col_count = rrel.bindings.len();
+            hidden.extend(rrel.hidden.iter().map(|i| i + left.bindings.len()));
             out_bindings.extend(rrel.bindings.clone());
             out_typed.extend(rrel.typed_cols.clone().into_iter().map(|mut c| {
                 if is_outer {
@@ -1453,6 +1558,7 @@ fn eval_apply_join(
         };
         match eval_table_factor(engine, session, right_factor, ctes, Some(&empty)) {
             Ok(rrel) => {
+                hidden.extend(rrel.hidden.iter().map(|i| i + left.bindings.len()));
                 out_bindings.extend(rrel.bindings);
                 out_typed.extend(rrel.typed_cols);
             }
@@ -1465,10 +1571,13 @@ fn eval_apply_join(
         bindings: out_bindings,
         typed_cols: out_typed,
         rows: out_rows,
+        hidden,
     })
 }
 
 fn cross_join_tables(engine: &Engine, session: &SessionState, left: RelTable, right: RelTable) -> CasResult<RelTable> {
+    let mut hidden = left.hidden;
+    hidden.extend(right.hidden.iter().map(|i| i + left.bindings.len()));
     let mut bindings = left.bindings;
     bindings.extend(right.bindings);
     let mut typed_cols = left.typed_cols;
@@ -1487,6 +1596,7 @@ fn cross_join_tables(engine: &Engine, session: &SessionState, left: RelTable, ri
         bindings,
         typed_cols,
         rows,
+        hidden,
     })
 }
 
@@ -1568,6 +1678,7 @@ fn eval_join(
         bindings: pair.columns,
         typed_cols,
         rows,
+        hidden: left.hidden.into_iter().chain(right.hidden.into_iter().map(|i| i + left_len)).collect(),
     })
 }
 
@@ -1609,6 +1720,15 @@ fn join_keys(
             let Some((left_key, right_key)) = extract_equi_join_keys(part, &left.bindings, &right.bindings) else {
                 continue;
             };
+            let context = |rel: &RelTable| RowContext { columns: rel.bindings.clone(), values: Vec::new(), outer: outer_row };
+            let left_udt = crate::eval::udt_expr_type(engine, session, &context(left), &left_key)?;
+            let right_udt = crate::eval::udt_expr_type(engine, session, &context(right), &right_key)?;
+            if let Some(ty) = left_udt.as_ref().or(right_udt.as_ref()) {
+                if !ty.byte_ordered { return Err(crate::eval::udt_comparison_error(ty, BinOp::Eq)); }
+                if left_udt.is_some() && right_udt.is_some() && left_udt != right_udt { return Err(crate::eval::udt_mismatch()); }
+                // Uma chave física só representa o comparador SQL se os dois lados forem do mesmo UDT.
+                if left_udt != right_udt { continue; }
+            }
             let mut values = |rel: &RelTable, key: &Expr| -> CasResult<Option<Vec<SqlValue>>> {
                 let mut row = RowContext { columns: rel.bindings.clone(), values: Vec::new(), outer: outer_row };
                 let mut out = Vec::with_capacity(rel.rows.len());
@@ -1742,6 +1862,8 @@ pub(crate) struct OutsidePairs {
 }
 
 impl OutsidePairs {
+    pub(crate) fn bindings(&self) -> &[ColumnBinding] { &self.rel.bindings }
+
     pub(crate) fn new(
         engine: &Engine,
         session: &mut SessionState,
@@ -1779,6 +1901,14 @@ impl OutsidePairs {
         }
         let mut key = None;
         if let Some((left, right)) = both.iter().find_map(|part| extract_equi_join_keys(part, target, &rel.bindings)) {
+            let left_ctx = RowContext { columns: target.to_vec(), values: Vec::new(), outer: None };
+            let lty = crate::eval::udt_expr_type(engine, session, &left_ctx, &left)?;
+            let rty = crate::eval::udt_expr_type(engine, session, &row(&rel, Vec::new()), &right)?;
+            if let Some(ty) = lty.as_ref().or(rty.as_ref()) {
+                if !ty.byte_ordered { return Err(crate::eval::udt_comparison_error(ty, BinOp::Eq)); }
+                if lty.is_some() && rty.is_some() && lty != rty { return Err(crate::eval::udt_mismatch()); }
+                if lty != rty { return Ok(Self { rel, own, both, key, seen: Default::default() }); }
+            }
             let mut map = RowsByKey::new();
             for (i, values) in rel.rows.iter().enumerate() {
                 let value = eval_expr(engine, session, &right, &row(&rel, values.clone()), ctes, None)?;
@@ -1960,7 +2090,7 @@ fn eval_factor_with_reservation(
         }
         TableFactor::Table { name, alias, hints } => {
             let reservation = Reservation::new(session, hints)?.map(|request| (request, condition, None, true));
-            eval_named_table(engine, session, name, alias.as_ref(), ctes, outer_row, reservation, &mut false)
+            eval_named_table(engine, session, (name, alias.as_ref(), hints), ctes, outer_row, reservation, &mut false)
         }
     }
 }
@@ -2002,9 +2132,11 @@ fn eval_table_function(
         let items = cassql_funcs::string_funcs::generate_series(&eval_args)?;
         let big = items.first().is_some_and(|v| matches!(v, SqlValue::I64(_)));
         let mut rel = RelTable {
+            hidden: Vec::new(),
             bindings: vec![ColumnBinding {
                 table_alias: Some(table_alias),
                 column_name: "value".into(),
+                unicode: UnicodeText::None, clr_type: None,
             }],
             typed_cols: vec![TypedColumn {
                 name: "value".into(),
@@ -2032,6 +2164,7 @@ fn eval_table_function(
         let mut bindings = vec![ColumnBinding {
             table_alias: Some(table_alias.clone()),
             column_name: "value".into(),
+            unicode: UnicodeText::None, clr_type: None,
         }];
         let mut typed_cols = vec![TypedColumn {
             name: "value".into(),
@@ -2039,10 +2172,11 @@ fn eval_table_function(
             nullable: false,
         }];
         if with_ord {
-            bindings.push(ColumnBinding { table_alias: Some(table_alias), column_name: "ordinal".into() });
+            bindings.push(ColumnBinding { table_alias: Some(table_alias), column_name: "ordinal".into(), unicode: UnicodeText::None, clr_type: None, });
             typed_cols.push(TypedColumn { name: "ordinal".into(), sql_type: SqlType::BigInt, nullable: false });
         }
         let mut rel = RelTable {
+            hidden: Vec::new(),
             bindings,
             typed_cols,
             rows: items
@@ -2082,9 +2216,10 @@ fn eval_table_function(
             )
         };
         let mut rel = RelTable {
+            hidden: Vec::new(),
             bindings: cols
                 .iter()
-                .map(|(n, _)| ColumnBinding { table_alias: Some(table_alias.clone()), column_name: (*n).into() })
+                .map(|(n, _)| ColumnBinding { table_alias: Some(table_alias.clone()), column_name: (*n).into(), unicode: UnicodeText::None, clr_type: None, })
                 .collect(),
             typed_cols: cols
                 .iter()
@@ -2114,18 +2249,22 @@ fn eval_table_function(
         });
         let rows_oj = openjson(doc, path_opt.as_deref())?;
         let mut rel = RelTable {
+            hidden: Vec::new(),
             bindings: vec![
                 ColumnBinding {
                     table_alias: Some(table_alias.clone()),
                     column_name: "key".into(),
+                    unicode: UnicodeText::Bounded, clr_type: None,
                 },
                 ColumnBinding {
                     table_alias: Some(table_alias.clone()),
                     column_name: "value".into(),
+                    unicode: UnicodeText::Max, clr_type: None,
                 },
                 ColumnBinding {
                     table_alias: Some(table_alias),
                     column_name: "type".into(),
+                    unicode: UnicodeText::None, clr_type: None,
                 },
             ],
             typed_cols: vec![
@@ -2200,14 +2339,36 @@ fn eval_table_function(
 
     // System table-valued functions (`sys.fn_helpcollations()`, `sys.dm_exec_sql_text(..)`, ...)
     if name.schema().is_none_or(|s| s.eq_ignore_ascii_case("sys")) {
-        if let Some((cols, rows)) = cassql_catalog::query_system_tvf(name.name()) {
+        if let Some((cols, mut rows)) = cassql_catalog::query_system_tvf(name.name()) {
+            let builtin_permissions = upper == "FN_BUILTIN_PERMISSIONS";
+            if builtin_permissions {
+                let [class] = eval_args.as_slice() else {
+                    let (number, message) = if eval_args.is_empty() {
+                        (313, "An insufficient number of arguments were supplied for the procedure or function sys.fn_builtin_permissions.")
+                    } else {
+                        (8144, "Procedure or function sys.fn_builtin_permissions has too many arguments specified.")
+                    };
+                    return Err(CasError::Sql { number, message: message.into() });
+                };
+                if !class.is_null() {
+                    let class = class.to_string_repr();
+                    let class = class.trim_end_matches(' ');
+                    if !class.is_empty() {
+                        rows.retain(|row| matches!(&row[0], SqlValue::String(value) if value.eq_ignore_ascii_case(class)));
+                    }
+                }
+            }
             let typed_cols = cols
                 .iter()
                 .enumerate()
                 .map(|(i, c)| TypedColumn {
                     name: c.clone(),
-                    sql_type: infer_column_type_from_rows(&rows, i, SqlType::NVarChar { max: Some(4000) }),
-                    nullable: true,
+                    sql_type: if builtin_permissions {
+                        if c == "type" { SqlType::VarChar { max: Some(4) } } else { SqlType::NVarChar { max: Some(60) } }
+                    } else {
+                        infer_column_type_from_rows(&rows, i, SqlType::NVarChar { max: Some(4000) })
+                    },
+                    nullable: !builtin_permissions || i >= 3,
                 })
                 .collect();
             let mut rel = RelTable::from_result_set(ResultSet { columns: typed_cols, rows }, Some(table_alias));
@@ -2226,8 +2387,15 @@ fn eval_table_function(
         cat.get_function_in_db(&db, &schema, name.name()).cloned()
     };
     if let Some(udf) = udf_opt {
-        let rs = crate::sec::in_module(engine, session, &udf.database, &udf.definition_sql, |s| {
-            procedural::exec_table_udf(engine, s, &udf, &eval_args)
+        if udf.external.is_some() {
+            crate::clr::local_only()?;
+            crate::sec::authorize_clr_call(engine, session, (&udf.database, &udf.schema, &udf.name), cassql_auth::Permission::Select)?;
+        }
+        crate::clr::check_argument_types(engine, session, &rctx, args.iter().map(Some), &udf.database, &udf.params)?;
+        let rs = procedural::with_table_args(engine, session, &udf, |i| args.get(i), &eval_args, |session| {
+            crate::sec::in_module(engine, session, &udf.database, &udf.definition_sql, |s| {
+                procedural::exec_table_udf(engine, s, &udf, &eval_args)
+            })
         })?;
         let mut rel = RelTable::from_result_set(rs, Some(table_alias));
         if let Some(a) = alias {
@@ -2246,8 +2414,7 @@ fn eval_table_function(
 fn eval_named_table(
     engine: &Engine,
     session: &mut SessionState,
-    name: &ObjectName,
-    alias: Option<&TableAlias>,
+    (name, alias, hints): (&ObjectName, Option<&TableAlias>, &[String]),
     ctes: &CteMap,
     outer_row: Option<&RowContext<'_>>,
     reservation: Option<(Reservation, Option<&Expr>, Option<QueueRead<'_>>, bool)>,
@@ -2273,6 +2440,7 @@ fn eval_named_table(
     if name.parts.len() == 1 {
         let lower = raw_name.to_ascii_lowercase();
         if let Some((meta, rows)) = session.temp_tables.get(&lower).cloned() {
+            if meta.columns.iter().any(|col| col.clr_type.is_some()) { crate::clr::udt_local_only()?; }
             let mut rel = build_rel_table_from_values(&meta, rows, Some(default_alias));
             if let Some(a) = alias {
                 rel.apply_alias(a);
@@ -2352,7 +2520,17 @@ fn eval_named_table(
         }
         if schema.eq_ignore_ascii_case("sys") {
             let db_ctx = name.database().unwrap_or(&session.current_db);
-            if let Some(mut rs) = query_live_dmv_or_security_view(engine, session, db_ctx, raw_name) {
+            if raw_name.eq_ignore_ascii_case("dm_exec_query_stats") && !crate::sec::sees_all_sessions(engine, session) {
+                return Err(CasError::Sql { number: 300, message: "VIEW SERVER STATE permission was denied on object 'server', database 'master'.".into() });
+            }
+            if let Some(rs) = crate::ledger::system_view(engine, session, db_ctx, raw_name)? {
+                let mut rel = RelTable::from_result_set(rs, Some(default_alias));
+                if let Some(a) = alias { rel.apply_alias(a); }
+                return Ok(rel);
+            }
+            let clr = crate::clr::view(engine, session, db_ctx, &raw_name.to_ascii_lowercase())?;
+            if let Some(mut rs) = clr.or_else(|| crate::broker::activation_view(engine, session, raw_name))
+                .or_else(|| query_live_dmv_or_security_view(engine, session, db_ctx, raw_name)) {
                 // sem VIEW SERVER STATE só a própria sessão (Learn, sys.dm_exec_sessions, Permissions)
                 if matches!(
                     raw_name.to_ascii_lowercase().as_str(),
@@ -2379,10 +2557,16 @@ fn eval_named_table(
         // 4. Catalog system views (`sys.*`, `INFORMATION_SCHEMA.*`)
         if cassql_catalog::is_system_view(schema, raw_name) {
             let db_ctx = name.database().unwrap_or(&session.current_db).to_string();
+            let broker = if schema.eq_ignore_ascii_case("sys") {
+                crate::broker::conversation_view(engine, session, &db_ctx, &raw_name.to_ascii_lowercase())?
+            } else { None };
             let cat = engine.catalog.lock().unwrap();
-            if let Some((cols, mut rows)) = query_system_view(&cat, &db_ctx, schema, raw_name) {
+            if let Some((cols, mut rows)) = broker.or_else(|| query_system_view(&cat, &db_ctx, schema, raw_name)) {
                 crate::sec::filter_metadata_rows(engine, session, &cat, &db_ctx, (schema, raw_name), &cols, &mut rows);
                 crate::sec::fill_database_owner(engine, raw_name, &cols, &mut rows);
+                drop(cat);
+                let parameters = schema.eq_ignore_ascii_case("sys") && (raw_name.eq_ignore_ascii_case("parameters") || raw_name.eq_ignore_ascii_case("all_parameters"));
+                if parameters { crate::clr::parameter_defaults(engine, session, &db_ctx, &mut rows)?; }
                 cat_shift_datetimes_to_local(&mut rows); // CAT
                 let typed_cols = cols
                     .iter()
@@ -2405,6 +2589,7 @@ fn eval_named_table(
                             SqlType::NVarChar { max: Some(10) }
                         } else if lc.ends_with("_id")
                             || lc == "id"
+                            || lc == "ledger_view_column_type"
                             // ponytail: colunas numéricas de catálogo que o SMO converte em enum (int); views vazias não têm linha para inferir.
                             || matches!(lc.as_str(), "rank" | "type" | "state" | "class" | "status" | "level" | "position" | "partition_number" | "procedure_number") // CAT2: numbered_procedures
                             || lc.ends_with("_type")
@@ -2415,7 +2600,8 @@ fn eval_named_table(
                         } else {
                             SqlType::NVarChar { max: None }
                         };
-                        let sql_type = infer_column_type_from_rows(&rows, i, fallback);
+                        let sql_type = if parameters && lc == "default_value" { SqlType::SqlVariant }
+                            else { crate::broker::view_column_type(raw_name, &lc).unwrap_or_else(|| infer_column_type_from_rows(&rows, i, fallback)) };
                         TypedColumn {
                             name: c.clone(),
                             sql_type,
@@ -2446,7 +2632,7 @@ fn eval_named_table(
     let source = {
         let cat = engine.catalog.lock().unwrap();
         let (db, schema, obj_name) = resolve_object_with_synonym(&cat, &session.current_db, name);
-        if let Some(tbl) = cat.get_table_in_db(&db, &schema, &obj_name) {
+        if let Some(tbl) = cat.get_table_in_db(&db, &schema, &obj_name).filter(|table| !table.internal) {
             // RT: nome de 3 partes em banco RESTORING/OFFLINE/SUSPECT (927/942/926).
             if !db.eq_ignore_ascii_case(&session.current_db) {
                 if let Some(d) = cat.get_database(&db) {
@@ -2487,6 +2673,8 @@ fn eval_named_table(
             // o corpo vale no banco da view, e a cadeia de propriedade dela não alcança os outros
             // ponytail: confere todas as colunas do corpo; quem só tem SELECT em algumas, na tabela de outro banco, recebe 230
             // mesmo sem pedir as demais.
+            let _cache = crate::eval::SubqIsolated::enter();
+            let _scope = crate::eval::SubqScope::enter();
             let rs = crate::sec::in_module(engine, session, &view_db, "", |s| {
                 let pre = crate::eval::preprocess_sql_with_catalog(engine, s, &def_sql);
                 let stmts = parse_sql(&pre)?;
@@ -2497,7 +2685,7 @@ fn eval_named_table(
                     });
                 };
                 crate::sec::check_select_query(engine, s, &view_q)?;
-                execute_query_with_outer(engine, s, &view_q, ctes, outer_row)
+                execute_query_with_outer(engine, s, &view_q, &CteMap::new(), None)
             })?;
             let mut rel = RelTable::from_result_set(rs, Some(default_alias));
             if let Some(a) = alias {
@@ -2507,19 +2695,37 @@ fn eval_named_table(
         }
         CatalogSource::Table(meta) => {
             if let Some((request, predicate, queue, joined)) = reservation {
-                let (rel, applied) = reserved_table(engine, session, &meta, alias, predicate, ctes, outer_row, request, queue, joined)?;
+                let (rel, applied) = reserved_table(engine, session, &meta, (name, alias, hints), predicate, ctes, outer_row, request, queue, joined)?;
                 *filtered = applied;
                 return Ok(rel);
             }
             // Acquire IS lock if inside an explicit transaction
-            if let Some(tid) = session.current_txn.filter(|_| cassql_core::det::current().is_none()) {
+            if let Some(tid) = session.current_txn.filter(|_| !crate::replica_read(session)) {
                 crate::lock_wait(engine, session, tid, LockResource::Table(meta.storage_key.clone()), LockMode::IntentShared)?;
             }
             // RT: leitura READ COMMITTED (esconde nao confirmado de outras transacoes).
-            let raw_rows = crate::committed_scan(engine, session, &meta.storage_key)?;
+            let raw_rows = crate::scan_with_index_access(engine, session, &meta.storage_key, |table| check_index_access(table, name, hints))?;
             build_rel_table_from_raw(engine, session, &meta, raw_rows, alias, ctes, outer_row)
         }
     }
+}
+
+fn check_index_access(table: &TableMeta, name: &ObjectName, hints: &[String]) -> CasResult<()> {
+    for hint in hints {
+        let disabled = if let Some(name) = hint.strip_prefix("INDEX=") {
+            table.indexes.iter().find(|index| index.is_disabled && index.name.eq_ignore_ascii_case(name))
+        } else if let Some(id) = hint.strip_prefix("INDEX#").and_then(|id| id.parse::<i32>().ok()) {
+            table.indexes.iter().find(|index| index.is_disabled && index.index_id == id)
+        } else {
+            None
+        };
+        if let Some(index) = disabled {
+            return Err(CasError::Sql { number: 315, message: format!(
+                "Index \"{}\" on table \"{}\" (specified in the FROM clause) is disabled or resides in a filegroup which is not online.",
+                index.name, name.full_name()) });
+        }
+    }
+    crate::check_clustered_access(table)
 }
 
 fn has_hint(hints: &[String], option: &str) -> bool {
@@ -2562,7 +2768,8 @@ pub(crate) fn query_reserves_rows(query: &Query) -> bool {
 
 fn reservation_expr(expr: &Expr) -> bool {
     match expr {
-        Expr::Exists { subquery, .. } | Expr::Subquery(subquery) => query_reserves_rows(subquery),
+        Expr::Exists { subquery, .. } => query_reserves_rows(subquery),
+        Expr::Subquery(subquery) => query_reserves_rows(subquery),
         Expr::InSubquery { expr, subquery, .. } | Expr::QuantifiedCompare { left: expr, subquery, .. } =>
             reservation_expr(expr) || query_reserves_rows(subquery),
         Expr::Unary { expr, .. } | Expr::Collate { expr, .. } | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => reservation_expr(expr),
@@ -2625,13 +2832,13 @@ impl Reservation {
 
 #[allow(clippy::too_many_arguments)]
 fn reserved_table(
-    engine: &Engine, session: &mut SessionState, meta: &TableMeta, alias: Option<&TableAlias>, predicate: Option<&Expr>,
+    engine: &Engine, session: &mut SessionState, meta: &TableMeta, (name, alias, hints): (&ObjectName, Option<&TableAlias>, &[String]), predicate: Option<&Expr>,
     ctes: &CteMap, outer: Option<&RowContext<'_>>, request: Reservation, queue: Option<QueueRead<'_>>, joined: bool,
 ) -> CasResult<(RelTable, bool)> {
     let alias_name = alias.map_or(meta.name.as_str(), |a| &a.name);
     let bindings = meta.columns.iter().enumerate().map(|(i, c)| ColumnBinding {
         table_alias: Some(alias_name.to_string()),
-        column_name: alias.and_then(|a| a.columns.get(i)).unwrap_or(&c.name).clone(),
+        column_name: alias.and_then(|a| a.columns.get(i)).unwrap_or(&c.name).clone(), unicode: unicode_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new),
     }).collect::<Vec<_>>();
     let mut filters = Vec::new();
     if let Some(predicate) = predicate { and_parts(predicate, &mut filters); }
@@ -2645,13 +2852,17 @@ fn reserved_table(
         // ponytail: sem busca por chave exata, trava a tabela para cobrir fantasmas. Faixas exigem espera cancelável.
         crate::lock_wait(engine, session, request.tid, table, request.row)?;
         let previous = std::mem::replace(&mut session.isolation_level, level);
-        let rows = crate::committed_scan(engine, session, &meta.storage_key);
+        let rows = crate::scan_with_index_access(engine, session, &meta.storage_key, |table| check_index_access(table, name, hints));
         session.isolation_level = previous;
         let rows = rows?;
         return build_rel_table_from_raw(engine, session, meta, rows, alias, ctes, outer).map(|rel| (rel, false));
     }
     let intent = if request.row == LockMode::Shared { LockMode::IntentShared } else { LockMode::IntentExclusive };
     crate::lock_wait(engine, session, request.tid, table, intent)?;
+    {
+        let cat = engine.catalog.lock().unwrap();
+        if let Some(current) = cat.find_table_by_storage_key(&meta.storage_key) { check_index_access(current, name, hints)?; }
+    }
     for key in keys { crate::lock_wait(engine, session, request.tid, key, request.row)?; }
     if crate::sec::permissions_changed(engine, session, &meta.database) {
         return Err(CasError::Sql { number: crate::STALE_TABLE, message: "As permissões mudaram enquanto a leitura esperava. Repita o comando.".into() });
@@ -2741,6 +2952,7 @@ fn reserve_keys(
         let Expr::Binary { left, op: BinOp::Eq, right } = filter else { continue };
         for (column, other) in [(left, right), (right, left)] {
             let Some(i) = index_of(column) else { continue };
+            if meta.columns[i].clr_type.is_some() { continue; }
             let value = match other.as_ref() {
                 Expr::Literal(lit) => lit.to_sql_value(),
                 Expr::Variable(n) if !n.starts_with("@@") => {
@@ -2791,6 +3003,7 @@ fn build_rel_table_from_values(
         .map(|c| ColumnBinding {
             table_alias: table_alias.clone(),
             column_name: c.name.clone(),
+            unicode: unicode_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new),
         })
         .collect();
     let typed_cols = meta
@@ -2798,7 +3011,7 @@ fn build_rel_table_from_values(
         .iter()
         .map(|c| TypedColumn {
             name: c.name.clone(),
-            sql_type: parse_sql_type_str(&c.type_name),
+            sql_type: c.sql_type(parse_sql_type_str),
             nullable: c.nullable,
         })
         .collect();
@@ -2806,6 +3019,7 @@ fn build_rel_table_from_values(
         bindings,
         typed_cols,
         rows,
+        hidden: meta.columns.iter().enumerate().filter_map(|(i, col)| meta.column_hidden(&col.name).then_some(i)).collect(),
     }
 }
 
@@ -2818,6 +3032,7 @@ fn build_rel_table_from_raw(
     ctes: &CteMap,
     outer_row: Option<&RowContext<'_>>,
 ) -> CasResult<RelTable> {
+    if meta.columns.iter().any(|col| col.clr_type.is_some()) { crate::clr::udt_local_only()?; }
     let table_alias = alias
         .map(|a| a.name.clone())
         .unwrap_or_else(|| meta.name.clone());
@@ -2827,6 +3042,7 @@ fn build_rel_table_from_raw(
         .map(|c| ColumnBinding {
             table_alias: Some(table_alias.clone()),
             column_name: c.name.clone(),
+            unicode: unicode_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new),
         })
         .collect();
     let typed_cols: Vec<TypedColumn> = meta
@@ -2834,7 +3050,7 @@ fn build_rel_table_from_raw(
         .iter()
         .map(|c| TypedColumn {
             name: c.name.clone(),
-            sql_type: parse_sql_type_str(&c.type_name),
+            sql_type: c.sql_type(parse_sql_type_str),
             nullable: c.nullable,
         })
         .collect();
@@ -2871,7 +3087,7 @@ fn build_rel_table_from_raw(
 
     let mut rows = Vec::with_capacity(raw_rows.len());
     for raw in raw_rows {
-        let mut vals: Vec<SqlValue> = serde_json::from_slice(&raw).unwrap_or_default();
+        let mut vals = crate::ledger::decode_row(meta, &raw)?;
         if vals.len() < meta.columns.len() {
             vals.resize(meta.columns.len(), SqlValue::Null);
         }
@@ -2892,7 +3108,7 @@ fn build_rel_table_from_raw(
                 match crate::sec::in_table_db(session, meta, |s| eval_expr(engine, s, cexpr, &rctx, ctes, None)) {
                     Ok(v) => {
                         if let Some(slot) = vals.get_mut(*idx) {
-                            *slot = v;
+                            *slot = crate::ledger::computed_value(&meta.columns[*idx], v)?;
                         }
                     }
                     Err(e) if crate::is_wait_error(&e) => return Err(e),
@@ -2907,6 +3123,7 @@ fn build_rel_table_from_raw(
         bindings,
         typed_cols,
         rows,
+        hidden: meta.columns.iter().enumerate().filter_map(|(i, col)| meta.column_hidden(&col.name).then_some(i)).collect(),
     };
     if let Some(a) = alias {
         rel.apply_alias(a);
@@ -3471,6 +3688,7 @@ fn query_live_dmv_or_security_view(
                     "remote proc trans" => 542,
                     "c2 audit mode" => 544,
                     "index create memory (kb)" => 1505,
+                    "clr strict security" => 1587,
                     "priority boost" => 1517,
                     "remote login timeout (s)" => 1519,
                     "remote query timeout (s)" => 1520,
@@ -3932,7 +4150,9 @@ pub fn string_table_to_result_set(cols: Vec<String>, rows: Vec<Vec<String>>) -> 
 /// antes do WHERE, e a agregação sem GROUP BY gera uma linha: nelas `WHERE 1 = 0` não impede que o corpo seja avaliado.
 pub(crate) fn simple_view_columns(engine: &Engine, session: &mut SessionState, q: &Query) -> CasResult<Option<ResultSet>> {
     let Some((sel, base)) = simple_view(q) else { return Ok(None) };
-    let aggregate = sel.projection.iter().any(|i| matches!(i, SelectItem::Expr { expr, .. } if expr_contains_aggregate(expr)));
+    let known = crate::clr::aggregate_names(engine);
+    let aggregate = sel.projection.iter().any(|i| matches!(i, SelectItem::Expr { expr, .. }
+        if expr_contains_aggregate(expr, &|name| is_query_aggregate(name, &session.current_db, &known))));
     if aggregate || !q.order_by.is_empty() || q.offset_fetch.is_some() {
         return Ok(None);
     }
@@ -3979,11 +4199,14 @@ fn execute_select(
     order_by: &[OrderByExpr],
     offset_fetch: Option<&cassql_sql_parser::OffsetFetch>,
 ) -> CasResult<ResultSet> {
+    let known = crate::clr::aggregate_names(engine);
+    let db = session.current_db.clone();
+    let is_aggregate = |name: &ObjectName| is_query_aggregate(name, &db, &known);
     let queue = match (&sel.top, sel.from.as_slice()) {
         (Some(top), [from]) if !top.percent && !top.with_ties && from.joins.is_empty()
             && matches!(&from.relation, TableFactor::Table { hints, .. } if has_hint(hints, "READPAST"))
             && offset_fetch.is_none() && !sel.distinct && sel.group_by.is_empty() && sel.having.is_none()
-            && !sel.projection.iter().any(|item| matches!(item, SelectItem::Expr { expr, .. } if expr_contains_aggregate(expr)))
+            && !sel.projection.iter().any(|item| matches!(item, SelectItem::Expr { expr, .. } if expr_contains_aggregate(expr, &is_aggregate)))
             && session.current_txn.is_some() && !cassql_core::det::is_active() => {
             crate::eval_top_limit(engine, session, Some(top), ctes)?.map(|limit| QueueRead { order_by, limit })
         }
@@ -4003,10 +4226,10 @@ fn execute_select(
     let needs_agg = !sel.group_by.is_empty()
         || sel.having.is_some()
         || sel.projection.iter().any(|item| match item {
-            SelectItem::Expr { expr, .. } => expr_contains_aggregate(expr),
+            SelectItem::Expr { expr, .. } => expr_contains_aggregate(expr, &is_aggregate),
             _ => false,
         })
-        || order_by.iter().any(|o| expr_contains_aggregate(&o.expr));
+        || order_by.iter().any(|o| expr_contains_aggregate(&o.expr, &is_aggregate));
 
     if needs_agg && !sel.projection.iter().any(|i| matches!(i, SelectItem::VarAssign { .. })) {
         let mut group_exprs: Vec<&Expr> = Vec::new();
@@ -4017,9 +4240,13 @@ fn execute_select(
                 GroupByExpr::GroupingSets(sets) => group_exprs.extend(sets.iter().flatten()),
             }
         }
+        let context = RowContext { columns: base.bindings.clone(), values: Vec::new(), outer: outer_row };
+        for expr in &group_exprs {
+            crate::eval::check_udt_order(crate::eval::udt_expr_type(engine, session, &context, expr)?.as_ref(), "GROUP BY")?;
+        }
         for item in &sel.projection {
             if let SelectItem::Expr { expr, .. } = item {
-                if let Some(col) = ungrouped_column(expr, &group_exprs, &base.bindings) {
+                if let Some(col) = ungrouped_column(expr, &group_exprs, &base.bindings, &is_aggregate) {
                     return Err(CasError::Sql {
                         number: 8120,
                         message: format!(
@@ -4035,8 +4262,9 @@ fn execute_select(
     // Produce `(row_values, overrides_map)` stream after GROUP BY / HAVING (or pass-through)
     type StageRow = (Vec<SqlValue>, HashMap<String, SqlValue>);
     type StageData = (Vec<ColumnBinding>, Vec<TypedColumn>, Vec<StageRow>);
+    let hidden = &base.hidden;
     let (stage_bindings, stage_typed, mut stage_rows): StageData = if needs_agg {
-        exec_aggregation(engine, session, sel, &base, ctes, outer_row, order_by)?
+        exec_aggregation(engine, session, sel, &base, ctes, outer_row, order_by, &is_aggregate)?
     } else {
         let rows = base
             .rows
@@ -4058,6 +4286,11 @@ fn execute_select(
     }
 
     if !window_exprs.is_empty() {
+        for expr in &window_exprs {
+            if let Expr::Function { name, .. } = expr {
+                if name.parts.len() >= 2 && is_aggregate(name) { crate::clr::reject_over()?; }
+            }
+        }
         eval_window_functions(
             engine,
             session,
@@ -4129,6 +4362,7 @@ fn execute_select(
         match item {
             SelectItem::Wildcard => {
                 for (i, tc) in stage_typed.iter().enumerate() {
+                    if hidden.contains(&i) { continue; }
                     proj_names.push(tc.name.clone());
                     proj_types.push(Some(tc.sql_type.clone()));
                     proj_nullables.push(tc.nullable);
@@ -4145,6 +4379,7 @@ fn execute_select(
                         .unwrap_or(false)
                     {
                         found_any = true;
+                        if hidden.contains(&i) { continue; }
                         let tc = &stage_typed[i];
                         proj_names.push(tc.name.clone());
                         proj_types.push(Some(tc.sql_type.clone()));
@@ -4166,7 +4401,34 @@ fn execute_select(
                 let col_name = alias
                     .clone()
                     .unwrap_or_else(|| infer_expr_column_name(expr));
-                let known_type = infer_known_col_type(expr, &stage_bindings, &stage_typed).or_else(|| match expr {
+                let context = RowContext { columns: stage_bindings.clone(), values: Vec::new(), outer: outer_row };
+                let member_type = crate::eval::udt_projection(engine, session, &context, expr)?.map(|(_, op, name, _, ty)| {
+                    let member = crate::clr::udt_member(engine, session, &ty, op, name)?;
+                    Ok::<_, CasError>(if member.result.1 { SqlType::ClrUdt(Box::new(ty)) } else { crate::clr::member_sql_type(member.result.0) })
+                }).transpose()?;
+                let result_type = if matches!(expr, Expr::Case { .. } | Expr::Subquery(_))
+                    || matches!(expr, Expr::Function { name, .. } if name.parts.len() == 1) {
+                    crate::eval::udt_expr_type(engine, session, &context, expr)?.map(|ty| SqlType::ClrUdt(Box::new(ty)))
+                } else { None };
+                let known_type = member_type.or(result_type).or_else(|| match expr {
+                    Expr::Cast { data_type: cassql_sql_parser::DataType::Custom(name), .. }
+                    | Expr::Convert { data_type: cassql_sql_parser::DataType::Custom(name), .. } =>
+                        crate::clr::find_udt(engine, &session.current_db, name).map(|ty| SqlType::ClrUdt(Box::new(ty))),
+                    _ => None,
+                }).or_else(|| infer_known_col_type(expr, &stage_bindings, &stage_typed)).or_else(|| match expr {
+                    Expr::Function { name, over: None, .. } if name.parts.len() >= 2 => {
+                        let db = name.database().unwrap_or(&session.current_db);
+                        let schema = name.schema().unwrap_or("dbo");
+                        let function = engine.catalog.lock().unwrap().get_function_in_db(db, schema, name.name()).cloned();
+                        if let Some(f) = function.filter(|f| f.kind == cassql_catalog::FunctionKind::Scalar) {
+                            crate::clr::find_named_udt(engine, db, &f.return_type).map(|ty| SqlType::ClrUdt(Box::new(ty)))
+                                .or_else(|| f.external.is_some().then(|| crate::eval::parse_sql_type_str(&f.return_type)))
+                        } else {
+                            let aggregate = crate::clr::find_aggregate(engine, session, name)?;
+                            Some(crate::clr::find_named_udt(engine, db, &aggregate.return_type).map_or_else(
+                                || crate::eval::parse_sql_type_str(&aggregate.return_type), |ty| SqlType::ClrUdt(Box::new(ty))))
+                        }
+                    }
                     Expr::Variable(v) => crate::procedural::declared_var_type(&session.variables, v),
                     _ => None,
                 });
@@ -4227,6 +4489,35 @@ fn execute_select(
         overrides: HashMap<String, SqlValue>,
     }
 
+    if stage_rows.len() > 1 && sel.projection.iter().all(|item| !matches!(item, SelectItem::VarAssign { .. })) {
+        for spec in &proj_specs {
+            if let ProjSpec::Expr(expr) = spec {
+                for block in stage_rows.chunks_mut(cassql_platform::clr_host::CLR_BLOCK) {
+                    crate::eval::batch_udt_projection(engine, session, expr, &stage_bindings, block, ctes, outer_row)?;
+                }
+            }
+        }
+        let mut expressions = proj_specs.iter().filter_map(|spec| match spec { ProjSpec::Expr(expr) => Some(expr), _ => None });
+        if let Some((expression, call, function)) = expressions.next().filter(|_| expressions.next().is_none())
+            .and_then(|expr| crate::clr::projection_batch_function(engine, session, expr).map(|(call, function)| (expr, call, function))) {
+            let key = expr_key(call);
+            let expression_key = expr_key(expression);
+            for block in stage_rows.chunks_mut(cassql_platform::clr_host::CLR_BLOCK) {
+                if block.iter().any(|(_, overrides)| overrides.contains_key(&key)) { continue; }
+                let (values, error) = crate::clr::batch_values(engine, session, (call, &function), &stage_bindings,
+                    block.iter().map(|(row, overrides)| (row, Some(overrides))), ctes, outer_row)?;
+                for ((row, overrides), value) in block.iter_mut().zip(values) {
+                    overrides.insert(key.clone(), value);
+                    if expression_key != key {
+                        let ctx = RowContext { columns: stage_bindings.clone(), values: row.clone(), outer: outer_row };
+                        let value = eval_expr(engine, session, expression, &ctx, ctes, Some(overrides))?;
+                        overrides.insert(expression_key.clone(), value);
+                    }
+                }
+                if let Some(error) = error { return Err(error); }
+            }
+        }
+    }
     let mut projected_rows: Vec<ProjectedRow> = Vec::with_capacity(stage_rows.len());
     for (row_vals, overrides) in stage_rows {
         let rctx = RowContext {
@@ -4276,6 +4567,9 @@ fn execute_select(
     // DISTINCT
     let collation = session.collation;
     if sel.distinct {
+        for ty in proj_types.iter().flatten().filter_map(clr_binding) {
+            crate::eval::check_udt_order(Some(&ty), "DISTINCT")?;
+        }
         let mut seen = HashSet::new();
         let colls: Vec<Collation> = proj_specs
             .iter()
@@ -4290,16 +4584,29 @@ fn execute_select(
     // ORDER BY (supports aliases, ordinals, base columns, aggregates, and window exprs)
     let mut sort_keys_for_ties: Vec<Vec<SqlValue>> = Vec::new();
     if !order_by.is_empty() {
+        let columns = proj_names.iter().zip(&proj_types).filter(|(name, _)| !name.is_empty())
+            .map(|(name, ty)| ColumnBinding { table_alias: None, column_name: name.clone(),
+                unicode: ty.as_ref().map_or(UnicodeText::None, unicode_sql_type), clr_type: ty.as_ref().and_then(clr_binding) })
+            .chain(stage_bindings.iter().cloned()).collect();
+        let context = RowContext { columns, values: Vec::new(), outer: outer_row };
+        for ob in order_by {
+            let ty = if let Expr::Literal(Literal::Int(ordinal)) = ob.expr {
+                usize::try_from(ordinal).ok().and_then(|n| n.checked_sub(1)).and_then(|i| proj_types.get(i))
+                    .and_then(Option::as_ref).and_then(clr_binding)
+            } else { crate::eval::udt_expr_type(engine, session, &context, &ob.expr)?.map(Arc::new) };
+            crate::eval::check_udt_order(ty.as_deref(), "ORDER BY")?;
+        }
         let mut keyed: Vec<(Vec<SqlValue>, ProjectedRow)> = Vec::with_capacity(projected_rows.len());
         for pr in projected_rows {
             // Build combined RowContext: projected aliases first (unqualified), then base bindings
             let mut order_bindings = Vec::with_capacity(proj_names.len() + stage_bindings.len());
             let mut order_values = Vec::with_capacity(pr.projected.len() + pr.base_vals.len());
-            for (name, val) in proj_names.iter().zip(pr.projected.iter()) {
+            for ((name, val), ty) in proj_names.iter().zip(pr.projected.iter()).zip(&proj_types) {
                 if !name.is_empty() {
                     order_bindings.push(ColumnBinding {
                         table_alias: None,
                         column_name: name.clone(),
+                        unicode: ty.as_ref().map_or(UnicodeText::None, unicode_sql_type), clr_type: ty.as_ref().and_then(clr_binding),
                     });
                     order_values.push(val.clone());
                 }
@@ -4413,7 +4720,14 @@ fn execute_select(
         .enumerate()
         .map(|(i, name)| {
             let sql_type = proj_types[i].clone().unwrap_or_else(|| {
-                infer_column_type_from_rows(&final_rows, i, SqlType::NVarChar { max: None })
+                match (infer_column_type_from_rows(&final_rows, i, SqlType::NVarChar { max: None }), &proj_specs[i]) {
+                    (SqlType::NVarChar { max }, ProjSpec::Expr(e))
+                        if is_ansi_text_expr(session, &stage_bindings, &stage_typed, e) =>
+                    {
+                        SqlType::VarChar { max }
+                    }
+                    (t, _) => t,
+                }
             });
             // `ISNULL(<tipo desconhecido>, 0)` recebeu o tipo do `0`; o do 1º argumento vale (17.75, não 17; 'abc', não 0).
             let sql_type = match (&proj_specs[i], &sql_type) {
@@ -4474,8 +4788,17 @@ fn apply_order_and_offset(
             .map(|c| ColumnBinding {
                 table_alias: None,
                 column_name: c.name.clone(),
+                unicode: unicode_sql_type(&c.sql_type), clr_type: clr_binding(&c.sql_type),
             })
             .collect();
+        let context = RowContext { columns: bindings.clone(), values: Vec::new(), outer: outer_row };
+        for ob in order_by {
+            let ty = if let Expr::Literal(Literal::Int(ordinal)) = ob.expr {
+                usize::try_from(ordinal).ok().and_then(|n| n.checked_sub(1)).and_then(|i| bindings.get(i))
+                    .and_then(|col| col.clr_type.clone())
+            } else { crate::eval::udt_expr_type(engine, session, &context, &ob.expr)?.map(Arc::new) };
+            crate::eval::check_udt_order(ty.as_deref(), "ORDER BY")?;
+        }
         let mut keyed: Vec<(Vec<SqlValue>, Vec<SqlValue>)> = Vec::with_capacity(rs.rows.len());
         for row in rs.rows {
             let rctx = RowContext {
@@ -4581,10 +4904,16 @@ fn is_aggregate_func_name(name: &str) -> bool {
     )
 }
 
+fn is_query_aggregate(name: &ObjectName, db: &str, clr: &HashSet<(String, String, String)>) -> bool {
+    if name.parts.len() == 1 { return is_aggregate_func_name(name.name()); }
+    !clr.is_empty() && clr.contains(&(name.database().unwrap_or(db).to_ascii_lowercase(),
+        name.schema().unwrap_or("dbo").to_ascii_lowercase(), name.name().to_ascii_lowercase()))
+}
+
 /// Returns the first column of `expr` that lives in the FROM scope but is neither inside an aggregate
 /// nor covered by a GROUP BY expression (error 8120). ponytail: subqueries and window functions are not
 /// inspected; columns that are not in `bindings` (outer references) are ignored.
-fn ungrouped_column(expr: &Expr, group: &[&Expr], bindings: &[ColumnBinding]) -> Option<String> {
+fn ungrouped_column(expr: &Expr, group: &[&Expr], bindings: &[ColumnBinding], is_aggregate: &dyn Fn(&ObjectName) -> bool) -> Option<String> {
     let same_col = |g: &Expr, name: &str| match g {
         Expr::Identifier(n) => n.eq_ignore_ascii_case(name),
         Expr::CompoundIdentifier(p) => p.last().is_some_and(|n| n.eq_ignore_ascii_case(name)),
@@ -4593,7 +4922,7 @@ fn ungrouped_column(expr: &Expr, group: &[&Expr], bindings: &[ColumnBinding]) ->
     if group.iter().any(|g| **g == *expr) {
         return None;
     }
-    let rec = |e: &Expr| ungrouped_column(e, group, bindings);
+    let rec = |e: &Expr| ungrouped_column(e, group, bindings, is_aggregate);
     match expr {
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
             let (name, shown) = match expr {
@@ -4610,7 +4939,7 @@ fn ungrouped_column(expr: &Expr, group: &[&Expr], bindings: &[ColumnBinding]) ->
             }
         }
         Expr::Function { name, args, over, .. } => {
-            if over.is_some() || (name.parts.len() == 1 && is_aggregate_func_name(name.name())) {
+            if over.is_some() || is_aggregate(name) {
                 return None;
             }
             args.iter().find_map(|a| match a {
@@ -4631,34 +4960,33 @@ fn ungrouped_column(expr: &Expr, group: &[&Expr], bindings: &[ColumnBinding]) ->
     }
 }
 
-fn expr_contains_aggregate(expr: &Expr) -> bool {
+fn expr_contains_aggregate(expr: &Expr, is_aggregate: &dyn Fn(&ObjectName) -> bool) -> bool {
+    let has = |expr: &Expr| expr_contains_aggregate(expr, is_aggregate);
     match expr {
         Expr::Function {
             name, args, over, ..
         } => {
-            if over.is_none() && name.parts.len() == 1 && is_aggregate_func_name(name.name()) {
+            if over.is_none() && is_aggregate(name) {
                 return true;
             }
             args.iter().any(|a| match a {
-                FunctionArg::Expr(e) => expr_contains_aggregate(e),
+                FunctionArg::Expr(e) => has(e),
                 FunctionArg::Star => false,
             })
         }
         Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } | Expr::Convert { expr, .. } | Expr::Collate { expr, .. } => {
-            expr_contains_aggregate(expr)
+            has(expr)
         }
         Expr::Binary { left, right, .. } | Expr::IsDistinctFrom { left, right, .. } => {
-            expr_contains_aggregate(left) || expr_contains_aggregate(right)
+            has(left) || has(right)
         }
         Expr::InList { expr, list, .. } => {
-            expr_contains_aggregate(expr) || list.iter().any(expr_contains_aggregate)
+            has(expr) || list.iter().any(has)
         }
         Expr::Between {
             expr, low, high, ..
         } => {
-            expr_contains_aggregate(expr)
-                || expr_contains_aggregate(low)
-                || expr_contains_aggregate(high)
+            has(expr) || has(low) || has(high)
         }
         Expr::Like {
             expr,
@@ -4666,34 +4994,32 @@ fn expr_contains_aggregate(expr: &Expr) -> bool {
             escape,
             ..
         } => {
-            expr_contains_aggregate(expr)
-                || expr_contains_aggregate(pattern)
-                || escape.as_deref().map(expr_contains_aggregate).unwrap_or(false)
+            has(expr) || has(pattern) || escape.as_deref().is_some_and(has)
         }
         Expr::Case {
             operand,
             when_clauses,
             else_result,
         } => {
-            operand.as_deref().map(expr_contains_aggregate).unwrap_or(false)
+            operand.as_deref().is_some_and(has)
                 || when_clauses
                     .iter()
-                    .any(|(w, t)| expr_contains_aggregate(w) || expr_contains_aggregate(t))
+                    .any(|(w, t)| has(w) || has(t))
                 || else_result
                     .as_deref()
-                    .map(expr_contains_aggregate)
-                    .unwrap_or(false)
+                    .is_some_and(has)
         }
         _ => false,
     }
 }
 
-fn collect_aggregate_exprs(expr: &Expr, out: &mut Vec<Expr>) {
+fn collect_aggregate_exprs(expr: &Expr, out: &mut Vec<Expr>, is_aggregate: &dyn Fn(&ObjectName) -> bool) {
+    let collect = |expr: &Expr, out: &mut Vec<Expr>| collect_aggregate_exprs(expr, out, is_aggregate);
     match expr {
         Expr::Function {
             name, args, over, ..
         } => {
-            if over.is_none() && name.parts.len() == 1 && is_aggregate_func_name(name.name()) {
+            if over.is_none() && is_aggregate(name) {
                 let k = expr_key(expr);
                 if !out.iter().any(|e| expr_key(e) == k) {
                     out.push(expr.clone());
@@ -4702,7 +5028,7 @@ fn collect_aggregate_exprs(expr: &Expr, out: &mut Vec<Expr>) {
             }
             for a in args {
                 if let FunctionArg::Expr(e) = a {
-                    collect_aggregate_exprs(e, out);
+                    collect(e, out);
                 }
             }
         }
@@ -4710,23 +5036,23 @@ fn collect_aggregate_exprs(expr: &Expr, out: &mut Vec<Expr>) {
         | Expr::IsNull { expr, .. }
         | Expr::Cast { expr, .. }
         | Expr::Convert { expr, .. }
-        | Expr::Collate { expr, .. } => collect_aggregate_exprs(expr, out),
+        | Expr::Collate { expr, .. } => collect(expr, out),
         Expr::Binary { left, right, .. } | Expr::IsDistinctFrom { left, right, .. } => {
-            collect_aggregate_exprs(left, out);
-            collect_aggregate_exprs(right, out);
+            collect(left, out);
+            collect(right, out);
         }
         Expr::InList { expr, list, .. } => {
-            collect_aggregate_exprs(expr, out);
+            collect(expr, out);
             for l in list {
-                collect_aggregate_exprs(l, out);
+                collect(l, out);
             }
         }
         Expr::Between {
             expr, low, high, ..
         } => {
-            collect_aggregate_exprs(expr, out);
-            collect_aggregate_exprs(low, out);
-            collect_aggregate_exprs(high, out);
+            collect(expr, out);
+            collect(low, out);
+            collect(high, out);
         }
         Expr::Like {
             expr,
@@ -4734,10 +5060,10 @@ fn collect_aggregate_exprs(expr: &Expr, out: &mut Vec<Expr>) {
             escape,
             ..
         } => {
-            collect_aggregate_exprs(expr, out);
-            collect_aggregate_exprs(pattern, out);
+            collect(expr, out);
+            collect(pattern, out);
             if let Some(e) = escape {
-                collect_aggregate_exprs(e, out);
+                collect(e, out);
             }
         }
         Expr::Case {
@@ -4746,14 +5072,14 @@ fn collect_aggregate_exprs(expr: &Expr, out: &mut Vec<Expr>) {
             else_result,
         } => {
             if let Some(op) = operand {
-                collect_aggregate_exprs(op, out);
+                collect(op, out);
             }
             for (w, t) in when_clauses {
-                collect_aggregate_exprs(w, out);
-                collect_aggregate_exprs(t, out);
+                collect(w, out);
+                collect(t, out);
             }
             if let Some(el) = else_result {
-                collect_aggregate_exprs(el, out);
+                collect(el, out);
             }
         }
         _ => {}
@@ -4828,6 +5154,7 @@ fn expand_grouping_sets(group_by: &[GroupByExpr]) -> (Vec<Expr>, Vec<Vec<usize>>
     (all_exprs, sets)
 }
 
+#[allow(clippy::too_many_arguments)]
 #[allow(clippy::type_complexity)]
 fn exec_aggregation(
     engine: &Engine,
@@ -4837,6 +5164,7 @@ fn exec_aggregation(
     ctes: &CteMap,
     outer_row: Option<&RowContext<'_>>,
     order_by: &[OrderByExpr],
+    is_aggregate: &dyn Fn(&ObjectName) -> bool,
 ) -> CasResult<(
     Vec<ColumnBinding>,
     Vec<TypedColumn>,
@@ -4845,29 +5173,63 @@ fn exec_aggregation(
     let mut agg_exprs: Vec<Expr> = Vec::new();
     for item in &sel.projection {
         if let SelectItem::Expr { expr, .. } = item {
-            collect_aggregate_exprs(expr, &mut agg_exprs);
+            collect_aggregate_exprs(expr, &mut agg_exprs, is_aggregate);
         }
     }
     if let Some(ref h) = sel.having {
-        collect_aggregate_exprs(h, &mut agg_exprs);
+        collect_aggregate_exprs(h, &mut agg_exprs, is_aggregate);
     }
     for ob in order_by {
-        collect_aggregate_exprs(&ob.expr, &mut agg_exprs);
+        collect_aggregate_exprs(&ob.expr, &mut agg_exprs, is_aggregate);
     }
 
     let collation = session.collation;
     let mut out_rows: Vec<(Vec<SqlValue>, HashMap<String, SqlValue>)> = Vec::new();
 
+    let batch_args = agg_exprs.iter().map(|ae| {
+        let Expr::Function { name, args, .. } = ae else { return Ok(None); };
+        let [FunctionArg::Expr(arg)] = args.as_slice() else { return Ok(None); };
+        if base.rows.len() <= 1 || name.parts.len() >= 2 || matches!(
+            name.name().to_ascii_uppercase().as_str(),
+            "GROUPING" | "STRING_AGG" | "JSON_ARRAYAGG" | "JSON_OBJECTAGG"
+        ) {
+            return Ok(None);
+        }
+        let Some((call, function)) = crate::clr::projection_batch_function(engine, session, arg) else {
+            return Ok(None);
+        };
+        let key = expr_key(call);
+        let wrapped = expr_key(arg) != key;
+        let mut values = Vec::with_capacity(base.rows.len());
+        let mut overrides = HashMap::new();
+        for block in base.rows.chunks(cassql_platform::clr_host::CLR_BLOCK) {
+            let (block_values, error) = crate::clr::batch_values(engine, session, (call, &function),
+                &base.bindings, block.iter().map(|row| (row, None)), ctes, outer_row)?;
+            if wrapped {
+                for (row, value) in block.iter().zip(block_values) {
+                    overrides.insert(key.clone(), value);
+                    let ctx = RowContext { columns: base.bindings.clone(), values: row.clone(), outer: outer_row };
+                    values.push(eval_expr(engine, session, arg, &ctx, ctes, Some(&overrides))?);
+                }
+            } else {
+                values.extend(block_values);
+            }
+            if let Some(error) = error { return Err(error); }
+        }
+        Ok(Some(values))
+    }).collect::<CasResult<Vec<_>>>()?;
+
     if sel.group_by.is_empty() {
         // Grand aggregate over entire input (always yields 1 row before HAVING, even if input is empty!)
         let mut overrides = HashMap::new();
-        for ae in &agg_exprs {
+        for (ae, values) in agg_exprs.iter().zip(&batch_args) {
             let v = compute_aggregate_over_rows(
                 engine,
                 session,
                 ae,
                 &base.bindings,
                 &base.rows,
+                values.as_ref().map(|values| values.iter()),
                 &HashSet::new(),
                 ctes,
                 outer_row,
@@ -4938,6 +5300,12 @@ fn exec_aggregation(
             groups.entry(hkey).or_default().push(row_idx);
         }
 
+        if group_order.is_empty() && active_set.is_empty() && agg_exprs.iter().any(|expr| {
+            matches!(expr, Expr::Function { name, .. } if name.parts.len() >= 2 && is_aggregate(name))
+        }) {
+            group_order.push(Vec::new());
+            groups.insert(Vec::new(), Vec::new());
+        }
         for hkey in group_order {
             let member_idxs = &groups[&hkey];
             let member_rows: Vec<Vec<SqlValue>> =
@@ -4951,13 +5319,14 @@ fn exec_aggregation(
                 }
             }
             // Compute aggregates for this group
-            for ae in &agg_exprs {
+            for (ae, values) in agg_exprs.iter().zip(&batch_args) {
                 let v = compute_aggregate_over_rows(
                     engine,
                     session,
                     ae,
                     &base.bindings,
                     &member_rows,
+                    values.as_ref().map(|values| member_idxs.iter().map(|&i| &values[i])),
                     &active_expr_keys,
                     ctes,
                     outer_row,
@@ -4967,7 +5336,7 @@ fn exec_aggregation(
             }
 
             // Build representative row with rolled-up columns nulled out
-            let mut rep_row = member_rows[0].clone();
+            let mut rep_row = member_rows.first().cloned().unwrap_or_else(|| vec![SqlValue::Null; base.bindings.len()]);
             for (g_idx, ge) in all_group_exprs.iter().enumerate() {
                 if !active_lookup.contains(&g_idx) {
                     if let Some(col_name) = extract_col_name(ge) {
@@ -5001,12 +5370,13 @@ fn exec_aggregation(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn compute_aggregate_over_rows(
+fn compute_aggregate_over_rows<'a>(
     engine: &Engine,
     session: &mut SessionState,
     agg_expr: &Expr,
     bindings: &[ColumnBinding],
     rows: &[Vec<SqlValue>],
+    mut arg_values: Option<impl Iterator<Item = &'a SqlValue>>,
     active_group_keys: &HashSet<String>,
     ctes: &CteMap,
     outer_row: Option<&RowContext<'_>>,
@@ -5021,8 +5391,18 @@ fn compute_aggregate_over_rows(
     else {
         return Ok(SqlValue::Null);
     };
+    if name.parts.len() >= 2 {
+        let meta = crate::clr::find_aggregate(engine, session, name).ok_or_else(|| CasError::Sql {
+            number: 4121, message: format!("Agregado '{}' não encontrado.", name.full_name()),
+        })?;
+        return crate::clr::aggregate(engine, session, name, &meta, args, *distinct, bindings, rows, ctes, outer_row);
+    }
     let upper = name.name().to_ascii_uppercase();
     let collation = session.collation;
+    let context = RowContext { columns: bindings.to_vec(), values: Vec::new(), outer: outer_row };
+    for order in within_group {
+        crate::eval::check_udt_order(crate::eval::udt_expr_type(engine, session, &context, &order.expr)?.as_ref(), "ORDER BY")?;
+    }
 
     // QRY: STRING_AGG(...) WITHIN GROUP (ORDER BY ...) ordena as linhas do grupo antes de concatenar.
     let sorted_rows: Vec<Vec<SqlValue>>;
@@ -5189,15 +5569,22 @@ fn compute_aggregate_over_rows(
         Some(FunctionArg::Expr(e)) => e,
         _ => return Ok(SqlValue::Null),
     };
+    if let Some(ty) = crate::eval::udt_expr_type(engine, session, &context, arg_expr)? {
+        check_udt_aggregate(&ty, &upper, *distinct)?;
+    }
     let mut vals: Vec<SqlValue> = Vec::new();
     let mut seen_distinct: HashSet<Vec<u8>> = HashSet::new();
     for row in rows {
-        let rctx = RowContext {
-            columns: bindings.to_vec(),
-            values: row.clone(),
-            outer: outer_row,
+        let v = if let Some(values) = &mut arg_values {
+            values.next().expect("valor em lote para cada linha do grupo").clone()
+        } else {
+            let rctx = RowContext {
+                columns: bindings.to_vec(),
+                values: row.clone(),
+                outer: outer_row,
+            };
+            eval_expr(engine, session, arg_expr, &rctx, ctes, None)?
         };
-        let v = eval_expr(engine, session, arg_expr, &rctx, ctes, None)?;
         if v.is_null() {
             continue;
         }
@@ -5336,6 +5723,17 @@ fn compute_aggregate_over_rows(
     }
 }
 
+fn check_udt_aggregate(ty: &cassql_types::ClrUdtType, name: &str, distinct: bool) -> CasResult<()> {
+    if matches!(name, "MIN" | "MAX") {
+        return crate::eval::check_udt_order(Some(ty), name);
+    }
+    if !matches!(name, "COUNT" | "COUNT_BIG") {
+        return Err(CasError::Sql { number: 8117, message: format!("O tipo CLR '{}' é inválido para {name}.", ty.name) });
+    }
+    if distinct { crate::eval::check_udt_order(Some(ty), "DISTINCT")?; }
+    Ok(())
+}
+
 /// `PRODUCT(money)` é `money` também dentro de expressão (`PRODUCT(m) + 0`, `CAST(PRODUCT(m) AS ..)`): converte já no
 /// agregado, com 8115 no estouro (antes só a coluna projetada `PRODUCT(m)` era convertida e o resto via `decimal(38,6)`; R15-B).
 fn product_as_money(ae: &Expr, bindings: &[ColumnBinding], typed: &[TypedColumn], v: SqlValue) -> CasResult<SqlValue> {
@@ -5465,9 +5863,6 @@ fn eval_window_functions(
     ctes: &CteMap,
     outer_row: Option<&RowContext<'_>>,
 ) -> CasResult<()> {
-    if rows.is_empty() {
-        return Ok(());
-    }
     let collation = session.collation;
 
     for wexpr in window_exprs {
@@ -5482,6 +5877,14 @@ fn eval_window_functions(
         };
         let wkey = expr_key(wexpr);
         let upper = name.name().to_ascii_uppercase();
+        let context = RowContext { columns: bindings.to_vec(), values: Vec::new(), outer: outer_row };
+        for expr in &spec.partition_by { crate::eval::check_udt_order(crate::eval::udt_expr_type(engine, session, &context, expr)?.as_ref(), "PARTITION BY")?; }
+        for order in &spec.order_by { crate::eval::check_udt_order(crate::eval::udt_expr_type(engine, session, &context, &order.expr)?.as_ref(), "ORDER BY")?; }
+        if matches!(upper.as_str(), "MIN" | "MAX") {
+            if let Some(FunctionArg::Expr(expr)) = args.first() {
+                if let Some(ty) = crate::eval::udt_expr_type(engine, session, &context, expr)? { check_udt_aggregate(&ty, &upper, false)?; }
+            }
+        }
 
         // 1. Partition row indices
         let mut part_order: Vec<Vec<u8>> = Vec::new();
@@ -5970,9 +6373,44 @@ fn materialize_select_into(
             } else {
                 tc.name.clone()
             };
-            ColumnMeta::new(name, sql_type_to_string(&tc.sql_type), tc.nullable, false)
+            if let SqlType::ClrUdt(ty) = &tc.sql_type {
+                let physical = SqlType::VarBinary { max: usize::try_from(ty.maximum).ok() };
+                let mut col = ColumnMeta::new(name, sql_type_to_string(&physical), tc.nullable, false);
+                col.clr_type = Some((**ty).clone());
+                col
+            } else {
+                ColumnMeta::new(name, sql_type_to_string(&tc.sql_type), tc.nullable, false)
+            }
         })
         .collect();
+    if !raw_name.starts_with('#') {
+        let db = target.database().unwrap_or(&session.current_db);
+        let cat = engine.catalog.lock().unwrap();
+        if crate::ledger::database_enabled(&cat, db) {
+            for column in cols_meta.iter().filter(|col| col.clr_type.is_some()) { crate::ledger::reject_type(column)?; }
+        }
+    }
+    let mut checked_rows = None;
+    for (index, col) in cols_meta.iter().enumerate() {
+        let Some(ty) = &col.clr_type else { continue };
+        crate::clr::authorize_type(engine, session, ty)?;
+        let rows = checked_rows.get_or_insert_with(|| rs.rows.clone());
+        for block in rows.chunks_mut(cassql_platform::clr_host::CLR_BLOCK) {
+            use cassql_platform::clr_host::{ClrType, ClrUdtCall, ClrUdtOp};
+            let mut args = Vec::new();
+            for row in block.iter() {
+                match row.get(index) {
+                    Some(value @ (SqlValue::Bytes(_) | SqlValue::Null)) => args.push(vec![value.clone()]),
+                    _ => return Err(crate::clr::udt_value_unavailable()),
+                }
+            }
+            if args.iter().all(|row| row[0].is_null()) { continue; }
+            let validated = crate::clr::udt_rows(engine, session, ty, ClrUdtCall {
+                op: ClrUdtOp::Validate, member: "", arguments: &[ClrType::Binary], result: ClrType::Binary, udt_result: true,
+            }, &args)?;
+            for (row, value) in block.iter_mut().zip(validated) { row[index] = value; }
+        }
+    }
 
     if raw_name.starts_with('#') {
         let key = raw_name.to_ascii_lowercase();
@@ -5988,22 +6426,33 @@ fn materialize_select_into(
             created_at_ms: 0,
             modified_at_ms: 0,
             partition_map: None,
+            queue: None,
+            ledger: None,
+            internal: false,
         };
         let count = rs.rows.len();
-        session.temp_tables.insert(key, (meta, rs.rows.clone()));
+        session.create_temp_table(key, meta, checked_rows.unwrap_or_else(|| rs.rows.clone()));
         return Ok(count);
     }
 
     let db = target.database().unwrap_or(&session.current_db).to_string();
     let schema = target.schema().unwrap_or("dbo").to_string();
+    for ty in cols_meta.iter().filter_map(|col| col.clr_type.as_ref()) {
+        if !ty.database.eq_ignore_ascii_case(&db) { return Err(crate::clr::udt_value_unavailable()); }
+        crate::clr::authorize_type(engine, session, ty)?;
+    }
     let mut cat = engine.catalog.lock().unwrap();
+    if crate::ledger::database_enabled(&cat, &db) {
+        drop(cat);
+        return crate::ledger::select_into(engine, session, (&db, &schema, raw_name), cols_meta, &rs.rows);
+    }
     let meta = cat.create_table_in_db(&db, &schema, raw_name, cols_meta)?;
     let sk = meta.storage_key.clone();
     if let Some(tid) = session.current_txn {
         crate::log_new_table(engine, tid, &cat, &meta)?;
     }
     let mut inserted = 0usize;
-    for row in &rs.rows {
+    for row in checked_rows.as_ref().unwrap_or(&rs.rows) {
         let bytes = serde_json::to_vec(row)?;
         cat.storage().insert_row_returning_id(&sk, bytes)?;
         inserted += 1;
@@ -6284,7 +6733,7 @@ fn xml_escape(s: &str) -> String {
     out
 }
 
-fn infer_expr_column_name(expr: &Expr) -> String {
+pub(crate) fn infer_expr_column_name(expr: &Expr) -> String {
     match expr {
         Expr::Identifier(s) => s.clone(),
         Expr::CompoundIdentifier(parts) => parts.last().cloned().unwrap_or_default(),
@@ -6292,7 +6741,55 @@ fn infer_expr_column_name(expr: &Expr) -> String {
     }
 }
 
-fn infer_known_col_type(
+/// Verdadeiro só quando dá para provar que o texto é `varchar`/`char`; qualquer dúvida é falso.
+fn is_ansi_text_expr(session: &SessionState, bindings: &[ColumnBinding], typed: &[TypedColumn], expr: &Expr) -> bool {
+    let ansi_type = |t: &SqlType| matches!(t, SqlType::VarChar { .. } | SqlType::Char { .. });
+    let check = |e: &Expr| is_ansi_text_expr(session, bindings, typed, e);
+    let is_null = |e: &Expr| matches!(e, Expr::Literal(Literal::Null));
+    // Há pelo menos um texto, e todos os que não são NULL literal são varchar.
+    let all = |list: Vec<&Expr>| {
+        let mut texts = list.into_iter().filter(|e| !is_null(e)).peekable();
+        texts.peek().is_some() && texts.all(check)
+    };
+    match expr {
+        Expr::Literal(Literal::String(_)) => true,
+        Expr::Cast { data_type, .. } | Expr::Convert { data_type, .. } => ansi_type(&crate::eval::cast_target_type(data_type)),
+        Expr::Variable(v) => crate::procedural::exact_var_type(&session.variables, v).is_some_and(|t| ansi_type(&t)),
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
+            infer_known_col_type(expr, bindings, typed).is_some_and(|t| ansi_type(&t))
+        }
+        Expr::Binary { left, op: BinOp::Add, right } => check(left) && check(right),
+        Expr::Case { when_clauses, else_result, .. } => {
+            all(when_clauses.iter().map(|(_, r)| r).chain(else_result.as_deref()).collect())
+        }
+        Expr::Collate { expr, .. } => check(expr),
+        Expr::Function { name, args, .. } if name.parts.len() == 1 => {
+            let args: Vec<Option<&Expr>> = args
+                .iter()
+                .map(|a| match a {
+                    FunctionArg::Expr(e) => Some(e),
+                    _ => None,
+                })
+                .collect();
+            let Some(args) = args.into_iter().collect::<Option<Vec<_>>>() else { return false };
+            let pick = |idx: &[usize]| all(idx.iter().filter_map(|&i| args.get(i).copied()).collect());
+            match name.name().to_ascii_uppercase().as_str() {
+                "UPPER" | "LOWER" | "LTRIM" | "RTRIM" | "REVERSE" | "SUBSTRING" | "LEFT" | "RIGHT" | "REPLICATE" | "MAX"
+                | "MIN" | "NULLIF" | "FIRST_VALUE" | "LAST_VALUE" => pick(&[0]),
+                "LAG" | "LEAD" => pick(&[0, 2]),
+                "STRING_AGG" => pick(&[0, 1]),
+                "STUFF" => pick(&[0, 3]),
+                "ISNULL" => pick(&[usize::from(args.first().is_some_and(|e| is_null(e)))]),
+                "TRIM" | "REPLACE" | "TRANSLATE" | "COALESCE" | "CONCAT" | "CONCAT_WS" => all(args.clone()),
+                "IIF" | "CHOOSE" => all(args.iter().skip(1).copied().collect()),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn infer_known_col_type(
     expr: &Expr,
     bindings: &[ColumnBinding],
     typed: &[TypedColumn],
@@ -6335,7 +6832,7 @@ fn infer_known_col_type(
             max: if s.len() <= 8000 { Some(s.chars().count().max(1)) } else { None },
         }),
         Expr::Literal(Literal::NString(s)) => Some(SqlType::NVarChar {
-            max: if s.encode_utf16().count() <= 4000 { Some(s.encode_utf16().count().max(1)) } else { None },
+            max: Some(cassql_types::convert::utf16_len(s).max(1)).filter(|&len| len <= 4000),
         }),
         Expr::Literal(Literal::Null) => Some(SqlType::Int),
         // CAT: `CASE .. THEN -1 ELSE max_size * CONVERT(float,8) END` é float no SQL Server; o SMO faz cast para double
@@ -6411,6 +6908,19 @@ fn infer_known_col_type(
                     }
                 }
                 "GETDATE" | "GETUTCDATE" | "CURRENT_TIMESTAMP" | "DATETIMEFROMPARTS" => Some(SqlType::DateTime),
+                f @ ("LEN" | "DATALENGTH" | "CHARINDEX" | "PATINDEX")
+                    if !(cassql_core::det::is_active() && !cassql_core::det::is_raft_sql_v2()) => {
+                    let ty = match args.get(usize::from(matches!(f, "CHARINDEX" | "PATINDEX"))) {
+                        Some(FunctionArg::Expr(e)) => infer_known_col_type(e, bindings, typed),
+                        _ => None,
+                    };
+                    match ty {
+                        Some(SqlType::VarChar { max: None } | SqlType::NVarChar { max: None }) => Some(SqlType::BigInt),
+                        Some(SqlType::VarBinary { max: None }) if f != "PATINDEX" => Some(SqlType::BigInt),
+                        _ if f != "DATALENGTH" => Some(SqlType::Int),
+                        _ => None,
+                    }
+                }
                 "LEN" | "CHARINDEX" | "PATINDEX" => Some(SqlType::Int),
                 // QRY: tipos anunciados ao driver.
                 "SCOPE_IDENTITY" | "IDENT_CURRENT" => Some(SqlType::Numeric { precision: 38, scale: 0 }),
@@ -6555,6 +7065,29 @@ mod qry_tests {
                 _ => None,
             }),
         }
+    }
+
+    #[test]
+    fn qry_builtin_permissions() {
+        use cassql_types::SqlType;
+
+        let (mut e, dir) = engine("builtin_permissions");
+        for (class, count) in [("DEFAULT", 301), ("NULL", 301), ("''", 301), ("'sErVeR'", 51), ("'NAOHA'", 0)] {
+            let result = e.execute(&format!("SELECT * FROM sys.fn_builtin_permissions({class})")).unwrap();
+            assert_eq!(result.typed_rows.len(), count, "{class}");
+            assert_eq!(result.columns, ["class_desc", "permission_name", "type", "covering_permission_name",
+                "parent_class_desc", "parent_covering_permission_name"]);
+            for column in &result.typed_columns {
+                let ty = if column.name == "type" { SqlType::VarChar { max: Some(4) } } else { SqlType::NVarChar { max: Some(60) } };
+                assert_eq!(column.sql_type, ty);
+            }
+        }
+        let result = e.execute("SELECT p.type, p.covering_permission_name, p.parent_class_desc, p.parent_covering_permission_name FROM sys.fn_builtin_permissions('assembly') p WHERE p.permission_name = 'VIEW DEFINITION'").unwrap();
+        assert_eq!(result.rows, [["VW  ", "CONTROL", "DATABASE", "VIEW PERFORMANCE DEFINITION"]]);
+        let result = e.execute("SELECT COUNT(*) FROM sys.fn_builtin_permissions('SERVER') WHERE covering_permission_name IS NULL AND parent_class_desc IS NULL").unwrap();
+        assert_eq!(result.typed_rows, [[SqlValue::I32(1)]]);
+        drop(e);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

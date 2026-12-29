@@ -168,9 +168,16 @@ pub async fn read_packet_with_limit_async<R: AsyncRead + Unpin>(
     stream: &mut R,
     max_message_size: usize,
 ) -> CasResult<Packet> {
+    read_packet_with_type_limit_async(stream, |_| max_message_size).await
+}
+
+pub async fn read_packet_with_type_limit_async<R: AsyncRead + Unpin>(
+    stream: &mut R, limit: impl FnOnce(u8) -> usize,
+) -> CasResult<Packet> {
     let mut hdr_buf = [0u8; PACKET_HEADER_SIZE];
     stream.read_exact(&mut hdr_buf).await.map_err(CasError::Io)?;
     let first = PacketHeader::parse(&hdr_buf)?;
+    let max_message_size = limit(first.ptype);
     debug!(
         ptype = first.ptype,
         status = first.status,

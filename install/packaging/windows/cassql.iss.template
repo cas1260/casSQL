@@ -129,6 +129,7 @@ Name: "sqlassoc"; Description: "Abrir arquivos .sql com o cas Management Studio"
 
 [Files]
 Source: "@STAGE@\bin\cassql.exe";           DestDir: "{app}\bin"; Flags: ignoreversion; Components: server
+Source: "@STAGE@\bin\clr\*";              DestDir: "{app}\bin\clr"; Flags: ignoreversion recursesubdirs; Components: server
 Source: "@STAGE@\bin\cassql-cli.exe";       DestDir: "{app}\bin"; Flags: ignoreversion; Components: tools
 Source: "@STAGE@\bin\cassql-installer.exe"; DestDir: "{app}\bin"; Flags: ignoreversion; Components: tools
 Source: "@STAGE@\bin\casstudio.exe";        DestDir: "{app}\bin"; Flags: ignoreversion; Components: studio
@@ -573,12 +574,12 @@ begin
     and Icacls(Path, '/inheritance:r /grant:r *S-1-5-18:' + Inherit + 'F *S-1-5-32-544:' + Inherit + 'F' + Users);
 end;
 
-{ Atualizacao: retira so Todos, Usuarios autenticados e Usuarios de uma pasta que
+{ Atualizacao: retira Todos, Usuarios autenticados, Usuarios e os dois grupos de AppContainer de uma pasta que
   ja e do casSQL; acessos dados pelo administrador a outras contas ficam. }
 function CloseToUsers(const Dir, OwnFile: String): Boolean;
 begin
   Result := not FileExists(Dir + '\' + OwnFile)
-    or (Icacls(Dir, '/inheritance:d') and Icacls(Dir, '/remove:g *S-1-1-0 *S-1-5-11 *S-1-5-32-545'));
+    or (Icacls(Dir, '/inheritance:d') and Icacls(Dir, '/remove:g *S-1-1-0 *S-1-5-11 *S-1-5-32-545 *S-1-15-2-1 *S-1-15-2-2'));
 end;
 
 { Pasta de dados ou de logs: restrita quando e nova, vazia ou ja do casSQL. Uma
@@ -629,12 +630,21 @@ begin
       Result := 'Não foi possível proteger a pasta ' + app + ' contra alteração por usuários comuns.';
       exit;
     end;
+  { Arquivos ja existentes podem ter permissao ou dono proprios, que a pasta nao muda. }
+  if UpgradeMode and not InProgramFiles(app) and DirExists(app + '\bin') then
+    if not (Icacls(app + '\bin', '/setowner *S-1-5-32-544 /T /L') and Icacls(app + '\bin', '/reset /T /L')) then
+    begin
+      Result := 'Não foi possível proteger os programas em ' + app + '\bin.';
+      exit;
+    end;
+  if IsComponentSelected('server') and
+     not (ForceDirectories(app + '\bin\clr') and Icacls(app + '\bin\clr', '/grant:r *S-1-15-2-1:(OI)(CI)RX')) then
+  begin
+    Result := 'Não foi possível permitir a leitura do auxiliar CLR.';
+    exit;
+  end;
   if UpgradeMode then
   begin
-    { Arquivos ja existentes podem ter permissao ou dono proprios, que a pasta nao muda. }
-    if not InProgramFiles(app) and DirExists(app + '\bin') then
-      if not (Icacls(app + '\bin', '/setowner *S-1-5-32-544 /T /L') and Icacls(app + '\bin', '/reset /T /L')) then
-        Result := 'Não foi possível proteger os programas em ' + app + '\bin.';
     if FileExists(app + '\sa-password.txt') and not RestrictPath(app + '\sa-password.txt', '', '') then
       Result := 'Não foi possível proteger o arquivo ' + app + '\sa-password.txt.';
     { Pastas em outro local: o servidor protege security.json e as chaves e avisa no log. }
@@ -647,14 +657,15 @@ begin
     Result := 'Não foi possível restringir o acesso às pastas de dados e de logs.';
 end;
 
-{ Versao mais nova que muda o formato marca catalog.json com o byte 0xFF no inicio
-  (refuse_newer_format, em cassql-core). }
+{ Mesmo cabeçalho e limite de refuse_newer_format, em cassql-core. }
 function NewerFormat(const Dir: String): Boolean;
 var
   raw: AnsiString;
 begin
   Result := LoadStringFromFile(Dir + '\catalog.json', raw) and (Length(raw) > 0);
   if Result then Result := Ord(raw[1]) = 255;
+  if Result and (Length(raw) >= 2) then
+    Result := (Ord(raw[2]) = 0) or (Ord(raw[2]) > 1);
 end;
 
 { Roda antes de copiar arquivos, inclusive em modo silencioso. Um texto nao vazio

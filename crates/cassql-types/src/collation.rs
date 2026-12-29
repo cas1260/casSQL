@@ -86,6 +86,13 @@ fn cmp_dictionary(a: &str, b: &str, accent_sensitive: bool, case_sensitive: bool
 }
 
 impl Collation {
+    /// A página de códigos é independente das regras de comparação implementadas.
+    pub fn uses_utf8(name: &str) -> bool {
+        let name = name.trim();
+        name.eq_ignore_ascii_case("utf8_ci_as") || name.eq_ignore_ascii_case("sql_utf8_ci_as")
+            || name.as_bytes().get(name.len().saturating_sub(5)..).is_some_and(|end| end.eq_ignore_ascii_case(b"_UTF8"))
+    }
+
     pub fn from_name(name: &str) -> Option<Self> {
         let norm = name.trim().to_ascii_lowercase();
         match norm.as_str() {

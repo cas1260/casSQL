@@ -172,10 +172,19 @@ pub struct AdminManager {
     data_dir: Option<PathBuf>,
     database_name: String,
     options: Vec<ConfigOption>,
+    trusted_assemblies: Vec<TrustedAssembly>,
     object_definitions: HashMap<String, String>,
     db_access: HashMap<String, DbAccess>,
     /// ADM: `db_access` já foi carregado do catálogo persistido (feito 1x pelo executor).
     access_synced: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrustedAssembly {
+    pub hash: Vec<u8>,
+    pub description: Option<String>,
+    pub created_at_ms: i64,
+    pub created_by: String,
 }
 
 /// Per-database access settings set by `ALTER DATABASE ... SET READ_ONLY | SINGLE_USER | COLLATE`.
@@ -220,6 +229,11 @@ impl AdminManager {
             }
         }
         Ok(Self {
+            trusted_assemblies: match std::fs::read(data_dir.join("trusted_assemblies.json")) {
+                Ok(bytes) => serde_json::from_slice(&bytes)?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(error) => return Err(error.into()),
+            },
             data_dir: Some(data_dir),
             database_name: "master".to_string(),
             options,
@@ -235,6 +249,7 @@ impl AdminManager {
             data_dir: None,
             database_name: "master".to_string(),
             options: default_config_options(),
+            trusted_assemblies: Vec::new(),
             object_definitions: HashMap::new(),
             db_access: HashMap::new(),
             access_synced: false,
@@ -243,6 +258,35 @@ impl AdminManager {
 
     pub fn access_synced(&self) -> bool {
         self.access_synced
+    }
+
+    pub fn trusted_assemblies(&self) -> &[TrustedAssembly] {
+        &self.trusted_assemblies
+    }
+
+    pub fn update_trusted_assemblies(&mut self, update: impl FnOnce(&mut Vec<TrustedAssembly>) -> CasResult<()>) -> CasResult<()> {
+        let mut next = self.trusted_assemblies.clone();
+        update(&mut next)?;
+        let Some(dir) = &self.data_dir else {
+            self.trusted_assemblies = next;
+            return Ok(());
+        };
+        use std::io::Write;
+        let target = dir.join("trusted_assemblies.json");
+        let tmp = target.with_extension(format!("json.tmp.{}.{}", std::process::id(), cassql_core::det::uuid_v4().simple()));
+        let data = serde_json::to_vec(&next)?;
+        let mut file = cassql_core::private_fs::create_secret(&tmp)?;
+        let written = (|| {
+            file.write_all(&data)?;
+            file.sync_all()?;
+            drop(file);
+            cassql_core::replace::replace_file_durable(&tmp, &target)
+        })();
+        written.inspect_err(|_| { let _ = std::fs::remove_file(&tmp); })?;
+        self.trusted_assemblies = next;
+        #[cfg(not(windows))]
+        File::open(dir)?.sync_all()?;
+        Ok(())
     }
 
     /// Carrega (uma vez) o estado persistido no catálogo: `(banco, DbAccess)`.
@@ -422,6 +466,9 @@ impl AdminManager {
                 cassql_core::det::ensure_writable()?;
                 let idx = self.resolve_option_index(name)?;
                 let opt = &self.options[idx];
+                if opt.name == "clr strict security" && val != 1 {
+                    return Err(CasError::Sql { number: 15129, message: "clr strict security permanece ligado: todo assembly executado deve ser confiável.".into() });
+                }
                 if opt.is_advanced && !show_adv {
                     return Err(CasError::Sql {
                         number: 15123,
@@ -440,9 +487,12 @@ impl AdminManager {
                         ),
                     });
                 }
-                self.options[idx].config_value = val;
+                let previous = std::mem::replace(&mut self.options[idx].config_value, val);
                 let row = option_to_row(&self.options[idx]);
-                self.persist_config()?;
+                if let Err(error) = self.persist_config() {
+                    self.options[idx].config_value = previous;
+                    return Err(error);
+                }
                 Ok(AdminTable::new(cols, vec![row]))
             }
         }
@@ -477,15 +527,17 @@ impl AdminManager {
             }
         }
 
-        let mut applied = 0usize;
-        for opt in &mut self.options {
+        let mut applied = Vec::new();
+        for (index, opt) in self.options.iter_mut().enumerate() {
             if opt.is_dynamic && opt.run_value != opt.config_value {
-                opt.run_value = opt.config_value;
-                applied += 1;
+                applied.push((index, std::mem::replace(&mut opt.run_value, opt.config_value)));
             }
         }
-        self.persist_config()?;
-        Ok(applied)
+        if let Err(error) = self.persist_config() {
+            for (index, previous) in applied { self.options[index].run_value = previous; }
+            return Err(error);
+        }
+        Ok(applied.len())
     }
 
     /// `ALTER SERVER CONFIGURATION SET PROCESS AFFINITY`: grava as CPUs em 'affinity mask' /
@@ -555,22 +607,31 @@ impl AdminManager {
         let mut consistency_errors = 0usize;
 
         let target_db = resolve_db_override(catalog, &self.database_name, db)?;
-        let catalog_tables = catalog.list_tables_in_db(target_db, None);
+        let catalog_tables = catalog.all_tables_in_db(target_db);
         let storage = catalog.storage_ref();
+        for (page_id, owner, other) in storage.page_ownership_conflicts()? {
+            allocation_errors += 1;
+            issues.push(CheckDbIssue {
+                severity: "ERROR".into(),
+                object: owner.clone(),
+                page_id: Some(page_id),
+                message: format!("Página {page_id} tem dois usos no catálogo: {owner}; {other}."),
+            });
+        }
         let storage_table_names: HashSet<String> = storage.list_tables().into_iter().collect();
 
         // Collect all valid storage keys across every registered database so tables in other
         // databases sharing the same catalog/storage instance are never falsely flagged as orphans.
         let mut all_catalog_keys: HashSet<String> = HashSet::new();
         for db in catalog.list_databases() {
-            for tbl in catalog.list_tables_in_db(&db.name, None) {
+            for tbl in catalog.all_tables_in_db(&db.name) {
                 let key = resolve_storage_key(catalog, &db.name, &tbl.schema, &tbl.name);
                 all_catalog_keys.insert(key);
             }
         }
 
         // 1. Verify every catalog table in target_db exists in storage, columns match, and rows scan cleanly.
-        for tbl in &catalog_tables {
+        for tbl in catalog_tables {
             tables_checked += 1;
             let key = resolve_storage_key(catalog, target_db, &tbl.schema, &tbl.name);
             all_catalog_keys.insert(key.clone());
@@ -1504,6 +1565,7 @@ fn default_config_options() -> Vec<ConfigOption> {
         ("blocked process threshold (s)", 0, 86400, 0, true, true),
         ("c2 audit mode", 0, 1, 0, false, true),
         ("clr enabled", 0, 1, 0, true, false),
+        ("clr strict security", 1, 1, 1, true, true),
         ("common criteria compliance enabled", 0, 1, 0, false, true),
         ("contained database authentication", 0, 1, 0, true, false),
         ("cross db ownership chaining", 0, 1, 0, true, false),

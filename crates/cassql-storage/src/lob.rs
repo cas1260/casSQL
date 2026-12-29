@@ -57,6 +57,10 @@ impl LobManager {
     }
 
     pub fn write_lob(bp: &mut BufferPool, data: &[u8]) -> CasResult<LobPointer> {
+        Self::write_lob_reusing(bp, data, &mut std::collections::BTreeSet::new())
+    }
+
+    pub(crate) fn write_lob_reusing(bp: &mut BufferPool, data: &[u8], free: &mut std::collections::BTreeSet<u64>) -> CasResult<LobPointer> {
         if data.len() > u32::MAX as usize {
             return Err(CasError::Invalid("LOB payload exceeds 4GiB limit".into()));
         }
@@ -71,7 +75,7 @@ impl LobManager {
 
         let mut page_ids = Vec::with_capacity(chunks.len());
         for _ in 0..chunks.len() {
-            page_ids.push(bp.allocate_page()?);
+            page_ids.push(bp.allocate_page_reusing(free)?);
         }
 
         for (i, chunk) in chunks.iter().enumerate() {

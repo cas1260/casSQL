@@ -6,7 +6,88 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o 
 
 ---
 
-## [Não lançado]
+## [0.2.4] - 2026-12-28
+
+### Adicionado
+
+- `ALTER INDEX {nome|ALL} ... DISABLE` em tabelas persistentes fora do Raft, com reabilitação por `REBUILD` ou `DROP_EXISTING = ON`.
+- Service Broker: tipos de mensagem, contratos, filas, serviços, `BEGIN DIALOG`, `SEND`, `RECEIVE`, `WAITFOR (RECEIVE ...)`, `GET`/`MOVE CONVERSATION`, temporizadores, `LIFETIME`, `RETENTION`, fila desligada após cinco `ROLLBACK`, `sys.transmission_queue`, ativação interna, opções `*_BROKER` de `ALTER DATABASE` e `RESTORE`. Funciona no mesmo banco, entre bancos da mesma instância e entre servidores casSQL, com TLS mútuo. Guia: `docs/SERVICE_BROKER.md`.
+- CLR: assemblies, funções escalares e de tabela, procedures, agregados, gatilhos e tipos de coluna em C#, em processo isolado com .NET 10. Guia: `docs/CLR.md`.
+- Ledger (Livro-Razão, blockchain): tabelas só de inclusão e atualizáveis, histórico, visão, `CREATE DATABASE ... WITH LEDGER = ON`, digest e verificação. Guia: `docs/LEDGER.md`.
+- Cluster Raft: parte dos comandos do Service Broker, do CLR e do Ledger, em banco de usuário. O C# roda uma vez, no líder. Guia: `docs/CLUSTER_RECURSOS_024.md`.
+- Permissões novas em `GRANT`, `DENY` e `REVOKE` para os três recursos, e as classes `SERVICE::`, `CONTRACT::`, `MESSAGE TYPE::`, `ASSEMBLY::` e `TYPE::`. `sys.fn_builtin_permissions` lista as 301 permissões do SQL Server 2025.
+- Schemas dos nove papéis fixos de banco, como `db_owner` e `db_datareader`.
+- casStudio: pastas do Service Broker e de Tabelas de Livro-Razão, menu e propriedades de assemblies, digest e verificação, e opção `clr enabled`.
+- Pacotes com o auxiliar do CLR e alvo `clr` no Dockerfile. A imagem padrão não muda.
+
+### Corrigido
+
+- **Coluna calculada:** passa a ter o tipo da expressão. Antes, toda coluna calculada de tabela comum aparecia como `sql_variant`.
+- **`SET @x = valor` e `SELECT @x = valor`** convertem o valor para o tipo declarado da variável: `DECLARE @i int; SET @i = 2.7` guarda `2`.
+- `UPDATE` e `MERGE` calculam as subconsultas antes de gravar: `UPDATE t SET n = (SELECT SUM(n) FROM t)` usa a mesma soma em todas as linhas.
+- Função com subconsulta no corpo calcula o resultado de cada linha, e função com variável de tabela não altera a variável de mesmo nome de quem a chama.
+- casStudio, Design de tabela: a mudança que recria a tabela copia os dados, e adicionar coluna no fim não gera mais `DROP COLUMN` das outras.
+- Valor fora da faixa de `tinyint`, `smallint` ou `int` dá o número de erro do SQL Server, conforme a origem: 220, 232, 244, 248 ou 8115. Antes, era sempre 8115.
+- `DROP CONSTRAINT` de chave usada por `FOREIGN KEY` (3725) e `DROP TABLE` de tabela referenciada (3726) são recusados.
+- `ALTER SCHEMA ... TRANSFER` exige `ALTER` no schema de destino e `CONTROL` no objeto ou no schema de origem, com erro 15151. Tipo exige `TYPE::`.
+- `GRANT`, `DENY` e `REVOKE` a si mesmo, a `dbo`, a `sys`, a `INFORMATION_SCHEMA` ou ao dono só avisam. A papel fixo, dão erro 4617.
+- Tamanho de `nvarchar` e `nchar` é contado em UTF-16, como no SQL Server: um emoji ocupa dois caracteres.
+- Binário somado a binário junta os bytes: `0x01 + 0x0203` dá `0x010203`.
+- `GRANT`, `DENY` e `REVOKE` de banco gravam a permissão e o evento de auditoria juntos. Se a gravação falha, nada muda. Se só a exportação para `security_audit.log` falha, o evento fica pendente e é repetido.
+- `ROLLBACK`, savepoint e recuperação após queda devolvem usuários, papéis, membros e permissões de banco, schema, usuário e papel. Também devolvem logins, papéis e permissões de servidor e o dono do banco; tentativas de senha e bloqueio não voltam. As alterações ainda são visíveis antes do `COMMIT`; os eventos de auditoria são preservados.
+- Em procedure sem `BEGIN ... END` externo que começa com `BEGIN TRY`, o que vinha depois do `END CATCH` ficava fora do corpo e rodava solto no lote.
+- `ALTER TABLE ... SET (LEDGER = ...)` retorna erro; antes, era aceito e ignorado. `ALTER DATABASE ... SET ENABLE_BROKER` respondia sucesso sem efeito.
+- O código de `CREATE SCHEMA` em `sys.database_permissions.type` passa de `CRSC` para `CRSM`.
+- `CAST` e `CONVERT` entre texto e binário usam UTF-16 em `nvarchar` e `nchar` e Windows-1252 em `varchar` e `char`, como o SQL Server: `CAST(N'abc' AS varbinary(20))` dá `0x610062006300`. `HASHBYTES` e `DATALENGTH` de `nvarchar` não mudaram.
+- Texto `varchar` calculado (`UPPER(v)`, `MAX(v)`, `v + 'a'`) é anunciado ao cliente como `varchar`, e `SELECT ... INTO` cria a coluna `varchar`. Antes, saía como `nvarchar`.
+- Tabela `#temp` e variável de tabela: `UPDATE` confere `PRIMARY KEY`, `UNIQUE` e `CHECK`, e `OUTPUT INTO` recusa chave repetida e é desfeito quando o comando falha. Antes, a linha inválida ficava gravada.
+- Tabela `#temp`: `ROLLBACK` e savepoint desfazem as mudanças, `IDENTITY` não repete número depois de `DELETE` ou `ROLLBACK`, e coluna calculada adicionada por `ALTER TABLE` calcula as linhas existentes. Variável de tabela não é desfeita pelo `ROLLBACK`, como no SQL Server.
+- `DATETRUNC` e `DATE_BUCKET` mantêm o deslocamento de `datetimeoffset`. Antes, o fuso se perdia.
+- Soma, subtração e resto de `decimal` perto de 38 dígitos usam a precisão e a escala do SQL Server.
+- Banco ou coluna com colação terminada em `_UTF8` mantém em `varchar` os caracteres fora do Windows-1252, e `CREATE DATABASE ... COLLATE` grava a colação que o casSQL reconhece. Antes, a cláusula era ignorada; colação não reconhecida continua criando o banco com a padrão.
+- `CAST` de inteiro para `binary(n)` e `varbinary(n)` corta e preenche à esquerda: `CAST(258 AS binary(6))` dá `0x000000000102`.
+- Texto com sobra depois de um GUID válido é aceito em `uniqueidentifier`, e `time` é convertido para `datetimeoffset`.
+- Cluster Raft: nó recuperado de uma queda volta a desligar normalmente. Antes, podia sair com código 1 e a mensagem `diretório Raft sem prova de encerramento limpo ou de recuperação`, mesmo com os dados certos.
+
+### Segurança
+
+- `sys.dm_exec_query_stats` exige `VIEW SERVER STATE` (erro 300). Antes, qualquer login via trechos do SQL de outras sessões. Monitoramento feito com login comum precisa receber essa permissão.
+- `DENY IMPERSONATE` prevalece sobre a concessão feita por outro papel. Um `EXECUTE AS` que passava por engano pode ser recusado.
+
+### Alterado
+
+- Em pasta com os recursos novos, o log também é cortado com transação aberta, e páginas vazias de filas são reaproveitadas. `DBCC CHECKDB` acusa página com dois donos.
+
+### Atenção ao atualizar
+
+- **Comandos que podem passar a dar erro:** valor que não cabe no tipo da variável em `SET @x` e `SELECT @x` (220, 245, 257 ou 8115); subconsulta em `PRINT` (1046); `NEXT VALUE FOR` em subconsulta (11719); remover chave ou tabela referenciada (3725 e 3726); `ALTER SCHEMA ... TRANSFER` de tipo sem `TYPE::` (15151); `GRANT` a papel fixo (4617). Script que testa `ERROR_NUMBER() = 8115` em conversão para inteiro precisa aceitar os números novos.
+- Tabela já criada mantém a coluna calculada como `sql_variant`. Para corrigir, remova a coluna e adicione-a de novo.
+- Tabela `#temp`: `UPDATE` e `OUTPUT INTO` podem passar a dar 2627, 547 ou 333. Script que contava com as linhas de uma `#temp` depois do `ROLLBACK` muda de resultado: elas são desfeitas. Para guardar linhas, use variável de tabela.
+- Banco criado com `COLLATE` que diferencia maiúsculas (`Latin1_General_CS_AS`, `Latin1_General_BIN2`) passa a comparar assim as colunas novas. `nvarchar` em variável `binary` ou `varbinary` sem `CONVERT` dá 257.
+- Cluster Raft: atualize todos os nós antes de usar um recurso novo. Enquanto houver nó da 0.2.3, ele é recusado (40510). Depois do primeiro uso, não há volta para a 0.2.3.
+- Pasta de dados que use Service Broker, CLR, Ledger ou uma das permissões novas não abre em versão anterior à 0.2.4. A volta é por backup feito antes. Pasta sem eles continua no formato atual.
+- Para voltar à 0.2.3, feche antes as transações que mudam segurança. `REVOKE SELECT (coluna)` sobre uma concessão da tabela inteira também impede a 0.2.3 de abrir a pasta.
+- Texto convertido para `varbinary` em versão anterior foi gravado em UTF-8. Na 0.2.4, `CAST(coluna AS nvarchar)` lê esses bytes como UTF-16 e devolve texto errado. Sem acentos, `CAST(coluna AS varchar)` continua lendo certo. Com acentos, converta para texto na versão anterior, antes de atualizar.
+- Banco que já existia fica com o Service Broker desligado. Banco novo nasce ligado.
+- Assembly só roda depois de um `sysadmin` confiar no hash dele. A lista de confiança não vai no backup.
+- Ledger mostra adulteração, não impede. Guarde o digest fora do servidor.
+- `SEND` e `RECEIVE` exigem `;` no comando anterior. Procedure chamada `receive`, chamada sem `EXEC` e com argumento, passa a ser lida como o comando novo.
+- No cluster Raft, o nó que não consegue gravar a auditoria de um `GRANT`, `DENY` ou `REVOKE` se desliga até o disco voltar.
+- Depois de `RESTORE`, o Service Broker volta desligado (salvo opção) e a ativação das filas também. Refaça `ALTER QUEUE ... ACTIVATION` com `EXECUTE AS`. Assemblies e objetos do Service Broker que tinham outro dono passam para `dbo`, com aviso.
+- `DROP USER` é recusado (15138) se o usuário for dono de assembly, serviço, contrato ou tipo de mensagem. Assemblies que dependem um do outro precisam ter o mesmo dono (6218).
+
+### Limites
+
+- Cluster Raft: a lista de comandos dos três recursos é restrita; o que fica fora dá 40510. Tipo de coluna em C#, gatilho e agregado em C# e entrega do Service Broker entre bancos ou servidores não funcionam nele. A conexão entra pelo banco `master`, com `USE` num lote próprio e um comando por lote. O `sqlcmd` é recusado (40510) e `DBCC CHECKDB` não é aceito; os testes usaram o `System.Data.SqlClient` e o `cassql-cli`.
+- Service Broker: `BROKER PRIORITY`, `EVENT NOTIFICATION` e `VALIDATION = VALID_XML` dão 40517. Não conversa com o Service Broker do SQL Server da Microsoft.
+- CLR exige o .NET 10 Runtime no servidor. Função de tabela guarda o resultado na memória. `ALTER ASSEMBLY` é recusado quando há tipo ligado.
+- CLR em serviço do Windows: use a conta `LocalSystem`, a que o instalador usa. Em conta que não é de administrador, pode falhar com erro 6522.
+- Ledger: a cadeia do SQL Server da Microsoft não é importada, e o digest não é igual ao dele. A verificação copia os arquivos do banco. `TRUNCATE`, `SWITCH` e trocar o tipo base de coluna são recusados.
+- Resultados devolvidos por uma chamada CLR são limitados a `clr.memory_mib` (erro 6532).
+- `STRING_AGG` e os agregados JSON chamam a função em C# uma vez por linha; os outros, em lotes de 1.000.
+- Coluna calculada de texto sai como `varchar(max)` ou `nvarchar(max)` quando o tamanho exato não é deduzido; no SQL Server, sai com o tamanho exato.
+- Mudança de segurança feita em transação aberta já aparece para outras sessões antes do `COMMIT`.
+- `LEN`, `LEFT` e `SUBSTRING` contam um emoji como 1; o SQL Server conta 2.
 
 ## [0.2.3] - 2026-12-27
 

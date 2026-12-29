@@ -621,6 +621,14 @@ impl MdfReader {
         // sysschobjs: user tables (type 'U ') -> (name, schema id).
         let mut names: HashMap<u32, (String, u32)> = HashMap::new();
         for r in recs(OBJ_SYSSCHOBJS)? {
+            if r.fixed.len() >= 15 && r.var.first().is_some_and(|(_, name)| {
+                let name = utf16(name).to_ascii_lowercase();
+                name.starts_with("mssql_droppedledger") || matches!(name.as_str(),
+                    "db_ledger_transactions" | "db_ledger_blocks" | "ledger_table_history" | "ledger_column_history")
+                    && u32le(&r.fixed, 4) == 4
+            }) {
+                return Err(CasError::NotImplemented("A importação do SQL Server não preserva a cadeia Ledger. Use um backup nativo do casSQL para anexar uma cadeia do casSQL.".into()));
+            }
             if r.fixed.len() >= 22 && !r.var.is_empty() && &r.fixed[13..15] == b"U " {
                 names.insert(u32le(&r.fixed, 0), (utf16(&r.var[0].1), u32le(&r.fixed, 4)));
             }

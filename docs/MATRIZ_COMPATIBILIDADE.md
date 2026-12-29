@@ -73,7 +73,7 @@ Em **2026-11-30**, o inventário normalizado de **462 comandos T-SQL** do Micros
 | Status | Quantidade | Percentual | Significado |
 | :--- | :---: | :---: | :--- |
 | **`PASS`** | **247** | **53,46%** | Executado com efeito real verificado idêntico ao esperado |
-| **`PARTIAL`** | **76** | **16,45%** | Aceito/implementado parcialmente (inclui 27 opções `SET` de metadados/no-op, 19 `DBCC` delegados/stub, `CREATE/UPDATE/DROP STATISTICS` stub, `ALTER INDEX DISABLE`, `TABLESAMPLE` ignorado) |
+| **`PARTIAL`** | **76** | **16,45%** | Aceito/implementado parcialmente na auditoria (inclui 27 opções `SET` de metadados/no-op, 19 `DBCC` delegados/stub, `CREATE/UPDATE/DROP STATISTICS` stub, `ALTER INDEX DISABLE` implementado depois da auditoria, `TABLESAMPLE` ignorado) |
 | **`FAIL`** | **0** | **0,00%** | Todos os 13 defeitos genuínos da Fase 1 foram corrigidos e revalidados |
 | **`UNSUPPORTED`** | **131** | **28,35%** | Recursos Enterprise fora de escopo na `v0.1.0` (Service Broker, HADR/AG, PolyBase, CLR, Extended Events, Resource Governor, Full-Text, Partitioning, RLS, Temporal, `BULK INSERT`, etc.) |
 | **`DEPRECATED`** | **8** | **1,73%** | Comandos legados/descontinuados no SQL Server (`WRITETEXT`, `UPDATETEXT`, `READTEXT`, `CREATE RULE`/`DEFAULT`, `SET OFFSETS`, `SETUSER`, `FOR BROWSE`) |
@@ -144,7 +144,7 @@ Em **2026-11-30**, o inventário normalizado de **462 comandos T-SQL** do Micros
 | Recurso | Status | Detalhes e Evidência |
 | :--- | :--- | :--- |
 | Páginas de 8 KB com checksum CRC32 + `BufferPool` LRU configurável (`buffer_pool_pages`) + LOB (> 7.000 B) | **`COMPATÍVEL`** | Validado em `cassql-storage` (18 testes) e `cassql-server`. |
-| Índices B-Tree (seek, range scan, unique, clustered/nonclustered, composto) | **`PARCIAL`** | Funcionais e persistidos via `indexes.json`; mantidos em memória (escalabilidade limitada para datasets muito grandes) e `ALTER INDEX DISABLE` ainda parcial. |
+| Índices B-Tree (seek, range scan, unique, clustered/nonclustered, composto) | **`PARCIAL`** | Funcionais e persistidos via `indexes.json`; mantidos em memória (escalabilidade limitada para datasets muito grandes). `ALTER INDEX {nome\|ALL} ... DISABLE` altera o catálogo e para a manutenção dos índices em tabelas persistentes fora do Raft; o estado é preservado no rollback, na recuperação e no RESTORE. |
 | Write-Ahead Log (WAL) com CRC32, `repair_tail()` e Crash Recovery ARIES (DML + DDL `CREATE/DROP TABLE`) | **`COMPATÍVEL`** | Validado em `cassql-wal` (6 testes), `cassql-exec` e `integration_e2e`. |
 | 6 níveis de isolamento, 12 modos de lock, escalonamento, detector de deadlock (`1205`) e MVCC (`3960`) | **`COMPATÍVEL`** | Validado em `cassql-txn` (23 testes). |
 | Índices Columnstore físicos, Full-Text Search, Indexed Views materializadas, Particionamento físico de filegroups | **`NÃO SUPORTADO`** | Não implementados na `v0.1.1` (`CREATE COLUMNSTORE INDEX` / `SWITCH` aceitos apenas como stub parcial). |
@@ -205,4 +205,7 @@ Em **2026-11-30**, o inventário normalizado de **462 comandos T-SQL** do Micros
 | Otimizações internas do motor do SQL Server 2025 (bloqueio otimizado de fato, ADR no `tempdb`) | **`NÃO SUPORTADO`** | Fora do escopo; apenas a coluna de catálogo existe. |
 | `DBCC CHECKDB`, `DBCC USEROPTIONS`, `sp_configure`, `sp_who`/`sp_who2`, `sp_help*`, `sp_spaceused`, `sp_rename` atômico, `sp_getapplock`/`sp_releaseapplock` | **`COMPATÍVEL`** | Validado em `cassql-admin` (6 testes), `cassql-exec` e `cassql-cli` (outros `DBCC` auxiliares atuam como delegados/stub parciais). |
 | SQL Agent (`AgentManager` + despacho T-SQL `msdb.dbo.sp_*` e views `sysjobs*`) | **`COMPATÍVEL`** | Validado em `cassql-agent` (8 testes) e integrado ao loop de 5 s em `cassql-server`. |
-| TDE transparente de páginas em disco, Always Encrypted, RLS, Dynamic Data Masking, SQL CLR, Availability Groups, Database Mirroring, Log Shipping, Replication, Service Broker, Linked Servers, MSDTC, Filestream | **`NÃO SUPORTADO`** | Fora do escopo implementado na `v0.1.1`. |
+| TDE transparente de páginas em disco, Always Encrypted, RLS, Dynamic Data Masking, Availability Groups, Database Mirroring, Log Shipping, Replication, Linked Servers, MSDTC, Filestream | **`NÃO SUPORTADO`** | Fora do escopo implementado na `v0.1.1`. |
+| Service Broker | **`PARCIAL`** | Previsto para a `0.2.4`. Mesmo banco, entre bancos e entre servidores casSQL; não conversa com o SQL Server da Microsoft. Sem `BROKER PRIORITY`, `EVENT NOTIFICATION` e `VALID_XML` (40517). No cluster Raft, só dentro do banco e com lista restrita de comandos. Guia: [`SERVICE_BROKER.md`](SERVICE_BROKER.md). |
+| SQL CLR | **`PARCIAL`** | Previsto para a `0.2.4`. Exige o .NET 10 Runtime. Funções, procedures, agregados, gatilhos e tipos, sem acesso a arquivo nem a rede. Guarda o resultado de função de tabela na memória. No cluster Raft, funções e procedures rodam só no líder; tipo, agregado e gatilho em C# são recusados. Guia: [`CLR.md`](CLR.md). |
+| Ledger (Livro-Razão) | **`PARCIAL`** | Previsto para a `0.2.4`. Mostra adulteração, não impede; não importa a cadeia do SQL Server da Microsoft. No cluster Raft, a lista de comandos é restrita. Guia: [`LEDGER.md`](LEDGER.md). |

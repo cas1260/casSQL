@@ -46,3 +46,30 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=60s CMD ["bash", "-c", "e
 
 ENTRYPOINT ["cassql"]
 CMD ["--data-dir", "/var/lib/cassql", "--log-dir", "/var/log/cassql", "--listen", "0.0.0.0", "--port", "1433"]
+
+# Variante com CLR: `docker build --target clr -t cassql:clr .`
+# O isolamento do CLR depende de Landlock e seccomp no kernel do hospedeiro; sem eles o CLR
+# recusa funcionar e o resto do servidor não é afetado.
+FROM mcr.microsoft.com/dotnet/sdk:10.0 AS clr-builder
+
+WORKDIR /src
+COPY tools/cassql-clr ./tools/cassql-clr
+RUN dotnet publish tools/cassql-clr/cassql-clr.csproj -c Release --no-self-contained \
+      -p:UseAppHost=false -p:DebugType=none -p:DebugSymbols=false -p:PathMap=/src=/cassql -o /out \
+    && chmod -R u=rwX,go=rX /out
+
+FROM runtime AS clr
+
+USER root
+# Dependências do .NET 10 no Debian 12: learn.microsoft.com/dotnet/core/install/linux-debian
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+       ca-certificates libgcc-s1 libgssapi-krb5-2 libicu72 libssl3 libstdc++6 tzdata \
+    && rm -rf /var/lib/apt/lists/*
+# Inclui LICENSE.txt e ThirdPartyNotices.txt do runtime.
+COPY --from=mcr.microsoft.com/dotnet/runtime:10.0 /usr/share/dotnet /usr/share/dotnet
+COPY --from=clr-builder /out /usr/local/bin/clr
+USER cassql
+
+# Alvo padrão (`docker build` sem --target): a imagem sem CLR. Tem de ser a última etapa.
+FROM runtime AS final

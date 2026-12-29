@@ -25,6 +25,7 @@ pub struct BufferPoolStats {
 pub struct BufferPool {
     // PERF: fica aberto; abrir e fechar a cada pagina custava mais que a propria leitura ou gravacao.
     file: File,
+    read_only: bool,
     capacity: usize,
     cache: HashMap<u64, Page>,
     order: VecDeque<u64>,
@@ -47,10 +48,18 @@ impl BufferPool {
         if !path.try_exists()? {
             File::create(&path)?;
         }
-        let meta = std::fs::metadata(&path)?;
-        let file_len_pages = meta.len() / PAGE_SIZE as u64;
+        Self::from_file(OpenOptions::new().read(true).write(true).open(&path)?, capacity, false)
+    }
+
+    pub(crate) fn open_read_only(path: PathBuf, capacity: usize) -> CasResult<Self> {
+        Self::from_file(File::open(path)?, capacity, true)
+    }
+
+    fn from_file(file: File, capacity: usize, read_only: bool) -> CasResult<Self> {
+        let file_len_pages = file.metadata()?.len() / PAGE_SIZE as u64;
         Ok(Self {
-            file: OpenOptions::new().read(true).write(true).open(&path)?,
+            file,
+            read_only,
             capacity: capacity.max(1),
             cache: HashMap::new(),
             order: VecDeque::new(),
@@ -127,6 +136,7 @@ impl BufferPool {
         let file_len = f.metadata()?.len();
         let offset = page_id.saturating_mul(PAGE_SIZE as u64);
         if offset >= file_len {
+            if self.read_only { return Err(CasError::Storage(format!("Página {page_id} ausente no snapshot."))); }
             return Ok(Page::new(page_id));
         }
         f.seek(SeekFrom::Start(offset))?;
@@ -286,6 +296,14 @@ impl BufferPool {
         f.flush()?;
         self.file_len_pages += 1;
         Ok(id)
+    }
+
+    pub(crate) fn allocate_page_reusing(&mut self, free: &mut std::collections::BTreeSet<u64>) -> CasResult<u64> {
+        match free.pop_first() {
+            Some(id) if id < self.file_len_pages => Ok(id),
+            Some(id) => Err(CasError::Storage(format!("Página livre {id} além do fim do arquivo"))),
+            None => self.allocate_page(),
+        }
     }
 
     /// Garante `pages` páginas no arquivo. As que faltavam ficam zeradas, que é ilegível, e não vazias.

@@ -308,7 +308,7 @@ pub enum Expr {
         /// W1: `STRING_AGG(...) WITHIN GROUP (ORDER BY ...)`; empty when absent.
         within_group: Vec<OrderByExpr>,
     },
-    Subquery(Box<Query>),
+    Subquery(std::sync::Arc<Query>),
     Collate {
         expr: Box<Expr>,
         collation: String,
@@ -585,12 +585,45 @@ pub enum ColumnConstraint {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LedgerOptions {
+    pub disabled: bool,
+    pub append_only: bool,
+    pub view: Option<LedgerView>,
+    pub system_versioning: Option<bool>,
+    pub history_table: Option<ObjectName>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LedgerView {
+    pub name: ObjectName,
+    pub transaction_id_column: Option<String>,
+    pub sequence_number_column: Option<String>,
+    pub operation_type_column: Option<String>,
+    pub operation_type_desc_column: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColumnDef {
     pub name: String,
     pub data_type: Option<DataType>,
     pub computed: Option<ComputedColumn>,
     pub constraints: Vec<ColumnConstraint>,
+    pub generated: Option<LedgerGenerated>,
+}
+
+/// `GENERATED ALWAYS AS {TRANSACTION_ID | SEQUENCE_NUMBER} {START | END} [HIDDEN]`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LedgerGenerated {
+    pub kind: LedgerGeneratedKind,
+    pub end: bool,
+    pub hidden: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LedgerGeneratedKind {
+    TransactionId,
+    SequenceNumber,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -626,7 +659,10 @@ pub enum TableConstraint {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AlterTableAction {
-    AddColumn(ColumnDef),
+    Switch(ObjectName),
+    SetSystemVersioning,
+    SetLedger,
+    AddColumn { column: ColumnDef, with_values: bool },
     AddConstraint { constraint: TableConstraint, validate: bool },
     AlterColumn {
         name: String,
@@ -646,6 +682,7 @@ pub enum AlterTableAction {
     EnableTrigger { names: Vec<String>, enable: bool },
     /// W1: `REBUILD [WITH (...)]` (options ignored).
     Rebuild,
+    SetOptions,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -657,10 +694,18 @@ pub struct ProcParam {
     pub readonly: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalName {
+    pub assembly: String,
+    pub class: String,
+    pub method: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum FunctionReturn {
     Scalar(DataType),
     Table,
+    ClrTable { columns: Vec<(String, DataType)> },
     TableVar {
         name: String,
         columns: Vec<ColumnDef>,
@@ -858,13 +903,212 @@ pub enum RestoreOption {
 }
 
 // ============================================================================
+// Service Broker
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageValidation {
+    /// `VALIDATION = NONE` (padrão do CREATE).
+    NotValidated,
+    Empty,
+    WellFormedXml,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SentBy {
+    Initiator,
+    Target,
+    Any,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueueExecuteAs {
+    SelfPrincipal,
+    Owner,
+    User(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueueActivation {
+    /// `ALTER QUEUE ... ACTIVATION (DROP)`.
+    Drop,
+    /// `None` = não escrito. No CREATE, `procedure`, `max_queue_readers` e `execute_as` vêm sempre.
+    Set {
+        status: Option<bool>,
+        procedure: Option<ObjectName>,
+        max_queue_readers: Option<u16>,
+        execute_as: Option<QueueExecuteAs>,
+    },
+}
+
+/// Opções de `CREATE` e `ALTER QUEUE`; `None` = não escrita no comando.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QueueOptions {
+    pub status: Option<bool>,
+    pub retention: Option<bool>,
+    pub activation: Option<QueueActivation>,
+    /// `POISON_MESSAGE_HANDLING (STATUS = ON | OFF)`.
+    pub poison_message_handling: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServiceContractChange {
+    Add(String),
+    Drop(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RelatedConversation {
+    Conversation(Expr),
+    Group(Expr),
+}
+
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConversationEnd {
+    Normal,
+    Error { code: Expr, description: Expr },
+    Cleanup,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReceiveFilter {
+    Conversation(Expr),
+    Group(Expr),
+}
+
+#[allow(clippy::large_enum_variant)]
+/// Comandos do Service Broker. Só a fila tem banco e schema.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BrokerStmt {
+    Route { name: String, change: BrokerDdl<BrokerRouteOptions> },
+    RemoteBinding { name: String, change: BrokerDdl<BrokerBindingOptions> },
+    Endpoint { name: String, change: BrokerDdl<BrokerEndpointOptions> },
+    CreateMessageType { name: String, authorization: Option<String>, validation: MessageValidation },
+    AlterMessageType { name: String, validation: MessageValidation },
+    DropMessageType { name: String },
+    CreateContract { name: String, authorization: Option<String>, messages: Vec<(String, SentBy)> },
+    DropContract { name: String },
+    CreateQueue { name: ObjectName, options: QueueOptions },
+    AlterQueue { name: ObjectName, options: QueueOptions },
+    DropQueue { name: ObjectName },
+    CreateService { name: String, authorization: Option<String>, queue: ObjectName, contracts: Vec<String> },
+    AlterService { name: String, queue: Option<ObjectName>, changes: Vec<ServiceContractChange> },
+    DropService { name: String },
+    /// `handle` e `group` de `GetConversationGroup` são variáveis, com o `@`.
+    BeginDialog {
+        handle: String,
+        from_service: String,
+        to_service: Expr,
+        broker_instance: Option<Expr>,
+        contract: Option<String>,
+        related: Option<RelatedConversation>,
+        lifetime: Option<Expr>,
+        encryption: Option<bool>,
+    },
+    BeginConversationTimer { handle: Expr, timeout: Expr },
+    Send { handles: Vec<Expr>, message_type: Option<String>, body: Option<Expr> },
+    EndConversation { handle: Expr, end: ConversationEnd },
+    Receive {
+        top: Option<Expr>,
+        columns: Vec<SelectItem>,
+        queue: ObjectName,
+        into: Option<String>,
+        filter: Option<ReceiveFilter>,
+    },
+    GetConversationGroup { group: String, queue: ObjectName },
+    MoveConversation { handle: Expr, group: Expr },
+    /// `WAITFOR (...)`: `statement` é `Receive` ou `GetConversationGroup`.
+    WaitFor { statement: Box<BrokerStmt>, timeout: Option<Expr> },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BrokerDdl<T> {
+    Create { authorization: Option<String>, options: T },
+    Alter(T),
+    Drop,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BrokerRouteOptions {
+    pub service_name: Option<String>,
+    pub broker_instance: Option<String>,
+    pub lifetime: Option<i64>,
+    pub address: Option<String>,
+    pub mirror_address: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BrokerBindingOptions {
+    pub service_name: Option<String>,
+    pub user: Option<String>,
+    pub anonymous: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrokerEndpointState { Started, Stopped, Disabled }
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BrokerEndpointOptions {
+    pub state: Option<BrokerEndpointState>,
+    pub port: Option<u16>,
+    pub ip: Option<String>,
+    pub certificate: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssemblyPermissionSet {
+    Safe,
+    ExternalAccess,
+    Unsafe,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClrStmt {
+    CreateExternalType { name: ObjectName, assembly: String, class: String },
+    CreateAssembly {
+        name: String,
+        authorization: Option<String>,
+        sources: Vec<Expr>,
+        permission_set: Option<AssemblyPermissionSet>,
+    },
+    AlterAssembly {
+        name: String,
+        source: Option<Expr>,
+        permission_set: Option<AssemblyPermissionSet>,
+        visibility: Option<bool>,
+    },
+    DropAssembly {
+        if_exists: bool,
+        names: Vec<String>,
+        no_dependents: bool,
+    },
+    CreateAggregate {
+        name: ObjectName,
+        params: Vec<(String, DataType)>,
+        returns: DataType,
+        assembly: String,
+        class: String,
+    },
+    DropAggregate {
+        if_exists: bool,
+        name: ObjectName,
+    },
+}
+
+// ============================================================================
 // Top-level Statement Enum
 // ============================================================================
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
     // --- Queries ---
     Query(Box<Query>),
+
+    /// DDL e comandos de conversa do Service Broker.
+    Broker(BrokerStmt),
+    Clr(ClrStmt),
 
     // --- DML ---
     Insert {
@@ -907,7 +1151,9 @@ pub enum Statement {
     // --- DDL ---
     CreateDatabase {
         name: String,
+        collation: Option<String>,
         options: Vec<String>,
+        ledger: bool,
     },
     AttachDatabase {
         name: String,
@@ -934,6 +1180,8 @@ pub enum Statement {
         name: ObjectName,
         columns: Vec<ColumnDef>,
         constraints: Vec<TableConstraint>,
+        /// `Some` só com `LEDGER = ON`.
+        ledger: Option<LedgerOptions>,
     },
     AlterTable {
         name: ObjectName,
@@ -946,6 +1194,7 @@ pub enum Statement {
     CreateIndex {
         unique: bool,
         clustered: Option<bool>,
+        drop_existing: bool,
         name: String,
         table: ObjectName,
         columns: Vec<OrderByExpr>,
@@ -979,6 +1228,7 @@ pub enum Statement {
     AlterSchema {
         name: String,
         transfer: ObjectName,
+        is_type: bool,
     },
     DropSchema {
         if_exists: bool,
@@ -989,11 +1239,13 @@ pub enum Statement {
         name: ObjectName,
         params: Vec<ProcParam>,
         body: Vec<Statement>,
+        external: Option<ExternalName>,
     },
     AlterProcedure {
         name: ObjectName,
         params: Vec<ProcParam>,
         body: Vec<Statement>,
+        external: Option<ExternalName>,
     },
     DropProcedure {
         if_exists: bool,
@@ -1005,12 +1257,16 @@ pub enum Statement {
         params: Vec<ProcParam>,
         returns: FunctionReturn,
         body: Vec<Statement>,
+        external: Option<ExternalName>,
+        null_on_null_input: bool,
     },
     AlterFunction {
         name: ObjectName,
         params: Vec<ProcParam>,
         returns: FunctionReturn,
         body: Vec<Statement>,
+        external: Option<ExternalName>,
+        null_on_null_input: bool,
     },
     DropFunction {
         if_exists: bool,
@@ -1023,6 +1279,7 @@ pub enum Statement {
         timing: TriggerTiming,
         events: Vec<TriggerEvent>,
         body: Vec<Statement>,
+        external: Option<ExternalName>,
     },
     AlterTrigger {
         name: ObjectName,
@@ -1030,6 +1287,7 @@ pub enum Statement {
         timing: TriggerTiming,
         events: Vec<TriggerEvent>,
         body: Vec<Statement>,
+        external: Option<ExternalName>,
     },
     DropTrigger {
         if_exists: bool,
@@ -1278,9 +1536,11 @@ pub enum Statement {
     DropServerRole {
         name: String,
     },
-    /// SEC: `ALTER AUTHORIZATION ON DATABASE::db TO login`; `database` é None nas outras classes, sem dono a trocar.
+    /// SEC: `ALTER AUTHORIZATION ON DATABASE::db|SCHEMA::s TO p`; `database` e `schema` são None nas outras classes, sem dono a
+    /// trocar.
     AlterAuthorization {
         database: Option<String>,
+        schema: Option<String>,
         owner: String,
     },
     /// SEC: `ALTER SERVER ROLE r ADD|DROP MEMBER login`.
@@ -1310,4 +1570,18 @@ pub enum Statement {
         from_disk: String,
         options: Vec<RestoreOption>,
     },
+}
+
+impl Statement {
+    pub fn external_name(&self) -> Option<&ExternalName> {
+        match self {
+            Self::CreateProcedure { external, .. }
+            | Self::AlterProcedure { external, .. }
+            | Self::CreateFunction { external, .. }
+            | Self::AlterFunction { external, .. }
+            | Self::CreateTrigger { external, .. }
+            | Self::AlterTrigger { external, .. } => external.as_ref(),
+            _ => None,
+        }
+    }
 }

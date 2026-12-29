@@ -114,6 +114,11 @@ export function objectsSql(folder, filter) {
     + `WHERE o.type IN (${list}) AND o.is_ms_shipped = ${sp.system ? 1 : 0}${sp.extra || ''}${w} ORDER BY s.name, o.name`;
 }
 
+/** ledger_type: 2 = atualizável, 3 = só inclusão. */
+export const sqlLedgerTables = () => 'SELECT s.name AS [schema], t.name, t.object_id, t.create_date, t.modify_date, t.type, t.ledger_type, t.ledger_type_desc, '
+  + 'USER_NAME(ISNULL(t.principal_id, s.principal_id)) AS owner FROM sys.tables t JOIN sys.schemas s ON s.schema_id = t.schema_id '
+  + 'WHERE t.ledger_type IN (2, 3) AND t.is_dropped_ledger_table = 0 ORDER BY s.name, t.name';
+
 export const sqlColumns = (schema, name) => 'SELECT c.column_id, c.name, ty.name AS type_name, c.max_length, c.precision, c.scale, c.is_nullable, c.is_identity, c.is_computed, '
   + 'ty.is_user_defined, CASE WHEN pk.column_id IS NOT NULL THEN 1 ELSE 0 END AS is_pk, CASE WHEN fk.parent_column_id IS NOT NULL THEN 1 ELSE 0 END AS is_fk '
   + 'FROM sys.columns c JOIN sys.types ty ON ty.user_type_id = c.user_type_id '
@@ -192,6 +197,17 @@ export const sqlJobs = (filter) => 'SELECT j.name, j.enabled, j.date_created FRO
   + `${filterWhere(filter, { name: 'j.name', created: 'j.date_created' })} ORDER BY j.name`;
 export const sqlAgentRunning = () => "SELECT CAST(value_in_use AS int) AS v FROM sys.configurations WHERE name = N'Agent XPs'";
 export const sqlErrorLogs = () => 'EXEC sp_enumerrorlogs';
+
+/** Pastas do Service Broker; cada uma tem a subpasta "<pasta>-system". */
+export const BROKER_FOLDERS = {
+  'message-types': { item: 'message-type', icon: 'type', system: 'Tipos de Mensagem do Sistema', sql: 'SELECT name FROM sys.service_message_types ORDER BY name' },
+  contracts: { item: 'contract', icon: 'file', system: 'Contratos do Sistema', sql: 'SELECT name FROM sys.service_contracts ORDER BY name' },
+  queues: { item: 'queue', icon: 'grid', system: 'Filas do Sistema',
+    sql: 'SELECT s.name AS [schema], q.name, q.object_id, q.is_ms_shipped, q.is_receive_enabled, q.is_enqueue_enabled FROM sys.service_queues q JOIN sys.schemas s ON s.schema_id = q.schema_id ORDER BY s.name, q.name' },
+  services: { item: 'service', icon: 'linked', system: 'Serviços do Sistema', sql: 'SELECT name FROM sys.services ORDER BY name' },
+};
+/** Tipos, contratos e serviços não têm is_ms_shipped: o de sistema é reconhecido pelo nome. */
+export const isBrokerSystemName = (name) => name === 'DEFAULT' || /^https?:\/\/schemas\.microsoft\.com\//i.test(name);
 
 /** Linhas e espaço por objeto de um banco (para Detalhes e Propriedades). */
 export const sqlTableSpace = (schema, name) => 'SELECT SUM(CASE WHEN index_id IN (0, 1) THEN row_count ELSE 0 END) AS row_count, '
@@ -274,9 +290,10 @@ export const databasesChildren = () => [F('databases-system', 'Bancos de Dados d
 
 export const databaseChildren = () => [
   F('diagrams', 'Diagramas de Banco de Dados'), F('tables', 'Tabelas'), F('views', 'Exibições'), EMPTY('Recursos Externos'),
-  EMPTY('Tabelas de Livro-Razão'), F('synonyms', 'Sinônimos'), F('programmability', 'Programação'), WARN('Repositório de Consultas'),
-  EMPTY('Service Broker'), F('storage', 'Armazenamento'), F('db-security', 'Segurança'),
+  F('ledger-tables', 'Tabelas de Livro-Razão'), F('synonyms', 'Sinônimos'), F('programmability', 'Programação'), WARN('Repositório de Consultas'),
+  F('service-broker', 'Service Broker'), F('storage', 'Armazenamento'), F('db-security', 'Segurança'),
 ];
+export const serviceBrokerChildren = () => [F('message-types', 'Tipos de Mensagem'), F('contracts', 'Contratos'), F('queues', 'Filas'), F('services', 'Serviços')];
 export const tablesChildren = () => [F('tables-system', 'Tabelas do Sistema'), EMPTY('Tabelas FileTables'), EMPTY('Tabelas Externas'), EMPTY('Tabelas de Grafo')];
 export const viewsChildren = () => [F('views-system', 'Exibições do Sistema')];
 export const programmabilityChildren = () => [F('procedures', 'Procedimentos Armazenados'), F('functions', 'Funções'), F('db-triggers', 'Gatilhos de Banco de Dados'),
@@ -309,10 +326,10 @@ export const FILTERABLE = {
 export function dragText(node) {
   switch (node.kind) {
     case 'server': return node.name || node.label;
-    case 'table': case 'view': case 'procedure': case 'function': case 'synonym': case 'sequence': case 'type':
+    case 'table': case 'view': case 'procedure': case 'function': case 'synonym': case 'sequence': case 'type': case 'queue':
       return node.schema ? q2(node.schema, node.name) : qn(node.name);
     case 'parameter': return node.name;
-    case 'column': case 'database': case 'user': case 'role': case 'schema': case 'login': case 'server-role': case 'key': case 'constraint': case 'index': case 'trigger': case 'statistic':
+    case 'column': case 'database': case 'user': case 'role': case 'schema': case 'login': case 'server-role': case 'key': case 'constraint': case 'index': case 'trigger': case 'statistic': case 'message-type': case 'contract': case 'service':
       return qn(node.name);
     default: return null;
   }

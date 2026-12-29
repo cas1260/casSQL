@@ -44,7 +44,8 @@
 
 | | |
 | :--- | :--- |
-| **Versão publicada** | [`v0.2.3`](https://github.com/cas1260/casSQL/releases/tag/v0.2.3), de 2026-12-27. Anterior: [`v0.2.2`](https://github.com/cas1260/casSQL/releases/tag/v0.2.2), de 2026-12-25 |
+| **Versão publicada** | [`v0.2.4`](https://github.com/cas1260/casSQL/releases/tag/v0.2.4), de 2026-12-28. Anterior: [`v0.2.3`](https://github.com/cas1260/casSQL/releases/tag/v0.2.3), de 2026-12-27 |
+| **Novo na `0.2.4`** | Service Broker, CLR (C#) e Ledger (blockchain), e correções em tabelas temporárias, colunas calculadas, conversões e permissões. Veja o que mudou, o que conferir antes de atualizar e os limites no [`CHANGELOG.md`](CHANGELOG.md#024---2026-12-28). |
 | **Novo na `0.2.3`** | Versão de correções: `MERGE` e restrições, travas e índices únicos, TDS e reset do pool, DDL interrompido, permissões e pacote RPM. Veja [o que mudou e os limites](#o-que-mudou-da-022-para-a-023). |
 | **Testes da `0.2.3`** | Windows: 1.091 testes Rust aprovados, 0 falhas e 16 ignorados. Ubuntu 24.04: 1.041 aprovados, 0 falhas e 14 ignorados. macOS 27.3.1 (M1 Pro): 1.041 aprovados, 0 falhas e 14 ignorados, em 2026-12-27. 313 da interface; os três testes de cluster que exigem OpenSSL passaram à parte; Clippy sem erros nos dois; 400 cenários de queda sorteados no Ubuntu; SqlClient 8.0.0, ODBC 17 e 18, JDBC 13.6.3 e SMO 181.48.0 no Windows; pastas e backups da `0.2.0`, `0.2.1` e `0.2.2` conferidos com `DBCC CHECKDB`. Medido em 2026-12-27. |
 | **Não testado na `0.2.3`** | Instaladores gráficos e serviço do macOS, macOS num Mac Intel, interface gráfica do SSMS, corte físico de energia, execução do instalador `.exe` de ponta a ponta, o serviço em um Linux com systemd e a imagem Docker em servidor Linux real ou acessada de outro computador. |
@@ -305,14 +306,14 @@ Mudanças de 13/12/2026 no código da `0.2.0`, mais as de autenticação e login
 **1. Suba o servidor** com o Docker:
 
 ```bash
-docker run -d --name cassql --restart unless-stopped -p 127.0.0.1:1433:1433 -e CASSQL_SA_PASSWORD='MinhaSenhaForte!2026' -v cassql_data:/var/lib/cassql webfinan/cassql:0.2.3
+docker run -d --name cassql --restart unless-stopped -p 127.0.0.1:1433:1433 -e CASSQL_SA_PASSWORD='MinhaSenhaForte!2026' -v cassql_data:/var/lib/cassql webfinan/cassql:0.2.4
 ```
 
 Ou com o [pacote portável](#downloads):
 
 ```bash
 # Linux
-tar -xzf cassql-0.2.3-amd64-linux.tar.gz && cd cassql-0.2.3-amd64
+tar -xzf cassql-0.2.4-amd64-linux.tar.gz && cd cassql-0.2.4-amd64
 export CASSQL_SA_PASSWORD='MinhaSenhaForte!2026'
 ./cassql --data-dir ./data --log-dir ./logs
 ```
@@ -375,35 +376,35 @@ Os outros 21 crates em `crates/` são as bibliotecas do motor. Veja a [Estrutura
 
 ## Downloads
 
-Pacotes da **`0.2.3`** (página do release: [`v0.2.3`](https://github.com/cas1260/casSQL/releases/tag/v0.2.3)):
+Pacotes da **`0.2.4`** (página do release: [`v0.2.4`](https://github.com/cas1260/casSQL/releases/tag/v0.2.4)):
 
 | Sistema | Arquivo | Conteúdo |
 | :--- | :--- | :--- |
-| Windows x64 | [`casSQL-0.2.3-x86_64-setup.exe`](https://github.com/cas1260/casSQL/releases/download/v0.2.3/casSQL-0.2.3-x86_64-setup.exe) | Instalador gráfico (servidor, serviço, casStudio e ferramentas) |
-| Windows x64 | [`casSQL-0.2.3-x86_64.zip`](https://github.com/cas1260/casSQL/releases/download/v0.2.3/casSQL-0.2.3-x86_64.zip) | Pacote portátil, sem instalação (executáveis em `bin\`) |
-| macOS (Intel + Apple Silicon) | [`casSQL-0.2.3-universal.dmg`](https://github.com/cas1260/casSQL/releases/download/v0.2.3/casSQL-0.2.3-universal.dmg) | `casSQL Setup.app`, `cas Management Studio.app` e os binários |
-| macOS (Intel + Apple Silicon) | [`casSQL-0.2.3-universal.pkg`](https://github.com/cas1260/casSQL/releases/download/v0.2.3/casSQL-0.2.3-universal.pkg) | Instalador nativo da Apple (instala em `/usr/local/bin`) |
-| Debian / Ubuntu | [`cassql_0.2.3_amd64.deb`](https://github.com/cas1260/casSQL/releases/download/v0.2.3/cassql_0.2.3_amd64.deb) | Pacote `.deb` com unit systemd e usuário `cassql` |
-| Fedora / RHEL / openSUSE | [`cassql-0.2.3-1.x86_64.rpm`](https://github.com/cas1260/casSQL/releases/download/v0.2.3/cassql-0.2.3-1.x86_64.rpm) | Pacote `.rpm` com unit systemd e usuário `cassql` |
-| Linux x86-64 (glibc 2.39 ou mais nova) | [`cassql-0.2.3-amd64-linux.tar.gz`](https://github.com/cas1260/casSQL/releases/download/v0.2.3/cassql-0.2.3-amd64-linux.tar.gz) | Pacote portátil (pasta `cassql-0.2.3-amd64`) |
+| Windows x64 | [`casSQL-0.2.4-x86_64-setup.exe`](https://github.com/cas1260/casSQL/releases/download/v0.2.4/casSQL-0.2.4-x86_64-setup.exe) | Instalador gráfico (servidor, serviço, casStudio e ferramentas) |
+| Windows x64 | [`casSQL-0.2.4-x86_64.zip`](https://github.com/cas1260/casSQL/releases/download/v0.2.4/casSQL-0.2.4-x86_64.zip) | Pacote portátil, sem instalação (executáveis em `bin\`) |
+| macOS (Intel + Apple Silicon) | [`casSQL-0.2.4-universal.dmg`](https://github.com/cas1260/casSQL/releases/download/v0.2.4/casSQL-0.2.4-universal.dmg) | `casSQL Setup.app`, `cas Management Studio.app` e os binários |
+| macOS (Intel + Apple Silicon) | [`casSQL-0.2.4-universal.pkg`](https://github.com/cas1260/casSQL/releases/download/v0.2.4/casSQL-0.2.4-universal.pkg) | Instalador nativo da Apple (instala em `/usr/local/bin`) |
+| Debian / Ubuntu | [`cassql_0.2.4_amd64.deb`](https://github.com/cas1260/casSQL/releases/download/v0.2.4/cassql_0.2.4_amd64.deb) | Pacote `.deb` com unit systemd e usuário `cassql` |
+| Fedora / RHEL / openSUSE | [`cassql-0.2.4-1.x86_64.rpm`](https://github.com/cas1260/casSQL/releases/download/v0.2.4/cassql-0.2.4-1.x86_64.rpm) | Pacote `.rpm` com unit systemd e usuário `cassql` |
+| Linux x86-64 (glibc 2.39 ou mais nova) | [`cassql-0.2.4-amd64-linux.tar.gz`](https://github.com/cas1260/casSQL/releases/download/v0.2.4/cassql-0.2.4-amd64-linux.tar.gz) | Pacote portátil (pasta `cassql-0.2.4-amd64`) |
 
-Os binários Linux da `0.2.3` (`.deb`, `.rpm` e `.tar.gz`) exigem glibc 2.39 ou mais nova, como no Ubuntu 24.04. Os pacotes macOS não são assinados nem notarizados (veja [macOS](#macos)), e os executáveis da `0.2.3` foram testados num Mac M1 Pro e, por Rosetta, na versão Intel; os instaladores gráficos, não. O auxiliar do Microsoft Entra não vem nos pacotes (veja [Microsoft Entra (experimental)](#microsoft-entra-experimental)).
+Os binários Linux da `0.2.4` (`.deb`, `.rpm` e `.tar.gz`) exigem glibc 2.39 ou mais nova, como no Ubuntu 24.04. Os pacotes macOS não são assinados nem notarizados (veja [macOS](#macos)). O auxiliar do Microsoft Entra não vem nos pacotes (veja [Microsoft Entra (experimental)](#microsoft-entra-experimental)).
 
 Pacotes das versões anteriores: [Releases](https://github.com/cas1260/casSQL/releases).
 
 Os pacotes portáveis trazem `cassql`, `cassql-cli`, `cassql-installer`, `casstudio`, `LICENSE`, `config.example.json` e este README (como `README-casSQL.md`).
 
-**Verificar a integridade.** Toda release traz um `.sha256` por arquivo e o consolidado [`SHA256SUMS.txt`](https://github.com/cas1260/casSQL/releases/download/v0.2.3/SHA256SUMS.txt):
+**Verificar a integridade.** Toda release traz um `.sha256` por arquivo e o consolidado [`SHA256SUMS.txt`](https://github.com/cas1260/casSQL/releases/download/v0.2.4/SHA256SUMS.txt):
 
 ```bash
 sha256sum -c SHA256SUMS.txt --ignore-missing                # Linux
-shasum -a 256 -c casSQL-0.2.3-universal.dmg.sha256          # macOS
+shasum -a 256 -c casSQL-0.2.4-universal.dmg.sha256          # macOS
 ```
 
 ```powershell
 # Windows: compare com o conteúdo do .sha256
-(Get-FileHash .\casSQL-0.2.3-x86_64-setup.exe -Algorithm SHA256).Hash
-Get-Content .\casSQL-0.2.3-x86_64-setup.exe.sha256
+(Get-FileHash .\casSQL-0.2.4-x86_64-setup.exe -Algorithm SHA256).Hash
+Get-Content .\casSQL-0.2.4-x86_64-setup.exe.sha256
 ```
 
 ---
@@ -427,16 +428,16 @@ Pasta padrão: `C:\Program Files\casSQL`. A desinstalação para e remove o serv
 Instalação silenciosa:
 
 ```bat
-casSQL-0.2.3-x86_64-setup.exe /VERYSILENT /SAPASSWORD="SuaSenhaForte!2026"
-casSQL-0.2.3-x86_64-setup.exe /VERYSILENT /GENERATEPASSWORD
-casSQL-0.2.3-x86_64-setup.exe /VERYSILENT /SAPASSWORD="..." /PORT=1433 /LISTEN=127.0.0.1 ^
+casSQL-0.2.4-x86_64-setup.exe /VERYSILENT /SAPASSWORD="SuaSenhaForte!2026"
+casSQL-0.2.4-x86_64-setup.exe /VERYSILENT /GENERATEPASSWORD
+casSQL-0.2.4-x86_64-setup.exe /VERYSILENT /SAPASSWORD="..." /PORT=1433 /LISTEN=127.0.0.1 ^
     /DATADIR="D:\casSQL\data" /LOGDIR="D:\casSQL\logs"
 
 rem Aceitar também "localhost" nos drivers do Windows (só a partir da 0.2.2; veja "localhost no Windows"):
-casSQL-0.2.3-x86_64-setup.exe /VERYSILENT /SAPASSWORD="..." /MERGETASKS="localips"
+casSQL-0.2.4-x86_64-setup.exe /VERYSILENT /SAPASSWORD="..." /MERGETASKS="localips"
 
 rem Somente casStudio e ferramentas, sem serviço:
-casSQL-0.2.3-x86_64-setup.exe /VERYSILENT /TYPE=tools
+casSQL-0.2.4-x86_64-setup.exe /VERYSILENT /TYPE=tools
 ```
 
 Com `/GENERATEPASSWORD` em modo silencioso, a senha gerada fica em `<destino>\sa-password.txt`. **Guarde-a e apague o arquivo.**
@@ -450,7 +451,7 @@ Com `/GENERATEPASSWORD` em modo silencioso, a senha gerada fica em `<destino>\sa
 **Opção B, `.pkg`:**
 
 ```bash
-sudo installer -pkg casSQL-0.2.3-universal.pkg -target /
+sudo installer -pkg casSQL-0.2.4-universal.pkg -target /
 sudo cassql-installer install --generate-password --system-wide
 ```
 
@@ -462,9 +463,9 @@ O instalador grava o `plist` do launchd e imprime os comandos `launchctl` para v
 
 ```bash
 # Debian / Ubuntu
-sudo apt install ./cassql_0.2.3_amd64.deb
+sudo apt install ./cassql_0.2.4_amd64.deb
 # Fedora / RHEL / openSUSE
-sudo dnf install ./cassql-0.2.3-1.x86_64.rpm
+sudo dnf install ./cassql-0.2.4-1.x86_64.rpm
 # Quem tem o RPM da 0.2.2: o comando acima falha; use o comando de atualização que está no CHANGELOG.md.
 
 sudo cassql-installer install --generate-password   # ou --sa-password '<senha>'
@@ -500,7 +501,7 @@ docker compose logs -f cassql
 ```bash
 docker run -d --name cassql --restart unless-stopped \
   -p 127.0.0.1:1433:1433 -e CASSQL_SA_PASSWORD='UmaSenhaForteSua' \
-  -v cassql_data:/var/lib/cassql webfinan/cassql:0.2.3
+  -v cassql_data:/var/lib/cassql webfinan/cassql:0.2.4
 ```
 
 Conecte em `127.0.0.1,1433` com o login `sa`. Sem a senha, o contêiner recusa iniciar. A variável só vale na primeira vez; depois, troque com `ALTER LOGIN sa WITH PASSWORD = '...'`.
@@ -509,7 +510,7 @@ Conecte em `127.0.0.1,1433` com o login `sa`. Sem a senha, o contêiner recusa i
 
 | Para | Comando |
 | :--- | :--- |
-| Baixar a imagem | `docker pull webfinan/cassql:0.2.3` |
+| Baixar a imagem | `docker pull webfinan/cassql:0.2.4` |
 | Ver se está no ar e saudável | `docker ps --filter name=cassql` |
 | Ver o log | `docker logs --tail 50 cassql` |
 | Parar | `docker stop cassql` |
@@ -532,7 +533,7 @@ services:
 
 Depois ponha `CASSQL_BIND=0.0.0.0` no `.env` e rode `docker compose up -d`. Libere a porta no firewall só para os endereços que precisam dela: o Docker publica portas sem passar pelas regras do `ufw`.
 
-**Gerar a imagem a partir do código:** `docker build -t webfinan/cassql:0.2.3 .`
+**Gerar a imagem a partir do código:** `docker build -t webfinan/cassql:0.2.4 .`
 
 Detalhes do instalador: [`install/README.md`](install/README.md). Operação completa: [`docs/OPERACAO_E_RESTORE.md`](docs/OPERACAO_E_RESTORE.md).
 
@@ -774,6 +775,10 @@ Guia completo: [`docs/OPERACAO_E_RESTORE.md`](docs/OPERACAO_E_RESTORE.md), seç�
   - **SQL Agent** compatível com `msdb` (jobs multi-step, agendas, histórico, alertas, operadores).
   - `DBCC CHECKDB`, `sp_configure`, `sp_who`/`sp_who2`, `sp_help*`, `sp_spaceused`, `sp_rename` e logs estruturados com `RUST_LOG`.
   - Desde a `v0.1.1`, `cassql.exe` roda como serviço nativo do Windows.
+- **Desde a `0.2.4`:**
+  - Service Broker no mesmo banco, entre bancos e entre servidores casSQL, com filas, `SEND`, `RECEIVE` e ativação interna ([guia](docs/SERVICE_BROKER.md)).
+  - CLR: funções, procedures, agregados, gatilhos e tipos em C#, em processo isolado com .NET 10 ([guia](docs/CLR.md)).
+  - Ledger (blockchain): tabelas com histórico, digest e verificação, que mostram adulteração, mas não a impedem ([guia](docs/LEDGER.md)).
 - **Código auditável:** workspace Cargo com 25 membros e dependências travadas em `Cargo.lock`. As chamadas nativas para autenticação do Windows ficam em `cassql-tds` (SSPI e certificado) e `cassql-auth` (resolução do SID), condicionadas à plataforma.
 
 ---
@@ -839,7 +844,7 @@ Antes de cadastrar o primeiro login Windows, preserve uma cópia da pasta de dad
 1. **Estágio Alpha / Beta:** não substitui o Microsoft SQL Server em produção crítica. Valide seu workload e mantenha backups fora do casSQL.
 2. **Escalabilidade:** os índices persistidos em `indexes.json` operam em memória e o catálogo usa um `Mutex` global. O foco hoje são cargas leves e médias.
 3. **`.bak` do Microsoft SQL Server (suporte parcial, desde a `v0.1.1`):** só backups completos, em um arquivo, sem compressão nem criptografia; importa tabelas, colunas, linhas e `IDENTITY`, e nada mais. Lista completa em [Trazer um banco do SQL Server](#trazer-um-banco-do-sql-server). Na `v0.1.0` não há suporte.
-4. **Não suportado:** Always On, Replication, Mirroring, Log Shipping, SQL CLR, Service Broker, Linked Servers, MSDTC, In-Memory OLTP, Columnstore, Full-Text Search, `GEOGRAPHY`/`GEOMETRY`, `HIERARCHYID`, MARS, Bulk Load (`0x07`), autenticação Windows em servidores Linux/macOS, grupos do Windows como login, TDE, Always Encrypted, RLS e Dynamic Data Masking.
+4. **Não suportado:** Always On, Replication, Mirroring, Log Shipping, Linked Servers, MSDTC, In-Memory OLTP, Columnstore, Full-Text Search, `GEOGRAPHY`/`GEOMETRY`, `HIERARCHYID`, MARS, Bulk Load (`0x07`), autenticação Windows em servidores Linux/macOS, grupos do Windows como login, TDE, Always Encrypted, RLS e Dynamic Data Masking. SQL CLR, Service Broker e Ledger existem desde a `0.2.4`, com os limites descritos em cada guia.
 5. **Autenticação do Windows (`0.2.0`):** validada só com conta local (NTLM) e com o casStudio. Kerberos em domínio, com SPN `MSSQLSvc/<FQDN>:<porta>` registrado, ainda não foi homologado.
    **Microsoft Entra (`0.2.0`):** experimental, testado só com emissor OIDC de teste. Veja [Microsoft Entra (experimental)](#microsoft-entra-experimental).
    **SSMS 21/22 e login comum (`0.2.0`):** só a biblioteca SMO 181.48.0 foi testada; a interface gráfica e um login sem `sysadmin` numa cópia de dados real não foram homologados.
@@ -849,7 +854,7 @@ Antes de cadastrar o primeiro login Windows, preserve uma cópia da pasta de dad
    - As funções fuzzy (`EDIT_DISTANCE*`, `JARO_WINKLER_*`) calculam com collation `SQL_*` não binária, onde o SQL Server recusa, e estão sempre habilitadas (no SQL Server 2025 RTM elas eram preview).
    - Funções fuzzy recusam entrada acima de 8000 caracteres (erro 8116). Custo medido com duas entradas de 8000 caracteres: `EDIT_DISTANCE` levou 360 ms em release; passar `maximum_distance` interrompe o cálculo cedo, com o mesmo resultado. `EDIT_DISTANCE` e `EDIT_DISTANCE_SIMILARITY` atendem ao cancelamento do cliente (erro 3617).
    - `JSON_ARRAYAGG` e `JSON_OBJECTAGG` não aceitam `OVER` (erro 156); a gramática do SQL Server aceita `OVER (PARTITION BY ...)`.
-   - `||` não aplica o corte em 8000 bytes com tipos que não são `max`. `||=`, `||` e `+=` não cortam no tamanho declarado da variável: `DECLARE @s VARCHAR(3) = 'abc'; SET @s ||= 'def'` dá `abcdef`.
+   - `||` não aplica o corte em 8000 bytes com tipos que não são `max`.
    - `SELECT REGEXP_LIKE(...)` na lista do `SELECT` é aceito e devolve `bit`; o SQL Server recusa.
    - **Custo das expressões regulares:** o motor é uma Pike VM (sem backtracking), não um DFA como o RE2 do SQL Server; o custo cresce com o tamanho do texto vezes o do padrão, e padrões hostis levaram de 12 s a minutos por chamada em release. Cada chamada tem teto de 128 MiB de memória (erro 701 acima dele; sessões simultâneas somam, N × 128 MiB) e de trabalho: cerca de 2 bilhões de passos por busca e 3 bilhões somados entre todos os casamentos da chamada (uns 10 s de CPU; acima, erro 8623). `REGEXP_COUNT`, `REGEXP_REPLACE`, `REGEXP_MATCHES` e `REGEXP_SPLIT_TO_TABLE` somam o trabalho de todos os casamentos: `(?s).*b|a` sobre 20 mil caracteres `a` segue respondendo, em cerca de 6,5 s (quadrático); o limite desse padrão fica perto de 24 mil caracteres (24 mil responde, 25 mil dá 8623), e sobre 40 mil o erro sai em cerca de 10 s. A chamada pode ser cancelada pelo ATTENTION do cliente (erro 3617; `CommandTimeout` de 2 s e `SqlCommand.Cancel()` voltaram em cerca de 2 s e 1 s). Saída de `REGEXP_REPLACE` ou `REGEXP_MATCHES` acima de 16 MiB dá erro 8152; o `REGEXP_MATCHES` confere o teto a cada grupo, antes de montar o resto. O último padrão compilado (até 256 KiB de programa) fica em cache por thread: `WHERE REGEXP_LIKE(coluna, 'padrão')` não recompila a cada linha; padrões diferentes alternados na mesma consulta recompilam. O cache guarda também a memória de trabalho da última busca, até 32 MiB por thread, enquanto a thread existir (uma thread ociosa é encerrada em 10 s).
    - `RETURNING JSON` é aceito e ignorado (saída `nvarchar(max)`); a regra de collation UTF-8 do `UNISTR` (erro 9844) não é aplicada, e o `UNISTR` é sempre anunciado `nvarchar(max)` (a documentação diz que o tipo segue a entrada, sem dar a regra exata). As funções fuzzy aceitam `(n)varchar(max)` (a documentação diz que esses tipos não são aceitos), e `||` aceita operando numérico e de data (`'x' || 1` dá `x1`; a documentação restringe às categorias caractere e binário).
@@ -866,6 +871,7 @@ Os dois itens de `SET NOCOUNT` e metadados foram reproduzidos na `v0.1.0` e na `
 - **Perda de linhas confirmadas após queda do processo, com transação aberta (`v0.1.0` e `v0.1.1`).** Não se repetiu na `0.2.0` nem na `0.2.1`. Medido em 2026-12-24 com 12 cenários de `UPDATE` aumentando as linhas, com até 12 MB alterados, 1024 e 16 páginas de buffer pool, e o processo morto com a transação aberta ou no meio do comando: a `v0.1.1` perdeu linhas em 4; a `0.2.0` e a `0.2.1`, em nenhum. O corte físico de energia não foi testado. Atualize e mantenha backups fora do casSQL.
 - **`SET NOCOUNT ON` não suprime a contagem de um `SELECT`.** O `sqlcmd` continua mostrando `(n rows affected)`, o que o SQL Server não faz.
 - **Metadados:** `sp_describe_first_result_set` não existe (erro 2812) e `DATALENGTH` devolve `bigint` onde o SQL Server devolve `int`.
+- **Caracteres suplementares:** `LEN`, `LEFT`, `RIGHT`, `SUBSTRING`, `CHARINDEX`, `STUFF` e `REVERSE` operam sobre caracteres no casSQL; o SQL Server, com collation sem suporte a caracteres suplementares, usa unidades UTF-16 e pode dividir um par que o UTF-8 não representa. `LEN(N'😀')` retorna 2 no SQL Server nessa collation e 1 no casSQL.
 
 Encontrados nos testes da `0.2.0` e ainda sem correção; quase todos anteriores a ela (os que não são dizem isso no próprio item). "Reproduz igual na `v0.1.1`" foi conferido contra a release `v0.1.1` (commit `7c2c42e`); nos itens abaixo, "esta versão" é a `0.2.0`:
 
@@ -877,19 +883,19 @@ Encontrados nos testes da `0.2.0` e ainda sem correção; quase todos anteriores
 - **`SET FMTONLY ON` é ignorado:** um `SELECT` devolve as linhas e um `INSERT` ou `UPDATE` sob `FMTONLY` grava de verdade (o `CommandBehavior.SchemaOnly` do `SqlClient` usa esse `SET`). Ferramentas que pedem só o esquema de um comando de escrita (designers antigos, alguns ORMs, SSIS) podem alterar dados sem querer. Reproduz igual na `v0.1.1`.
 - **`AVG(...) OVER (...)`** (função de janela) devolve `float` para qualquer tipo: `AVG(int) OVER` dá `2.3333333333333335` onde o SQL Server dá `2`, e `AVG(decimal) OVER` perde a precisão de `decimal`. O agregado comum está certo. Reproduz igual na `v0.1.1`.
 - **Tipo anunciado do `AVG` comum:** `AVG(money)` é anunciado como `decimal(38,6)` (o SQL Server anuncia `money`), e `AVG` sem nenhuma linha válida (tabela vazia ou só `NULL`) é anunciado como `nvarchar` (o SQL Server anuncia `decimal(38,6)`); o valor, `NULL`, está certo. Clientes tipados (ORM, `DataTable`, `SchemaOnly`) veem o tipo diferente. Reproduz igual na `v0.1.1`, que anunciava `decimal(p,6)` com `p` da primeira linha.
-- **Variável, parâmetro e `RETURNS` não aplicam o tipo declarado depois do `DECLARE`:** `DECLARE @x DECIMAL(5,3) = 2.5559` arredonda para `2.556`, mas `SET @x = 2.5559` e `SELECT @x = coluna` guardam o valor como veio (sem arredondar e sem erro 8115; `DECLARE @i INT; SET @i = 2.7` dá `2.7` onde o SQL Server dá `2`); o mesmo vale para parâmetro de procedure (`@a DECIMAL(5,3)` recebendo `1234567890.12`) e para `RETURNS DECIMAL(5,3)` de função. O tipo da variável também não entra no `ISNULL`: `DECLARE @v DECIMAL(5,3) = NULL; SELECT ISNULL(@v, 0)` devolve `0` (`int`) onde o SQL Server devolve `0.000`, e `ISNULL(@v, 123456)` não dá o erro 8115. Reproduz igual na `v0.1.1`. `INSERT` e `UPDATE` em coluna validam o tipo.
+- **Parâmetro e `RETURNS` não conferem a faixa do tipo declarado:** o valor é arredondado para a escala, mas o que passa da precisão é aceito: um parâmetro `@a DECIMAL(5,3)` recebe `1234567890.12` (o SQL Server dá 8114), e uma função com `RETURNS DECIMAL(5,3)` devolve `1234567890.12000` (o SQL Server dá 8115). `SET @x = valor` e `SELECT @x = valor` convertem para o tipo declarado desde a `0.2.4`. O tipo da variável também não entra no `ISNULL`: `DECLARE @v DECIMAL(5,3) = NULL; SELECT ISNULL(@v, 0)` devolve `0` (`int`) onde o SQL Server devolve `0.000`, e `ISNULL(@v, 123456)` não dá o erro 8115.
 - **A conversão do `ISNULL` ao tipo do 1º argumento só vale para a coluna projetada na lista do `SELECT`:** em `WHERE ISNULL(s, d) > 100` e dentro de agregado (`MAX(ISNULL(s, d))`) o 2º argumento não é convertido nem dá 8115, e o resultado fica mais permissivo que o do SQL Server. Não grava nem devolve valor cortado. Exceção, com valor errado gravado: com uma coluna `date` de tipo conhecido, `ISNULL(coluna_data, 0)` devolve `1970-01-01` onde o SQL Server dá o erro 257, e `SELECT ... INTO` grava essa data na tabela nova.
 - **`VARCHAR`, `NVARCHAR` e `VARBINARY` sem tamanho em `CREATE TABLE` e `ALTER TABLE ... ADD` viram `(max)`:** o SQL Server cria `(1)` (`varchar(1)`, `nvarchar(1)`, `varbinary(1)`) e recusa um `INSERT` maior com o erro 8152; o casSQL aceita e grava o valor inteiro (nunca corta nem perde dado). `CHAR`, `NCHAR` e `BINARY` sem tamanho saem certos (1, 2 e 1 bytes). Em `DECLARE` o tamanho 1 é aplicado (`DECLARE @s VARCHAR = 'abcdef'` devolve `a`). O tipo anunciado de uma variável `VARCHAR`, da concatenação `CAST(a AS varchar) + CAST(b AS varchar)` e de `sys.objects.type` é `nvarchar(4000)`, onde o SQL Server anuncia `varchar(1)`, `varchar(61)` e `char(2)`; o valor está certo. Reproduz igual na `v0.1.1`. O `||` desta versão herda o mesmo tipo: `'a' || 'b'` e `varchar(3) || varchar(4)` são anunciados `nvarchar(4000)` (o SQL Server anuncia `varchar`).
 - **`ISNULL` com `varchar(n)` não corta no tamanho do 1º argumento, e o `SELECT INTO` grava na tabela nova um valor maior que a coluna:** `ISNULL(varchar5_col, 'abcdefgh')` devolve `abcdefgh` numa coluna anunciada `varchar(5)` (o SQL Server corta em 5). O `sqlcmd` (ODBC 17) aborta a leitura com "Error reading column data", e `SELECT ... INTO` cria a coluna `varchar(5)` com o valor inteiro gravado: a tabela nova recusa os próprios dados (erro 2628 no `UPDATE`). Contorno: `CAST(ISNULL(...) AS varchar(n))` com o tamanho certo. Reproduz igual na `v0.1.1`.
-- **Outras divergências de tipo, de catálogo e de sintaxe:** as colunas de uma `VIEW` não aparecem em `sys.columns`; `SELECT 1 UNION SELECT 2 INTO t` (o `INTO` fora do 1º `SELECT`) e `INSERT ... SELECT ... INTO` são aceitos e o `INTO` é ignorado (o SQL Server dá erro de sintaxe); `SELECT ... INTO ... FOR JSON` cria a tabela com uma coluna JSON (o SQL Server recusa); `CREATE FUNCTION f() RETURNS TABLE AS RETURN` sem consulta é aceita e devolve vazio; uma função escalar com `RETURN SELECT @x` é aceita e devolve `NULL` (o SQL Server rejeita no `CREATE`); `ALTER TABLE ... ADD col ... DEFAULT ... WITH VALUES` dá o erro 156; `OUTPUT inserted.a` de coluna `varchar(30)` sai `nvarchar(4000)`; `OBJECT_DEFINITION` de uma default constraint é `NULL`; um literal binário (`0x010203`) numa união com `binary(n)` ou `varbinary(n)` anuncia `varbinary(8000)` (o SQL Server anuncia o tamanho do literal, `varbinary(3)`), e o `SELECT INTO` cria a coluna `varbinary(8000)`; o `sqlcmd` mostra uma coluna `varbinary(max)` como `0x0` (a largura do cabeçalho; o `SqlClient` lê os bytes inteiros, e a `v0.1.1` faz igual); numa `UNION` uma coluna ou expressão `nvarchar(max)` (`CONCAT`, `CAST(... AS NVARCHAR(MAX))`) SEM linhas, unida a `binary`/`varbinary`, anuncia o tipo binário (o SQL Server anuncia `nvarchar(max)`; o valor chega íntegro), porque uma expressão calculada sem linhas e de tipo desconhecido também é anunciada `nvarchar(max)` e as duas não se distinguem; `CAST(0x01 AS BIT)`, `CAST(0x0102 AS DECIMAL)`, `FLOAT`, `DATE` e `DATETIME` de um binário dão erro 245 ou 8114 (o SQL Server converte); `WHERE 0x0102 = 258` dá o erro 206 com texto interno do casSQL; `sys.columns.scale` é anunciado `smallint` (o SQL Server usa `tinyint`; o valor está certo). Reproduz igual na `v0.1.1`.
-- **Coluna computada (`AS (expressão)`) não tem metadado no catálogo, e o script que o SSMS gera a perde:** o valor é calculado e gravado certo (`SELECT *` devolve `1|2|1|3|1.5`), mas `sys.columns` mostra o tipo `sql_variant` (`system_type_id` 98) com `max_length 0` (só `is_computed = 1` está certo; a `v0.1.1` mostrava o nome do tipo como `NULL`, porque `TYPE_NAME(98)` não existia), `INFORMATION_SCHEMA.COLUMNS` mostra `sql_variant` e `sys.computed_columns` está sempre vazia. Por isso "Script Table as > CREATE" do SSMS 21/22 (SMO 181) escreve `[x] [sql_variant] NULL` no lugar de `[x] AS (...)`: rodar o script recria a tabela com uma coluna comum e a computada some. Vale para qualquer computada (também `PERSISTED`). Os `DEFAULT` saem certos no script. Reproduz igual na `v0.1.1`. Até a correção, guarde a definição da computada fora do script gerado.
+- **Outras divergências de tipo, de catálogo e de sintaxe:** as colunas de uma `VIEW` não aparecem em `sys.columns`; `SELECT 1 UNION SELECT 2 INTO t` (o `INTO` fora do 1º `SELECT`) e `INSERT ... SELECT ... INTO` são aceitos e o `INTO` é ignorado (o SQL Server dá erro de sintaxe); `SELECT ... INTO ... FOR JSON` cria a tabela com uma coluna JSON (o SQL Server recusa); `CREATE FUNCTION f() RETURNS TABLE AS RETURN` sem consulta é aceita e devolve vazio; uma função escalar com `RETURN SELECT @x` é aceita e devolve `NULL` (o SQL Server rejeita no `CREATE`); `OUTPUT inserted.a` de coluna `varchar(30)` sai `nvarchar(4000)`; `OBJECT_DEFINITION` de uma default constraint é `NULL`; um literal binário (`0x010203`) numa união com `binary(n)` ou `varbinary(n)` anuncia `varbinary(8000)` (o SQL Server anuncia o tamanho do literal, `varbinary(3)`), e o `SELECT INTO` cria a coluna `varbinary(8000)`; o `sqlcmd` mostra uma coluna `varbinary(max)` como `0x0` (a largura do cabeçalho; o `SqlClient` lê os bytes inteiros, e a `v0.1.1` faz igual); numa `UNION` uma coluna ou expressão `nvarchar(max)` (`CONCAT`, `CAST(... AS NVARCHAR(MAX))`) SEM linhas, unida a `binary`/`varbinary`, anuncia o tipo binário (o SQL Server anuncia `nvarchar(max)`; o valor chega íntegro), porque uma expressão calculada sem linhas e de tipo desconhecido também é anunciada `nvarchar(max)` e as duas não se distinguem; `CAST(0x01 AS BIT)`, `CAST(0x0102 AS DECIMAL)`, `FLOAT`, `DATE` e `DATETIME` de um binário dão erro 245 ou 8114 (o SQL Server converte); `WHERE 0x0102 = 258` dá o erro 206 com texto interno do casSQL; `sys.columns.scale` é anunciado `smallint` (o SQL Server usa `tinyint`; o valor está certo). Reproduz igual na `v0.1.1`.
+- **Coluna computada (`AS (expressão)`): precisão e texto da definição podem diferir do SQL Server:** desde a `0.2.4`, `sys.columns` mostra o tipo da expressão e `sys.computed_columns` traz a definição. Com literal inteiro, a precisão sai maior: `b * 2` com `b` `decimal(9,2)` é `decimal(20,2)`, onde o SQL Server dá `decimal(11,2)`. O texto guardado é `([a] + 1)`, onde o SQL Server guarda `([a]+(1))`. Tabela criada até a `0.2.3` continua mostrando `sql_variant`: remova a coluna e adicione-a de novo. Confira o script que o SSMS gera para essa coluna antes de usar.
 - **Texto com ponto decimal ou notação científica vira inteiro truncado, sem erro:** `CAST('3.5' AS INT)` devolve `3`, `CAST('1e3' AS INT)` devolve `1000`, `TRY_CAST('3.5' AS INT)` devolve `3`, `INSERT` de `'3.9'` em coluna `INT` grava `3` e `SELECT 1 UNION ALL SELECT '3.5'` devolve `1` e `3`. O SQL Server dá o erro 245 (e `TRY_CAST` devolve `NULL`). Texto sem fração (`'7'`) converte certo. Reproduz igual na `v0.1.1`.
 - **`COLLATE` na definição da coluna:** desde a `0.2.1` a collation é guardada e aparece em `sys.columns`, mas as comparações ainda ignoram maiúsculas em colunas `_CS_AS` e binárias, e `UNIQUE` e `PRIMARY KEY` recusam `'A'` quando já existe `'a'`. `COLLATE` dentro da expressão (`WHERE cs COLLATE Latin1_General_CS_AS = 'A'`) funciona, e é o contorno.
 - **Coluna `SYSNAME` em `CREATE TABLE` fica catalogada como `varchar` com `max_length` 0:** o valor é gravado e lido certo, mas `sys.columns` mostra `varchar` (167) no lugar de `nvarchar(128)` com `user_type_id` 256, e "Script Table as > CREATE" do SSMS (SMO 181) escreve `[s] [varchar] NULL`, que num SQL Server real cria `varchar(1)`. `Table.Create` do SMO com `DataType.SysName` dá o mesmo resultado. Contorno: declare `NVARCHAR(128) NOT NULL`. Reproduz igual na `v0.1.1`.
 - **`ROWVERSION` (`timestamp`) nunca é preenchida:** depois de um `INSERT` sem a coluna, `SELECT rv` devolve `NULL` (no SQL Server nunca é `NULL`), e numa `UNION` com número o inteiro vira os bytes do texto (`rv UNION ALL SELECT 5` dá `0x35`). Não use `ROWVERSION` para controle de concorrência. Reproduz igual na `v0.1.1`.
 - **`UNION` com `json` e número é aceita** (`js UNION ALL SELECT 5` devolve `nvarchar` com o `5`; o SQL Server recusa). Um `NULL` literal DEPOIS de um `*` na mesma lista do `SELECT` (`SELECT *, NULL ...`) não é reconhecido como sem tipo e impõe `int` ao outro ramo (antes do `*` funciona). `binary`/`varbinary` numa `UNION` com número, `bit` ou GUID dá erro onde o SQL Server converte (`int` com `varbinary(5)` dá 8115 e o SQL Server pega os 4 bytes da direita; `tinyint` com `0x0102` dá 8115 e o SQL Server dá 2; `bit` com `0x00` dá 245; `decimal`, `money` e GUID com binário dão 8114 ou 245); o erro substitui o `0` que a versão anterior devolvia.
 - **`DATALENGTH` de `nvarchar` e `nchar` devolve o número de caracteres, não de bytes:** `DATALENGTH(CAST('abc' AS NVARCHAR(10)))` dá `3` (SQL Server: `6`), `DATALENGTH(CAST('ab' AS NCHAR(5)))` dá `5` (SQL Server: `10`) e o mesmo vale para coluna `nvarchar`/`nchar`. O literal `N'abc'` dá `6` certo; `varchar`, `char` e `varbinary` estão certos. Reproduz igual na `v0.1.1`.
-- **`HASHBYTES` e `CAST(... AS VARBINARY)` de `nvarchar`/`nchar` usam 1 byte por caractere, e o hash não bate com o do SQL Server:** `CAST(N'abc' AS VARBINARY(20))` dá `0x616263` (SQL Server: `0x610062006300`, UTF-16LE) e `HASHBYTES('SHA2_256', N'senha')` devolve o mesmo valor que `HASHBYTES('SHA2_256', 'senha')` em `varchar` (o SQL Server calcula sobre os bytes UTF-16LE e devolve outro). Um hash de `nvarchar` gravado ou conferido num SQL Server (senha, assinatura, chave) não confere com o calculado no casSQL; o hash de `varchar` confere. É o mesmo defeito de representação que faz `DATALENGTH` de `nvarchar`/`nchar` devolver caracteres. Calcule o hash de `nvarchar` na aplicação. Reproduz igual na `v0.1.1`.
+- **`HASHBYTES` de `nvarchar`/`nchar` usa 1 byte por caractere, e o hash não bate com o do SQL Server:** `HASHBYTES('SHA2_256', N'senha')` devolve o mesmo valor que `HASHBYTES('SHA2_256', 'senha')` em `varchar` (o SQL Server calcula sobre os bytes UTF-16LE e devolve outro). Um hash de `nvarchar` gravado ou conferido num SQL Server (senha, assinatura, chave) não confere com o calculado no casSQL; o hash de `varchar` confere. É o mesmo defeito de representação que faz `DATALENGTH` de coluna `nvarchar(n)` devolver caracteres. Calcule o hash de `nvarchar` na aplicação. `CAST(... AS VARBINARY)` usa UTF-16LE desde a `0.2.4`.
 - **`CONVERT(varchar, ..., 121 | 126 | 127)` de `datetime2(7)` e `datetimeoffset(7)` corta a fração em milissegundos:** `.1234567` sai `.123` (`CONVERT(VARCHAR(40), d7, 121)`, `CONVERT(VARCHAR(40), o7, 127)`); `CAST(d7 AS VARCHAR(40))` e o estilo 0 saem com as 7 casas certas. O valor não guarda a escala do tipo, então o formato com estilo usa 3 casas. Reproduz igual na `v0.1.1`.
 - **`time` ou `datetime2` unido a `datetime` mantém a fração completa onde o SQL Server arredonda para 1/300 s** (`time(7)` `10:11:12.3456789` com `datetime` dá `.3456789`; o SQL Server dá `.347`; reproduz igual na `v0.1.1`). **`vector` unido a número dá o erro 529** (`sql_variant` para `int`) onde o SQL Server dá 206 (a `v0.1.0` dava 245; a `v0.1.1` já dava 529), e **`vector` unido a `vector` é anunciado `nvarchar(max)`** (o SQL Server anuncia `vector(n)`); os valores chegam certos.
 - **`binário + binário` soma os bytes como número em vez de concatenar, e o valor errado é gravado:** `DECLARE @a varbinary(5) = 0xFF, @b varbinary(5) = 0xA5; SELECT @a + @b` devolve `420` (o SQL Server devolve `0xFFA5`), e `INSERT tb VALUES (0x01 + 0x02)` grava `0x00000003`. Contorno: use `||` (`@a || @b` dá `0xFFA5`) ou `CONCAT`. Reproduz igual na `v0.1.1`.
@@ -910,7 +916,7 @@ Encontrados nos testes da `0.2.0` e ainda sem correção; quase todos anteriores
 - **Números de erro diferentes do SQL Server, sem efeito no dado:** texto que não converte numa `UNION` com `decimal`, `float` ou `money` dá 245 (o SQL Server dá 8114 nos dois primeiros e 235 no `money`; `VALUES` já dá 8114), e a mensagem diz `varchar` também para `N'abc'`; `CAST('NaN' AS FLOAT)` e `'inf'` dão 8115 onde o esperado é 8114. Reproduz igual na `v0.1.1`.
 - **`vector` vindo do cliente em formato binário aceita `NaN`, infinito e 0 dimensões** (`INSERT t VALUES (0xA9010100000000000000C07F)` grava `[NaNe+000]`; `VECTOR_NORM(v, 'norminf')` devolve `0.0`), onde o texto (`'[NaN]'`) é recusado; o valor gravado não volta a ser lido como vetor. Reproduz igual na `v0.1.1`.
 - **Mistura de texto e número em `CASE`, `COALESCE` e `IIF` decide o tipo pela primeira linha:** com número na primeira linha, texto que não converte dá 245 (como o SQL Server); com texto na primeira linha (`CASE WHEN k = 1 THEN 'abc' ELSE 2 END`) a coluna sai texto e o `2` chega como `'2'`, onde o SQL Server dá 245 (a precedência de tipos faz o resultado ser `int`). Não perde dado. `CAST(1.5 AS MONEY) + ''` dá 8114 onde o SQL Server dá `1.50`. Reproduz igual na `v0.1.1`.
-- **`SELECT ... INTO`:** a coluna calculada nasce `decimal(38, s)` (o SQL Server cria a precisão que a regra de tipos calcula: `decimal(29,2)` para `d * 1000` com `d` `decimal(18,2)`), e um resultado sem linhas cria a coluna como `nvarchar(max)` (`SUM`/`MAX`/`MIN` sobre conjunto vazio também são anunciados `nvarchar`, e `ISNULL(agregado, literal)` sobre conjunto vazio sai com o tipo do literal, não do agregado: `ISNULL(SUM(d), 0)` anuncia `int` e `ISNULL(MAX(data), '1900-01-01')` anuncia `nvarchar`, onde o SQL Server anuncia `decimal(38,2)` e `date`; o valor está certo); `INSERT` posterior guarda texto e o `ORDER BY` ordena como texto (`1234567890120.00` antes de `2280.00`). Na `v0.1.1` a coluna calculada nascia com a precisão da primeira linha e o valor era gravado cortado.
+- **`SELECT ... INTO`:** a coluna calculada nasce `decimal(38, s)` (o SQL Server cria a precisão que a regra de tipos calcula: `decimal(23,2)` para `d * 1000` com `d` `decimal(18,2)`), e um resultado sem linhas cria a coluna como `nvarchar(max)` (`SUM`/`MAX`/`MIN` sobre conjunto vazio também são anunciados `nvarchar`, e `ISNULL(agregado, literal)` sobre conjunto vazio sai com o tipo do literal, não do agregado: `ISNULL(SUM(d), 0)` anuncia `int` e `ISNULL(MAX(data), '1900-01-01')` anuncia `nvarchar`, onde o SQL Server anuncia `decimal(38,2)` e `date`; o valor está certo); `INSERT` posterior guarda texto e o `ORDER BY` ordena como texto (`1234567890120.00` antes de `2280.00`). Na `v0.1.1` a coluna calculada nascia com a precisão da primeira linha e o valor era gravado cortado.
 - **DDL e `SELECT ... INTO` dentro de procedure usam a permissão do dono da procedure:** um usuário com só `GRANT EXECUTE` numa procedure de `dbo` cria tabelas por ela (`CREATE TABLE`, `SELECT ... INTO`, também com `UNION`). O SQL Server confere a DDL com a permissão de quem chama (o encadeamento de propriedade não vale para DDL) e dá o erro 262; fora da procedure o mesmo usuário recebe 262 também aqui. Não dê `EXECUTE` numa procedure que cria objetos a quem não pode criá-los. Reproduz igual na `v0.1.1`; a forma com `UNION` é desta versão (na `v0.1.1` ela não criava a tabela, por causa do defeito do `SELECT ... INTO ... UNION` corrigido nesta versão).
 - **`ALTER DATABASE`, `RECONFIGURE` e `KILL` dentro de uma procedure usam a permissão do dono:** um login com só `EXECUTE` numa procedure de `dbo` que roda `ALTER DATABASE ... SET RECOVERY SIMPLE`, `RECONFIGURE` ou `KILL` executa o comando. Fora da procedure o mesmo login recebe 5011, 5812 e 6102, e o SQL Server também confere a permissão de quem chama dentro dela. Só dê `EXECUTE` em procedure que você aceita que rode com a permissão do dono. Reproduz igual na `v0.1.1`, que não conferia nenhum dos três, nem fora da procedure.
 - **Limites das correções de 2026-12-12 (anteriores à `0.2.0`):** `ALTER TABLE #t` faz `ADD`/`DROP` de coluna e de constraint, mas `ALTER COLUMN`, `CHECK/NOCHECK CONSTRAINT` e `REBUILD` em `#temp` ainda dão 208. CTE como alvo de `UPDATE`/`DELETE` vale para CTE de uma tabela só; com join, `TOP`, `DISTINCT` ou `GROUP BY` dá 4405, e o `WHERE` do comando usa os nomes da tabela base. Em `UPDATE t SET @v = coluna = expressão` a expressão é calculada duas vezes, então `NEWID()` e `RAND()` dão valores diferentes na coluna e na variável. A visibilidade de metadados filtra `sys.*`, `INFORMATION_SCHEMA`, `OBJECT_DEFINITION`, `sp_helptext`, `sys.dm_exec_*`, `sysprocesses` e `sp_who`, mas `OBJECT_ID()`, `sp_help`, `sp_tables` e `sp_columns` ainda mostram o objeto, e o texto de um trigger em `sys.sql_modules` segue o nome do trigger, não o da tabela.
@@ -973,9 +979,9 @@ Cada script compila os quatro binários, monta a árvore de instalação e grava
 
 | Sistema | Comando | Requisitos | Saída |
 | :--- | :--- | :--- | :--- |
-| Windows | `.\install\packaging\build-windows.ps1 -Version 0.2.3` | [Inno Setup 6](https://jrsoftware.org/isdl.php) (`winget install -e JRSoftware.InnoSetup`). Sem ele, gera um self-extractor simples. | `.exe`, `.zip` |
-| Linux | `install/packaging/build-linux.sh --version 0.2.3 --arch amd64` | `dpkg-deb`; `rpmbuild` opcional | `.deb`, `.rpm`, `.tar.gz` |
-| macOS | `install/packaging/build-macos.sh --version 0.2.3 --arch universal` | Xcode Command Line Tools (`hdiutil`, `pkgbuild`, `lipo`) | `.dmg`, `.pkg` |
+| Windows | `.\install\packaging\build-windows.ps1 -Version 0.2.4` | [Inno Setup 6](https://jrsoftware.org/isdl.php) (`winget install -e JRSoftware.InnoSetup`). Sem ele, gera um self-extractor simples. | `.exe`, `.zip` |
+| Linux | `install/packaging/build-linux.sh --version 0.2.4 --arch amd64` | `dpkg-deb`; `rpmbuild` opcional | `.deb`, `.rpm`, `.tar.gz` |
+| macOS | `install/packaging/build-macos.sh --version 0.2.4 --arch universal` | Xcode Command Line Tools (`hdiutil`, `pkgbuild`, `lipo`) | `.dmg`, `.pkg` |
 | `.dmg` fora do macOS | `install/packaging/build-dmg.sh --payload <pasta-com-binários-darwin>` | `xorriso` | `.dmg` (sem assinatura) |
 
 Detalhes, assinatura e notarização no macOS: [`install/packaging/README.md`](install/packaging/README.md).
@@ -1132,6 +1138,9 @@ Para assinar os pacotes macOS, cadastre o secret `CASSQL_CODESIGN_ID` (ex.: `Dev
 | :--- | :--- |
 | [`docs/ARQUITETURA.md`](docs/ARQUITETURA.md) | Camadas, fluxo MS-TDS, storage, WAL ARIES e catálogo dos crates |
 | [`docs/MATRIZ_COMPATIBILIDADE.md`](docs/MATRIZ_COMPATIBILIDADE.md) | Compatibilidade T-SQL, drivers, plataformas e placar dos 462 comandos |
+| [`docs/SERVICE_BROKER.md`](docs/SERVICE_BROKER.md) | Service Broker (desde a `0.2.4`) |
+| [`docs/CLR.md`](docs/CLR.md) | Rotinas CLR em C# (desde a `0.2.4`) |
+| [`docs/LEDGER.md`](docs/LEDGER.md) | Ledger, o Livro-Razão (desde a `0.2.4`) |
 | [`docs/OPERACAO_E_RESTORE.md`](docs/OPERACAO_E_RESTORE.md) | Operação, Docker, CLI, serviços, backup/restore e troubleshooting |
 | [`docs/RELATORIO_AUDITORIA.md`](docs/RELATORIO_AUDITORIA.md) | Relatório técnico da auditoria de 2026-11 |
 | [`install/README.md`](install/README.md) | `cassql-installer` (GUI e CLI) e arquivos gerados por SO |

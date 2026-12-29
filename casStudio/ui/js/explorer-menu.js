@@ -4,6 +4,7 @@ import { studio } from './studio.js';
 import * as S from './explorer-sql.js';
 import * as D from './explorer-dialogs.js';
 import * as A from './explorer-actions.js';
+import { q2 } from './sql.js';
 import { openProperties } from './explorer-propdlg.js';
 
 const inv = (mod, fn, ...args) => studio.invoke(mod, fn, ...args);
@@ -39,7 +40,8 @@ function scriptItems(sel, actions, label) {
 
 const SCRIPT_LABEL = { table: 'da Tabela', view: 'da Exibição', procedure: 'do Procedimento Armazenado', function: 'da Função', trigger: 'do Gatilho', synonym: 'do Sinônimo', sequence: 'da Sequência', type: 'do Tipo',
   index: 'do Índice', key: 'da Chave', constraint: 'da Restrição', statistic: 'da Estatística', user: 'do Usuário', role: 'da Função', schema: 'do Esquema', login: 'do Logon', job: 'do Trabalho',
-  database: 'do Banco de Dados', column: 'da Coluna', 'server-role': 'da Função de Servidor', credential: 'da Credencial', 'linked-server': 'do Servidor Vinculado' };
+  database: 'do Banco de Dados', column: 'da Coluna', 'server-role': 'da Função de Servidor', credential: 'da Credencial', 'linked-server': 'do Servidor Vinculado',
+  assembly: 'do Assembly', 'message-type': 'do Tipo de Mensagem', contract: 'do Contrato', queue: 'da Fila', service: 'do Serviço' };
 const scriptMenu = (sel, actions) => scriptItems(sel, actions, `Gerar Script ${SCRIPT_LABEL[sel.kind] || 'do Objeto'} como`);
 
 const tableObj = (sel) => ({ schema: sel.schema, name: sel.parentName ?? sel.name, type: 'TABLE' });
@@ -51,6 +53,14 @@ const templateQuery = async (sel, id) => {
   const text = await inv('./templates.js', 'templateText', id);
   if (typeof text === 'string') await studio.openQuery({ server: sel.server, db: sel.db || undefined, text });
 };
+
+async function trustScript(sel) {
+  const { server, db, name } = sel;
+  try {
+    const r = await studio.query(server, S.assemblyHashSql(name), { db });
+    await studio.openQuery({ server, db, text: S.assemblyTrustSql(name, r[0]?.hash) });
+  } catch (e) { showError(e); }
+}
 
 async function reportsFor(sel) {
   const key = `${sel.server.id}|${sel.db || ''}`;
@@ -137,6 +147,9 @@ export async function menuFor(sel, ctx) {
           { text: 'Importar Dados...', disabled: offline, onClick: () => inv('./admin/database.js', 'exportData', server, sel.name) },
           { text: 'Exportar Dados...', disabled: offline, onClick: () => inv('./admin/database.js', 'exportData', server, sel.name) }, '-',
           { text: 'Verificar Integridade do Banco de Dados (DBCC CHECKDB)', disabled: offline, onClick: () => inv('./admin/database.js', 'checkDatabase', server, sel.name) }]) },
+        { text: 'Livro-Razão', disabled: offline, submenu: [
+          { text: 'Gerar Digest', onClick: () => studio.openQuery({ server, db: sel.name, text: S.ledgerDigestSql(), execute: true }) },
+          { text: 'Verificar Livro-Razão...', onClick: () => studio.openQuery({ server, db: sel.name, text: S.ledgerVerifySql() }) }] },
         policies(), { text: 'Facetas', onClick: () => inv('./admin/database.js', 'databaseProperties', server, sel.name) }, psItem(), await reportsFor({ ...sel, db: sel.name }), '-',
         renameItem(sel), deleteItem(sel), '-', R,
         { text: 'Propriedades', icon: 'properties', shortcut: 'F4', onClick: () => inv('./admin/database.js', 'databaseProperties', server, sel.name) }]);
@@ -176,6 +189,16 @@ export async function menuFor(sel, ctx) {
     case 'synonym': return cleanup([{ text: 'Novo Sinônimo...', icon: 'add', onClick: () => templateQuery(sel, 'synonym') }, '-', scriptMenu(sel, ['CREATE', 'DROP', 'DROP_CREATE']), depsItem(sel), '-', deleteItem(sel), '-', R, P]);
     case 'sequence': return cleanup([{ text: 'Nova Sequência...', icon: 'add', onClick: () => templateQuery(sel, 'sequence') }, modify(sel), '-', scriptMenu(sel, ['CREATE', 'ALTER', 'DROP', 'DROP_CREATE']), depsItem(sel), '-', renameItem(sel), deleteItem(sel), '-', R, P]);
     case 'type': return cleanup([{ text: 'Novo Tipo...', icon: 'add', onClick: () => templateQuery(sel, sel.objectType === 'TT' ? 'table-type' : 'type') }, '-', scriptMenu(sel, ['CREATE', 'DROP', 'DROP_CREATE']), '-', renameItem(sel), deleteItem(sel), '-', R, P]);
+    case 'assembly': return cleanup([scriptMenu(sel, ['CREATE', 'DROP']), '-',
+      { text: 'Exibir Dependentes', icon: 'diagram', onClick: () => studio.openQuery({ server, db, text: S.assemblyDependentsSql(sel.name), execute: true }) },
+      { text: 'Exibir Hash e Confiança', icon: 'security', onClick: () => studio.openQuery({ server, db, text: S.assemblyTrustInfoSql(sel.name), execute: true }) },
+      { text: 'Gerar Script de Confiança', icon: 'script', onClick: () => trustScript(sel) }, '-', deleteItem(sel), '-', R, P]);
+    case 'message-type': case 'contract': case 'service':
+      return cleanup([scriptMenu(sel, ['CREATE', 'DROP']), '-', sel.system ? null : deleteItem(sel), '-', R]);
+    case 'queue': return cleanup([
+      { text: 'Selecionar as 1000 Primeiras Linhas', icon: 'grid', onClick: () => studio.openQuery({ server, db, text: `SELECT TOP (1000) * FROM ${q2(sel.schema, sel.name)}`, execute: true }) },
+      { text: sel.disabled ? 'Habilitar Fila' : 'Desabilitar Fila', onClick: () => A.doQueueState(sel, !!sel.disabled) }, '-',
+      scriptMenu(sel, ['CREATE', 'DROP']), '-', sel.system ? null : deleteItem(sel), '-', R]);
     case 'column': {
       const t = tableObj(sel);
       return cleanup([{ text: 'Nova Coluna...', icon: 'add', onClick: () => inv('./designer.js', 'tableDesigner', server, db, t) }, { text: 'Modificar', icon: 'edit', onClick: () => inv('./designer.js', 'tableDesigner', server, db, t) }, '-',

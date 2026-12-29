@@ -22,6 +22,22 @@ export function columnTypeSql(c) {
   return bracketType(c.type);
 }
 
+// sys.columns.generated_always_type → [sintaxe, nome que o servidor dá à coluna quando ela é omitida]
+const GENERATED = {
+  5: ['TRANSACTION_ID START', 'ledger_start_transaction_id'],
+  6: ['TRANSACTION_ID END', 'ledger_end_transaction_id'],
+  7: ['SEQUENCE_NUMBER START', 'ledger_start_sequence_number'],
+  8: ['SEQUENCE_NUMBER END', 'ledger_end_sequence_number'],
+};
+const serverColumn = (c) => c.hidden && GENERATED[c.generated]?.[1] === c.name;
+
+function ledgerWith({ type, history, view }) {
+  const v = view ? `LEDGER_VIEW = ${q2(view.schema, view.name)}` : '';
+  if (type === 3) return `WITH (LEDGER = ON (APPEND_ONLY = ON${v && ', ' + v}))`;
+  const h = history ? ` (HISTORY_TABLE = ${q2(history.schema, history.name)})` : '';
+  return `WITH (SYSTEM_VERSIONING = ON${h}, LEDGER = ON${v && ` (${v})`})`;
+}
+
 /** Linha de coluna dentro do CREATE TABLE (sem a vírgula final). */
 export function columnLine(c, o, dbCollation) {
   if (c.computed) {
@@ -47,16 +63,30 @@ export function inlineKey(ix) {
 
 /** CREATE TABLE completo. Colunas computadas sem fórmula conhecida são omitidas (aviso em comentário). */
 export function createTableSql(t, o) {
+  if (t.ledger?.type === 1) throw new Error(`A tabela ${q2(t.schema, t.name)} é o histórico de uma tabela Ledger: ela é criada junto com a tabela principal. Gere o script da tabela principal.`);
   const lines = [];
   const skipped = [];
+  // Ledger recusa ALTER TABLE de restrições: DEFAULT, CHECK e FK vão dentro do CREATE TABLE.
   for (const c of t.columns) {
     if (c.computed && !c.computed.definition) { skipped.push(c.name); continue; }
-    lines.push(columnLine(c, o, t.dbCollation));
+    if (serverColumn(c) || c.dropped) continue;
+    const df = t.ledger && o.defaults && c.default ? ` CONSTRAINT ${qn(c.default.name)} DEFAULT ${wrapParens(c.default.definition)}` : '';
+    let line = columnLine(c, o, t.dbCollation);
+    // fora de columnLine, que o Design também usa
+    if (c.generated) line = line.replace(/( NOT NULL| NULL)$/, ` GENERATED ALWAYS AS ${GENERATED[c.generated][0]}${c.hidden ? ' HIDDEN' : ''}$1`);
+    lines.push(line + df);
   }
   if (o.primaryKeys) for (const ix of t.indexes.filter((i) => i.isPk)) lines.push(inlineKey(ix));
   if (o.uniqueKeys) for (const ix of t.indexes.filter((i) => i.isUq)) lines.push(inlineKey(ix));
+  if (t.ledger && (o.foreignKeys || o.ledgerForeignKeys)) {
+    for (const fk of t.foreignKeys) {
+      lines.push(`${T}${foreignKeySql(t, fk).split(' ADD  ')[1].replace(/\n/g, ' ')}`);
+    }
+  }
+  if (t.ledger && o.checkConstraints) for (const ck of t.checks) lines.push(`${T}CONSTRAINT ${qn(ck.name)} CHECK ${wrapParens(ck.definition)}`);
   const lob = t.columns.some((c) => !c.computed && hasMax(c));
   let sql = `CREATE TABLE ${q2(t.schema, t.name)}(\n${lines.join(',\n')}\n) ON [PRIMARY]` + (lob ? ' TEXTIMAGE_ON [PRIMARY]' : '');
+  if (t.ledger) sql += `\n${ledgerWith(t.ledger)}`;
   if (skipped.length) {
     sql = `/* Aviso: o casSQL não expõe a fórmula das colunas computadas (${skipped.map(qn).join(', ')}); elas foram omitidas deste script. */\n` + sql;
   }
@@ -117,14 +147,14 @@ export function scriptTableCreate(t, db, o, level1 = 'TABLE') {
   const body = [];
   const create = createTableSql(t, o);
   body.push(o.checkExists ? existsGuard(t.schema, t.name, ['U'], create) : create);
-  if (o.defaults) for (const c of t.columns) if (c.default) body.push(defaultSql(t, c));
-  if (o.foreignKeys) {
+  if (o.defaults && !t.ledger) for (const c of t.columns) if (c.default) body.push(defaultSql(t, c));
+  if (o.foreignKeys && !t.ledger) {
     for (const fk of t.foreignKeys) {
       body.push(foreignKeySql(t, fk));
       body.push(checkConstraintState(t, fk.name, !fk.disabled));
     }
   }
-  if (o.checkConstraints) {
+  if (o.checkConstraints && !t.ledger) {
     for (const ck of t.checks) {
       body.push(checkSql(t, ck));
       body.push(checkConstraintState(t, ck.name, !ck.disabled));
@@ -140,7 +170,8 @@ export function scriptTableCreate(t, db, o, level1 = 'TABLE') {
   if (o.triggers) {
     for (const tr of t.triggers) {
       body.push(tr.definition);
-      body.push(`ALTER TABLE ${q2(t.schema, t.name)} ${tr.disabled ? 'DISABLE' : 'ENABLE'} TRIGGER ${qn(tr.name)}`);
+      if (!t.ledger) body.push(`ALTER TABLE ${q2(t.schema, t.name)} ${tr.disabled ? 'DISABLE' : 'ENABLE'} TRIGGER ${qn(tr.name)}`);
+      else if (tr.disabled) body.push(`DISABLE TRIGGER ${q2(t.schema, tr.name)} ON ${q2(t.schema, t.name)}`);
     }
   }
   if (o.extendedProps) for (const p of t.props) body.push(extPropSql(t.schema, t.name, level1, p, p.column));

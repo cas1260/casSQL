@@ -74,6 +74,22 @@ export function alteraDefaultECheck() {
   assert.ok(r.statements.some((s) => s.includes('CHECK  ([Id]>(1))')));
 }
 
+export function recriaIndiceDaColunaAlterada() {
+  const r = edit((m) => { m.columns[1].type = 'nvarchar(50)'; });
+  assert.equal(r.statements.length, 3);
+  assert.match(r.statements[0], /^DROP INDEX \[IX_Cli_Nome\]/);
+  assert.match(r.statements[1], /ALTER COLUMN \[Nome\]/);
+  assert.match(r.statements[2], /INDEX \[IX_Cli_Nome\]/);
+}
+
+export function indiceDesabilitadoRecriadoContinuaDesabilitado() {
+  const o = modelFromMeta(meta());
+  o.indexes.find((i) => i.name === 'IX_Cli_Nome').disabled = true;
+  const c = structuredClone(o);
+  c.columns[1].type = 'nvarchar(50)';
+  assert.match(diffTable(o, c).statements.at(-1), /^ALTER INDEX \[IX_Cli_Nome\] ON .* DISABLE$/);
+}
+
 export function mudaChavePrimaria() {
   const o = load(); const m = clone(o);
   setPrimaryKey(m, ['Id', 'Nome']);
@@ -186,4 +202,35 @@ export function partesDeTipo() {
   assert.equal(buildType({ base: 'dbo.tp' }), 'dbo.tp');
   assert.equal(canIdentity('bigint'), true);
   assert.equal(canIdentity('varchar(10)'), false);
+}
+
+// Ledger: nunca recriar como tabela comum
+const ledgerModel = (type = 2) => {
+  const x = meta();
+  x.ledger = { type };
+  x.columns.push({ name: 'ledger_start_transaction_id', type: 'bigint', nullable: false, identity: null, computed: null, collation: null, default: null, generated: 5, hidden: true });
+  return modelFromMeta(x);
+};
+const ledgerEdit = (fn, type) => { const o = ledgerModel(type); const c = clone(o); fn(c); return diffTable(o, c); };
+const addIdade = (m) => m.columns.push(blankColumn({ name: 'Idade', type: 'int', nullable: true }));
+
+export function ledgerRecusaRecriacao() {
+  assert.throws(() => ledgerEdit((m) => m.columns.reverse()), /Ledger.*ordem das colunas.*T-SQL/);
+}
+
+export function ledgerColunaAnulavelSoAlter() {
+  assert.deepEqual(ledgerEdit(addIdade).statements, ['ALTER TABLE [dbo].[Cli] ADD [Idade] [int] NULL']);
+}
+
+export function ledgerSemMudancaNaoGeraNada() {
+  assert.deepEqual(ledgerEdit(() => {}).statements, []);
+  assert.deepEqual(ledgerEdit(() => {}, 1).statements, []);
+}
+
+export function ledgerHistoricoRecusaMudanca() {
+  assert.throws(() => ledgerEdit(addIdade, 1), /Ledger.*histórico/);
+}
+
+export function tabelaComumAindaRecria() {
+  assert.equal(edit((m) => m.columns.reverse()).rebuild, true);
 }

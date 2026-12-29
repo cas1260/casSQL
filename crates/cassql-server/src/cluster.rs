@@ -29,11 +29,22 @@ use uuid::Uuid;
 
 use super::{DataDirectory, DIRECTORY_LOCK};
 
+#[path = "cluster_resources.rs"]
+mod cluster_resources;
+use cluster_resources::{LedgerProcedure, VersionedCommand};
+#[path = "cluster_clr.rs"]
+mod cluster_clr;
+#[cfg(test)]
+#[path = "cluster_resources_tests.rs"]
+mod cluster_resources_tests;
+
 pub(crate) const MODE_MARKER: &str = "cluster-v1";
 const PROPOSE_TIMEOUT: Duration = Duration::from_secs(8);
 const REPLACEMENT_WAIT: Duration = Duration::from_secs(20);
 const SHUTDOWN_TRANSACTION_WAIT: Duration = Duration::from_secs(10);
 const MAX_BATCH_BYTES: usize = cassql_net::server::CLUSTER_MAX_SQL_BYTES;
+// Folga de 64 KiB para o envelope JSON do comando.
+const _: () = assert!(cassql_net::server::CLUSTER_MAX_ASSEMBLY_SQL_BYTES + 64 * 1024 <= cassql_cluster::MAX_SQL_PAYLOAD_BYTES);
 const MAX_SHARD_PLAN_BYTES: usize = 32 * 1024;
 const MAX_SHARD_PARTICIPANTS: usize = 16;
 const MAX_BUFFERED_WRITES: usize = 64;
@@ -111,6 +122,8 @@ struct Machine {
     data_dir: PathBuf,
     buffer_pool_pages: usize,
     snapshots: bool,
+    clr: Option<(Option<cassql_core::config::ClrConfig>, PathBuf)>,
+    broker_schedule: Mutex<cluster_resources::BrokerSchedule>,
     engine: Arc<Mutex<Option<Arc<Engine>>>>,
     tds: Arc<ClusterConnections>,
     tds_admission: Arc<RwLock<()>>,
@@ -254,7 +267,7 @@ impl Machine {
     }
 
     fn new(data_dir: PathBuf, buffer_pool_pages: usize) -> Self {
-        Self { data_dir, buffer_pool_pages, snapshots: false, engine: Arc::default(), tds: ClusterConnections::new(),
+        Self { data_dir, buffer_pool_pages, snapshots: false, clr: None, broker_schedule: Mutex::default(), engine: Arc::default(), tds: ClusterConnections::new(),
             tds_admission: Arc::default(), connections: Arc::default(), gate: Arc::default(), pending: Mutex::default(), shard_group: None }
     }
 
@@ -266,7 +279,9 @@ impl Machine {
         let mut engine = self.engine.lock().map_err(|_| unclean())?;
         if engine.is_none() {
             let path = active_engine_dir(&self.data_dir)?;
-            *engine = Some(Arc::new(open_raft_engine(path, self.buffer_pool_pages)?));
+            let mut opened = open_raft_engine(path, self.buffer_pool_pages)?;
+            self.configure_clr(&mut opened);
+            *engine = Some(Arc::new(opened));
         }
         Ok(engine.as_ref().unwrap().clone())
     }
@@ -274,6 +289,10 @@ impl Machine {
     fn connection_engine(&self) -> CasResult<Arc<Engine>> {
         // A inicialização normal ocorre antes de iniciar os listeners. Evita I/O no accept.
         self.engine.try_lock().ok().and_then(|engine| engine.clone()).ok_or_else(not_leader)
+    }
+
+    fn configure_clr(&self, engine: &mut Engine) {
+        if let Some((config, logs)) = &self.clr { engine.configure_clr(config.clone(), logs.clone()); }
     }
 
     fn execute(&self, session: &mut SessionState, sql: &str, rpc: Option<&RpcParameters>, mode: ExecutionMode<'_>) -> CasResult<ExecResult> {
@@ -286,10 +305,11 @@ impl Machine {
         let engine = engine.as_ref();
         let effective = cassql_exec::eval::preprocess_sql_with_catalog(engine, session, sql);
         if effective != sql {
-            assert!(read_only, "reescrita inesperada de instrução Raft");
+            assert!(read_only || det::is_raft_sql_v2(), "reescrita inesperada de instrução Raft");
             return Err(unsupported());
         }
-        let mut stmt = match validate_batch(&effective, rpc.map(RpcValidation::Execute), read_only, session) {
+        let resources = det::is_raft_sql_v2() || read_only;
+        let mut stmt = match validate_batch_inner(&effective, rpc.map(RpcValidation::Execute), read_only, session, true, resources) {
             Ok(stmt) => stmt,
             Err(error) => {
                 assert!(read_only, "interpretação divergente de instrução Raft");
@@ -297,7 +317,7 @@ impl Machine {
             }
         };
         if (security_statement(&stmt) || matches!(stmt, Statement::Exec(_))) && session.current_txn.is_some() { return Err(unsupported()); }
-        if session.current_txn.is_some() && matches!(stmt, Statement::CreateTable { .. }) {
+        if session.current_txn.is_some() && matches!(stmt, Statement::CreateTable { .. } | Statement::CreateDatabase { .. } | Statement::DropTable { .. }) {
             return Err(unsupported());
         }
         let begin = matches!(&mode, ExecutionMode::Begin(_));
@@ -312,8 +332,8 @@ impl Machine {
             _ => {}
         }
         let mut execute = || {
-            if session.current_txn.is_some() || matches!(stmt, Statement::Update { .. } | Statement::Delete { .. }) {
-                validate_raft_dml(engine, &stmt)?;
+            if det::is_raft_sql_v2() || session.current_txn.is_some() || matches!(stmt, Statement::Update { .. } | Statement::Delete { .. }) {
+                cassql_exec::procedural::validate_raft_dml_in_database(engine, &stmt, &session.current_db)?;
             }
             if let Some((name, params)) = raft_agent_call(&stmt) {
                 let id = authenticated_id(session)?;
@@ -332,10 +352,10 @@ impl Machine {
                 let mut result = ExecResult::default();
                 cassql_exec::sec::exec_security(engine, session, &stmt, &mut result).map_err(redact_security_error)?;
                 Ok(result)
-            } else if rpc.is_some() || begin || session.current_txn.is_some() || transaction_statement(&stmt)
+            } else if det::is_raft_sql_v2() || cluster_resources::ledger_procedure(&stmt).is_some() || rpc.is_some() || begin || session.current_txn.is_some() || transaction_statement(&stmt)
                 || matches!(stmt, Statement::Update { .. } | Statement::Delete { .. })
             {
-                execute_scalar_rpc(engine, session, &stmt)
+                cassql_exec::procedural::execute_raft_statement(engine, session, &stmt, resources.then_some(sql))
             } else {
                 engine.execute_in_session(session, sql)
             }
@@ -361,15 +381,19 @@ impl Machine {
         let engine = self.engine().expect("motor indisponível durante rollback Raft");
         let engine = engine.as_ref();
         let seed = DetSeed { now_utc_micros: 0, utc_offset_secs: 0, seed: [0; 32] };
-        det::scope(seed, || {
+        let run = || det::scope(seed, || {
             let mut session = SessionState { login_name: txn.login, current_txn: Some(txn.id), trancount: txn.count, ..Default::default() };
             let statement = Statement::Rollback { name: None };
-            assert!(execute_scalar_rpc(engine, &mut session, &statement).is_ok(), "falha no rollback Raft");
+            if let Err(error) = execute_scalar_rpc(engine, &mut session, &statement) {
+                panic!("falha no rollback Raft: {error:?}");
+            }
             assert!(session.current_txn.is_none() && flush_entry(engine).is_ok(), "falha de durabilidade do rollback Raft");
         });
+        // A transação nasceu em V2; DISCONNECT, DRAIN e troca de época chegam fora desse escopo.
+        if self.sql_v2_enabled() { det::raft_sql_v2_scope(0, run) } else { run() }
     }
 
-    fn ordered(&self, state: &mut AppliedSessions, command: &Command) -> Outcome {
+    fn ordered(&self, state: &mut AppliedSessions, command: &Command, versioned: Option<&VersionedCommand>) -> Outcome {
         if let Some(shard) = &command.shard {
             return (self.apply_shard_command(shard, command.seed), None);
         }
@@ -387,6 +411,7 @@ impl Machine {
             return (Ok(ExecResult::default()), None);
         }
         let mut session = SessionState { login_name: command.login.clone(), cluster_principal_id: command.principal_id, ..Default::default() };
+        if let Some(versioned) = versioned { session.current_db.clone_from(&versioned.database); }
         let mut name = None;
         if let Some(request) = command.txn {
             if state.epoch != Some(request.epoch) {
@@ -431,7 +456,17 @@ impl Machine {
         }
         let begin = command.txn.is_some_and(|request| matches!(request.action, TransactionAction::Begin));
         let mode = if begin { ExecutionMode::Begin(&mut name) } else { ExecutionMode::Continue(name.as_deref()) };
-        let result = det::scope(command.seed, || self.execute(&mut session, &command.sql, command.rpc.as_ref(), mode));
+        let result = det::scope(command.seed, || {
+            if let Some(clr) = versioned.and_then(|versioned| versioned.clr.as_ref()) {
+                let result = clr.invocation.as_ref().map_or(Ok(()), |call| call.verify(&engine, &session))
+                    .and_then(|()| cassql_exec::clr_raft::apply_result(&engine, &mut session, &clr.result, clr.target.as_ref()));
+                assert!(!matches!(result, Err(CasError::Io(_) | CasError::Storage(_) | CasError::Serde(_)))
+                    && flush_entry(&engine).is_ok(), "falha ao persistir resultado CLR Raft");
+                result
+            } else {
+                self.execute(&mut session, &command.sql, command.rpc.as_ref(), mode)
+            }
+        });
         let current = session.current_txn.map(|id| (id, session.trancount));
         if let Some(request) = command.txn {
             if let Some((id, count)) = current {
@@ -498,7 +533,7 @@ impl Machine {
 }
 
 fn open_raft_engine(path: PathBuf, pages: usize) -> CasResult<Engine> {
-    let engine = Engine::open_with_buffer_pool(path.clone(), pages)?;
+    let engine = Engine::open_with_raft_recovery(path.clone(), pages)?;
     validate_raft_admin(&engine)?;
     *engine.agent.lock().unwrap() = cassql_agent::AgentManager::open_for_raft(path)?;
     Ok(engine)
@@ -616,6 +651,20 @@ impl Applier for Machine {
 
     fn snapshots_enabled(&self) -> bool { self.snapshots }
 
+    fn supports_sql_v2(&self) -> bool { self.snapshots && self.shard_group.is_none() }
+
+    fn sql_v2_enabled(&self) -> bool {
+        self.engine().is_ok_and(|engine| engine.catalog.lock().unwrap().storage_ref().is_new_format())
+    }
+
+    fn apply_sql_v2(&self, index: u64, epoch: LeaderEpoch, payload: &[u8]) {
+        assert!(self.supports_sql_v2(), "SQL V2 fora do grupo Raft compatível");
+        let mut command: VersionedCommand = serde_json::from_slice(payload).expect("entrada SQL Raft V2 inválida");
+        cassql_exec::clr_raft::with_inspections(std::mem::take(&mut command.inspections), || {
+            self.apply_command(index, epoch, Some((&command.command, Some(&command))));
+        });
+    }
+
     fn prepare_recovery(&self, input: File, epoch: LeaderEpoch) -> std::io::Result<Box<dyn SnapshotRecovery>> {
         Ok(Box::new(self.stage_recovery(input, epoch)?))
     }
@@ -632,7 +681,8 @@ impl Applier for Machine {
         if path.join("indexes.dirty").try_exists()? { return Ok(false); }
         if recovery_files(&path).map_err(std::io::Error::other)? != proof.files { return Ok(false); }
         verify_checkpoint_wal(&path).map_err(std::io::Error::other)?;
-        let engine = Engine::open_verified_raft_checkpoint(path, self.buffer_pool_pages).map_err(std::io::Error::other)?;
+        let mut engine = Engine::open_verified_raft_checkpoint(path, self.buffer_pool_pages).map_err(std::io::Error::other)?;
+        self.configure_clr(&mut engine);
         validate_raft_admin(&engine).map_err(std::io::Error::other)?;
         let selected = engine_selector(&self.data_dir).map_err(std::io::Error::other)?;
         if !selected.is_some_and(|selector| {
@@ -661,17 +711,8 @@ impl Applier for Machine {
     }
 
     fn apply_committed(&self, index: u64, epoch: LeaderEpoch, payload: Option<&[u8]>) {
-        let mut state = self.gate.lock().expect("aplicação Raft interrompida");
-        if state.epoch != Some(epoch) {
-            for (_, txn) in std::mem::take(&mut state.transactions) { self.rollback(txn); }
-            state.epoch = Some(epoch);
-        }
-        let Some(payload) = payload else { return; };
-        let Ok(command) = serde_json::from_slice::<Command>(payload) else { panic!("entrada SQL Raft inválida") };
-        let result = self.ordered(&mut state, &command);
-        if let Some(reply) = self.pending.lock().unwrap().remove(&command.id) {
-            let _ = reply.send((index, result));
-        }
+        let command = payload.map(|payload| serde_json::from_slice::<Command>(payload).expect("entrada SQL Raft inválida"));
+        self.apply_command(index, epoch, command.as_ref().map(|command| (command, None)));
     }
 
     fn capture_snapshot(&self, output: &mut dyn Write) -> std::io::Result<bool> {
@@ -693,13 +734,16 @@ impl Applier for Machine {
         if !catalog.storage_ref().verify_all_pages().map_err(std::io::Error::other)?.is_ok() {
             return Err(std::io::Error::other("heap Raft inválido para snapshot"));
         }
+        let v2 = self.shard_group.is_none() && catalog.storage_ref().is_new_format();
         if let Some(group) = self.shard_group {
             output.write_all(SHARD_IMAGE_HEADER)?;
             output.write_all(&group.to_le_bytes())?;
+        } else if v2 {
+            output.write_all(ENGINE_IMAGE_HEADER_V2)?;
         } else {
             output.write_all(ENGINE_IMAGE_HEADER)?;
         }
-        for &(name, required) in engine_checkpoint_files(self.shard_group) {
+        for &(name, required) in engine_checkpoint_files(self.shard_group, v2) {
             let mut file = match checkpoint_file(&engine.data_dir, name, required).map_err(std::io::Error::other)? {
                 Some(file) => file,
                 None => {
@@ -718,13 +762,53 @@ impl Applier for Machine {
 
     fn prepare_snapshot(&self, input: File, slot: Arc<OwnedSemaphorePermit>, deadline: tokio::time::Instant) -> SnapshotPreparation<'_> {
         let group = self.shard_group;
-        self.prepare_sql_snapshot(input, slot, deadline, move |root, pages, input| stage_checkpoint(root, pages, input, group))
+        let clr = self.clr.clone();
+        self.prepare_sql_snapshot(input, slot, deadline, move |root, pages, input| {
+            let mut candidate = stage_checkpoint(root, pages, input, group)?;
+            if let Some((config, logs)) = clr {
+                Arc::get_mut(candidate.engine.as_mut().expect("checkpoint validado")).expect("motor ainda privado").configure_clr(config, logs);
+            }
+            Ok(candidate)
+        })
     }
 }
 
 impl Machine {
+    fn apply_command(&self, index: u64, epoch: LeaderEpoch, entry: Option<(&Command, Option<&VersionedCommand>)>) {
+        let mut state = self.gate.lock().expect("aplicação Raft interrompida");
+        if state.epoch != Some(epoch) {
+            for (_, txn) in std::mem::take(&mut state.transactions) { self.rollback(txn); }
+            state.epoch = Some(epoch);
+        }
+        let Some((command, versioned)) = entry else { return; };
+        let mut apply = || {
+            if let Some(versioned) = versioned {
+                det::scope(command.seed, || self.engine()?.ensure_new_format())
+                    .expect("falha ao persistir formato SQL Raft V2");
+                if let Some(work) = &versioned.broker {
+                    let result = if state.transactions.is_empty() {
+                        let engine = self.engine().expect("motor indisponível para manutenção do Broker Raft");
+                        let result = det::scope(command.seed, || cassql_exec::broker_raft::apply_work(&engine, work, cluster_resources::activation_body));
+                        assert!(!matches!(result, Err(CasError::Io(_) | CasError::Storage(_) | CasError::Serde(_)))
+                            && flush_entry(&engine).is_ok(), "falha ao persistir manutenção do Broker Raft");
+                        result
+                    } else {
+                        Err(CasError::Sql { number: 1222, message: "Manutenção do Broker Raft adiada por transação aberta.".into() })
+                    };
+                    return (result.map(|()| ExecResult::default()), None);
+                }
+            }
+            self.ordered(&mut state, command, versioned)
+        };
+        let result = if versioned.is_some() { det::raft_sql_v2_scope(index, apply) } else { apply() };
+        if let Some(reply) = self.pending.lock().unwrap().remove(&command.id) {
+            let _ = reply.send((index, result));
+        }
+    }
+
     fn stage_recovery(&self, input: File, epoch: LeaderEpoch) -> std::io::Result<SqlRecovery> {
         let mut candidate = stage_checkpoint(&self.data_dir, self.buffer_pool_pages, input, self.shard_group)?;
+        self.configure_clr(Arc::get_mut(candidate.engine.as_mut().expect("checkpoint validado")).expect("motor ainda privado"));
         let replay = Machine { shard_group: self.shard_group, ..Machine::for_raft(candidate.path.clone(), self.buffer_pool_pages) };
         *replay.engine.lock().unwrap() = candidate.engine.take();
         replay.gate.lock().unwrap().epoch = Some(epoch);
@@ -948,10 +1032,10 @@ fn apply_shard_ddl(engine: &Engine, sql: &str, seed: DetSeed) -> CasResult<ExecR
     let tokens = cassql_sql_lexer::tokenize(sql).map_err(|_| unsupported())?;
     if tokens.contains(&Token::Go) { return Err(unsupported()); }
     let statements = cassql_sql_parser::parse_sql(sql).map_err(|_| unsupported())?;
-    let [Statement::CreateTable { name, columns, constraints }] = statements.as_slice() else { return Err(unsupported()); };
+    let [Statement::CreateTable { name, columns, constraints, ledger: None }] = statements.as_slice() else { return Err(unsupported()); };
     use cassql_sql_parser::TableConstraint;
     if !table(name) || columns.is_empty() || !columns.iter().all(|column| {
-        identifier(&column.name) && matches!(column.data_type, Some(DataType::Int)) && column.computed.is_none()
+        identifier(&column.name) && matches!(column.data_type, Some(DataType::Int)) && column.computed.is_none() && column.generated.is_none()
             && column.constraints.iter().all(|item| matches!(item, ColumnConstraint::Null | ColumnConstraint::NotNull | ColumnConstraint::PrimaryKey { .. }))
     }) || !constraints.iter().all(|item| matches!(item, TableConstraint::PrimaryKey { .. })) {
         return Err(unsupported());
@@ -1008,7 +1092,7 @@ fn shard_sql_route(engine: &Engine, request: &ShardSqlRequest) -> CasResult<bool
         return Err(unsupported());
     }
     let mut session = SessionState { login_name: request.login.clone(), cluster_principal_id: Some(request.principal_id), ..Default::default() };
-    let stmt = validate_batch_inner(&request.sql, request.rpc.as_ref().map(RpcValidation::Execute), false, &mut session, false)?;
+    let stmt = validate_batch_inner(&request.sql, request.rpc.as_ref().map(RpcValidation::Execute), false, &mut session, false, false)?;
     let name = shard_statement_table(&stmt)?;
     if !name.name().eq_ignore_ascii_case(&request.table) { return Err(unsupported()); }
     let map = &request.map;
@@ -1103,7 +1187,19 @@ impl ClusterSql for Backend {
             let json = json.to_owned();
             return Box::pin(async move { self.replace_raft_node(session, &json, read_only).await });
         }
-        self.submit(connection, session, sql, None, read_only)
+        self.submit(connection, session, sql, None, read_only, None)
+    }
+
+    fn cancelable_batch(&self, sql: &str) -> bool {
+        // A chamada C# também precisa que o TDS leia o ATTENTION e o KILL enquanto roda.
+        self.sharding.is_none() && (sql.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"WAITFOR")) || sql.len() <= MAX_BATCH_BYTES
+            && cassql_sql_parser::parse_sql(sql).is_ok_and(|stmts| matches!(stmts.as_slice(),
+                [stmt] if matches!(cluster_clr::classify(stmt), Some(Ok(cluster_clr::ClrRequest::Call { .. }))))))
+    }
+
+    fn batch_with_cancel<'a>(&'a self, connection: &'a Arc<Uuid>, session: &'a mut SessionState, sql: String, read_only: bool,
+        cancel: watch::Receiver<bool>) -> ClusterBatch<'a> {
+        self.submit(connection, session, sql, None, read_only, Some(cancel))
     }
 
     fn rpc<'a>(&'a self, connection: &'a Arc<Uuid>, session: &'a mut SessionState, rpc: ClusterRpc, read_only: bool) -> ClusterBatch<'a> {
@@ -1111,7 +1207,7 @@ impl ClusterSql for Backend {
             return Box::pin(async move { self.submit_shard_sql(connection, session, rpc.sql,
                 Some(RpcParameters { declarations: rpc.declarations, args: rpc.args }), read_only).await });
         }
-        self.submit(connection, session, rpc.sql, Some(RpcParameters { declarations: rpc.declarations, args: rpc.args }), read_only)
+        self.submit(connection, session, rpc.sql, Some(RpcParameters { declarations: rpc.declarations, args: rpc.args }), read_only, None)
     }
 
     fn prepare(&self, sql: &str, declarations: &str, read_only: bool) -> CasResult<()> {
@@ -1349,7 +1445,7 @@ impl Backend {
             return Ok(ExecResult::default());
         }
         let mut bound = SessionState::default();
-        let stmt = validate_batch_inner(&sql, rpc.as_ref().map(RpcValidation::Execute), read_only, &mut bound, false)?;
+        let stmt = validate_batch_inner(&sql, rpc.as_ref().map(RpcValidation::Execute), read_only, &mut bound, false, false)?;
         if transaction_statement(&stmt) {
             return self.shard_session_transaction(**connection, session, &stmt).await;
         }
@@ -1552,7 +1648,8 @@ impl Backend {
     }
 
     async fn read_on_machine<T: Send + 'static>(&self, read: impl FnOnce(&Machine) -> CasResult<T> + Send + 'static) -> CasResult<T> {
-        let admission = self.machine.tds_admission.clone().try_read_owned().map_err(|_| CasError::Sql {
+        // A instalação de um snapshot segura a admissão por pouco tempo: a leitura espera em vez de falhar.
+        let admission = tokio::time::timeout(PROPOSE_TIMEOUT, self.machine.tds_admission.clone().read_owned()).await.map_err(|_| CasError::Sql {
             number: 976, message: "Leituras e autenticação Raft pausadas para encerramento.".into(),
         })?;
         self.node.authorize_read(PROPOSE_TIMEOUT).await?;
@@ -1581,7 +1678,8 @@ impl Backend {
         Ok(())
     }
 
-    fn submit<'a>(&'a self, life: &'a Arc<Uuid>, session: &'a mut SessionState, sql: String, rpc: Option<RpcParameters>, read_only: bool) -> ClusterBatch<'a> {
+    fn submit<'a>(&'a self, life: &'a Arc<Uuid>, session: &'a mut SessionState, sql: String, rpc: Option<RpcParameters>, read_only: bool,
+        cancel: Option<watch::Receiver<bool>>) -> ClusterBatch<'a> {
         Box::pin(async move {
             let connection = **life;
             let principal_id = authenticated_id(session)?;
@@ -1589,7 +1687,45 @@ impl Backend {
                 return Err(CasError::Sql { number: 976, message: "Nó Raft não faz parte dos votantes confirmados".into() });
             }
             // A mesma SQL pré-processada é conferida antes de propor e antes de executar.
-            let stmt = validate_submission(&sql, rpc.as_ref().map(RpcValidation::Execute), read_only)?;
+            let validation = rpc.as_ref().map(RpcValidation::Execute);
+            let stmt = validate_submission(&sql, validation, read_only)
+                .or_else(|_| validate_batch_inner(&sql, validation, read_only, &mut SessionState::default(), false, true))?;
+            if let Some(clr) = cluster_clr::classify(&stmt) {
+                if read_only || session.current_txn.is_some() || rpc.is_some() { return Err(unsupported()); }
+                if cassql_exec::eval::preprocess_sql(&sql) != sql { return Err(unsupported()); }
+                let epoch = self.node.leader_epoch().ok_or_else(not_leader)?;
+                let (inspections, clr) = self.prepare_clr(epoch, session, stmt, clr?, cancel).await?;
+                let command = Command { id: Uuid::new_v4(), login: session.login_name.clone(), principal_id: Some(principal_id),
+                    sql: if clr.is_some() { String::new() } else { sql }, seed: DetSeed::fresh(), rpc: None, txn: None, agent: None, shard: None };
+                let command = VersionedCommand { command, database: session.current_db.clone(), broker: None, inspections, clr };
+                let payload = serde_json::to_vec(&command).map_err(|_| unsupported())?;
+                if command.clr.is_some() && payload.len() > cassql_cluster::MAX_SQL_PAYLOAD_BYTES {
+                    return Err(CasError::Sql { number: 40510, message: format!(
+                        "O resultado do C# passou do limite de {} bytes da entrada Raft; nada foi proposto.", cassql_cluster::MAX_SQL_PAYLOAD_BYTES) });
+                }
+                let (_, (result, _)) = self.propose_payload(command.command.id, payload, Some(epoch), true).await
+                    .map_err(|error| if command.clr.is_some() && matches!(error, CasError::Sql { number: 976, .. }) { indeterminate() } else { error })?;
+                return result;
+            }
+            let ledger_procedure = cluster_resources::ledger_procedure(&stmt);
+            let versioned = !session.current_db.eq_ignore_ascii_case("master") || cluster_resources::ledger_write(&stmt)
+                || cluster_resources::broker_write(&stmt) || cluster_resources::resource_permission(&stmt)
+                // Segurança só muda de formato com o novo já ligado: antes disso a volta para a 0.2.3 continua possível.
+                || security_statement(&stmt) && self.machine.sql_v2_enabled();
+            if let Statement::Use { database } = &stmt {
+                if session.current_txn.is_some() { return Err(unsupported()); }
+                let mut reader = SessionState { login_name: session.login_name.clone(), cluster_principal_id: Some(principal_id),
+                    current_db: session.current_db.clone(), ..Default::default() };
+                let database = database.clone();
+                let canonical = self.read_on_machine(move |machine| {
+                    let _gate = machine.gate.lock().map_err(|_| unclean())?;
+                    let engine = machine.engine()?;
+                    engine.auth.authorize_cluster_login(&reader.login_name, Some(principal_id))?;
+                    cassql_exec::procedural::use_raft_database(&engine, &mut reader, &database)
+                }).await?;
+                session.current_db = canonical.clone();
+                return Ok(ExecResult { db_changed_to: Some(canonical), ..Default::default() });
+            }
             if let Some((_, params)) = raft_agent_call(&stmt) {
                 let engine = self.machine.engine()?;
                 if !read_only { authorize_agent(&engine, &session.login_name, principal_id)?; }
@@ -1602,15 +1738,25 @@ impl Backend {
             if cassql_exec::eval::preprocess_sql(&sql) != sql {
                 return Err(unsupported());
             }
-            if read_only {
-                let mut reader = SessionState { login_name: session.login_name.clone(), cluster_principal_id: Some(principal_id), ..Default::default() };
+            if read_only || ledger_procedure == Some(LedgerProcedure::Verify) {
+                if session.current_txn.is_some() { return Err(unsupported()); }
+                let mut reader = SessionState { login_name: session.login_name.clone(), cluster_principal_id: Some(principal_id),
+                    current_db: session.current_db.clone(), ..Default::default() };
                 return self.read_on_machine(move |machine| {
-                    let _gate = machine.gate.lock().map_err(|_| CasError::Storage("aplicação Raft interrompida".into()))?;
-                    machine.engine()?.auth.authorize_cluster_login(&reader.login_name, Some(principal_id))?;
+                    let gate = machine.gate.lock().map_err(|_| unclean())?;
+                    let engine = machine.engine()?;
+                    engine.auth.authorize_cluster_login(&reader.login_name, Some(principal_id))?;
+                    if ledger_procedure == Some(LedgerProcedure::Verify) {
+                        let verification = det::read_only_scope(|| cassql_exec::ledger_verify::Verification::copy(&engine, &mut reader, &stmt))?;
+                        drop(gate);
+                        return verification.verify(&engine, &reader);
+                    }
                     machine.execute(&mut reader, &sql, rpc.as_ref(), ExecutionMode::Read)
                 }).await;
             }
             let begin = matches!(stmt, Statement::BeginTran { .. });
+            let broker_wait = cluster_resources::broker_wait(&stmt);
+            if broker_wait.is_some() { return self.wait_for_broker(life, session, &stmt, sql, broker_wait.flatten(), cancel).await; }
             let _admission = if begin && session.current_txn.is_none() {
                 Some(self.machine.tds_admission.try_read().map_err(|_| CasError::Sql {
                     number: 40510, message: "Novas transações Raft pausadas para encerramento.".into(),
@@ -1620,7 +1766,8 @@ impl Backend {
             };
             let txn = if session.current_txn.is_some() {
                 let epoch = self.connection_epoch(connection)?;
-                if security_statement(&stmt) || matches!(stmt, Statement::CreateTable { .. } | Statement::Exec(_)) { return Err(unsupported()); }
+                if security_statement(&stmt) || matches!(stmt, Statement::CreateTable { .. } | Statement::CreateDatabase { .. }
+                    | Statement::DropTable { .. } | Statement::Exec(_)) || cluster_resources::broker_ddl(&stmt) { return Err(unsupported()); }
                 Some(TransactionRequest { connection, epoch, action: TransactionAction::Continue })
             } else if begin {
                 let epoch = self.node.leader_epoch().ok_or_else(not_leader)?;
@@ -1632,9 +1779,9 @@ impl Backend {
                 if !self.node.is_leader() { return Err(not_leader()); }
                 None
             };
-             let command = Command { id: Uuid::new_v4(), login: session.login_name.clone(), principal_id: Some(principal_id), sql, seed: DetSeed::fresh(), rpc, txn, agent: None, shard: None };
-            let outcome = self.propose_indexed(command).await;
-            if begin && matches!(outcome, Err(CasError::Sql { number: 976, .. })) && session.current_txn.is_none() {
+            let command = || Command { id: Uuid::new_v4(), login: session.login_name.clone(), principal_id: Some(principal_id), sql: sql.clone(), seed: DetSeed::fresh(), rpc: rpc.clone(), txn, agent: None, shard: None };
+            let outcome = self.propose_indexed(command(), versioned.then_some(session.current_db.as_str())).await;
+            if begin && matches!(outcome, Err(CasError::Sql { number: 976 | 40510, .. })) && session.current_txn.is_none() {
                 self.machine.connections.lock().unwrap().remove(&connection);
             }
             let (index, (result, current)) = outcome?;
@@ -1653,24 +1800,36 @@ impl Backend {
     }
 
     async fn propose(&self, command: Command) -> CasResult<Outcome> {
-        self.propose_indexed(command).await.map(|(_, outcome)| outcome)
+        self.propose_indexed(command, None).await.map(|(_, outcome)| outcome)
     }
 
-    async fn propose_indexed(&self, command: Command) -> CasResult<(u64, Outcome)> {
+    async fn propose_indexed(&self, command: Command, database: Option<&str>) -> CasResult<(u64, Outcome)> {
         let id = command.id;
-        let payload = serde_json::to_vec(&command).map_err(|_| unsupported())?;
+        let epoch = command.txn.map(|txn| txn.epoch).or(command.agent.as_ref().map(|agent| agent.epoch));
+        let payload = match database {
+            Some(database) => serde_json::to_vec(&VersionedCommand { command, database: database.to_owned(), broker: None, inspections: Vec::new(), clr: None }),
+            None => serde_json::to_vec(&command),
+        }.map_err(|_| unsupported())?;
+        self.propose_payload(id, payload, epoch, database.is_some()).await
+    }
+
+    async fn propose_payload(&self, id: Uuid, payload: Vec<u8>, epoch: Option<LeaderEpoch>, versioned: bool) -> CasResult<(u64, Outcome)> {
+        if versioned && payload.len() > cassql_cluster::MAX_SQL_PAYLOAD_BYTES { return Err(unsupported()); }
         let (send, recv) = oneshot::channel();
         self.machine.pending.lock().unwrap().insert(id, send);
         let _pending = PendingReply { pending: &self.machine.pending, id };
         let write = async {
-            match command.txn.map(|txn| txn.epoch).or(command.agent.map(|agent| agent.epoch)) {
+            if versioned {
+                return self.node.propose_sql_v2(payload, epoch.or_else(|| self.node.leader_epoch()).ok_or_else(not_leader)?).await;
+            }
+            match epoch {
                 Some(epoch) => self.node.propose_in_epoch(payload, epoch).await,
                 None => self.node.propose(payload).await,
             }
         };
         let index = match tokio::time::timeout(PROPOSE_TIMEOUT, write).await {
             Ok(Ok(index)) => index,
-            Ok(Err(error @ CasError::Sql { number: 976, .. })) => return Err(error),
+            Ok(Err(error @ CasError::Sql { number: 976 | 40510, .. })) => return Err(error),
             _ => return Err(indeterminate()),
         };
         match recv.await {
@@ -1910,7 +2069,7 @@ fn user_options(mut tokens: &[Token], allowed: &[&str]) -> bool {
     }
 }
 
-fn allow_security(stmt: &Statement, tokens: &[Token]) -> bool {
+fn allow_security(stmt: &Statement, tokens: &[Token], resources: bool) -> bool {
     use cassql_sql_parser::{AlterRoleAction, PermissionAction};
     let mut end = tokens.len();
     while end > 0 && matches!(tokens[end - 1], Token::Eof | Token::Semicolon) { end -= 1; }
@@ -1954,14 +2113,18 @@ fn allow_security(stmt: &Statement, tokens: &[Token]) -> bool {
                 | ([_, Token::Cascade], PermissionAction::Revoke));
             suffix_ok && as_principal.is_none() && (!*with_grant_option || *action == PermissionAction::Grant)
                 && (!*cascade || *action == PermissionAction::Revoke) && principals.len() == 1 && identifier(&principals[0])
-                && permissions.len() == 1 && permissions[0].parse::<cassql_auth::Permission>().is_ok_and(|perm| {
+                 && permissions.len() == 1 && permissions[0] != "CREATE AGGREGATE"
+                 && (resources || !cluster_resources::resource_permission(stmt))
+                && permissions[0].parse::<cassql_auth::Permission>().is_ok_and(|perm| {
                     if perm.is_server_level() {
                         on_object.is_none() && class.is_none() && columns.is_empty() && !*with_grant_option && !*cascade
                     } else {
                         match (class.as_deref(), on_object) {
                             (None, None) => columns.is_empty(),
                             (None | Some("OBJECT"), Some(object)) => table(object) && columns.iter().all(|col| identifier(col)),
-                            (Some("SCHEMA"), Some(object)) => object.parts.len() == 1 && identifier(object.name()) && columns.is_empty(),
+                             (Some("SCHEMA"), Some(object)) => object.parts.len() == 1 && identifier(object.name()) && columns.is_empty(),
+                             (Some("SERVICE" | "CONTRACT" | "MESSAGE TYPE" | "ASSEMBLY"), Some(object)) if resources =>
+                                 object.parts.len() == 1 && !object.name().is_empty() && object.name().encode_utf16().count() <= 256 && columns.is_empty(),
                             _ => false,
                         }
                     }
@@ -1972,28 +2135,36 @@ fn allow_security(stmt: &Statement, tokens: &[Token]) -> bool {
 }
 
 fn validate_submission(sql: &str, rpc: Option<RpcValidation<'_>>, read_only: bool) -> CasResult<Statement> {
-    validate_batch_inner(sql, rpc, read_only, &mut SessionState::default(), false)
+    validate_batch_inner(sql, rpc, read_only, &mut SessionState::default(), false, false)
 }
 
 fn validate_batch(sql: &str, rpc: Option<RpcValidation<'_>>, read_only: bool, session: &mut SessionState) -> CasResult<Statement> {
     // Entradas já aceitas mantêm a validação anterior durante a aplicação.
-    validate_batch_inner(sql, rpc, read_only, session, true)
+    validate_batch_inner(sql, rpc, read_only, session, true, false)
 }
 
 fn validate_batch_inner(
     sql: &str, rpc: Option<RpcValidation<'_>>, read_only: bool, session: &mut SessionState,
-    allow_legacy_delegation: bool,
+    allow_legacy_delegation: bool, resources: bool,
 ) -> CasResult<Statement> {
-    if sql.len() > MAX_BATCH_BYTES {
-        return Err(unsupported());
+    // Só CREATE/ALTER ASSEMBLY passa do limite comum, porque traz o binário no texto.
+    let oversized = sql.len() > MAX_BATCH_BYTES;
+    if oversized {
+        let mut words = sql.split_whitespace();
+        if !(resources && rpc.is_none() && sql.len() <= cassql_net::server::CLUSTER_MAX_ASSEMBLY_SQL_BYTES
+            && words.next().is_some_and(|word| word.eq_ignore_ascii_case("CREATE") || word.eq_ignore_ascii_case("ALTER"))
+            && words.next().is_some_and(|word| word.eq_ignore_ascii_case("ASSEMBLY")))
+        {
+            return Err(unsupported());
+        }
     }
     // Bloqueie GO antes que o divisor de scripts expanda repetições.
-    let rpc_tokens = if rpc.is_some() {
+    let rpc_tokens = if rpc.is_some() || resources {
         let tokens = cassql_sql_lexer::tokenize(sql).map_err(|_| unsupported())?;
         if tokens.contains(&Token::Go) {
             return Err(unsupported());
         }
-        Some(tokens)
+        rpc.is_some().then_some(tokens)
     } else {
         None
     };
@@ -2005,10 +2176,36 @@ fn validate_batch_inner(
     }
     let mut batches = cassql_sql_parser::parse_batches(sql).map_err(|_| unsupported())?;
     let Some(mut batch) = batches.pop() else { return Err(unsupported()) };
-    if !batches.is_empty() || batch.len() != 1 {
+    if !batches.is_empty() { return Err(unsupported()); }
+    if oversized && !matches!(batch.as_slice(), [Statement::Clr(cassql_sql_parser::ClrStmt::CreateAssembly { .. }
+        | cassql_sql_parser::ClrStmt::AlterAssembly { .. })])
+    {
+        return Err(unsupported());
+    }
+    if batch.len() != 1 {
+        if resources && rpc.is_none() && (cluster_resources::ledger_verify_batch(&batch)
+            || !read_only && cluster_resources::broker_batch(&batch)) {
+            return Ok(Statement::Block(batch));
+        }
         return Err(unsupported());
     }
     let stmt = batch.pop().ok_or_else(unsupported)?;
+    if let Some(allowed) = resources.then(|| cluster_resources::ledger_statement(&stmt, sql, rpc.is_some(), read_only)).flatten() {
+        return allowed.map(|()| stmt);
+    }
+    if resources && cluster_resources::broker_write(&stmt) {
+        if read_only { det::read_only_scope(det::ensure_writable)?; }
+        if rpc.is_none() && cluster_resources::broker_statement(&stmt) { return Ok(stmt); }
+        return Err(unsupported());
+    }
+    if let Some(clr) = resources.then(|| cluster_clr::classify(&stmt)).flatten() {
+        if read_only { det::read_only_scope(det::ensure_writable)?; }
+        if rpc.is_some() { return Err(unsupported()); }
+        return clr.map(|_| stmt);
+    }
+    if matches!(stmt, Statement::Clr(_)) || stmt.external_name().is_some() {
+        return Err(unsupported());
+    }
     if matches!(stmt, Statement::Exec(_)) {
         let (name, _) = raft_agent_call(&stmt).ok_or_else(unsupported)?;
         let tokens = cassql_sql_lexer::tokenize(sql).map_err(|_| unsupported())?;
@@ -2020,7 +2217,7 @@ fn validate_batch_inner(
     }
     if security_statement(&stmt) {
         let tokens = cassql_sql_lexer::tokenize(sql).map_err(|_| unsupported())?;
-        if rpc.is_some() || !allow_security(&stmt, &tokens) { return Err(unsupported()); }
+        if rpc.is_some() || !allow_security(&stmt, &tokens, resources) { return Err(unsupported()); }
         if !allow_legacy_delegation && matches!(stmt, Statement::Permission { with_grant_option: true, .. }
             | Statement::Permission { cascade: true, .. })
         {
@@ -2053,6 +2250,7 @@ fn validate_batch_inner(
         }
     }
     let variables = &decls.iter().map(|(name, _)| name.as_str()).collect();
+    let versioned_table = |name: &ObjectName| table(name) || resources && cluster_resources::qualified_table(name);
     let allowed = match &stmt {
         Statement::Query(q) => match &q.body {
             SetExpr::Select(s) => {
@@ -2063,7 +2261,7 @@ fn validate_batch_inner(
                     && q.order_by.iter().all(|item| expr(&item.expr, 0, variables))
                     && s.into.is_none() && s.top.is_none() && !s.distinct && s.group_by.is_empty() && s.having.is_none()
                     && s.from.len() <= 1 && s.from.iter().all(|from| {
-                        from.joins.is_empty() && matches!(&from.relation, TableFactor::Table { name, hints, .. } if table(name) && hints.is_empty())
+                        from.joins.is_empty() && matches!(&from.relation, TableFactor::Table { name, hints, .. } if versioned_table(name) && hints.is_empty())
                     })
                     && s.where_clause.as_ref().is_none_or(|item| expr(item, 0, variables))
                     && s.projection.iter().all(|item| match item {
@@ -2078,9 +2276,9 @@ fn validate_batch_inner(
             det::read_only_scope(det::ensure_writable)?;
             false
         }
-        Statement::CreateTable { name, columns, constraints } => rpc.is_none() && table(name) && constraints.is_empty()
+        Statement::CreateTable { name, columns, constraints, ledger: None } => rpc.is_none() && table(name) && constraints.is_empty()
             && columns.iter().all(|column| {
-                identifier(&column.name) && column.computed.is_none()
+                identifier(&column.name) && column.computed.is_none() && column.generated.is_none()
                     && matches!(column.data_type, Some(DataType::Int | DataType::BigInt | DataType::Bit
                         | DataType::UniqueIdentifier | DataType::DateTime | DataType::DateTime2(_) | DataType::DateTimeOffset(_)))
                     && column.constraints.iter().all(|item| match item {
@@ -2312,12 +2510,16 @@ const ENGINE_CHECKPOINT_FILES: &[(&str, bool)] = &[
     ("caswal.log", true), ("security.json", true), ("server_config.json", false), ("msdb_agent.json", false),
 ];
 const SHARD_CHECKPOINT_FILE: (&str, bool) = (SHARD_PARTICIPANTS_FILE, false);
+// Só a imagem V2 a leva: as demais mantêm o formato que a 0.2.3 lê.
+const TRUSTED_CHECKPOINT_FILE: (&str, bool) = ("trusted_assemblies.json", false);
 
-fn engine_checkpoint_files(shard_group: Option<u64>) -> impl Iterator<Item = &'static (&'static str, bool)> {
+fn engine_checkpoint_files(shard_group: Option<u64>, v2: bool) -> impl Iterator<Item = &'static (&'static str, bool)> {
     ENGINE_CHECKPOINT_FILES.iter().chain(shard_group.map(|_| &SHARD_CHECKPOINT_FILE))
+        .chain(v2.then_some(&TRUSTED_CHECKPOINT_FILE))
 }
 const ENGINE_SELECTOR: &str = "engine-current.raft";
 const ENGINE_IMAGE_HEADER: &[u8] = b"CASSQL-CHECKPOINT-1\0";
+const ENGINE_IMAGE_HEADER_V2: &[u8; ENGINE_IMAGE_HEADER.len()] = b"CASSQL-CHECKPOINT-2\0";
 const SHARD_IMAGE_HEADER: &[u8; ENGINE_IMAGE_HEADER.len()] = b"CASSQL-SHARDIMG-001\0";
 const ENGINE_IMAGE_LIMIT: u64 = 1024 * 1024 * 1024;
 const ENGINE_GENERATION_LIMIT: usize = 3;
@@ -2446,6 +2648,12 @@ impl SnapshotRecovery for SqlRecovery {
         self.replay.apply_committed(index, epoch, payload);
     }
 
+    fn apply_sql_v2(&mut self, index: u64, epoch: LeaderEpoch, payload: &[u8]) -> std::io::Result<()> {
+        if !self.replay.supports_sql_v2() { return Err(std::io::Error::other("SQL V2 indisponível no shard")); }
+        self.replay.apply_sql_v2(index, epoch, payload);
+        Ok(())
+    }
+
     fn authorize_replacement(&self, operator: &ReplacementOperator) -> bool {
         self.replay.authorize_replacement(operator)
     }
@@ -2505,7 +2713,7 @@ impl Drop for EngineCandidate {
                 _ => return,
             }
             // Somente arquivos do diretório exclusivo desta tentativa.
-            for &(name, _) in engine_checkpoint_files(Some(0)) { let _ = fs::remove_file(self.path.join(name)); }
+            for &(name, _) in engine_checkpoint_files(Some(0), true) { let _ = fs::remove_file(self.path.join(name)); }
             let _ = fs::remove_dir(&self.path);
             let staged = self.path.with_file_name(format!("engine-selector-{}.tmp", self.generation));
             if staged.symlink_metadata().is_ok_and(|meta| meta.is_file() && is_plain_entry(&meta)) {
@@ -2529,7 +2737,7 @@ fn stage_checkpoint(root: &Path, pages: usize, mut image: File, shard_group: Opt
                 return Err(std::io::Error::other("Imagem SQL pertence a outro shard."));
             }
         }
-        None if header == ENGINE_IMAGE_HEADER => {}
+        None if header == ENGINE_IMAGE_HEADER || header == *ENGINE_IMAGE_HEADER_V2 => {}
         _ => return Err(std::io::Error::other("Versão de imagem SQL Raft inválida.")),
     }
     // A vaga de instalação permanece ocupada durante esta contagem e o staging.
@@ -2541,7 +2749,7 @@ fn stage_checkpoint(root: &Path, pages: usize, mut image: File, shard_group: Opt
     #[cfg(not(unix))]
     fs::create_dir(&path)?;
     let mut candidate = EngineCandidate { generation, path, engine: None, published: false };
-    for &(name, required) in engine_checkpoint_files(shard_group) {
+    for &(name, required) in engine_checkpoint_files(shard_group, header == *ENGINE_IMAGE_HEADER_V2) {
         let mut len = [0; 8];
         image.read_exact(&mut len)?;
         let len = u64::from_le_bytes(len);
@@ -2559,20 +2767,23 @@ fn stage_checkpoint(root: &Path, pages: usize, mut image: File, shard_group: Opt
     let validate = || -> CasResult<Engine> {
         verify_checkpoint_wal(&candidate.path)?;
         // Os leitores legados de catálogos admitem fallback para um catálogo vazio.
-        let heap = checkpoint_json(&candidate.path, "catalog.json", "tables")?;
+        let (format, heap) = cassql_core::version::open_catalog_json(&candidate.path)?.ok_or_else(unclean)?;
+        let heap: serde_json::Value = serde_json::from_reader(heap)?;
+        if (format != 0) != (header == *ENGINE_IMAGE_HEADER_V2) || !heap["tables"].is_object() { return Err(unclean()); }
         let meta = checkpoint_json(&candidate.path, "catalog_meta.json", "tables")?;
         if candidate.path.join("indexes.json").try_exists()? {
             let indexes = checkpoint_json(&candidate.path, "indexes.json", "indexes")?;
             // O subconjunto Raft não cria índices SQL. Recuse uma imagem de outro modo,
             // inclusive JSON válido que o leitor legado poderia trocar por um índice vazio.
-             if !indexes["indexes"].as_object().unwrap().is_empty() && shard_group.is_none() { return Err(unclean()); }
+            if format == 0 && !indexes["indexes"].as_object().unwrap().is_empty() && shard_group.is_none() { return Err(unclean()); }
         }
         if meta["catalog_version"].as_u64() != Some(1) { return Err(unclean()); }
         let engine = open_raft_engine(candidate.path.clone(), pages)?;
         if shard_group.is_some() { participant_records(&engine)?; }
         let catalog = engine.catalog.lock().unwrap();
         let storage = catalog.storage_ref();
-        let tables = catalog.list_tables_in_db("master", None);
+        let databases = catalog.list_databases();
+        let tables: Vec<_> = databases.iter().flat_map(|database| catalog.all_tables_in_db(&database.name)).collect();
         let heap_bytes = fs::metadata(candidate.path.join("casdata.db"))?.len();
         let page_size = cassql_storage::PAGE_SIZE as u64;
         if !heap_bytes.is_multiple_of(page_size) || !storage.verify_all_pages()?.is_ok() || tables.len() != meta["tables"].as_object().unwrap().len()
@@ -2585,7 +2796,9 @@ fn stage_checkpoint(root: &Path, pages: usize, mut image: File, shard_group: Opt
             }
             storage.for_each_row(&table.storage_key, |_, row| {
                 let values: Vec<cassql_types::SqlValue> = serde_json::from_slice(row)?;
-                if values.len() != table.columns.len() { return Err(unclean()); }
+                // O Service Broker acrescenta até três opções ao fim da linha de conversa.
+                let extras = if table.internal && table.name == cassql_catalog::BROKER_ENDPOINTS_TABLE { 3 } else { 0 };
+                if !(table.columns.len()..=table.columns.len() + extras).contains(&values.len()) { return Err(unclean()); }
                 Ok(())
             })?;
         }
@@ -2648,7 +2861,7 @@ fn checkpoint_file(path: &Path, name: &str, required: bool) -> CasResult<Option<
 }
 
 fn seal_files(path: &Path) -> CasResult<BTreeMap<String, Vec<u8>>> {
-    if path.join(cassql_catalog::PENDING_RESTORE).try_exists()? || path.join("indexes.dirty").try_exists()? {
+    if path.join(cassql_catalog::PENDING_RESTORE).try_exists()? {
         return Err(unclean());
     }
     // O selo vincula motor e consenso; nomes de arquivos isolados não provam continuidade.
@@ -2665,7 +2878,7 @@ fn engine_files(path: &Path) -> CasResult<impl Iterator<Item = (&Path, &(&'stati
     if path.join(cassql_catalog::PENDING_RESTORE).try_exists()? || path.join("indexes.dirty").try_exists()? {
         return Err(unclean());
     }
-    Ok(ENGINE_CHECKPOINT_FILES.iter().chain([&SHARD_CHECKPOINT_FILE]).map(move |entry| (path, entry)))
+    Ok(ENGINE_CHECKPOINT_FILES.iter().chain([&SHARD_CHECKPOINT_FILE, &TRUSTED_CHECKPOINT_FILE]).map(move |entry| (path, entry)))
 }
 
 fn recovery_files(path: &Path) -> CasResult<BTreeMap<String, Vec<u8>>> {
@@ -2723,7 +2936,7 @@ fn checkpoint_snapshot(engine: &Engine) -> CasResult<bool> {
     {
         return Err(unclean());
     }
-    super::flush_engine_on_shutdown(engine)?;
+    super::flush_engine_checkpoint(engine, true)?;
         validate_checkpoint_wal(&engine.wal.lock().unwrap())?;
     Ok(true)
 }
@@ -2932,7 +3145,8 @@ async fn run_until_shutdown<F: Future<Output = CasResult<ShutdownSignal>>>(
     directory.require_peer_tls(peer_tls.is_some())?;
     directory.activate(bootstrap_password)?;
     // O PT-02 valida log, voto e marcador de aplicação antes de chamar o aplicador.
-    let machine = Arc::new(Machine { shard_group, ..Machine::for_raft(directory.path.to_path_buf(), cfg.buffer_pool_pages) });
+    let machine = Arc::new(Machine { shard_group, clr: Some((cfg.clr.clone(), cfg.log_dir.clone())),
+        ..Machine::for_raft(directory.path.to_path_buf(), cfg.buffer_pool_pages) });
     let options = ClusterOptions {
         node_id: cluster.node_id, listen: listen.to_string(), peers, dir: raft_dir, secret,
         heartbeat_ms: 150, election_min_ms: 650, election_max_ms: 1300,
@@ -3037,17 +3251,40 @@ async fn run_until_shutdown<F: Future<Output = CasResult<ShutdownSignal>>>(
             }
         });
         let agent = backend.clone();
-        let mut agent_stop = rx;
+        let mut agent_stop = rx.clone();
         tasks.spawn(async move {
             let mut interval = tokio::time::interval(super::AGENT_TICK_INTERVAL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
                     _ = async { let _ = agent_stop.wait_for(|stop| *stop).await; } => return Ok(()),
-                    _ = interval.tick() => { if agent.sharding.is_none() { agent.run_agent_tick().await?; } },
+                    _ = interval.tick() => {
+                        if agent.sharding.is_none() {
+                            agent.run_agent_tick().await?;
+                        }
+                    },
                 }
             }
         });
+        if backend.sharding.is_none() {
+            let broker = backend.clone();
+            let mut broker_stop = rx;
+            tasks.spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(1));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    let mut wake = broker.machine.engine().ok().map(|engine| cassql_exec::broker::subscribe_activation(&engine));
+                    let count = Backend::broker_round_result(broker.run_broker_tick().await);
+                    if *broker_stop.borrow() { return Ok(()); }
+                    if count == 32 { tokio::task::yield_now().await; continue; }
+                    tokio::select! {
+                        _ = broker_stop.wait_for(|stop| *stop) => return Ok(()),
+                        _ = interval.tick() => {},
+                        _ = async { if let Some(wake) = &mut wake { let _ = wake.changed().await; } else { std::future::pending().await } } => {},
+                    }
+                }
+            });
+        }
         tracing::info!(node_id = cluster.node_id, address = %local, "casSQL Raft pronto para aceitar conexões TDS");
         cassql_platform::notify_service_ready();
         loop {
@@ -3231,7 +3468,7 @@ mod tests {
                 "@chave".into(), cassql_types::SqlType::Int, SqlValue::I32(7),
             )] };
             let mut session = SessionState::default();
-            let stmt = validate_batch_inner(sql, Some(RpcValidation::Execute(&params)), false, &mut session, false)?;
+            let stmt = validate_batch_inner(sql, Some(RpcValidation::Execute(&params)), false, &mut session, false, false)?;
             explicit_shard_key(&stmt, &session.variables, "Id")
         };
         assert_eq!(route("SELECT v FROM t WHERE id = -2147483648").unwrap(), i32::MIN);
@@ -3626,6 +3863,10 @@ mod tests {
         child.kill().await.unwrap();
         let address: SocketAddr = serde_json::from_reader(File::open(root.join("address.fixture")).unwrap()).unwrap();
 
+        let legacy_dirty = root.join("indexes.dirty");
+        File::create(&legacy_dirty).unwrap();
+        assert_eq!(active_engine_dir(&root).unwrap(), root);
+        assert!(matches!(seal_files(&root), Err(CasError::Storage(_))));
         let original_heap = fs::read(root.join("casdata.db")).unwrap();
         let options = ClusterOptions { node_id: 1, listen: address.to_string(), peers: vec![PeerAddr { id: 1, raft_addr: address.to_string() }],
             dir: root.join("raft"), secret: vec![42; 32], heartbeat_ms: 150, election_min_ms: 650, election_max_ms: 1300 };
@@ -3709,7 +3950,7 @@ mod tests {
         }
         let machine = Arc::new(Machine::for_raft(root.clone(), 16));
         let listener = tokio::net::TcpListener::bind(address).await.unwrap();
-        let node = ClusterNode::recover_with_listener(options, machine.clone(), listener).await.unwrap();
+        let node = ClusterNode::recover_with_listener(options.clone(), machine.clone(), listener).await.unwrap();
         if !open_transaction {
             assert!(root.join(ENGINE_SELECTOR).is_file());
             assert_eq!(fs::read_dir(&root).unwrap().flatten().filter(|entry| {
@@ -3728,7 +3969,38 @@ mod tests {
         assert!(matches!(engine.agent.lock().unwrap().next_raft_work(chrono::Utc::now()), Some(RaftJobWork::Step { step: 2, .. })));
         drop(engine);
         assert_eq!(fs::read(root.join("casdata.db")).unwrap(), original_heap);
-        assert_ne!(active_engine_dir(&root).unwrap(), root);
+        let active = active_engine_dir(&root).unwrap();
+        assert_ne!(active, root);
+        node.shutdown().await.unwrap();
+        checkpoint_clean(&machine).unwrap();
+        drop(machine);
+
+        let dirty = active.join("indexes.dirty");
+        assert!(legacy_dirty.is_file());
+        assert!(!dirty.exists());
+        seal_files(&root).expect("o marcador da geração antiga não impede o selo");
+        for marker in [dirty, root.join(cassql_catalog::PENDING_RESTORE)] {
+            File::create_new(&marker).unwrap();
+            assert!(matches!(seal_files(&root), Err(CasError::Storage(_))));
+            fs::remove_file(marker).unwrap();
+        }
+
+        let generations = || fs::read_dir(&root).unwrap().map(Result::unwrap).filter(|entry| {
+            entry.file_name().to_str().and_then(|name| name.strip_prefix("engine-")).is_some_and(|id| Uuid::parse_str(id).is_ok())
+        }).count();
+        let before = generations();
+        let identity = || Identity { node_id: 1, peers: BTreeMap::from([(1, (address, address))]), shards: None };
+        let directory = DataDirectory::lock(&root).unwrap();
+        NodeDirectory { path: &root, marker: Marker { identity: identity(), clean: None, peer_tls_required: false }, startup: Startup::Recover }
+            .mark_clean().unwrap();
+        let reopened = NodeDirectory::open(&directory, identity(), None, false).unwrap();
+        assert!(matches!(reopened.startup, Startup::Clean));
+        let machine = Arc::new(Machine::for_raft(root.clone(), 16));
+        let node = ClusterNode::start(options, machine.clone()).await.unwrap();
+        node.wait_for_recovery(Duration::from_secs(15)).await.unwrap();
+        assert_eq!(machine.engine().unwrap().data_dir, active);
+        assert_eq!(generations(), before);
+        assert!(legacy_dirty.is_file());
         node.shutdown().await.unwrap();
     }
 

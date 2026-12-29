@@ -1,7 +1,7 @@
 // Leitura do catálogo do casSQL para os geradores de script. Só consulta; nenhuma regra de T-SQL aqui.
 // Cada loadX devolve o objeto de metadados que os geradores puros (scripting-table.js / scripting-obj.js) esperam.
 import { studio } from './studio.js';
-import { qs, q2, typeDisplay, isTrue, parseTypeSpec } from './sql.js';
+import { qs, q2, qn, typeDisplay, sqlLiteral, isTrue, parseTypeSpec } from './sql.js';
 
 const q = (server, sql, db) => studio.query(server, sql, { db });
 const qa = (server, sql, db) => studio.queryAll(server, sql, { db });
@@ -73,7 +73,27 @@ SELECT sc.stats_id, sc.stats_column_id, c.name FROM sys.stats_columns sc JOIN sy
   const sc = new Map();
   for (const r of statCols) { if (!sc.has(r.stats_id)) sc.set(r.stats_id, []); sc.get(r.stats_id).push(r.name); }
   t.stats = stats.map((s) => ({ name: s.name, columns: sc.get(s.stats_id) || [], filter: str(s.filter_definition) }));
+  await loadLedger(server, db, O, t);
   return t;
+}
+
+/** Acrescenta t.ledger e, nas colunas, generated/hidden. Tabela comum fica como estava. */
+async function loadLedger(server, db, O, t) {
+  // * porque as colunas de Ledger podem não existir na visão do servidor.
+  const [tab] = await q(server, `SELECT * FROM sys.tables WHERE object_id = ${O}`, db);
+  const type = num(tab?.ledger_type) || 0;
+  if (!type) return;
+  const named = async (view, id) => {
+    if (num(id) == null) return null;
+    const [r] = await q(server, `SELECT SCHEMA_NAME(schema_id) AS s, name FROM sys.${view} WHERE object_id = ${num(id)}`, db);
+    return r ? { schema: r.s, name: r.name } : null;
+  };
+  t.ledger = { type, history: await named('tables', tab.history_table_id), view: await named('views', tab.ledger_view_id) };
+  const rows = await q(server, `SELECT name, generated_always_type, is_hidden, is_dropped_ledger_column FROM sys.columns WHERE object_id = ${O}`, db);
+  for (const r of rows) {
+    const c = t.columns.find((x) => x.name === r.name);
+    if (c) Object.assign(c, { generated: num(r.generated_always_type) || 0, hidden: isTrue(r.is_hidden), dropped: isTrue(r.is_dropped_ledger_column) });
+  }
 }
 
 /** Colunas simples (nome, tipo, computada, identidade) para SELECT/INSERT/UPDATE; vale para tabela, exibição e função de tabela. */
@@ -87,7 +107,7 @@ export async function loadColumns(server, db, schema, name) {
 
 export async function loadModule(server, db, schema, name, kind) {
   const r = await q(server, `SELECT m.definition, m.uses_ansi_nulls, m.uses_quoted_identifier, o.type FROM sys.sql_modules m JOIN sys.objects o ON o.object_id = m.object_id WHERE m.object_id = ${oid(schema, name)}`, db);
-  if (!r.length) throw new Error(`O objeto ${q2(schema, name)} não existe ou não tem definição.`);
+  if (!r.length) return loadClrModule(server, db, schema, name, kind);
   const m = { schema, name, kind, definition: r[0].definition == null ? null : String(r[0].definition), ansiNulls: isTrue(r[0].uses_ansi_nulls), quotedId: isTrue(r[0].uses_quoted_identifier) };
   if (kind === 'trigger') {
     const t = await q(server, `SELECT t.is_disabled, SCHEMA_NAME(o.schema_id) AS ps, o.name AS pn FROM sys.triggers t LEFT JOIN sys.objects o ON o.object_id = t.parent_id WHERE t.object_id = ${oid(schema, name)}`, db);
@@ -96,10 +116,61 @@ export async function loadModule(server, db, schema, name, kind) {
   return m;
 }
 
+/** Rotina CLR não tem linha em sys.sql_modules: a definição é montada a partir do catálogo de assemblies. */
+async function loadClrModule(server, db, schema, name, kind) {
+  const O = oid(schema, name);
+  const full = q2(schema, name);
+  const o = await q(server, `SELECT type FROM sys.objects WHERE object_id = ${O}`, db);
+  const type = String(o[0]?.type || '').trim();
+  if (type === 'TA') throw new Error(`Não há geração de script para o gatilho CLR ${full}.`);
+  if (type === 'AF') throw new Error(`Não há geração de script para o agregado CLR ${full}.`);
+  if (!['PC', 'FS', 'FT'].includes(type)) throw new Error(`O objeto ${full} não existe ou não tem definição.`);
+
+  // m.* porque null_on_null_input pode não existir na visão do servidor.
+  const [mods, params, cols] = await qa(server, `SELECT m.*, a.name AS assembly_name, USER_NAME(m.execute_as_principal_id) AS execute_as_name FROM sys.assembly_modules m JOIN sys.assemblies a ON a.assembly_id = m.assembly_id WHERE m.object_id = ${O};
+SELECT p.parameter_id, p.name, t.name AS type_name, t.is_user_defined, SCHEMA_NAME(t.schema_id) AS type_schema, p.max_length, p.precision, p.scale, p.is_output, p.has_default_value, CAST(p.default_value AS nvarchar(max)) AS default_value FROM sys.parameters p JOIN sys.types t ON t.user_type_id = p.user_type_id WHERE p.object_id = ${O} ORDER BY p.parameter_id;
+SELECT c.name, t.name AS type_name, t.is_user_defined, SCHEMA_NAME(t.schema_id) AS type_schema, c.max_length, c.precision, c.scale FROM sys.columns c JOIN sys.types t ON t.user_type_id = c.user_type_id WHERE c.object_id = ${O} ORDER BY c.column_id`, db);
+  const m = mods[0];
+  if (!m) throw new Error(`O módulo CLR de ${full} não foi encontrado em sys.assembly_modules.`);
+
+  const typeSql = (r) => (isTrue(r.is_user_defined) ? q2(r.type_schema, r.type_name) : colType(r));
+  // ponytail: padrão de parâmetro binário ou de data depende do texto que o CAST devolve; usar CONVERT com estilo se surgir o caso.
+  const param = (p) => `${p.name} ${typeSql(p)}`
+    + (isTrue(p.has_default_value) ? ` = ${sqlLiteral(str(p.default_value), colType(p))}` : '')
+    + (isTrue(p.is_output) ? ' OUTPUT' : '');
+  const args = params.filter((p) => Number(p.parameter_id) > 0).map(param).join(', ');
+
+  const withs = [];
+  if (isTrue(m.null_on_null_input)) withs.push('RETURNS NULL ON NULL INPUT');
+  const as = num(m.execute_as_principal_id);
+  if (as === -2) withs.push('EXECUTE AS OWNER');
+  else if (as != null) withs.push(`EXECUTE AS ${qs(m.execute_as_name)}`);
+
+  let head;
+  if (type === 'PC') head = `CREATE PROCEDURE ${full}${args ? ' ' + args : ''}`;
+  else {
+    let returns;
+    if (type === 'FT') returns = `TABLE (${cols.map((c) => `${qn(c.name)} ${typeSql(c)}`).join(', ')})`;
+    else {
+      const ret = params.find((p) => Number(p.parameter_id) === 0);
+      if (!ret) throw new Error(`O tipo de retorno de ${full} não foi encontrado em sys.parameters.`);
+      returns = typeSql(ret);
+    }
+    head = `CREATE FUNCTION ${full}(${args}) RETURNS ${returns}`;
+  }
+  const definition = head + (withs.length ? ` WITH ${withs.join(', ')}` : '')
+    + ` AS EXTERNAL NAME ${qn(m.assembly_name)}.${qn(m.assembly_class)}.${qn(m.assembly_method)}`;
+  return { schema, name, kind, definition, ansiNulls: true, quotedId: true };
+}
+
 /** Gatilho de banco de dados (DDL): definição em sys.sql_modules via sys.triggers sem pai. */
 export async function loadDbTrigger(server, db, name) {
   const r = await q(server, `SELECT m.definition, t.is_disabled FROM sys.triggers t JOIN sys.sql_modules m ON m.object_id = t.object_id WHERE t.name = ${qs(name)} AND t.parent_class = 0`, db);
-  if (!r.length) throw new Error(`O gatilho ${name} não foi encontrado.`);
+  if (!r.length) {
+    const t = await q(server, `SELECT type FROM sys.triggers WHERE name = ${qs(name)} AND parent_class = 0`, db);
+    if (String(t[0]?.type || '').trim() === 'TA') throw new Error(`Não há geração de script para o gatilho CLR ${name}.`);
+    throw new Error(`O gatilho ${name} não foi encontrado.`);
+  }
   return { schema: null, name, kind: 'trigger', definition: String(r[0].definition ?? ''), ansiNulls: true, quotedId: true, disabled: isTrue(r[0].is_disabled) };
 }
 

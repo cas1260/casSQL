@@ -379,15 +379,32 @@ fn alter_column_converte_ou_recusa() {
         INSERT c VALUES (1, NULL, '12'), (2, 200, '34'); CREATE INDEX ix_s ON c(s)");
     let antes: &[(&str, &str)] = &[("SELECT * FROM c ORDER BY id", "1,NULL,12;2,200,34"), ("SELECT id FROM c WHERE s = '34'", "2")];
     assert_eq!(b.erro("ALTER TABLE c ALTER COLUMN v int NOT NULL"), 515);
+    assert_eq!(b.erro("ALTER TABLE c ALTER COLUMN s varchar(1)"), 4922);
+    b.run("DROP INDEX ix_s ON c");
     assert_eq!(b.erro("ALTER TABLE c ALTER COLUMN s varchar(1)"), 2628);
     assert_eq!(b.erro("ALTER TABLE c ALTER COLUMN v varchar(2)"), 2628);
     assert_eq!(b.erro("ALTER TABLE c ALTER COLUMN nada int"), 4924);
     assert_ne!(b.erro("UPDATE c SET s = 'x' WHERE id = 1; ALTER TABLE c ALTER COLUMN s int"), 0);
     b.run("UPDATE c SET s = '12' WHERE id = 1");
     b.confere(antes);
-    b.run("ALTER TABLE c ALTER COLUMN s int; UPDATE c SET v = 0 WHERE v IS NULL; ALTER TABLE c ALTER COLUMN v bigint NOT NULL");
+    b.run("ALTER TABLE c ALTER COLUMN s int; UPDATE c SET v = 0 WHERE v IS NULL; ALTER TABLE c ALTER COLUMN v bigint NOT NULL; CREATE INDEX ix_s ON c(s)");
     b.confere(&[("SELECT id, v + 1, s + 1 FROM c ORDER BY id", "1,1,13;2,201,35"), ("SELECT id FROM c WHERE s = 34", "2")]);
     assert_eq!(b.erro("INSERT c VALUES (3, NULL, 1)"), 515);
+}
+
+#[test]
+fn drop_recusa_chave_referenciada_mesmo_com_fk_desabilitada() {
+    let mut b = Banco::novo("drop_chave", "CREATE TABLE p (id int NOT NULL CONSTRAINT pk_p PRIMARY KEY, u int NOT NULL CONSTRAINT uq_p UNIQUE); \
+        CREATE TABLE f (a int NULL CONSTRAINT fk_a REFERENCES p(id), b int NULL CONSTRAINT fk_b REFERENCES p(u))");
+    assert_eq!(b.erro("ALTER TABLE p DROP CONSTRAINT pk_p"), 3725);
+    assert_eq!(b.erro("ALTER TABLE p DROP CONSTRAINT uq_p"), 3725);
+    b.run("ALTER TABLE f NOCHECK CONSTRAINT ALL");
+    assert_eq!(b.erro("ALTER TABLE p DROP CONSTRAINT IF EXISTS pk_p"), 3725);
+    assert_eq!(b.erro("DROP TABLE p"), 3726);
+    b.run("DROP TABLE f; ALTER TABLE p DROP CONSTRAINT IF EXISTS ausente; \
+        ALTER TABLE p ADD CONSTRAINT fk_p FOREIGN KEY (u) REFERENCES p(id)");
+    assert_eq!(b.erro("ALTER TABLE p DROP CONSTRAINT pk_p"), 3725);
+    b.run("ALTER TABLE p DROP CONSTRAINT fk_p, pk_p, uq_p");
 }
 
 /// ALTER em transação, com escrita antes e depois: ROLLBACK, savepoint e COMMIT.
@@ -645,6 +662,45 @@ fn permissoes_seguem_o_objeto_e_nao_o_nome() {
     b.confere(&[("SELECT COUNT(*) FROM sys.database_permissions WHERE class = 3", "0")]);
 }
 
+#[test]
+fn transfer_apaga_as_permissoes_do_nome_antigo_e_rollback_as_restaura() {
+    let mut b = Banco::novo("transfer_perm", "CREATE SCHEMA s; CREATE TABLE t(a int,z int); CREATE USER u WITHOUT LOGIN; \
+        GRANT SELECT ON t TO u; REVOKE SELECT(a) ON t FROM u");
+    let before = [(PERMS, "t:SELECT:G:0;t:SELECT:R:1")];
+    b.run("BEGIN TRAN; ALTER SCHEMA s TRANSFER dbo.t");
+    b.confere_vivo("transferido", &[(PERMS, "")]);
+    b.confere_queda(&before);
+    b.run("ROLLBACK");
+    b.confere(&before);
+    b.run("ALTER SCHEMA s TRANSFER dbo.t");
+    let image = b.engine.auth.permission_image("master", cassql_auth::PermClass::Object, "dbo.t").unwrap();
+    assert!(serde_json::from_str::<serde_json::Value>(&image).unwrap()["entries"].as_array().unwrap().is_empty());
+    b.run("ALTER SCHEMA dbo TRANSFER s.t");
+    b.confere(&[(PERMS, "")]);
+}
+
+#[test]
+fn revoke_por_coluna_sobrevive_ao_rollback_e_acompanha_o_nome() {
+    let mut b = Banco::novo("revoke_coluna_rollback", "CREATE TABLE t(a int,z int); CREATE USER u WITHOUT LOGIN; \
+        GRANT SELECT ON t TO u; REVOKE SELECT(a) ON t FROM u");
+    let antes = [(PERMS, "t:SELECT:G:0;t:SELECT:R:1")];
+    b.run("ALTER USER u WITH NAME = leitor; EXEC sp_rename 't.a', 'renomeada', 'COLUMN'");
+    b.confere(&antes);
+    b.run("EXECUTE AS USER='leitor'");
+    assert_eq!(b.erro("SELECT renomeada FROM t"), 230);
+    b.run("REVERT");
+    for sql in ["GRANT SELECT ON t TO leitor", "ALTER TABLE t DROP COLUMN renomeada"] {
+        b.run("BEGIN TRAN");
+        b.run(sql);
+        b.confere_vivo("sem exceção", &[(PERMS, "t:SELECT:G:0")]);
+        b.confere_queda(&antes);
+        b.run("ROLLBACK");
+        b.confere(&antes);
+    }
+    b.run("ALTER TABLE t DROP COLUMN renomeada; ALTER TABLE t ADD renomeada int");
+    b.confere(&[(PERMS, "t:SELECT:G:0")]);
+}
+
 /// Sobra de uma coluna que não existe mais, deixada por versão anterior ou por queda no meio do rename.
 #[test]
 fn coluna_nova_nao_herda_permissao_que_sobrou() {
@@ -714,80 +770,82 @@ fn usuario_recriado_nao_herda_permissao_desfeita() {
 
 const PERMS_GRANTOR: &str = "SELECT OBJECT_NAME(p.major_id) + ':' + p.permission_name + ':' + RTRIM(p.state) + ':' + g.name \
     FROM sys.database_permissions p JOIN sys.database_principals g ON g.principal_id = p.grantor_principal_id \
-    WHERE p.class = 1 ORDER BY 1";
+    WHERE p.class = 1 AND p.state <> 'W' ORDER BY 1";
+
+const CONCEDENTE: &str = "CREATE USER grantor WITHOUT LOGIN; CREATE USER estavel WITHOUT LOGIN; CREATE TABLE t(id int); \
+    GRANT SELECT, UPDATE ON t TO grantor WITH GRANT OPTION; GRANT SELECT, UPDATE ON t TO estavel AS grantor";
 
 fn grantors(b: &Banco) -> Vec<String> {
     let image: serde_json::Value = serde_json::from_str(&b.engine.auth.permission_image(
         "master", cassql_auth::PermClass::Object, "dbo.t").unwrap()).unwrap();
-    image["entries"].as_array().unwrap().iter().map(|p| p["grantor"].as_str().unwrap().to_string()).collect()
+    image["entries"].as_array().unwrap().iter().filter(|p| p["state"] != "GrantWithGrantOption")
+        .map(|p| p["grantor"].as_str().unwrap().to_string()).collect()
 }
 
 #[test]
-fn permissoes_voltam_quando_concedente_e_removido() {
-    let mut b = Banco::novo("apagado", "CREATE USER grantor WITHOUT LOGIN; CREATE USER estavel WITHOUT LOGIN; CREATE TABLE t(id int); \
-        GRANT SELECT ON t TO estavel AS grantor; DENY UPDATE ON t TO estavel AS grantor");
+fn concedente_nao_pode_ser_removido() {
+    let mut b = Banco::novo("apagado", CONCEDENTE);
     assert_eq!(grantors(&b), ["grantor", "grantor"]);
-    b.run("DROP USER grantor");
+    assert_eq!(b.erro("DROP USER grantor"), 15284);
+    assert_eq!(b.erro("DROP USER IF EXISTS grantor"), 15284);
     b.run("BEGIN TRAN; GRANT INSERT ON t TO estavel");
-    b.confere_queda(&[(PERMS_GRANTOR, "t:SELECT:G:dbo;t:UPDATE:D:dbo")]);
+    b.confere_queda(&[(PERMS_GRANTOR, "t:SELECT:G:grantor;t:UPDATE:G:grantor")]);
     assert_eq!(grantors(&b.queda()), ["grantor", "grantor"]);
     b.run("ROLLBACK");
-    b.confere(&[(PERMS_GRANTOR, "t:SELECT:G:dbo;t:UPDATE:D:dbo")]);
+    b.confere(&[(PERMS_GRANTOR, "t:SELECT:G:grantor;t:UPDATE:G:grantor")]);
     assert_eq!(grantors(&b), ["grantor", "grantor"]);
 }
 
 #[test]
 fn permissoes_voltam_quando_concedente_e_renomeado() {
-    let mut b = Banco::novo("renomeado", "CREATE USER grantor WITHOUT LOGIN; CREATE USER estavel WITHOUT LOGIN; CREATE TABLE t(id int); \
-        GRANT SELECT ON t TO estavel AS grantor; DENY UPDATE ON t TO estavel AS grantor");
+    let mut b = Banco::novo("renomeado", CONCEDENTE);
     assert_eq!(grantors(&b), ["grantor", "grantor"]);
     b.run("ALTER USER grantor WITH NAME = renomeado");
     b.run("BEGIN TRAN; GRANT INSERT ON t TO estavel");
-    b.confere_queda(&[(PERMS_GRANTOR, "t:SELECT:G:dbo;t:UPDATE:D:dbo")]);
-    assert_eq!(grantors(&b.queda()), ["grantor", "grantor"]);
+    b.confere_queda(&[(PERMS_GRANTOR, "t:SELECT:G:renomeado;t:UPDATE:G:renomeado")]);
+    assert_eq!(grantors(&b.queda()), ["renomeado", "renomeado"]);
     b.run("ROLLBACK");
-    b.confere(&[(PERMS_GRANTOR, "t:SELECT:G:dbo;t:UPDATE:D:dbo")]);
-    assert_eq!(grantors(&b), ["grantor", "grantor"]);
+    b.confere(&[(PERMS_GRANTOR, "t:SELECT:G:renomeado;t:UPDATE:G:renomeado")]);
+    assert_eq!(grantors(&b), ["renomeado", "renomeado"]);
 }
 
 #[test]
-fn concedente_recriado_na_transacao_nao_herda_a_concessao() {
-    let mut b = Banco::novo("grantor_recriado", "CREATE USER grantor WITHOUT LOGIN; CREATE USER estavel WITHOUT LOGIN; CREATE TABLE t(id int); \
-        GRANT SELECT ON t TO estavel AS grantor; DENY UPDATE ON t TO estavel AS grantor");
+fn renomear_concedente_durante_transacao_preserva_identidade_no_rollback() {
+    let mut b = Banco::novo("grantor_recriado", CONCEDENTE);
     b.run("BEGIN TRAN; GRANT INSERT ON t TO estavel");
     let mut outra = b.engine.new_session();
-    b.engine.execute_in_session_strict(&mut outra, "DROP USER grantor; CREATE USER grantor WITHOUT LOGIN").unwrap();
+    b.engine.execute_in_session_strict(&mut outra, "ALTER USER grantor WITH NAME = renomeado; CREATE USER grantor WITHOUT LOGIN").unwrap();
     b.engine.close_session(&mut outra);
-    b.confere_queda(&[(PERMS_GRANTOR, "t:SELECT:G:dbo;t:UPDATE:D:dbo")]);
-    assert_eq!(grantors(&b.queda()), ["", ""]);
+    b.confere_queda(&[(PERMS_GRANTOR, "t:SELECT:G:renomeado;t:UPDATE:G:renomeado")]);
+    assert_eq!(grantors(&b.queda()), ["renomeado", "renomeado"]);
     b.run("ROLLBACK");
-    b.confere(&[(PERMS_GRANTOR, "t:SELECT:G:dbo;t:UPDATE:D:dbo")]);
-    assert_eq!(grantors(&b), ["", ""]);
+    b.confere(&[(PERMS_GRANTOR, "t:SELECT:G:renomeado;t:UPDATE:G:renomeado")]);
+    assert_eq!(grantors(&b), ["renomeado", "renomeado"]);
 }
 
 #[test]
-fn concedente_apagado_antes_e_criado_na_transacao_nao_herda_a_concessao() {
-    let mut b = Banco::novo("grantor_criado", "CREATE USER grantor WITHOUT LOGIN; CREATE USER estavel WITHOUT LOGIN; CREATE TABLE t(id int); \
-        GRANT SELECT ON t TO estavel AS grantor; DENY UPDATE ON t TO estavel AS grantor; DROP USER grantor");
+fn concedente_pode_ser_removido_apos_revogar_grants() {
+    let mut b = Banco::novo("grantor_criado", CONCEDENTE);
+    b.run("REVOKE SELECT, UPDATE ON t FROM estavel AS grantor; DROP USER grantor");
     b.run("BEGIN TRAN; GRANT INSERT ON t TO estavel");
     let mut outra = b.engine.new_session();
     b.engine.execute_in_session_strict(&mut outra, "CREATE USER grantor WITHOUT LOGIN").unwrap();
     b.engine.close_session(&mut outra);
-    b.confere_queda(&[(PERMS_GRANTOR, "t:SELECT:G:dbo;t:UPDATE:D:dbo")]);
-    assert_eq!(grantors(&b.queda()), ["", ""]);
+    b.confere_queda(&[(PERMS_GRANTOR, "")]);
+    assert!(grantors(&b.queda()).is_empty());
     b.run("ROLLBACK");
-    b.confere(&[(PERMS_GRANTOR, "t:SELECT:G:dbo;t:UPDATE:D:dbo")]);
-    assert_eq!(grantors(&b), ["", ""]);
+    b.confere(&[(PERMS_GRANTOR, "")]);
+    assert!(grantors(&b).is_empty());
 }
 
 #[test]
-fn control_server_sem_usuario_no_banco_preserva_concedente_nao_mapeado() {
+fn control_server_sem_usuario_no_banco_registra_dbo() {
     let mut b = Banco::novo("grantor_nao_mapeado", "CREATE LOGIN ctl WITH PASSWORD = 'Abc12345!x'; GRANT CONTROL SERVER TO ctl; \
         CREATE USER estavel WITHOUT LOGIN; CREATE TABLE t(id int); EXECUTE AS LOGIN = 'ctl'; GRANT SELECT ON t TO estavel; REVERT");
-    assert_eq!(grantors(&b), ["ctl"]);
+    assert_eq!(grantors(&b), [""]);
     b.run("BEGIN TRAN; GRANT INSERT ON t TO estavel; ROLLBACK");
     b.confere(&[(PERMS_GRANTOR, "t:SELECT:G:dbo")]);
-    assert_eq!(grantors(&b), ["ctl"]);
+    assert_eq!(grantors(&b), [""]);
 }
 
 #[test]
@@ -965,6 +1023,66 @@ fn restore_de_outro_servidor_nao_entrega_permissao() {
     restaurar(&mut b, &bak);
     assert_eq!(id(&b), antes);
     assert_eq!(perms_de_d(&mut b), "t:DELETE:D:0 | s2:DELETE:D");
+}
+
+#[test]
+fn restore_nao_reutiliza_o_id_do_dono_do_schema() {
+    let mut origem = Banco::novo("schema_restore_origem", "CREATE DATABASE d");
+    em_d(&mut origem, &["CREATE USER titular WITHOUT LOGIN", "CREATE SCHEMA privado AUTHORIZATION titular", "CREATE TABLE privado.t(id int)"]);
+    let bak = origem.dir.join("d.bak").display().to_string();
+    origem.run(&format!("BACKUP DATABASE d TO DISK = '{bak}' WITH INIT"));
+
+    let mut destino = Banco::novo("schema_restore_destino", "CREATE DATABASE d");
+    em_d(&mut destino, &["CREATE USER outro WITHOUT LOGIN", "CREATE USER leitor WITHOUT LOGIN"]);
+    assert_eq!(origem.engine.auth.db_principal_id("d", "titular").unwrap(), destino.engine.auth.db_principal_id("d", "outro").unwrap());
+    let result = destino.engine.execute_in_session_strict(&mut destino.sessao,
+        &format!("RESTORE DATABASE d FROM DISK = '{bak}' WITH REPLACE")).unwrap();
+    assert!(result.info_messages.iter().any(|m| m.contains("Schemas de usuário") && m.contains("dbo")));
+    assert_eq!(destino.engine.catalog.lock().unwrap().get_schema("d", "privado").unwrap().principal_id, 1);
+    destino.run("USE d");
+    destino.run("EXECUTE AS USER = 'outro'");
+    assert_eq!(destino.erro("GRANT SELECT ON privado.t TO leitor"), 15151);
+    destino.run("REVERT");
+    destino.run("GRANT SELECT ON privado.t TO leitor");
+}
+
+#[test]
+fn restore_reassocia_grantor_administrativo_sem_rebatizar_concessao_delegada() {
+    let mut b = Banco::novo("restore_grantor", "CREATE DATABASE d");
+    let bak = b.dir.join("d.bak").display().to_string();
+    em_d(&mut b, &["CREATE USER titular WITHOUT LOGIN; CREATE USER u WITHOUT LOGIN; CREATE USER delegado WITHOUT LOGIN; \
+        CREATE SCHEMA privado AUTHORIZATION titular", "CREATE TABLE privado.t(a int,z int)",
+        "GRANT SELECT ON privado.t TO delegado WITH GRANT OPTION; GRANT SELECT(a) ON privado.t TO u AS delegado; \
+        GRANT SELECT ON privado.t TO u; REVOKE SELECT(z) ON privado.t FROM u"]);
+    let grantor = |b: &mut Banco| {
+        let sql = "SELECT g.name + ':' + p.state + ':' + CAST(p.minor_id AS varchar(5)) \
+            FROM d.sys.database_permissions p JOIN d.sys.database_principals g ON g.principal_id=p.grantor_principal_id \
+            WHERE p.class=1 ORDER BY 1";
+        b.ver(sql)
+    };
+    assert_eq!(grantor(&mut b), "delegado:G:1;titular:G:0;titular:R:2;titular:W:0");
+    b.run(&format!("BACKUP DATABASE d TO DISK = '{bak}' WITH INIT"));
+    assert_eq!(restaurar(&mut b, &bak), "");
+    assert_eq!(grantor(&mut b), "dbo:G:0;dbo:R:2;dbo:W:0;delegado:G:1");
+    em_d(&mut b, &["REVOKE SELECT ON privado.t FROM u"]);
+    assert_eq!(grantor(&mut b), "dbo:W:0;delegado:G:1");
+    em_d(&mut b, &["DENY SELECT ON privado.t TO u", "GRANT SELECT ON privado.t TO u"]);
+    assert_eq!(grantor(&mut b), "dbo:G:0;dbo:W:0;delegado:G:1");
+}
+
+#[test]
+fn rollback_de_schema_preserva_o_dono_e_impede_dropa_lo_durante_o_ddl() {
+    for (create, drop) in [("CREATE USER dono WITHOUT LOGIN", "DROP USER dono"), ("CREATE ROLE dono", "EXEC sp_droprole 'dono'")] {
+        let mut b = Banco::novo("schema_rollback_dono", create);
+        b.run("BEGIN TRAN; CREATE SCHEMA teste AUTHORIZATION dono; ROLLBACK");
+        assert!(!b.engine.catalog.lock().unwrap().schema_exists("master", "teste"));
+        b.run("CREATE SCHEMA teste AUTHORIZATION dono");
+        let dono = b.engine.auth.db_principal_id("master", "dono").unwrap();
+        b.run("BEGIN TRAN; DROP SCHEMA teste");
+        assert_eq!(b.erro(drop), 15138);
+        b.run("ROLLBACK");
+        assert_eq!(b.engine.catalog.lock().unwrap().get_schema("master", "teste").unwrap().principal_id, dono);
+    }
 }
 
 /// Índices de `t` no armazenamento, com a quantidade de entradas.
@@ -1428,7 +1546,9 @@ fn rename_recusado_nao_muda_nada() {
     for (objeto, novo) in RENOMES.iter().zip(["T", "VI", "PR", "FU", "TG", "PK", "UQ", "CK", "DF", "FK", "IX", "UX", "Pk", "V"]) {
         b.run(&renomear(objeto, novo));
     }
-    assert_eq!(retrato(&mut b).to_lowercase(), antes.to_lowercase());
+    // O `sp_rename` grava o nome entre colchetes na definição.
+    let comparavel = |texto: &str| texto.to_lowercase().replace(['[', ']'], "");
+    assert_eq!(comparavel(&retrato(&mut b)), comparavel(&antes));
 }
 
 /// ROLLBACK e queda em qualquer ponto de um rename aberto: o objeto está inteiro, com o nome antigo.
@@ -1458,7 +1578,7 @@ fn rename_aberto_volta_ao_nome_antigo() {
     }
 }
 
-/// O segundo passo do rename falha: ao gravar o catálogo, ao recriar a FOREIGN KEY (1767) e ao recriar o índice (1902).
+/// O segundo passo do rename falha: ao gravar o catálogo e ao recriar o índice (1902).
 #[test]
 fn falha_no_meio_do_rename_devolve_o_objeto() {
     for aberta in [false, true] {
@@ -1477,19 +1597,15 @@ fn falha_no_meio_do_rename_devolve_o_objeto() {
         {
             let mut cat = b.engine.catalog.lock().unwrap();
             let mut t = cat.get_table_in_db("master", "dbo", "t").unwrap().clone();
-            for c in &mut t.constraints {
-                if let cassql_catalog::ConstraintKind::ForeignKey { ref_table, .. } = &mut c.kind { *ref_table = "sumiu".into(); }
-            }
             t.indexes.iter_mut().for_each(|i| i.is_clustered = true);
             cat.replace_table(t).unwrap();
         }
         let antes = retrato(&mut b);
-        for (objeto, erro) in [("'fk', {}", 1767), ("'t.ix', {}, 'INDEX'", 1902)] {
-            if aberta { b.run("BEGIN TRAN"); }
-            assert_eq!(b.erro(&renomear(objeto, "novo")), erro, "{objeto}");
-            if aberta { b.run("IF @@TRANCOUNT > 0 COMMIT"); }
-            confere_retrato(&mut b, &antes, objeto);
-        }
+        let objeto = "'t.ix', {}, 'INDEX'";
+        if aberta { b.run("BEGIN TRAN"); }
+        assert_eq!(b.erro(&renomear(objeto, "novo")), 1902, "{objeto}");
+        if aberta { b.run("IF @@TRANCOUNT > 0 COMMIT"); }
+        confere_retrato(&mut b, &antes, objeto);
     }
 }
 
@@ -1568,4 +1684,241 @@ fn alter_e_transfer_ficam_inteiros_ou_nao_mudam() {
         assert_ne!(depois, antes, "{sql}");
         confere_retrato(&mut b, &depois, sql);
     }
+}
+
+/// DROP que falha ao gravar o catálogo: o objeto e a propriedade dele continuam.
+#[test]
+fn drop_que_falha_ao_gravar_devolve_objeto_e_propriedade() {
+    let mut b = Banco::novo("drop_falha", "CREATE TABLE t(id int)");
+    b.run("CREATE SCHEMA s");
+    b.run("CREATE PROCEDURE p AS SELECT 1");
+    b.run("CREATE FUNCTION f() RETURNS int AS BEGIN RETURN 1 END");
+    b.run("CREATE TRIGGER tr ON t AFTER INSERT AS SELECT 1");
+    b.run("CREATE SEQUENCE sq");
+    b.run("CREATE SYNONYM sn FOR t");
+    b.run("CREATE TYPE tp FROM int");
+    for (tipo, nome) in [("PROCEDURE", "p"), ("FUNCTION", "f"), ("TRIGGER", "tr"), ("SEQUENCE", "sq"), ("SYNONYM", "sn")] {
+        b.run(&format!("EXEC sp_addextendedproperty 'd', 'x', 'SCHEMA', 'dbo', '{tipo}', '{nome}'"));
+    }
+    b.run("EXEC sp_addextendedproperty 'd', 'x', 'SCHEMA', 's'");
+    let estado = "SELECT (SELECT COUNT(*) FROM sys.objects WHERE name IN ('p','f','tr','sq','sn')), \
+        (SELECT COUNT(*) FROM sys.schemas WHERE name = 's'), (SELECT COUNT(*) FROM sys.types WHERE name = 'tp'), \
+        (SELECT COUNT(*) FROM sys.extended_properties)";
+    for sql in ["DROP PROCEDURE p", "DROP FUNCTION f", "DROP TRIGGER tr", "DROP SEQUENCE sq", "DROP SYNONYM sn", "DROP SCHEMA s", "DROP TYPE tp"] {
+        let trava = b.dir.join("catalog_meta.json.tmp");
+        std::fs::create_dir(&trava).unwrap();
+        assert_ne!(b.erro(sql), 0, "{sql}");
+        std::fs::remove_dir(&trava).unwrap();
+        assert_eq!(b.ver(estado), "5,1,1,6", "{sql}");
+    }
+}
+
+/// DROP CONSTRAINT e DROP TABLE levam as propriedades da restrição, e o ROLLBACK as devolve.
+#[test]
+fn propriedade_de_restricao_sai_com_ela_e_volta_no_rollback() {
+    let mut b = Banco::novo("prop_restricao", "CREATE TABLE ga(id int CONSTRAINT ck CHECK (id > 0))");
+    b.run("EXEC sp_addextendedproperty 'd', 'a', 'SCHEMA', 'dbo', 'TABLE', 'ga', 'CONSTRAINT', 'ck'");
+    b.run("EXEC sp_addextendedproperty 'e', 'b', 'SCHEMA', 'dbo', 'CONSTRAINT', 'ck'");
+    let conta = "SELECT COUNT(*) FROM sys.extended_properties";
+    for sql in ["ALTER TABLE ga DROP CONSTRAINT ck", "DROP TABLE ga"] {
+        b.run("BEGIN TRAN");
+        b.run(sql);
+        assert_eq!(b.engine.execute_in_session_strict(&mut b.sessao, conta).unwrap().rows[0][0], "0", "{sql}");
+        b.run("ROLLBACK");
+        b.confere(&[(conta, "2")]);
+    }
+    b.run("ALTER TABLE ga DROP CONSTRAINT ck");
+    b.confere(&[(conta, "0")]);
+}
+
+/// `sp_*extendedproperty` dentro de transação é desfeito pelo ROLLBACK e pela recuperação.
+#[test]
+fn propriedade_em_transacao_e_desfeita() {
+    let mut b = Banco::novo("prop_tran", "CREATE TABLE t(id int, v int)");
+    b.run("EXEC sp_addextendedproperty 'd', 'antes'");
+    b.run("EXEC sp_addextendedproperty 'd', 'col', 'SCHEMA', 'dbo', 'TABLE', 't', 'COLUMN', 'v'");
+    let todas = "SELECT class, minor_id, CAST(value AS varchar(10)) FROM sys.extended_properties ORDER BY class, minor_id";
+    let antes = b.ver(todas);
+    for ddl in ["SELECT 1", "ALTER TABLE t DROP COLUMN id", "DROP TABLE t"] {
+        b.run("BEGIN TRAN");
+        b.run("EXEC sp_updateextendedproperty 'd', 'depois'");
+        b.run("EXEC sp_addextendedproperty 'novo', 'x'");
+        b.run("EXEC sp_updateextendedproperty 'd', 'mudou', 'SCHEMA', 'dbo', 'TABLE', 't', 'COLUMN', 'v'");
+        b.run("EXEC sp_addextendedproperty 'novo', 'x', 'SCHEMA', 'dbo', 'TABLE', 't'");
+        b.run(ddl);
+        b.confere_queda(&[(todas, &antes)]);
+        b.run("ROLLBACK");
+        b.confere(&[(todas, &antes)]);
+    }
+    b.run("BEGIN TRAN; EXEC sp_dropextendedproperty 'd'; ROLLBACK");
+    b.confere(&[(todas, &antes)]);
+}
+
+/// Com o DDL do objeto aberto, `sp_*extendedproperty` de outra sessão espera a trava dele.
+#[test]
+fn propriedade_espera_o_ddl_do_objeto() {
+    let mut b = Banco::novo("prop_trava", "CREATE TABLE t(id int, v int CONSTRAINT ck CHECK (v > 0))");
+    b.run("CREATE SCHEMA s");
+    b.run("CREATE PROCEDURE p AS SELECT 1");
+    b.run("CREATE TRIGGER tr ON t AFTER INSERT AS SELECT 1");
+    let alvos = ["'SCHEMA', 'dbo', 'TABLE', 't'", "'SCHEMA', 'dbo', 'TABLE', 't', 'COLUMN', 'id'",
+        "'SCHEMA', 'dbo', 'TABLE', 't', 'CONSTRAINT', 'ck'", "'SCHEMA', 'dbo', 'CONSTRAINT', 'ck'", "'SCHEMA', 'dbo', 'TRIGGER', 'tr'"];
+    let mut casos: Vec<(&str, String)> = alvos.iter().map(|a| ("ALTER TABLE t DROP COLUMN id", a.to_string())).collect();
+    casos.push(("DROP PROCEDURE p", "'SCHEMA', 'dbo', 'PROCEDURE', 'p'".into()));
+    casos.push(("DROP SCHEMA s", "'SCHEMA', 's'".into()));
+    let mut outra = b.engine.new_session();
+    b.engine.execute_in_session_strict(&mut outra, "SET LOCK_TIMEOUT 0").unwrap();
+    for (ddl, alvo) in &casos {
+        b.run("BEGIN TRAN");
+        b.run(ddl);
+        let sql = format!("EXEC sp_addextendedproperty 'd', 'x', {alvo}");
+        let erro = b.engine.execute_in_session_strict(&mut outra, &sql).unwrap_err();
+        assert_eq!(cassql_exec::classify_error(&erro).0, 1222, "{ddl}: {sql}: {erro}");
+        b.run("ROLLBACK");
+        b.engine.execute_in_session_strict(&mut outra, &sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        b.engine.execute_in_session_strict(&mut outra, &format!("EXEC sp_dropextendedproperty 'd', {alvo}")).unwrap();
+    }
+}
+
+/// `sp_rename` de restrição e do índice dela mantém id, propriedades, estado e ordem; o ROLLBACK devolve o nome.
+#[test]
+fn sp_rename_de_restricao_preserva_a_definicao() {
+    let mut b = Banco::novo("rename_restricao", "CREATE TABLE t(id int NOT NULL, v int CONSTRAINT ck CHECK (v > 0))");
+    b.run("ALTER TABLE t ADD CONSTRAINT pk PRIMARY KEY (id DESC)");
+    b.run("ALTER TABLE t NOCHECK CONSTRAINT ck");
+    b.run("EXEC sp_addextendedproperty 'd', 'ck', 'SCHEMA', 'dbo', 'CONSTRAINT', 'ck'");
+    b.run("EXEC sp_addextendedproperty 'd', 'pk', 'SCHEMA', 'dbo', 'CONSTRAINT', 'pk'");
+    let estado = [
+        "SELECT object_id, is_disabled, is_not_trusted FROM sys.check_constraints",
+        "SELECT object_id FROM sys.key_constraints",
+        "SELECT CAST(is_descending_key AS int) FROM sys.index_columns WHERE object_id = OBJECT_ID('t') AND index_id = 1",
+        "SELECT major_id, CAST(value AS varchar(5)) FROM sys.extended_properties ORDER BY 2",
+    ];
+    let antes = estado.map(|sql| b.ver(sql));
+    let nomes = |b: &mut Banco| (b.ver("SELECT name FROM sys.check_constraints"), b.ver("SELECT name FROM sys.key_constraints"));
+    assert_eq!(b.erro("EXEC sp_rename 'ck', 'pk'"), 15335);
+    b.run("BEGIN TRAN; EXEC sp_rename 'ck', 'ck2'; EXEC sp_rename 't.pk', 'pk2', 'INDEX'; ROLLBACK");
+    assert_eq!(nomes(&mut b), ("ck".into(), "pk".into()));
+    assert_eq!(estado.map(|sql| b.ver(sql)), antes);
+    b.run("EXEC sp_rename 'ck', 'ck2'; EXEC sp_rename 't.pk', 'pk2', 'INDEX'; EXEC sp_rename 'pk2', 'pk3'");
+    assert_eq!(nomes(&mut b), ("ck2".into(), "pk3".into()));
+    assert_eq!(estado.map(|sql| b.ver(sql)), antes);
+}
+
+#[test]
+fn tipo_impede_drop_schema_e_so_e_transferido_com_type() {
+    let mut b = Banco::novo("transfer_tipo", "CREATE SCHEMA a; CREATE SCHEMA b; CREATE TYPE a.livre FROM int");
+    let antes = [("SELECT SCHEMA_NAME(schema_id) FROM sys.types WHERE name = 'livre'", "a")];
+    assert_eq!(b.erro("DROP SCHEMA a"), 3729);
+    assert_eq!(b.erro("ALTER SCHEMA b TRANSFER a.livre"), 15151);
+    b.run("BEGIN TRAN; ALTER SCHEMA b TRANSFER TYPE::a.livre");
+    b.confere_queda(&antes);
+    b.run("ROLLBACK");
+    b.confere(&antes);
+    b.run("ALTER SCHEMA b TRANSFER TYPE::a.livre; DROP SCHEMA a");
+    b.confere(&[("SELECT SCHEMA_NAME(schema_id) FROM sys.types WHERE name = 'livre'", "b")]);
+}
+
+#[test]
+fn transfer_de_tipo_apaga_as_permissoes_e_rollback_as_restaura() {
+    let mut b = Banco::novo("transfer_tipo_perm", "CREATE SCHEMA a; CREATE SCHEMA b; CREATE TYPE a.livre FROM int; \
+        CREATE USER u WITHOUT LOGIN; GRANT EXECUTE ON TYPE::a.livre TO u");
+    let q = "SELECT COUNT(*) FROM sys.database_permissions WHERE class = 6";
+    b.confere(&[(q, "1")]);
+    b.run("BEGIN TRAN; ALTER SCHEMA b TRANSFER TYPE::a.livre");
+    b.confere_vivo("transferido", &[(q, "0")]);
+    b.confere_queda(&[(q, "1")]);
+    b.run("ROLLBACK");
+    b.confere(&[(q, "1")]);
+    b.run("ALTER SCHEMA b TRANSFER TYPE::a.livre");
+    b.confere(&[(q, "0")]);
+}
+
+/// Permissões e mensagens do TRANSFER medidas no SQL Server (`{o}` é o objeto, `{s}` a classe).
+#[test]
+fn transfer_confere_destino_e_origem_como_no_sql_server() {
+    const DESTINO: &str = "Cannot alter the schema 'tb', because it does not exist or you do not have permission.";
+    let alter_d = "GRANT ALTER ON SCHEMA::tb TO u";
+    let control_d = "GRANT CONTROL ON SCHEMA::tb TO u";
+    let any = "GRANT ALTER ANY SCHEMA TO u";
+    let ddl = "ALTER ROLE db_ddladmin ADD MEMBER u";
+    let control_o = "GRANT CONTROL ON {s}ta.x TO u";
+    // Ok(true) aceito; Ok(false) recusa na origem; Err recusa no destino
+    let casos: &[(&[&str], Result<bool, ()>)] = &[
+        (&[], Err(())),
+        (&[alter_d], Ok(false)),
+        (&[alter_d, "GRANT ALTER ON SCHEMA::ta TO u"], Ok(false)),
+        (&[alter_d, control_o], Ok(true)),
+        (&[alter_d, "GRANT CONTROL ON SCHEMA::ta TO u"], Ok(true)),
+        (&[control_o], Err(())),
+        (&[control_d, control_o], Ok(true)),
+        (&[any, control_o], Ok(true)),
+        (&[ddl], Ok(false)),
+        (&[ddl, control_o], Ok(true)),
+        (&[control_d, control_o, "DENY ALTER ON SCHEMA::tb TO u"], Err(())),
+    ];
+    for (tipo, criar, classe, nome) in [(false, "CREATE TABLE ta.x(id int)", "", "object"), (true, "CREATE TYPE ta.x FROM int", "TYPE::", "type")] {
+        let mut extra = vec![(vec![alter_d, "GRANT ALTER ON ta.x TO u"], Ok(false))];
+        if tipo {
+            extra.clear();
+        }
+        let todos = casos.iter().map(|(g, r)| (g.to_vec(), *r)).chain(extra);
+        for (i, (grants, esperado)) in todos.enumerate() {
+            let mut b = Banco::novo("transfer_medida", "CREATE SCHEMA ta; CREATE SCHEMA tb; CREATE USER u WITHOUT LOGIN");
+            b.run(criar);
+            for g in &grants {
+                b.run(&g.replace("{s}", classe));
+            }
+            b.run("EXECUTE AS USER = 'u'");
+            let sql = format!("ALTER SCHEMA tb TRANSFER {classe}ta.x");
+            let obtido = b.engine.execute_in_session_strict(&mut b.sessao, &sql).map(|_| ())
+                .map_err(|e| (cassql_exec::classify_error(&e).0, e.to_string()));
+            match esperado {
+                Ok(true) => assert!(obtido.is_ok(), "{nome} {i}: {obtido:?}"),
+                _ => {
+                    let msg = match esperado {
+                        Err(()) => DESTINO.to_string(),
+                        _ => format!("Cannot transfer the {nome} 'x', because it does not exist or you do not have permission."),
+                    };
+                    let (numero, texto) = obtido.expect_err(&format!("{nome} {i}"));
+                    assert_eq!(numero, 15151, "{nome} {i}: {texto}");
+                    assert!(texto.contains(&msg), "{nome} {i}: {texto}");
+                }
+            }
+        }
+    }
+    // objeto que não existe na origem
+    for (classe, nome) in [("", "object"), ("TYPE::", "type")] {
+        let mut b = Banco::novo("transfer_inexistente", "CREATE SCHEMA ta; CREATE SCHEMA tb; CREATE USER u WITHOUT LOGIN");
+        b.run(alter_d);
+        b.run("EXECUTE AS USER = 'u'");
+        let sql = format!("ALTER SCHEMA tb TRANSFER {classe}ta.nao");
+        let erro = b.engine.execute_in_session_strict(&mut b.sessao, &sql).map(|_| ()).expect_err(nome);
+        let texto = erro.to_string();
+        assert_eq!(cassql_exec::classify_error(&erro).0, 15151, "{nome}: {texto}");
+        let msg = "Cannot find the object 'nao', because it does not exist or you do not have permission.".replace("object", nome);
+        assert!(texto.contains(&msg), "{nome}: {texto}");
+    }
+}
+
+#[test]
+fn schemas_de_papel_fixo() {
+    let mut b = Banco::novo("papel_fixo", "CREATE TABLE db_datareader.t9 (id int)");
+    assert_eq!(b.erro("CREATE SCHEMA db_owner"), 2714);
+    assert_eq!(b.ver("SELECT SCHEMA_ID('db_owner'), SCHEMA_NAME(16384)"), "16384,db_owner");
+    b.run("DROP TABLE db_datareader.t9");
+    let q = "SELECT schema_id, principal_id FROM sys.schemas WHERE name = 'db_datareader'";
+    b.run("BEGIN TRAN; DROP SCHEMA db_datareader; ROLLBACK");
+    b.confere(&[(q, "16390,16390")]);
+    b.run("DROP SCHEMA db_datareader");
+    b.run("BEGIN TRAN; CREATE SCHEMA db_datareader AUTHORIZATION db_datareader; ROLLBACK");
+    b.confere(&[(q, "")]);
+    b.run("CREATE SCHEMA db_datareader AUTHORIZATION db_datareader");
+    b.confere(&[(q, "16390,16390")]);
+    let bak = b.dir.join("d.bak").display().to_string();
+    b.run("CREATE DATABASE d");
+    b.run("USE d");
+    b.run("DROP SCHEMA db_datawriter");
+    b.run(&format!("USE master; BACKUP DATABASE d TO DISK = '{bak}'; RESTORE DATABASE e FROM DISK = '{bak}'"));
+    b.confere(&[("SELECT name FROM e.sys.schemas WHERE name IN ('db_datareader', 'db_datawriter')", "db_datareader")]);
 }

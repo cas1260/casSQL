@@ -9,6 +9,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub use system_views::{
+    ledger_catalog_columns,
     is_system_view, list_system_views, query_system_tvf, query_system_view, system_type_id_for_name,
     SystemTypeInfo,
     SYSTEM_TYPES,
@@ -19,6 +20,18 @@ pub const DEFAULT_COLLATION: &str = "SQL_Latin1_General_CP1_CI_AS";
 pub const DEFAULT_COMPATIBILITY_LEVEL: u8 = cassql_core::version::DEFAULT_COMPATIBILITY_LEVEL;
 const FIRST_USER_DATABASE_ID: i32 = 5;
 const FIRST_USER_SCHEMA_ID: i32 = 5;
+/// Schemas dos papeis fixos de banco; o dono de cada um tem o mesmo id.
+const FIXED_ROLE_SCHEMAS: [(i32, &str); 9] = [
+    (16384, "db_owner"),
+    (16385, "db_accessadmin"),
+    (16386, "db_securityadmin"),
+    (16387, "db_ddladmin"),
+    (16389, "db_backupoperator"),
+    (16390, "db_datareader"),
+    (16391, "db_datawriter"),
+    (16392, "db_denydatareader"),
+    (16393, "db_denydatawriter"),
+];
 const FIRST_USER_OBJECT_ID: i32 = 100_001;
 
 fn default_collation() -> String {
@@ -318,8 +331,369 @@ pub struct DatabaseMeta {
     pub is_system: bool,
     #[serde(default)]
     pub schemas: Vec<SchemaMeta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dropped_fixed_schemas: Vec<i32>,
     #[serde(default = "default_next_schema_id")]
     pub next_schema_id: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broker: Option<Box<BrokerMeta>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assemblies: Vec<AssemblyMeta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clr_aggregates: Vec<ClrAggregateMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger: Option<Box<DatabaseLedgerMeta>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BrokerMeta {
+    pub guid: uuid::Uuid,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub message_types: Vec<BrokerMessageTypeMeta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contracts: Vec<BrokerContractMeta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<BrokerServiceMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routes: Option<Vec<BrokerRouteMeta>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote_bindings: Vec<BrokerBindingMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<BrokerEndpointMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_id: Option<i32>,
+}
+
+impl BrokerMeta {
+    pub fn new_local() -> Self {
+        Self { guid: cassql_core::det::uuid_v4(), enabled: true, ..Self::default() }
+    }
+
+    pub fn allocate_id(&mut self) -> CasResult<i32> {
+        let id = self.next_id.unwrap_or(65536);
+        self.next_id = Some(id.checked_add(1).ok_or_else(|| CasError::Invalid("Limite de objetos do Service Broker atingido.".into()))?);
+        Ok(id)
+    }
+
+    pub fn routes(&self) -> impl Iterator<Item = BrokerRouteMeta> + '_ {
+        self.routes.iter().flatten().cloned().chain(self.routes.is_none().then(BrokerRouteMeta::default))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BrokerRouteMeta {
+    pub name: String,
+    pub id: i32,
+    pub principal_id: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broker_instance: Option<uuid::Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires: Option<i64>,
+    pub address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror_address: Option<String>,
+}
+
+impl Default for BrokerRouteMeta {
+    fn default() -> Self {
+        Self { name: "AutoCreatedLocal".into(), id: 1, principal_id: 1, service_name: None, broker_instance: None,
+            expires: None, address: "LOCAL".into(), mirror_address: None }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BrokerBindingMeta {
+    pub name: String,
+    pub id: i32,
+    pub principal_id: i32,
+    pub service_name: String,
+    pub remote_principal_id: i32,
+    pub anonymous: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrokerEndpointMeta {
+    pub id: i32,
+    pub name: String,
+    pub principal_id: i32,
+    pub state: BrokerEndpointState,
+    pub listen: std::net::SocketAddr,
+    pub certificate: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BrokerEndpointState { Started, Stopped, Disabled }
+
+impl BrokerEndpointState {
+    pub fn catalog(self) -> (i8, &'static str) {
+        match self { Self::Started => (0, "STARTED"), Self::Stopped => (1, "STOPPED"), Self::Disabled => (2, "DISABLED") }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BrokerValidation { None, Empty, WellFormedXml }
+
+impl BrokerValidation {
+    pub fn catalog_code(self) -> &'static str {
+        match self { Self::None => "N", Self::Empty => "E", Self::WellFormedXml => "X" }
+    }
+}
+
+pub const BROKER_DEFAULT: &str = "DEFAULT";
+pub const BROKER_END_DIALOG: &str = "http://schemas.microsoft.com/SQL/ServiceBroker/EndDialog";
+pub const BROKER_ERROR: &str = "http://schemas.microsoft.com/SQL/ServiceBroker/Error";
+pub const BROKER_DIALOG_TIMER: &str = "http://schemas.microsoft.com/SQL/ServiceBroker/DialogTimer";
+pub const BROKER_ENDPOINTS_TABLE: &str = "cas_broker_endpoints";
+pub const BROKER_TRANSMISSION_TABLE: &str = "cas_broker_transmission";
+pub const BROKER_RECEIPTS_TABLE: &str = "cas_broker_receipts";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BrokerDatabaseOption { #[default] Disable, Enable, New, ErrorConversations }
+
+impl BrokerDatabaseOption {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.to_ascii_uppercase().as_str() {
+            "DISABLE_BROKER" => Some(Self::Disable),
+            "ENABLE_BROKER" => Some(Self::Enable),
+            "NEW_BROKER" => Some(Self::New),
+            "ERROR_BROKER_CONVERSATIONS" => Some(Self::ErrorConversations),
+            _ => None,
+        }
+    }
+}
+
+pub fn broker_error_body(code: i32, description: &str) -> cassql_types::SqlValue {
+    let text = description.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let xml = format!("<Error xmlns=\"http://schemas.microsoft.com/SQL/ServiceBroker/Error\"><Code>{code}</Code><Description>{text}</Description></Error>");
+    let mut bytes = vec![0xff, 0xfe];
+    bytes.extend(xml.encode_utf16().flat_map(u16::to_le_bytes));
+    cassql_types::SqlValue::Bytes(bytes)
+}
+
+/// Altera o Broker no staging do RESTORE, antes de publicar arquivos ou acordar leitores.
+pub fn restore_broker(cat: &mut CatalogManager, db: &str, option: BrokerDatabaseOption) -> CasResult<()> {
+    use cassql_types::SqlValue as Value;
+    if cassql_core::det::is_active() { return Ok(()); }
+    let mut broker = cat.get_database(db).and_then(|database| database.broker.as_deref()).cloned().unwrap_or_default();
+    if option == BrokerDatabaseOption::Disable && broker.guid.is_nil() { return Ok(()); }
+    broker.enabled = option != BrokerDatabaseOption::Disable;
+    if option == BrokerDatabaseOption::New || broker.guid.is_nil() { broker.guid = uuid::Uuid::new_v4(); }
+    if broker.enabled { cat.check_broker_guid(db, broker.guid)?; }
+    if matches!(option, BrokerDatabaseOption::New | BrokerDatabaseOption::ErrorConversations) {
+        let tables = cat.all_tables_in_db(db).filter(|table| table.queue.is_some() || (table.internal
+            && matches!(table.name.as_str(), BROKER_ENDPOINTS_TABLE | BROKER_TRANSMISSION_TABLE | BROKER_RECEIPTS_TABLE))).cloned().collect::<Vec<_>>();
+        for table in &tables {
+            if option == BrokerDatabaseOption::New || (table.internal && table.name == BROKER_TRANSMISSION_TABLE) {
+                for (rid, _) in cat.storage_ref().scan_rows_with_ids(&table.storage_key)? {
+                    if !cat.storage().delete_row(&table.storage_key, rid)? { return Err(CasError::Storage("Linha do Broker ausente no RESTORE.".into())); }
+                }
+            }
+        }
+        if option == BrokerDatabaseOption::ErrorConversations {
+            if let Some(endpoints) = tables.iter().find(|table| table.internal && table.name == BROKER_ENDPOINTS_TABLE) {
+                let error = broker_system_message_types().find(|item| item.name == BROKER_ERROR).expect("tipo Error");
+                let body = broker_error_body(-9719, "O banco desta conversa foi restaurado.");
+                for (rid, bytes) in cat.storage_ref().scan_rows_with_ids(&endpoints.storage_key)? {
+                    let mut row: Vec<Value> = serde_json::from_slice(&bytes)?;
+                    let [Value::Guid(handle), _, Value::Guid(group), _, Value::I32(service_id), _, _, Value::I32(contract_id), _, _, Value::String(state), _, ..] = row.as_slice() else {
+                        return Err(CasError::Storage("Conversa inválida no backup.".into()));
+                    };
+                    if matches!(state.as_str(), "DO" | "EO") { continue; }
+                    if let Some(service) = broker.services.iter().find(|service| service.id == *service_id) {
+                        let queue = tables.iter().find(|table| table.object_id == service.queue_id && table.queue.is_some())
+                            .ok_or_else(|| CasError::Storage("Fila da conversa ausente no backup.".into()))?;
+                        let contract = std::iter::once(broker_default_contract()).chain(broker.contracts.iter().cloned())
+                            .find(|contract| contract.id == *contract_id).ok_or_else(|| CasError::Storage("Contrato da conversa ausente no backup.".into()))?;
+                        let now = Value::datetime_micros(cassql_core::det::now_utc().timestamp_micros());
+                        let (key, message) = if queue.queue.as_ref().is_some_and(|opts| opts.enabled) {
+                            let order = cat.next_identity_in_db(db, &queue.schema, &queue.name)?;
+                            (&queue.storage_key, vec![Value::I8(1), Value::I8(5), Value::I64(order), Value::Guid(*group), Value::Guid(*handle), Value::I64(-1),
+                                Value::String(service.name.clone()), Value::I32(*service_id), Value::String(contract.name), Value::I32(*contract_id),
+                                Value::String(error.name.clone()), Value::I32(error.id), Value::String(error.validation.catalog_code().into()), body.clone(), now])
+                        } else {
+                            let transmission = tables.iter().find(|table| table.internal && table.name == BROKER_TRANSMISSION_TABLE)
+                                .ok_or_else(|| CasError::Storage("Tabela de transmissão ausente no backup.".into()))?;
+                            (&transmission.storage_key, vec![Value::Guid(*handle), Value::String(service.name.clone()), Value::Null,
+                                Value::String(service.name.clone()), Value::String(contract.name), now, Value::I64(-1), Value::String(error.name.clone()),
+                                Value::Bool(true), Value::Bool(false), body.clone(), Value::String("A fila local está desligada.".into()), Value::I8(5)])
+                        };
+                        cat.storage().insert_row_returning_id(key, serde_json::to_vec(&message)?)?;
+                    }
+                    row[10] = Value::String("ER".into());
+                    row[11] = Value::Null;
+                    cat.storage().update_row(&endpoints.storage_key, rid, serde_json::to_vec(&row)?)?;
+                }
+            }
+        }
+    }
+    cat.update_database_features(db, |database| { database.broker = Some(Box::new(broker)); Ok(()) })
+}
+
+pub fn broker_system_message_types() -> impl Iterator<Item = BrokerMessageTypeMeta> {
+    [(14, BROKER_DEFAULT, BrokerValidation::None), (1, BROKER_END_DIALOG, BrokerValidation::Empty),
+        (2, BROKER_ERROR, BrokerValidation::WellFormedXml), (3, BROKER_DIALOG_TIMER, BrokerValidation::Empty)]
+        .into_iter().map(|(id, name, validation)| BrokerMessageTypeMeta { id, name: name.into(), principal_id: 1, validation })
+}
+
+pub fn broker_default_contract() -> BrokerContractMeta {
+    BrokerContractMeta { id: 6, name: BROKER_DEFAULT.into(), principal_id: 1,
+        messages: vec![BrokerContractMessageMeta { message_type_id: 14, sender: BrokerSender::Any }] }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BrokerMessageTypeMeta {
+    pub id: i32,
+    pub name: String,
+    pub principal_id: i32,
+    pub validation: BrokerValidation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BrokerSender { Initiator, Target, Any }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BrokerContractMeta {
+    pub id: i32,
+    pub name: String,
+    pub principal_id: i32,
+    pub messages: Vec<BrokerContractMessageMeta>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BrokerContractMessageMeta {
+    pub message_type_id: i32,
+    pub sender: BrokerSender,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BrokerServiceMeta {
+    pub id: i32,
+    pub name: String,
+    pub principal_id: i32,
+    pub queue_id: i32,
+    pub contract_ids: Vec<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QueueMeta {
+    pub enabled: bool,
+    pub retention: bool,
+    pub poison_message_handling: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raft_rollbacks: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activation: Option<QueueActivationMeta>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QueueActivationMeta {
+    pub enabled: bool,
+    pub procedure_schema: String,
+    pub procedure_name: String,
+    pub max_queue_readers: u16,
+    pub execute_as: String,
+    pub principal_id: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub procedure_database: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execute_as_owner: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AssemblyPermissionSet { Safe, ExternalAccess, Unsafe }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AssemblyMeta {
+    pub id: i32,
+    pub name: String,
+    pub owner: String,
+    pub principal_id: i32,
+    pub permission_set: AssemblyPermissionSet,
+    pub visible: bool,
+    pub clr_name: String,
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub public_key: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module_version_id: Option<[u8; 16]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub architecture: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<String>,
+    pub sha2_512: Vec<u8>,
+    pub created_at_ms: i64,
+    pub modified_at_ms: i64,
+}
+
+pub fn principal_owns_clr_or_broker(assemblies: &[AssemblyMeta], broker: Option<&BrokerMeta>, principal: i32) -> bool {
+    assemblies.iter().any(|item| item.principal_id == principal) || broker.is_some_and(|broker| {
+        broker.services.iter().any(|item| item.principal_id == principal)
+            || broker.contracts.iter().any(|item| item.principal_id == principal)
+            || broker.message_types.iter().any(|item| item.principal_id == principal)
+            || broker.routes.iter().flatten().any(|item| item.principal_id == principal)
+            || broker.remote_bindings.iter().any(|item| item.principal_id == principal || item.remote_principal_id == principal)
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExternalName {
+    pub assembly: String,
+    pub class: String,
+    pub method: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_access_read: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClrAggregateMeta {
+    pub object_id: i32,
+    pub schema: String,
+    pub name: String,
+    pub params: Vec<ParamMeta>,
+    pub return_type: String,
+    pub assembly: String,
+    pub class: String,
+    pub created_at_ms: i64,
+    pub modified_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DatabaseLedgerMeta {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LedgerType { AppendOnly, Updatable, History }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LedgerGeneratedKind { TransactionIdStart, TransactionIdEnd, SequenceNumberStart, SequenceNumberEnd }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LedgerGeneratedColumn {
+    pub name: String,
+    pub kind: LedgerGeneratedKind,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LedgerMeta {
+    pub kind: LedgerType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_table_id: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger_view_id: Option<i32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub generated_columns: Vec<LedgerGeneratedColumn>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dropped: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dropped_columns: Vec<String>,
 }
 
 fn default_next_schema_id() -> i32 {
@@ -331,6 +705,16 @@ fn default_user_access() -> String {
 }
 
 impl DatabaseMeta {
+    fn remember_ledger_name(&mut self, target: &str) {
+        if !self.name.eq_ignore_ascii_case(target) {
+            if let Some(ledger) = &mut self.ledger {
+                if !ledger.previous_names.iter().any(|name| name.eq_ignore_ascii_case(&self.name)) {
+                    ledger.previous_names.push(self.name.clone());
+                }
+            }
+        }
+    }
+
     fn new(
         database_id: i32,
         name: impl Into<String>,
@@ -342,7 +726,7 @@ impl DatabaseMeta {
     ) -> Self {
         let db_name = name.into();
         let schemas = default_schemas(&db_name);
-        Self {
+        let mut meta = Self {
             database_id,
             name: db_name,
             compatibility_level,
@@ -354,8 +738,15 @@ impl DatabaseMeta {
             user_access: default_user_access(),
             is_system,
             schemas,
+            dropped_fixed_schemas: Vec::new(),
             next_schema_id: FIRST_USER_SCHEMA_ID,
-        }
+            broker: None,
+            assemblies: Vec::new(),
+            clr_aggregates: Vec::new(),
+            ledger: None,
+        };
+        meta.ensure_builtin_schemas();
+        meta
     }
 
     fn ensure_builtin_schemas(&mut self) {
@@ -368,10 +759,18 @@ impl DatabaseMeta {
                 self.schemas.push(builtin);
             }
         }
+        for (id, name) in FIXED_ROLE_SCHEMAS {
+            if !self.dropped_fixed_schemas.contains(&id)
+                && !self.schemas.iter().any(|s| s.schema_id == id || s.name.eq_ignore_ascii_case(name))
+            {
+                self.schemas.push(SchemaMeta { schema_id: id, database: self.name.clone(), name: name.to_string(), principal_id: id });
+            }
+        }
         let max_id = self
             .schemas
             .iter()
             .map(|s| s.schema_id)
+            .filter(|id| !FIXED_ROLE_SCHEMAS.iter().any(|(fixed, _)| fixed == id))
             .max()
             .unwrap_or(FIRST_USER_SCHEMA_ID - 1);
         if self.next_schema_id <= max_id {
@@ -442,6 +841,8 @@ pub struct ColumnMeta {
     /// CAT2: alias type (`CREATE TYPE x FROM base`) declared for the column; `type_name` already holds the base type.
     #[serde(default)]
     pub user_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clr_type: Option<cassql_types::ClrUdtType>,
 }
 
 impl Default for ColumnMeta {
@@ -464,6 +865,7 @@ impl Default for ColumnMeta {
             scale: 0,
             collation: DEFAULT_COLLATION.to_string(),
             user_type: None,
+            clr_type: None,
         }
     }
 }
@@ -471,6 +873,15 @@ impl Default for ColumnMeta {
 impl ColumnMeta {
     /// CAT2: points the column at alias type `ut` (base type, size and nullability default come from the alias).
     pub fn apply_user_type(&mut self, ut: &UserTypeMeta, explicit_null: bool) {
+        self.clr_type = ut.clr_type();
+        if let Some(clr) = &self.clr_type {
+            self.type_name = if clr.maximum == -1 { "varbinary(max)".into() } else { format!("varbinary({})", clr.maximum) };
+            self.max_length = clr.maximum as i16;
+            self.precision = 0;
+            self.scale = 0;
+            self.collation.clear();
+            return;
+        }
         let (len, prec, scale) = parse_type_attributes(&ut.base_type);
         self.type_name = ut.base_type.clone();
         self.max_length = len;
@@ -480,6 +891,10 @@ impl ColumnMeta {
             self.nullable = false;
         }
         self.user_type = Some(ut.name.clone());
+    }
+
+    pub fn sql_type(&self, ordinary: impl FnOnce(&str) -> SqlType) -> SqlType {
+        self.clr_type.as_ref().map_or_else(|| ordinary(&self.type_name), |clr| SqlType::ClrUdt(Box::new(clr.clone())))
     }
 
     pub fn new(
@@ -818,11 +1233,47 @@ pub struct TableMeta {
     pub modified_at_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partition_map: Option<Box<TablePartitionMap>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue: Option<Box<QueueMeta>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger: Option<Box<LedgerMeta>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub internal: bool,
 }
 
 impl TableMeta {
+    pub fn ledger_generated(&self, column: &str) -> Option<&LedgerGeneratedColumn> {
+        self.ledger.as_ref()?.generated_columns.iter().find(|col| col.name.eq_ignore_ascii_case(column))
+    }
+
+    pub fn column_hidden(&self, column: &str) -> bool {
+        self.ledger_generated(column).is_some_and(|col| col.hidden) || self.ledger_column_dropped(column)
+    }
+
+    pub fn ledger_column_dropped(&self, column: &str) -> bool {
+        self.ledger.as_ref().is_some_and(|ledger| ledger.dropped_columns.iter().any(|name| name.eq_ignore_ascii_case(column)))
+    }
+
+    pub fn ensure_user_writable(&self) -> CasResult<()> {
+        if let Some(ledger) = &self.ledger {
+            if ledger.kind == LedgerType::History {
+                return Err(CasError::Sql { number: 37361, message: format!("Não é permitido gravar no histórico Ledger '{}'.", self.name) });
+            }
+            if ledger.dropped {
+                return Err(CasError::Sql { number: 37440, message: format!("Tabela Ledger '{}' removida.", self.name) });
+            }
+        }
+        if self.internal || self.queue.is_some() {
+            return Err(CasError::Sql { number: 259, message: format!("Ad hoc updates to '{}.{}' are not allowed.", self.schema, self.name) });
+        }
+        Ok(())
+    }
+
     /// O índice `idx` como fica no armazenamento.
     pub fn storage_index(&self, idx: &IndexCatalogMeta) -> Option<IndexMeta> {
+        if idx.is_disabled {
+            return None;
+        }
         let names: Vec<String> = idx.columns.iter().map(|c| c.name.clone()).collect();
         let places: Vec<usize> = names.iter().filter_map(|n| self.columns.iter().position(|c| c.name.eq_ignore_ascii_case(n))).collect();
         if places.is_empty() {
@@ -839,6 +1290,27 @@ impl TableMeta {
         };
         Some(IndexMeta::new(format!("{}::{}", self.storage_key, idx.name), self.storage_key.clone(), names, places, kind))
     }
+
+    pub fn disabled_clustered_index(&self) -> Option<&IndexCatalogMeta> {
+        self.indexes.iter().find(|index| index.is_clustered && index.is_disabled)
+    }
+
+    /// O catálogo legado guarda as colunas da referência; sem colunas, a FK usa a PK.
+    pub fn referenced_index(&self, columns: &[String]) -> Option<&IndexCatalogMeta> {
+        if columns.is_empty() {
+            return self.indexes.iter().find(|index| index.is_primary_key);
+        }
+        self.indexes.iter().find(|index| index.is_unique && index.filter_expr.is_none()
+            && index.columns.len() == columns.len()
+            && columns.iter().all(|name| index.columns.iter().any(|col| col.name.eq_ignore_ascii_case(name))))
+    }
+}
+
+fn check_fk_index(table: &TableMeta, columns: &[String]) -> CasResult<()> {
+    if table.referenced_index(columns).is_some_and(|index| index.is_disabled) {
+        return Err(CasError::Sql { number: 1776, message: format!("Chave candidata habilitada não encontrada em '{}.{}'.", table.schema, table.name) });
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -952,6 +1424,8 @@ pub struct ProcedureMeta {
     pub created_at_ms: i64,
     #[serde(default)]
     pub modified_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external: Option<ExternalName>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -999,6 +1473,12 @@ pub struct FunctionMeta {
     pub created_at_ms: i64,
     #[serde(default)]
     pub modified_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external: Option<ExternalName>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub return_columns: Vec<ColumnMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub null_on_null_input: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1037,6 +1517,8 @@ pub struct TriggerMeta {
     pub created_at_ms: i64,
     #[serde(default)]
     pub modified_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external: Option<ExternalName>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1104,6 +1586,27 @@ pub struct UserTypeMeta {
     pub constraints: Vec<ConstraintMeta>,
     #[serde(default)]
     pub created_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clr: Option<ClrUserTypeMeta>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClrUserTypeMeta {
+    pub assembly_id: i32,
+    pub class: String,
+    pub assembly_qualified_name: String,
+    pub maximum: i32,
+    pub fixed_length: bool,
+    pub byte_ordered: bool,
+    pub native: bool,
+}
+
+impl UserTypeMeta {
+    pub fn clr_type(&self) -> Option<cassql_types::ClrUdtType> {
+        let clr = self.clr.as_ref()?;
+        Some(cassql_types::ClrUdtType { database: self.database.clone(), schema: self.schema.clone(), name: self.name.clone(),
+            assembly_qualified_name: clr.assembly_qualified_name.clone(), maximum: clr.maximum, byte_ordered: clr.byte_ordered })
+    }
 }
 
 /// Full portable database metadata snapshot for backup/restore (`cassql-backup`).
@@ -1118,6 +1621,68 @@ pub struct DatabaseSnapshot {
     pub triggers: Vec<TriggerMeta>,
     pub sequences: Vec<SequenceMeta>,
     pub synonyms: Vec<SynonymMeta>,
+    /// Ausentes nos backups até a 0.2.3.
+    #[serde(default)]
+    pub user_types: Vec<UserTypeMeta>,
+    #[serde(default)]
+    pub extended_properties: Vec<ExtendedPropertyMeta>,
+}
+
+impl DatabaseSnapshot {
+    /// A imagem portátil não inclui os principais do banco de origem.
+    pub fn reset_schema_owners(&mut self) -> bool {
+        let builtins = default_schemas(&self.database.name);
+        let mut changed = false;
+        for schema in self.schemas.iter_mut().chain(&mut self.database.schemas) {
+            let fixed = FIXED_ROLE_SCHEMAS.iter()
+                .find(|(id, name)| *id == schema.schema_id && schema.name.eq_ignore_ascii_case(name));
+            let owner = builtins.iter().find(|s| s.name.eq_ignore_ascii_case(&schema.name)).map(|s| s.principal_id)
+                .or(fixed.map(|(id, _)| *id)).unwrap_or(1);
+            changed |= schema.principal_id != owner;
+            schema.principal_id = owner;
+        }
+        changed
+    }
+
+    /// Lê apenas a imagem de catálogo necessária à verificação Ledger, sem abrir o motor.
+    pub fn read_from_disk(data_dir: &Path, name: &str) -> CasResult<Self> {
+        let catalog: CatalogFile = serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(data_dir.join("catalog_meta.json"))?))?;
+        let database = catalog.databases.into_values().find(|db| db.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| CasError::NotFound(name.into()))?;
+        let belongs = |db: &str| db.eq_ignore_ascii_case(&database.name);
+        Ok(Self {
+            schemas: database.schemas.clone(),
+            tables: catalog.tables.into_values().filter(|table| belongs(&table.database)).collect(),
+            views: catalog.views.into_values().filter(|view| belongs(&view.database)).collect(),
+            procedures: Vec::new(), functions: Vec::new(), triggers: Vec::new(), sequences: Vec::new(), synonyms: Vec::new(),
+            user_types: Vec::new(), extended_properties: Vec::new(),
+            database,
+        })
+    }
+
+    pub fn has_new_features(&self) -> bool {
+        self.user_types.iter().any(|ut| ut.clr.is_some()) || has_new_features(
+            &self.database, self.tables.iter(), self.procedures.iter(),
+            self.functions.iter(), self.triggers.iter(),
+        )
+    }
+}
+
+fn has_new_features<'a>(
+    db: &DatabaseMeta,
+    tables: impl Iterator<Item = &'a TableMeta>,
+    procedures: impl Iterator<Item = &'a ProcedureMeta>,
+    functions: impl Iterator<Item = &'a FunctionMeta>,
+    triggers: impl Iterator<Item = &'a TriggerMeta>,
+) -> bool {
+    db.broker.as_ref().is_some_and(|broker| {
+        !broker.message_types.is_empty() || !broker.contracts.is_empty() || !broker.services.is_empty()
+    }) || !db.assemblies.is_empty() || !db.clr_aggregates.is_empty() || db.ledger.is_some()
+         || tables.into_iter().any(|t| t.internal || t.queue.is_some() || t.ledger.is_some()
+            || t.columns.iter().any(|col| col.clr_type.is_some()) || t.indexes.iter().any(|index| index.is_disabled))
+        || procedures.into_iter().any(|p| p.external.is_some())
+        || functions.into_iter().any(|f| f.external.is_some() || !f.return_columns.is_empty())
+        || triggers.into_iter().any(|t| t.external.is_some())
 }
 
 /// RT2: imagem de um objeto do catalogo (e dos triggers da tabela) para desfazer DDL no ROLLBACK.
@@ -1138,6 +1703,60 @@ struct DdlSnap {
     user_type: Option<UserTypeMeta>,
     table_triggers: Vec<TriggerMeta>,
     schemas: Option<Vec<SchemaMeta>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    dropped_fixed_schemas: Vec<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    database_features: Option<DatabaseFeatures>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    database_feature_scope: Option<DatabaseFeatureScope>,
+    /// Propriedades estendidas dos objetos (ou schemas) da imagem. `None`: imagem gravada sem o campo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    properties: Option<Vec<ExtendedPropertyMeta>>,
+    /// `sp_*extendedproperty`: a propriedade mexida e como ela era (`None`: não existia).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    property: Option<(ExtendedPropertyMeta, Option<ExtendedPropertyMeta>)>,
+}
+
+impl DdlSnap {
+    fn object_ids(&self) -> Vec<i32> {
+        self.table.iter().map(|o| o.object_id)
+            .chain(self.table_triggers.iter().map(|o| o.object_id))
+            .chain(self.view.iter().map(|o| o.object_id))
+            .chain(self.procedure.iter().map(|o| o.object_id))
+            .chain(self.function.iter().map(|o| o.object_id))
+            .chain(self.trigger.iter().map(|o| o.object_id))
+            .chain(self.sequence.iter().map(|o| o.object_id))
+            .chain(self.synonym.iter().map(|o| o.object_id))
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub enum DatabaseFeatureScope { Broker, Clr }
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct DatabaseFeatures {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    broker: Option<Box<BrokerMeta>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    assemblies: Vec<AssemblyMeta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    clr_aggregates: Vec<ClrAggregateMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ledger: Option<Box<DatabaseLedgerMeta>>,
+}
+
+impl DatabaseFeatures {
+    fn capture(db: &DatabaseMeta) -> Self {
+        Self { broker: db.broker.clone(), assemblies: db.assemblies.clone(), clr_aggregates: db.clr_aggregates.clone(), ledger: db.ledger.clone() }
+    }
+
+    fn restore(self, db: &mut DatabaseMeta) {
+        db.broker = self.broker;
+        db.assemblies = self.assemblies;
+        db.clr_aggregates = self.clr_aggregates;
+        db.ledger = self.ledger;
+    }
 }
 
 /// RT2: resultado de `CatalogManager::ddl_restore`.
@@ -1148,6 +1767,8 @@ pub struct DdlRestored {
     pub table: Option<TableMeta>,
     /// Armazenamento que saiu do catálogo. Quem chama decide se o apaga: quando o undo é refeito, pode ser o dos dados confirmados.
     pub replaced: Option<String>,
+    /// Banco cuja imagem de features restaurou assemblies e agregados CLR.
+    pub clr_database_id: Option<i32>,
 }
 
 /// CAT: extended property (`sp_addextendedproperty`, `sys.extended_properties`). `class`: 0 database, 1 object/column,
@@ -1172,6 +1793,8 @@ struct CatalogFile {
     catalog_version: u32,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pending_storage_drops: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    server_features: BTreeSet<String>,
     #[serde(default)]
     extended_properties: Vec<ExtendedPropertyMeta>,
     #[serde(default)]
@@ -1326,12 +1949,12 @@ pub fn table_label(cat: &CatalogManager, key: &str) -> String {
 /// divergência, nenhuma tabela é lida. Devolve um aviso por índice único refeito sobre chaves repetidas.
 pub fn reconcile_indexes(cat: &mut CatalogManager) -> CasResult<Vec<String>> {
     let short = |index: &IndexMeta| index.name.strip_prefix(&format!("{}::", index.table)).unwrap_or(&index.name).to_string();
-    let mut wanted: BTreeMap<String, IndexMeta> = cat.list_databases().iter().flat_map(|d| cat.tables_in_db(&d.name))
+    let mut wanted: BTreeMap<String, IndexMeta> = cat.list_databases().iter().flat_map(|d| cat.all_tables_in_db(&d.name))
         .filter(|t| cat.storage_ref().has_table(&t.storage_key))
         .flat_map(|t| t.indexes.iter().filter_map(|idx| t.storage_index(idx)))
         .map(|index| (index.name.clone(), index)).collect();
     // Fora do filtro as linhas podem repetir a chave, e o índice guarda todas.
-    let filtered: BTreeSet<String> = cat.list_databases().iter().flat_map(|d| cat.tables_in_db(&d.name))
+    let filtered: BTreeSet<String> = cat.list_databases().iter().flat_map(|d| cat.all_tables_in_db(&d.name))
         .flat_map(|t| t.indexes.iter().filter(|idx| idx.filter_expr.is_some()).map(|idx| format!("{}::{}", t.storage_key, idx.name))).collect();
     let mut rebuild = BTreeSet::new();
     let mut stored = cat.storage_ref().list_indexes();
@@ -1377,6 +2000,14 @@ pub fn reconcile_indexes(cat: &mut CatalogManager) -> CasResult<Vec<String>> {
     Ok(warnings)
 }
 
+// ponytail: marca do processo, nunca desligada; após DROP TYPE só perde o atalho até reiniciar.
+static HAS_CLR_TYPES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `false` garante que nenhum catálogo do processo tem tipo CLR; `true` pode sobrar.
+pub fn has_clr_types() -> bool {
+    HAS_CLR_TYPES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub struct CatalogManager {
     data_dir: PathBuf,
     // Ver `plan_table_change`.
@@ -1385,6 +2016,7 @@ pub struct CatalogManager {
     databases: HashMap<String, DatabaseMeta>,
     tables: HashMap<String, TableMeta>,
     pending_storage_drops: BTreeSet<String>,
+    server_features: BTreeSet<String>,
     views: HashMap<String, ViewMeta>,
     procedures: HashMap<String, ProcedureMeta>,
     functions: HashMap<String, FunctionMeta>,
@@ -1410,6 +2042,65 @@ impl Drop for CatalogManager {
 }
 
 impl CatalogManager {
+    /// `None` consulta a pasta inteira; `Some` limita ao banco indicado.
+    pub fn has_new_features(&self, database: Option<&str>) -> bool {
+        (database.is_none() && (!self.server_features.is_empty() || self.storage.has_free_pages())) || self.databases.values().any(|db| {
+            let belongs = |name: &str| name.eq_ignore_ascii_case(&db.name);
+            database.is_none_or(belongs) && has_new_features(
+                db, self.all_tables_in_db(&db.name),
+                self.procedures.values().filter(|p| belongs(&p.database)),
+                self.functions.values().filter(|f| belongs(&f.database)),
+                self.triggers.values().filter(|t| belongs(&t.database)),
+            )
+        })
+    }
+
+    /// Registrar antes de gravar permissões ou confiança, enquanto a trava do catálogo estiver presa.
+    /// Remover só depois da exclusão durável do último registro da classe.
+    pub fn set_server_feature(&mut self, feature: &str, present: bool) -> CasResult<()> {
+        if present == self.server_features.contains(feature) {
+            return Ok(());
+        }
+        if present {
+            self.storage.ensure_new_format()?;
+            self.server_features.insert(feature.to_owned());
+        } else {
+            self.server_features.remove(feature);
+        }
+        if let Err(error) = self.persist_identity() {
+            if present { self.server_features.remove(feature); }
+            else { self.server_features.insert(feature.to_owned()); }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn can_clear_new_format(&self) -> bool {
+        self.storage.is_new_format() && !self.has_new_features(None) && self.pending_storage_drops.is_empty()
+    }
+
+    pub fn reusable_table_keys(&self) -> BTreeSet<String> {
+        self.tables.values().filter(|table| table.internal || table.queue.is_some())
+            .map(|table| table.storage_key.clone()).collect()
+    }
+
+    /// Gravar a ausência dos objetos com troca durável antes de publicar o catálogo sem marca.
+    pub fn clear_new_format_after_full_cut(&mut self) -> CasResult<()> {
+        if self.can_clear_new_format() {
+            self.persist_identity()?;
+            self.storage.clear_new_format_after_full_cut()?;
+        }
+        Ok(())
+    }
+
+    /// A troca do WAL só pode esquecer DDL que já esteja durável no catálogo.
+    pub fn flush_catalog_before_wal_cut(&mut self) -> CasResult<()> {
+        if self.storage.is_new_format() {
+            self.persist_identity()?;
+        }
+        Ok(())
+    }
+
     /// Grava alterações pendentes de catálogo usando as faixas IDENTITY já reservadas.
     pub fn flush_pending(&mut self) -> CasResult<()> {
         if self.catalog_dirty {
@@ -1451,16 +2142,11 @@ impl CatalogManager {
         for table in catalog.tables.values() {
             catalog.storage.table_columns(&table.storage_key)?;
         }
-        for (name, field, count) in [
-            ("catalog.json", "tables", catalog.storage.list_tables().len()),
-            ("indexes.json", "indexes", catalog.storage.list_indexes().len()),
-        ] {
-            let path = data_dir.join(name);
-            if path.try_exists()? {
-                let file: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
-                if file[field].as_object().map(|m| m.len()) != Some(count) {
-                    return Err(CasError::Storage(format!("Catálogo inválido no RESTORE: {name}")));
-                }
+        let path = data_dir.join("indexes.json");
+        if path.try_exists()? {
+            let file: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+            if file["indexes"].as_object().map(|m| m.len()) != Some(catalog.storage.list_indexes().len()) {
+                return Err(CasError::Storage("Catálogo inválido no RESTORE: indexes.json".into()));
             }
         }
         Ok(catalog)
@@ -1496,6 +2182,7 @@ impl CatalogManager {
             databases: HashMap::new(),
             tables: HashMap::new(),
             pending_storage_drops: cf.pending_storage_drops,
+            server_features: cf.server_features,
             views: HashMap::new(),
             procedures: HashMap::new(),
             functions: HashMap::new(),
@@ -1597,7 +2284,7 @@ impl CatalogManager {
             }
             max_obj_id = max_obj_id.max(ut.object_id).max(ut.table_object_id);
             let key = Self::obj_key(&ut.database, &ut.schema, &ut.name);
-            mgr.user_types.insert(key, ut);
+            mgr.insert_user_type(key, ut);
         }
 
         if mgr.next_object_id <= max_obj_id {
@@ -1670,7 +2357,7 @@ impl CatalogManager {
         }
     }
 
-    fn alloc_object_id(&mut self) -> i32 {
+    pub fn alloc_object_id(&mut self) -> i32 {
         let id = self.next_object_id;
         self.next_object_id += 1;
         id
@@ -1749,6 +2436,7 @@ impl CatalogManager {
             || self.triggers.contains_key(&k)
             || self.sequences.contains_key(&k)
             || self.synonyms.contains_key(&k)
+            || self.get_clr_aggregate(db, schema, name).is_some()
     }
 
     /// Tabela do schema que tem a restrição.
@@ -1812,6 +2500,12 @@ impl CatalogManager {
         }
         for generated in [false, true] {
             for c in constraints.iter_mut().filter(|c| c.is_system_named == generated) {
+                if let ConstraintKind::ForeignKey { ref_schema, ref_table, ref_columns, .. } = &c.kind {
+                    if let Some(target) = self.get_table_in_db(db, ref_schema, ref_table) {
+                        target.ensure_user_writable()?;
+                        check_fk_index(target, ref_columns)?;
+                    }
+                }
                 c.name = self.constraint_name(db, schema, &c.name, generated, &reserved)?;
                 reserved.insert(c.name.to_ascii_lowercase());
             }
@@ -1855,6 +2549,17 @@ impl CatalogManager {
         recovery_model: Option<RecoveryModel>,
         compatibility_level: Option<u8>,
     ) -> CasResult<DatabaseMeta> {
+        self.create_database_impl(name, collation, recovery_model, compatibility_level, false)
+    }
+
+    pub fn create_ledger_database(&mut self, name: &str, collation: Option<&str>) -> CasResult<DatabaseMeta> {
+        self.create_database_impl(name, collation, None, None, true)
+    }
+
+    fn create_database_impl(
+        &mut self, name: &str, collation: Option<&str>, recovery_model: Option<RecoveryModel>,
+        compatibility_level: Option<u8>, ledger: bool,
+    ) -> CasResult<DatabaseMeta> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return Err(CasError::Invalid("database name cannot be empty".into()));
@@ -1871,7 +2576,7 @@ impl CatalogManager {
         }
         let db_id = self.next_database_id;
         self.next_database_id += 1;
-        let meta = DatabaseMeta::new(
+        let mut meta = DatabaseMeta::new(
             db_id,
             trimmed,
             recovery_model.unwrap_or(RecoveryModel::Full),
@@ -1880,8 +2585,18 @@ impl CatalogManager {
             false,
             now_epoch_ms(),
         );
-        self.databases.insert(key, meta.clone());
-        self.persist()?;
+        if !cassql_core::det::is_active() || cassql_core::det::is_raft_sql_v2() {
+            meta.broker = Some(Box::new(BrokerMeta::new_local()));
+        }
+        if ledger {
+            self.storage.ensure_new_format()?;
+            meta.ledger = Some(Box::new(DatabaseLedgerMeta { enabled: true, previous_names: Vec::new() }));
+        }
+        self.databases.insert(key.clone(), meta.clone());
+        if let Err(error) = self.persist() {
+            self.databases.remove(&key);
+            return Err(error);
+        }
         Ok(meta)
     }
 
@@ -1991,8 +2706,51 @@ impl CatalogManager {
         self.databases.get(&Self::db_key(name))
     }
 
+    pub fn utf8_databases(&self) -> Vec<String> {
+        self.databases.values().filter(|db| cassql_types::Collation::uses_utf8(&db.collation_name))
+            .map(|db| db.name.clone()).collect()
+    }
+
+    pub fn get_clr_aggregate(&self, db: &str, schema: &str, name: &str) -> Option<&ClrAggregateMeta> {
+        self.get_database(db)?.clr_aggregates.iter().find(|aggregate| aggregate.schema.eq_ignore_ascii_case(schema)
+            && aggregate.name.eq_ignore_ascii_case(name))
+    }
+
+    pub fn clr_aggregate_names(&self) -> HashSet<(String, String, String)> {
+        self.databases.values().flat_map(|database| database.clr_aggregates.iter().map(|aggregate| {
+            (database.name.to_ascii_lowercase(), aggregate.schema.to_ascii_lowercase(), aggregate.name.to_ascii_lowercase())
+        })).collect()
+    }
+
+    /// No executor, registrar a parte alterada com `ddl_capture_database_features` antes da gravação.
+    pub fn update_database_features(&mut self, db: &str, update: impl FnOnce(&mut DatabaseMeta) -> CasResult<()>) -> CasResult<()> {
+        let key = Self::db_key(db);
+        let database = self.databases.get(&key).ok_or_else(|| CasError::NotFound(db.to_owned()))?;
+        let mut next = database.clone();
+        update(&mut next)?;
+        let has_features = has_new_features(&next, std::iter::empty(), std::iter::empty(), std::iter::empty(), std::iter::empty());
+        if has_features {
+            self.storage.ensure_new_format()?;
+        }
+        let previous = DatabaseFeatures::capture(database);
+        DatabaseFeatures::capture(&next).restore(self.databases.get_mut(&key).unwrap());
+        if let Err(error) = self.persist() {
+            previous.restore(self.databases.get_mut(&key).unwrap());
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub fn database_exists(&self, name: &str) -> bool {
         self.databases.contains_key(&Self::db_key(name))
+    }
+
+    pub fn check_broker_guid(&self, database: &str, guid: uuid::Uuid) -> CasResult<()> {
+        if !guid.is_nil() && self.databases.values().any(|db| !db.name.eq_ignore_ascii_case(database)
+            && db.broker.as_ref().is_some_and(|broker| broker.enabled && broker.guid == guid)) {
+            return Err(CasError::Sql { number: 9772, message: format!("O Service Broker de '{database}' não pode ser ligado: outro banco ativo usa o mesmo GUID.") });
+        }
+        Ok(())
     }
 
     pub fn alter_database_state(&mut self, name: &str, state: DatabaseState) -> CasResult<()> {
@@ -2095,7 +2853,12 @@ impl CatalogManager {
         }
         let old_canon = db_meta.name.clone();
 
+        let has_ledger_tables = self.all_tables_in_db(&old_canon).any(|table| table.ledger.is_some());
         let mut meta = self.databases.remove(&old_key).expect("checked above");
+        if has_ledger_tables && meta.ledger.is_none() {
+            meta.ledger = Some(Box::new(DatabaseLedgerMeta { enabled: false, previous_names: Vec::new() }));
+        }
+        meta.remember_ledger_name(&new_name);
         meta.name = new_name.clone();
         for s in &mut meta.schemas {
             s.database = new_name.clone();
@@ -2103,8 +2866,19 @@ impl CatalogManager {
         self.databases.insert(new_key, meta.clone());
 
         let belongs = |db: &str| db.eq_ignore_ascii_case(&old_canon);
+        let rename_clr_columns = |columns: &mut [ColumnMeta]| {
+            for col in columns.iter_mut().filter_map(|col| col.clr_type.as_mut()).filter(|ty| belongs(&ty.database)) {
+                col.database.clone_from(&new_name);
+            }
+        };
         let tables = std::mem::take(&mut self.tables);
         for (k, mut t) in tables {
+            rename_clr_columns(&mut t.columns);
+            if let Some(activation) = t.queue.as_mut().and_then(|queue| queue.activation.as_mut()) {
+                if activation.procedure_database.as_deref().is_some_and(belongs) {
+                    activation.procedure_database = Some(new_name.clone());
+                }
+            }
             if belongs(&t.database) {
                 t.database = new_name.clone();
                 for c in &mut t.constraints {
@@ -2132,12 +2906,14 @@ impl CatalogManager {
             }};
         }
         rekey!(views);
+        for view in self.views.values_mut() { rename_clr_columns(&mut view.columns); }
         rekey!(procedures);
         rekey!(functions);
         rekey!(triggers);
         rekey!(sequences);
         rekey!(synonyms);
         rekey!(user_types); // CAT2
+        for ty in self.user_types.values_mut() { rename_clr_columns(&mut ty.columns); }
         for p in &mut self.extended_properties {
             if belongs(&p.database) {
                 p.database = new_name.clone();
@@ -2187,6 +2963,10 @@ impl CatalogManager {
     }
 
     pub fn create_schema_in_db(&mut self, db: &str, name: &str) -> CasResult<SchemaMeta> {
+        self.create_schema_owned(db, name, 1)
+    }
+
+    pub fn create_schema_owned(&mut self, db: &str, name: &str, principal_id: i32) -> CasResult<SchemaMeta> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return Err(CasError::Invalid("schema name cannot be empty".into()));
@@ -2209,17 +2989,33 @@ impl CatalogManager {
                 ),
             });
         }
-        let schema_id = db_meta.next_schema_id;
-        db_meta.next_schema_id += 1;
+        let dropped = FIXED_ROLE_SCHEMAS.iter()
+            .find(|(id, fixed)| fixed.eq_ignore_ascii_case(trimmed) && db_meta.dropped_fixed_schemas.contains(id));
+        let schema_id = if let Some(&(id, _)) = dropped {
+            db_meta.dropped_fixed_schemas.retain(|x| *x != id);
+            id
+        } else {
+            db_meta.next_schema_id += 1;
+            db_meta.next_schema_id - 1
+        };
         let sm = SchemaMeta {
             schema_id,
             database: db_meta.name.clone(),
             name: trimmed.to_string(),
-            principal_id: 1,
+            principal_id,
         };
         db_meta.schemas.push(sm.clone());
         self.persist()?;
         Ok(sm)
+    }
+
+    pub fn set_schema_owner(&mut self, db: &str, name: &str, principal_id: i32) -> CasResult<()> {
+        if let Some(schema) = self.databases.get_mut(&Self::db_key(db))
+            .and_then(|d| d.schemas.iter_mut().find(|s| s.name.eq_ignore_ascii_case(name)))
+        {
+            schema.principal_id = principal_id;
+        }
+        self.persist()
     }
 
     pub fn drop_schema(&mut self, name: &str) -> CasResult<()> {
@@ -2228,16 +3024,19 @@ impl CatalogManager {
     }
 
     pub fn drop_schema_in_db(&mut self, db: &str, name: &str) -> CasResult<()> {
-        if matches!(
-            name.to_ascii_lowercase().as_str(),
-            "dbo" | "sys" | "information_schema" | "guest"
-        ) {
+        if matches!(name.to_ascii_lowercase().as_str(), "dbo" | "guest") {
+            return Err(CasError::Sql {
+                number: 15150,
+                message: format!("Cannot drop the schema '{}'.", name),
+            });
+        }
+        if matches!(name.to_ascii_lowercase().as_str(), "sys" | "information_schema") {
             return Err(CasError::Sql {
                 number: 15151,
                 message: format!("Cannot drop built-in schema '{}'.", name),
             });
         }
-        let has_objects = self
+        let has_objects = self.get_database(db).is_some_and(|database| database.clr_aggregates.iter().any(|aggregate| aggregate.schema.eq_ignore_ascii_case(name))) || self
             .tables
             .values()
             .any(|t| t.database.eq_ignore_ascii_case(db) && t.schema.eq_ignore_ascii_case(name))
@@ -2264,7 +3063,11 @@ impl CatalogManager {
             || self
                 .synonyms
                 .values()
-                .any(|s| s.database.eq_ignore_ascii_case(db) && s.schema.eq_ignore_ascii_case(name));
+                .any(|s| s.database.eq_ignore_ascii_case(db) && s.schema.eq_ignore_ascii_case(name))
+            || self
+                .user_types
+                .values()
+                .any(|t| t.database.eq_ignore_ascii_case(db) && t.schema.eq_ignore_ascii_case(name));
         if has_objects {
             return Err(CasError::Sql {
                 number: 3729,
@@ -2290,8 +3093,18 @@ impl CatalogManager {
                     name
                 ),
             })?;
-        db_meta.schemas.remove(pos);
-        self.persist()
+        let removed = db_meta.schemas.remove(pos);
+        if FIXED_ROLE_SCHEMAS.iter().any(|(id, fixed)| *id == removed.schema_id && removed.name.eq_ignore_ascii_case(fixed)) {
+            db_meta.dropped_fixed_schemas.push(removed.schema_id);
+        }
+        let properties = self.extended_properties.clone();
+        self.forget_properties(db, 3, removed.schema_id);
+        self.persist_drop(properties, |catalog| {
+            if let Some(database) = catalog.databases.get_mut(&db_key) {
+                database.dropped_fixed_schemas.retain(|id| *id != removed.schema_id);
+                database.schemas.insert(pos, removed);
+            }
+        })
     }
 
     pub fn list_schemas(&self) -> Vec<SchemaMeta> {
@@ -2360,8 +3173,58 @@ impl CatalogManager {
         db: &str,
         schema: &str,
         name: &str,
+        columns: Vec<ColumnMeta>,
+        extra_constraints: Vec<ConstraintMeta>,
+        before_storage: impl FnOnce(&str) -> CasResult<()>,
+    ) -> CasResult<TableMeta> {
+        self.create_table_impl(db, schema, name, columns, extra_constraints, false, None, before_storage)
+    }
+
+    pub fn create_queue(
+        &mut self,
+        db: &str,
+        schema: &str,
+        name: &str,
+        columns: Vec<ColumnMeta>,
+        queue: QueueMeta,
+        before_storage: impl FnOnce(&str) -> CasResult<()>,
+    ) -> CasResult<TableMeta> {
+        self.storage.ensure_new_format()?;
+        self.create_table_impl(db, schema, name, columns, Vec::new(), false, Some(Box::new(queue)), before_storage)
+    }
+
+    pub fn create_internal_table(
+        &mut self,
+        db: &str,
+        name: &str,
+        columns: Vec<ColumnMeta>,
+        before_storage: impl FnOnce(&str) -> CasResult<()>,
+    ) -> CasResult<TableMeta> {
+        self.storage.ensure_new_format()?;
+        self.create_table_impl(db, "sys", name, columns, Vec::new(), true, None, before_storage)
+    }
+
+    pub fn get_internal_table(&self, db: &str, name: &str) -> Option<&TableMeta> {
+        self.get_table_in_db(db, "sys", name).filter(|table| table.internal)
+    }
+
+    pub fn drop_internal_table(&mut self, db: &str, name: &str) -> CasResult<()> {
+        if self.get_internal_table(db, name).is_none() {
+            return Err(CasError::NotFound(format!("{db}.sys.{name}")));
+        }
+        self.drop_table_impl(db, "sys", name, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_table_impl(
+        &mut self,
+        db: &str,
+        schema: &str,
+        name: &str,
         mut columns: Vec<ColumnMeta>,
         extra_constraints: Vec<ConstraintMeta>,
+        internal: bool,
+        queue: Option<Box<QueueMeta>>,
         before_storage: impl FnOnce(&str) -> CasResult<()>,
     ) -> CasResult<TableMeta> {
         let (db_canon, schema_canon, db_collation) = self.resolve_db_and_schema(db, schema)?;
@@ -2505,6 +3368,9 @@ impl CatalogManager {
             created_at_ms: now,
             modified_at_ms: now,
             partition_map: None,
+            queue,
+            ledger: None,
+            internal,
         };
         let key = Self::obj_key(&db_canon, &schema_canon, name);
         self.tables.insert(key.clone(), meta.clone());
@@ -2523,12 +3389,29 @@ impl CatalogManager {
     }
 
     pub fn drop_table_in_db(&mut self, db: &str, schema: &str, name: &str) -> CasResult<()> {
+        if let Some(table) = self.get_table_in_db(db, schema, name).filter(|table| table.internal) {
+            table.ensure_user_writable()?;
+        }
+        self.drop_table_impl(db, schema, name, false)
+    }
+
+    /// Recuperação de CREATE TABLE sem COMMIT, inclusive de históricos Ledger internos ao motor.
+    pub fn undo_create_table(&mut self, db: &str, schema: &str, name: &str) -> CasResult<()> {
+        self.drop_table_impl(db, schema, name, true)
+    }
+
+    fn drop_table_impl(&mut self, db: &str, schema: &str, name: &str, undo: bool) -> CasResult<()> {
         let key = Self::obj_key(db, schema, name);
         if self.tables.get(&key).is_some_and(|table| table.partition_map.is_some()) {
             return Err(CasError::Invalid("A tabela particionada não pode ser removida localmente".into()));
         }
         if let Some(removed) = self.tables.remove(&key) {
             let triggers = self.triggers.clone();
+            let properties = self.extended_properties.clone();
+            for id in triggers.values().filter(|tr| Self::trigger_on(tr, &removed)).map(|tr| tr.object_id)
+                .chain(removed.constraints.iter().map(|c| c.object_id)).chain([removed.object_id]) {
+                self.forget_properties(&removed.database, 1, id);
+            }
             // Also drop triggers attached to this table
             self.triggers.retain(|_, tr| {
                 !(tr.database.eq_ignore_ascii_case(&removed.database)
@@ -2538,10 +3421,16 @@ impl CatalogManager {
             // Antes de apagar as linhas: uma queda no meio não pode deixar a tabela no catálogo e já vazia.
             if let Err(error) = self.persist() {
                 self.triggers = triggers;
+                self.extended_properties = properties;
                 self.tables.insert(key, removed);
                 return Err(error);
             }
-            let _ = self.storage.drop_table(&removed.storage_key);
+            if let Err(error) = self.storage.drop_table(&removed.storage_key) {
+                if removed.queue.is_some() && (!undo || self.storage.ensure_writable().is_err()) {
+                    return Err(error);
+                }
+                tracing::warn!(%error, table = %removed.storage_key, "Falha ao remover armazenamento de tabela excluída");
+            }
         }
         Ok(())
     }
@@ -2603,15 +3492,8 @@ impl CatalogManager {
     }
 
     pub fn list_tables_in_db(&self, db: &str, schema: Option<&str>) -> Vec<TableMeta> {
-        let mut out: Vec<TableMeta> = self
-            .tables
-            .values()
-            .filter(|t| {
-                t.database.eq_ignore_ascii_case(db)
-                    && schema
-                        .map(|s| t.schema.eq_ignore_ascii_case(s))
-                        .unwrap_or(true)
-            })
+        let mut out: Vec<TableMeta> = self.tables_in_db(db)
+            .filter(|t| schema.is_none_or(|s| t.schema.eq_ignore_ascii_case(s)))
             .cloned()
             .collect();
         out.sort_by_key(|t| t.object_id);
@@ -2620,6 +3502,10 @@ impl CatalogManager {
 
     /// Como `list_tables_in_db`, sem ordem e sem copiar as tabelas.
     pub fn tables_in_db<'a>(&'a self, db: &'a str) -> impl Iterator<Item = &'a TableMeta> {
+        self.all_tables_in_db(db).filter(|t| !t.internal && t.queue.is_none())
+    }
+
+    pub fn all_tables_in_db<'a>(&'a self, db: &'a str) -> impl Iterator<Item = &'a TableMeta> {
         self.tables.values().filter(move |t| t.database.eq_ignore_ascii_case(db))
     }
 
@@ -2801,7 +3687,7 @@ impl CatalogManager {
         Ok((sch_out, tbl_out, old_col_canon, new_trimmed.to_string()))
     }
 
-    /// Transfers a schema-scoped object (table, view, procedure, function, sequence, synonym, or user type)
+    /// Transfers a schema-scoped object (table, view, procedure, function, sequence, synonym; or user type, with `is_type`)
     /// from `obj_schema` to `target_schema` within `db` (`ALTER SCHEMA <target> TRANSFER <obj>`).
     pub fn transfer_object_schema_in_db(
         &mut self,
@@ -2809,6 +3695,7 @@ impl CatalogManager {
         target_schema: &str,
         obj_schema: &str,
         obj_name: &str,
+        is_type: bool,
     ) -> CasResult<()> {
         let target_canon = self
             .get_database(db)
@@ -2829,6 +3716,32 @@ impl CatalogManager {
         let old_key = Self::obj_key(db, obj_schema, obj_name);
         let taken = self.object_name_taken(db, &target_canon, obj_name);
         let in_use = || CasError::Sql { number: 15530, message: format!("The object with name \"{obj_name}\" already exists.") };
+
+        let not_found = || CasError::Sql {
+            number: 15151,
+            message: format!("Cannot find the object '{obj_name}', because it does not exist or you do not have permission."),
+        };
+        if is_type {
+            let mut moved = self.user_types.get(&old_key).cloned().ok_or_else(not_found)?;
+            if moved.schema.eq_ignore_ascii_case(&target_canon) {
+                return Ok(());
+            }
+            let new_key = Self::obj_key(&moved.database, &target_canon, &moved.name);
+            if self.user_types.contains_key(&new_key) {
+                return Err(in_use());
+            }
+            // A coluna e a rotina guardam o nome do tipo C#.
+            if moved.clr.is_some() && self.clr_type_in_use(db, obj_schema, obj_name) {
+                return Err(CasError::Sql {
+                    number: 3732,
+                    message: format!("Cannot transfer type '{obj_name}' because it is currently in use."),
+                });
+            }
+            self.user_types.remove(&old_key);
+            moved.schema = target_canon;
+            self.user_types.insert(new_key, moved);
+            return self.persist();
+        }
 
         // 1. Table (updates constraints, triggers and incoming FK refs)
         if let Some(tbl) = self.tables.get(&old_key).cloned() {
@@ -2867,6 +3780,17 @@ impl CatalogManager {
             return Ok(());
         }
 
+        if let Some(mut view) = self.views.get(&old_key).cloned() {
+            if view.schema.eq_ignore_ascii_case(&target_canon) {
+                return Ok(());
+            }
+            if taken {
+                return Err(in_use());
+            }
+            view.schema = target_canon;
+            return self.move_view(old_key, view);
+        }
+
         // Helper macro for transferring non-table schema-scoped objects
         macro_rules! transfer_map {
             ($map:ident) => {
@@ -2875,8 +3799,7 @@ impl CatalogManager {
                         return Ok(());
                     }
                     let new_key = Self::obj_key(&cur.database, &target_canon, &cur.name);
-                    // O tipo não divide os nomes com os objetos.
-                    if self.$map.contains_key(&new_key) || (taken && stringify!($map) != "user_types") {
+                    if self.$map.contains_key(&new_key) || taken {
                         return Err(in_use());
                     }
                     let mut moved = self.$map.remove(&old_key).unwrap();
@@ -2888,20 +3811,12 @@ impl CatalogManager {
             };
         }
 
-        transfer_map!(views);
         transfer_map!(procedures);
         transfer_map!(functions);
         transfer_map!(sequences);
         transfer_map!(synonyms);
-        transfer_map!(user_types);
 
-        Err(CasError::Sql {
-            number: 15151,
-            message: format!(
-                "Cannot find the object '{}', because it does not exist or you do not have permission.",
-                obj_name
-            ),
-        })
+        Err(not_found())
     }
 
     pub fn storage(&mut self) -> &mut StorageManager {
@@ -3038,6 +3953,8 @@ impl CatalogManager {
             )
         });
         tbl.modified_at_ms = now_epoch_ms();
+        let (database, object_id) = (tbl.database.clone(), tbl.object_id);
+        self.drop_column_properties(&database, object_id, pos);
         self.persist()
     }
 
@@ -3096,10 +4013,12 @@ impl CatalogManager {
         change: impl FnOnce(&mut Self) -> CasResult<T>,
     ) -> CasResult<T> {
         let catalog_dirty = self.catalog_dirty;
+        let properties = self.extended_properties.clone();
         self.planning = true;
         let planned = change(self);
         self.planning = false;
         self.catalog_dirty = catalog_dirty;
+        self.extended_properties = properties;
         self.tables.insert(Self::obj_key(&table.database, &table.schema, &table.name), table.clone());
         planned
     }
@@ -3110,9 +4029,59 @@ impl CatalogManager {
         self.persist()
     }
 
+    /// Grava um DROP; se falhar, o objeto e as propriedades voltam para a memória.
+    fn persist_drop(&mut self, properties: Vec<ExtendedPropertyMeta>, undo: impl FnOnce(&mut Self)) -> CasResult<()> {
+        let saved = self.persist();
+        if saved.is_err() {
+            self.extended_properties = properties;
+            undo(self);
+        }
+        saved
+    }
+
     pub fn replace_table(&mut self, table: TableMeta) -> CasResult<()> {
-        self.tables.insert(Self::obj_key(&table.database, &table.schema, &table.name), table);
-        self.persist()
+        self.replace_table_with_dropped_columns(table, std::iter::empty())
+    }
+
+    pub fn replace_table_with_dropped_columns(&mut self, table: TableMeta, drops: impl Iterator<Item = usize>) -> CasResult<()> {
+        if table.internal || table.queue.is_some() || table.ledger.is_some() || table.indexes.iter().any(|index| index.is_disabled) {
+            self.storage.ensure_new_format()?;
+        }
+        let mut drops = drops.peekable();
+        let key = Self::obj_key(&table.database, &table.schema, &table.name);
+        let gone: Vec<i32> = self.tables.get(&key).iter().flat_map(|old| &old.constraints).map(|c| c.object_id)
+            .filter(|id| table.constraints.iter().all(|c| c.object_id != *id)).collect();
+        let properties = (drops.peek().is_some() || !gone.is_empty()).then(|| self.extended_properties.clone());
+        for id in gone {
+            self.forget_properties(&table.database, 1, id);
+        }
+        for index in drops {
+            self.drop_column_properties(&table.database, table.object_id, index);
+        }
+        let old = self.tables.insert(key.clone(), table);
+        if let Err(error) = self.persist() {
+            if let Some(properties) = properties {
+                self.extended_properties = properties;
+            }
+            if let Some(old) = old {
+                self.tables.insert(key, old);
+            } else {
+                self.tables.remove(&key);
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn replace_ledger_columns(&mut self, table: TableMeta) -> CasResult<()> {
+        self.update_heap_columns(&table)?;
+        self.replace_table(table)
+    }
+
+    fn update_heap_columns(&mut self, table: &TableMeta) -> CasResult<()> {
+        self.storage.replace_table_columns(&table.storage_key, table.columns.iter().map(|col| ColumnDef {
+            name: col.name.clone(), type_name: col.type_name.clone(), nullable: col.nullable,
+        }).collect())
     }
 
     /// Chave para regravar as linhas da tabela em outro lugar.
@@ -3151,6 +4120,7 @@ impl CatalogManager {
         new_reseed_value: i64,
     ) -> CasResult<()> {
         let key = Self::obj_key(db, schema, table);
+        if let Some(meta) = self.tables.get(&key) { meta.ensure_user_writable()?; }
         let (table_id, at) = self.identity_column(db, &key)?;
         self.advance_identity(&key, table_id, at, new_reseed_value, true)
     }
@@ -3174,6 +4144,10 @@ impl CatalogManager {
         let (min, max, block) = identity_range(col);
         if !(min..=max).contains(&value) {
             return Err(identity_overflow());
+        }
+        if cassql_core::det::is_raft_sql_v2() {
+            // O snapshot e o replay partem do valor exato; um nó que reabre não pode pular uma reserva local.
+            return self.store_identity(key, table_id, at, value, true, None);
         }
         let increment = i128::from(col.identity_increment);
         if !reseed && self.identity_reserved.get(&table_id).is_some_and(|&end| {
@@ -3246,10 +4220,14 @@ impl CatalogManager {
         if let ConstraintKind::ForeignKey {
             ref ref_schema,
             ref ref_table,
+            ref ref_columns,
             ..
         } = constraint.kind
         {
-            if !self.table_exists_in_db(&db_canon, ref_schema, ref_table) {
+            if let Some(target) = self.get_table_in_db(&db_canon, ref_schema, ref_table) {
+                target.ensure_user_writable()?;
+                check_fk_index(target, ref_columns)?;
+            } else {
                 return Err(CasError::Sql {
                     number: 1767,
                     message: format!(
@@ -3354,6 +4332,37 @@ impl CatalogManager {
         Ok(constraint)
     }
 
+    /// `sp_rename`: troca o nome sem DROP e ADD, que perderiam o `object_id`, as propriedades e a definição do índice.
+    pub fn rename_constraint_in_db(&mut self, db: &str, schema: &str, table: &str, old: &str, new: &str) -> CasResult<()> {
+        // Trocar só maiúsculas não esbarra no próprio nome.
+        let new = if old.eq_ignore_ascii_case(new) {
+            new.to_string()
+        } else {
+            self.constraint_name(db, schema, new, false, &HashSet::new())?
+        };
+        let tbl = self
+            .tables
+            .get_mut(&Self::obj_key(db, schema, table))
+            .ok_or_else(|| CasError::NotFound(format!("table '{}.{}'", schema, table)))?;
+        let constraint = tbl
+            .constraints
+            .iter_mut()
+            .find(|c| c.name.eq_ignore_ascii_case(old))
+            .ok_or_else(|| CasError::Sql { number: 3728, message: format!("'{}' is not a constraint.", old) })?;
+        if tbl.partition_map.is_some() && matches!(constraint.kind, ConstraintKind::PrimaryKey { .. }) {
+            return Err(CasError::Invalid("A chave primária da tabela particionada não pode ser removida localmente".into()));
+        }
+        if matches!(constraint.kind, ConstraintKind::PrimaryKey { .. } | ConstraintKind::Unique { .. }) {
+            for index in tbl.indexes.iter_mut().filter(|i| i.name.eq_ignore_ascii_case(old)) {
+                index.name = new.clone();
+            }
+        }
+        constraint.name = new;
+        constraint.is_system_named = false;
+        tbl.modified_at_ms = now_epoch_ms();
+        self.persist()
+    }
+
     pub fn drop_constraint(
         &mut self,
         schema: &str,
@@ -3388,8 +4397,16 @@ impl CatalogManager {
             return Err(CasError::Invalid("A chave primária da tabela particionada não pode ser removida localmente".into()));
         }
         let removed = tbl.constraints.remove(pos);
+        let gone = removed.object_id;
         match removed.kind {
             ConstraintKind::PrimaryKey { .. } | ConstraintKind::Unique { .. } => {
+                if let ConstraintKind::PrimaryKey { columns, .. } = &removed.kind {
+                    for col in &mut tbl.columns {
+                        if columns.iter().any(|name| col.name.eq_ignore_ascii_case(name)) {
+                            col.is_pk = false;
+                        }
+                    }
+                }
                 tbl.indexes
                     .retain(|i| !i.name.eq_ignore_ascii_case(&removed.name));
             }
@@ -3405,7 +4422,13 @@ impl CatalogManager {
             _ => {}
         }
         tbl.modified_at_ms = now_epoch_ms();
-        self.persist()
+        let properties = self.extended_properties.clone();
+        self.forget_properties(db, 1, gone);
+        let saved = self.persist();
+        if saved.is_err() {
+            self.extended_properties = properties;
+        }
+        saved
     }
 
     pub fn list_constraints(&self, schema: Option<&str>, table: Option<&str>) -> Vec<ConstraintMeta> {
@@ -3539,9 +4562,14 @@ impl CatalogManager {
                     schema, table, index_name
                 ),
             })?;
-        tbl.indexes.remove(pos);
-        tbl.modified_at_ms = now_epoch_ms();
-        self.persist()
+        let removed = tbl.indexes.remove(pos);
+        let modified_at_ms = std::mem::replace(&mut tbl.modified_at_ms, now_epoch_ms());
+        self.persist().inspect_err(|_| {
+            if let Some(tbl) = self.tables.get_mut(&key) {
+                tbl.indexes.insert(pos, removed);
+                tbl.modified_at_ms = modified_at_ms;
+            }
+        })
     }
 
     pub fn get_index(
@@ -3623,9 +4651,16 @@ impl CatalogManager {
             created_at_ms: now,
             modified_at_ms: now,
         };
-        self.views
-            .insert(Self::obj_key(&db_canon, &schema_canon, name), meta.clone());
-        self.persist()?;
+        // Catálogos antigos podiam deixar gatilhos no nome de uma visão excluída.
+        let (triggers, properties) = self.remove_target_triggers(&db_canon, &schema_canon, name);
+        let key = Self::obj_key(&db_canon, &schema_canon, name);
+        self.views.insert(key.clone(), meta.clone());
+        if let Err(error) = self.persist() {
+            self.views.remove(&key);
+            self.triggers.extend(triggers);
+            self.extended_properties.extend(properties);
+            return Err(error);
+        }
         Ok(meta)
     }
 
@@ -3669,10 +4704,34 @@ impl CatalogManager {
 
     pub fn drop_view_in_db(&mut self, db: &str, schema: &str, name: &str) -> CasResult<()> {
         let key = Self::obj_key(db, schema, name);
-        self.views
+        let removed = self.views
             .remove(&key)
             .ok_or_else(|| CasError::NotFound(format!("view '{}.{}'", schema, name)))?;
-        self.persist()
+        let (triggers, mut properties) = self.remove_target_triggers(&removed.database, &removed.schema, &removed.name);
+        properties.extend(self.take_object_properties(&removed.database, removed.object_id));
+        if let Err(error) = self.persist() {
+            self.views.insert(key, removed);
+            self.triggers.extend(triggers);
+            self.extended_properties.extend(properties);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn remove_target_triggers(&mut self, db: &str, schema: &str, name: &str) -> (Vec<(String, TriggerMeta)>, Vec<ExtendedPropertyMeta>) {
+        let keys: Vec<_> = self.triggers.iter().filter(|(_, tr)| Self::trigger_target(tr, db, schema, name))
+            .map(|(key, _)| key.clone()).collect();
+        let mut properties = Vec::new();
+        let triggers = keys.into_iter().map(|key| {
+            let trigger = self.triggers.remove(&key).unwrap();
+            properties.extend(self.take_object_properties(db, trigger.object_id));
+            (key, trigger)
+        }).collect();
+        (triggers, properties)
+    }
+
+    fn take_object_properties(&mut self, db: &str, id: i32) -> Vec<ExtendedPropertyMeta> {
+        self.extended_properties.extract_if(.., |p| p.class == 1 && p.major_id == id && p.database.eq_ignore_ascii_case(db)).collect()
     }
 
     pub fn get_view(&self, schema: &str, name: &str) -> Option<&ViewMeta> {
@@ -3681,6 +4740,102 @@ impl CatalogManager {
 
     pub fn get_view_in_db(&self, db: &str, schema: &str, name: &str) -> Option<&ViewMeta> {
         self.views.get(&Self::obj_key(db, schema, name))
+    }
+
+    pub fn rename_ledger_view(&mut self, db: &str, schema: &str, old: &str, new: &str) -> CasResult<()> {
+        let old_key = Self::obj_key(db, schema, old);
+        let new_key = Self::obj_key(db, schema, new);
+        if old_key != new_key && self.object_name_taken(db, schema, new) {
+            return Err(CasError::Sql { number: 2714, message: format!("Objeto '{new}' já existe.") });
+        }
+        let view = self.views.get(&old_key).ok_or_else(|| CasError::NotFound(old.into()))?;
+        self.rename_view(old_key, new, view.clone())
+    }
+
+    fn rename_view(&mut self, old_key: String, new: &str, mut view: ViewMeta) -> CasResult<()> {
+        view.name = new.into();
+        view.modified_at_ms = now_epoch_ms();
+        self.move_view(old_key, view)
+    }
+
+    fn move_view(&mut self, old_key: String, view: ViewMeta) -> CasResult<()> {
+        let before = self.views.remove(&old_key).unwrap();
+        let new_key = Self::obj_key(&view.database, &view.schema, &view.name);
+        let mut targets = Vec::new();
+        for (key, trigger) in self.triggers.iter_mut().filter(|(_, tr)| Self::trigger_target(tr, &before.database, &before.schema, &before.name)) {
+            let schema = std::mem::replace(&mut trigger.table_schema, view.schema.clone());
+            let name = std::mem::replace(&mut trigger.table_name, view.name.clone());
+            targets.push((key.clone(), schema, name));
+        }
+        self.views.insert(new_key.clone(), view);
+        if let Err(error) = self.persist() {
+            self.views.remove(&new_key);
+            self.views.insert(old_key, before);
+            for (key, schema, name) in targets {
+                let trigger = self.triggers.get_mut(&key).unwrap();
+                trigger.table_schema = schema;
+                trigger.table_name = name;
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Renomeia um módulo sem recriá-lo. `false` deixa o chamador procurar outro tipo de objeto.
+    pub fn rename_module_in_db(&mut self, db: &str, schema: &str, old: &str, new: &str,
+        rename_definition: impl FnOnce(&str) -> String,
+    ) -> CasResult<bool> {
+        let old_key = Self::obj_key(db, schema, old);
+        let new_key = Self::obj_key(db, schema, new);
+        if old_key != new_key && self.object_name_taken(db, schema, new) {
+            return Err(CasError::Sql {
+                number: 15335,
+                message: format!("Error: The new name '{new}' is already in use as a object name and would cause a duplicate that is not permitted."),
+            });
+        }
+        macro_rules! rename {
+            ($map:ident) => {
+                if let Some(mut module) = self.$map.get(&old_key).cloned() {
+                    module.definition_sql = rename_definition(&module.definition_sql);
+                    module.name = new.into();
+                    module.modified_at_ms = now_epoch_ms();
+                    let before = self.$map.remove(&old_key).unwrap();
+                    self.$map.insert(new_key.clone(), module);
+                    if let Err(error) = self.persist() {
+                        self.$map.remove(&new_key);
+                        self.$map.insert(old_key, before);
+                        return Err(error);
+                    }
+                    return Ok(true);
+                }
+            };
+        }
+        if let Some(view) = self.views.get(&old_key) {
+            if self.ledger_view_table(view).is_some() {
+                return Err(CasError::Sql { number: 37389, message: format!("Não é permitido alterar a visão Ledger '{old}'.") });
+            }
+            // Normalmente só há o SELECT; o cabeçalho é montado a partir do catálogo.
+            let mut view = view.clone();
+            view.definition_sql = rename_definition(&view.definition_sql);
+            self.rename_view(old_key, new, view)?;
+            return Ok(true);
+        }
+        if self.procedures.contains_key(&old_key) {
+            self.check_procedure_activation(db, schema, old)?;
+        }
+        rename!(procedures);
+        rename!(functions);
+        if let Some(table) = self.triggers.get(&old_key)
+            .and_then(|trigger| self.get_table_in_db(db, &trigger.table_schema, &trigger.table_name)) {
+            table.ensure_user_writable()?;
+        }
+        rename!(triggers);
+        Ok(false)
+    }
+
+    pub fn ledger_view_table<'a>(&'a self, view: &ViewMeta) -> Option<&'a TableMeta> {
+        self.tables.values().find(|table| table.database.eq_ignore_ascii_case(&view.database) &&
+            table.ledger.as_ref().is_some_and(|ledger| ledger.ledger_view_id == Some(view.object_id)))
     }
 
     pub fn list_views(&self, schema: Option<&str>) -> Vec<ViewMeta> {
@@ -3717,6 +4872,7 @@ impl CatalogManager {
         db: &str,
         mut proc_meta: ProcedureMeta,
     ) -> CasResult<ProcedureMeta> {
+        if proc_meta.external.is_some() { self.storage.ensure_new_format()?; }
         let (db_canon, schema_canon, _) = self.resolve_db_and_schema(db, &proc_meta.schema)?;
         if self.object_name_taken(&db_canon, &schema_canon, &proc_meta.name) {
             return Err(CasError::Sql {
@@ -3757,6 +4913,7 @@ impl CatalogManager {
         db: &str,
         proc_meta: ProcedureMeta,
     ) -> CasResult<ProcedureMeta> {
+        if proc_meta.external.is_some() { self.storage.ensure_new_format()?; }
         let key = Self::obj_key(db, &proc_meta.schema, &proc_meta.name);
         let existing = self.procedures.get_mut(&key).ok_or_else(|| {
             CasError::NotFound(format!("procedure '{}.{}'", proc_meta.schema, proc_meta.name))
@@ -3764,6 +4921,7 @@ impl CatalogManager {
         existing.params = proc_meta.params;
         existing.body_sql = proc_meta.body_sql;
         existing.definition_sql = proc_meta.definition_sql;
+        existing.external = proc_meta.external;
         existing.modified_at_ms = now_epoch_ms();
         let cloned = existing.clone();
         self.persist()?;
@@ -3776,11 +4934,23 @@ impl CatalogManager {
     }
 
     pub fn drop_procedure_in_db(&mut self, db: &str, schema: &str, name: &str) -> CasResult<()> {
+        self.check_procedure_activation(db, schema, name)?;
         let key = Self::obj_key(db, schema, name);
-        self.procedures
+        let removed = self.procedures
             .remove(&key)
             .ok_or_else(|| CasError::NotFound(format!("procedure '{}.{}'", schema, name)))?;
-        self.persist()
+        let properties = self.extended_properties.clone();
+        self.forget_properties(&removed.database, 1, removed.object_id);
+        self.persist_drop(properties, |catalog| { catalog.procedures.insert(key, removed); })
+    }
+
+    fn check_procedure_activation(&self, db: &str, schema: &str, name: &str) -> CasResult<()> {
+        if self.tables.values().any(|table| table.queue.as_ref().and_then(|queue| queue.activation.as_ref())
+            .is_some_and(|activation| activation.procedure_database.as_deref().unwrap_or(&table.database).eq_ignore_ascii_case(db)
+                && activation.procedure_schema.eq_ignore_ascii_case(schema) && activation.procedure_name.eq_ignore_ascii_case(name))) {
+            return Err(CasError::Sql { number: 3729, message: format!("A procedure '{schema}.{name}' é usada pela ativação de uma fila.") });
+        }
+        Ok(())
     }
 
     pub fn get_procedure(&self, schema: &str, name: &str) -> Option<&ProcedureMeta> {
@@ -3825,6 +4995,7 @@ impl CatalogManager {
         db: &str,
         mut func_meta: FunctionMeta,
     ) -> CasResult<FunctionMeta> {
+        if func_meta.external.is_some() || !func_meta.return_columns.is_empty() { self.storage.ensure_new_format()?; }
         let (db_canon, schema_canon, _) = self.resolve_db_and_schema(db, &func_meta.schema)?;
         if self.object_name_taken(&db_canon, &schema_canon, &func_meta.name) {
             return Err(CasError::Sql {
@@ -3859,6 +5030,7 @@ impl CatalogManager {
         db: &str,
         func_meta: FunctionMeta,
     ) -> CasResult<FunctionMeta> {
+        if func_meta.external.is_some() || !func_meta.return_columns.is_empty() { self.storage.ensure_new_format()?; }
         let key = Self::obj_key(db, &func_meta.schema, &func_meta.name);
         let existing = self.functions.get_mut(&key).ok_or_else(|| {
             CasError::NotFound(format!("function '{}.{}'", func_meta.schema, func_meta.name))
@@ -3866,6 +5038,9 @@ impl CatalogManager {
         existing.kind = func_meta.kind;
         existing.params = func_meta.params;
         existing.return_type = func_meta.return_type;
+        existing.external = func_meta.external;
+        existing.return_columns = func_meta.return_columns;
+        existing.null_on_null_input = func_meta.null_on_null_input;
         existing.body_sql = func_meta.body_sql;
         existing.definition_sql = func_meta.definition_sql;
         existing.modified_at_ms = now_epoch_ms();
@@ -3881,10 +5056,12 @@ impl CatalogManager {
 
     pub fn drop_function_in_db(&mut self, db: &str, schema: &str, name: &str) -> CasResult<()> {
         let key = Self::obj_key(db, schema, name);
-        self.functions
+        let removed = self.functions
             .remove(&key)
             .ok_or_else(|| CasError::NotFound(format!("function '{}.{}'", schema, name)))?;
-        self.persist()
+        let properties = self.extended_properties.clone();
+        self.forget_properties(&removed.database, 1, removed.object_id);
+        self.persist_drop(properties, |catalog| { catalog.functions.insert(key, removed); })
     }
 
     pub fn get_function(&self, schema: &str, name: &str) -> Option<&FunctionMeta> {
@@ -3927,8 +5104,29 @@ impl CatalogManager {
     pub fn create_trigger_in_db(
         &mut self,
         db: &str,
-        mut trig_meta: TriggerMeta,
+        trig_meta: TriggerMeta,
     ) -> CasResult<TriggerMeta> {
+        self.put_trigger(db, trig_meta, None)
+    }
+
+    /// `ALTER TRIGGER`: id, data de criação e estado desativado ficam. Se a nova definição for recusada, a antiga fica.
+    pub fn alter_trigger_in_db(&mut self, db: &str, trig_meta: TriggerMeta) -> CasResult<TriggerMeta> {
+        let key = Self::obj_key(db, &trig_meta.schema, &trig_meta.name);
+        let old = self.triggers.remove(&key);
+        let result = self.put_trigger(db, trig_meta, old.as_ref());
+        if let (Err(_), Some(old)) = (&result, old) {
+            self.triggers.insert(key, old);
+        }
+        result
+    }
+
+    fn put_trigger(
+        &mut self,
+        db: &str,
+        mut trig_meta: TriggerMeta,
+        old: Option<&TriggerMeta>,
+    ) -> CasResult<TriggerMeta> {
+        if trig_meta.external.is_some() { self.storage.ensure_new_format()?; }
         let (db_canon, schema_canon, _) = self.resolve_db_and_schema(db, &trig_meta.schema)?;
         if self.object_name_taken(&db_canon, &schema_canon, &trig_meta.name) {
             return Err(CasError::Sql {
@@ -3940,6 +5138,9 @@ impl CatalogManager {
             });
         }
         // Target must exist as either a table or view
+        if let Some(table) = self.get_table_in_db(&db_canon, &trig_meta.table_schema, &trig_meta.table_name) {
+            table.ensure_user_writable()?;
+        }
         if !self.table_exists_in_db(&db_canon, &trig_meta.table_schema, &trig_meta.table_name)
             && self
                 .get_view_in_db(&db_canon, &trig_meta.table_schema, &trig_meta.table_name)
@@ -3954,10 +5155,19 @@ impl CatalogManager {
             });
         }
         let now = now_epoch_ms();
-        trig_meta.object_id = self.alloc_object_id();
+        match old {
+            Some(old) => {
+                trig_meta.object_id = old.object_id;
+                trig_meta.created_at_ms = old.created_at_ms;
+                trig_meta.is_disabled = old.is_disabled;
+            }
+            None => {
+                trig_meta.object_id = self.alloc_object_id();
+                trig_meta.created_at_ms = now;
+            }
+        }
         trig_meta.database = db_canon.clone();
         trig_meta.schema = schema_canon.clone();
-        trig_meta.created_at_ms = now;
         trig_meta.modified_at_ms = now;
         self.triggers.insert(
             Self::obj_key(&db_canon, &schema_canon, &trig_meta.name),
@@ -3991,10 +5201,12 @@ impl CatalogManager {
 
     pub fn drop_trigger_in_db(&mut self, db: &str, schema: &str, name: &str) -> CasResult<()> {
         let key = Self::obj_key(db, schema, name);
-        self.triggers
+        let removed = self.triggers
             .remove(&key)
             .ok_or_else(|| CasError::NotFound(format!("trigger '{}.{}'", schema, name)))?;
-        self.persist()
+        let properties = self.extended_properties.clone();
+        self.forget_properties(&removed.database, 1, removed.object_id);
+        self.persist_drop(properties, |catalog| { catalog.triggers.insert(key, removed); })
     }
 
     pub fn get_trigger(&self, schema: &str, name: &str) -> Option<&TriggerMeta> {
@@ -4108,10 +5320,12 @@ impl CatalogManager {
 
     pub fn drop_sequence_in_db(&mut self, db: &str, schema: &str, name: &str) -> CasResult<()> {
         let key = Self::obj_key(db, schema, name);
-        self.sequences
+        let removed = self.sequences
             .remove(&key)
             .ok_or_else(|| CasError::NotFound(format!("sequence '{}.{}'", schema, name)))?;
-        self.persist()
+        let properties = self.extended_properties.clone();
+        self.forget_properties(&removed.database, 1, removed.object_id);
+        self.persist_drop(properties, |catalog| { catalog.sequences.insert(key, removed); })
     }
 
     pub fn get_sequence(&self, schema: &str, name: &str) -> Option<&SequenceMeta> {
@@ -4184,6 +5398,12 @@ impl CatalogManager {
         self.persist()
     }
 
+    /// Único ponto de entrada de um tipo no catálogo: liga a marca lida por `has_clr_types`.
+    fn insert_user_type(&mut self, key: String, ut: UserTypeMeta) {
+        if ut.clr.is_some() { HAS_CLR_TYPES.store(true, std::sync::atomic::Ordering::Relaxed); }
+        self.user_types.insert(key, ut);
+    }
+
     // CAT2: user-defined types (alias / table type)
     pub fn create_user_type_in_db(&mut self, db: &str, mut ut: UserTypeMeta) -> CasResult<UserTypeMeta> {
         let (db_canon, schema_canon, db_collation) = self.resolve_db_and_schema(db, &ut.schema)?;
@@ -4199,14 +5419,42 @@ impl CatalogManager {
                 message: format!("There is already an object named '{}' in the database.", ut.name),
             });
         }
+        if ut.clr.is_some() { self.storage.ensure_new_format()?; }
         ut.object_id = self.alloc_object_id();
         ut.table_object_id = if ut.is_table_type { self.alloc_object_id() } else { 0 };
         ut.database = db_canon.clone();
         ut.schema = schema_canon;
         ut.created_at_ms = now_epoch_ms();
-        self.user_types.insert(key, ut.clone());
+        self.insert_user_type(key, ut.clone());
         self.persist()?;
         Ok(ut)
+    }
+
+    /// Funções, procedures e agregados CLR do banco guardam o tipo como texto: `[schema.]nome`.
+    fn routine_uses_type(&self, db: &str, schema: &str, name: &str) -> bool {
+        let is_type = |text: &str| {
+            let text = text.replace(['[', ']'], "");
+            let mut parts = text.rsplit('.');
+            parts.next().is_some_and(|part| part.trim().eq_ignore_ascii_case(name))
+                && parts.next().map_or("dbo", str::trim).eq_ignore_ascii_case(schema)
+        };
+        let in_params = |params: &[ParamMeta]| params.iter().any(|param| is_type(&param.type_name));
+        self.functions.values().any(|f| f.database.eq_ignore_ascii_case(db)
+            && (in_params(&f.params) || is_type(&f.return_type) || f.return_columns.iter().any(|col| is_type(&col.type_name)
+                || col.clr_type.as_ref().is_some_and(|ty| ty.schema.eq_ignore_ascii_case(schema) && ty.name.eq_ignore_ascii_case(name)))))
+            || self.procedures.values().any(|p| p.database.eq_ignore_ascii_case(db) && in_params(&p.params))
+            || self.get_database(db).is_some_and(|database| database.clr_aggregates.iter()
+                .any(|aggregate| in_params(&aggregate.params) || is_type(&aggregate.return_type)))
+    }
+
+    /// Tipo C# citado por coluna, tipo de tabela ou rotina.
+    fn clr_type_in_use(&self, db: &str, schema: &str, name: &str) -> bool {
+        let is_it = |col: &ColumnMeta| col.clr_type.as_ref()
+            .is_some_and(|ty| ty.schema.eq_ignore_ascii_case(schema) && ty.name.eq_ignore_ascii_case(name));
+        self.tables.values().any(|t| t.database.eq_ignore_ascii_case(db) && t.columns.iter().any(is_it))
+            || self.user_types.values().any(|other| other.columns.iter().any(|col|
+                is_it(col) && col.clr_type.as_ref().is_some_and(|ty| ty.database.eq_ignore_ascii_case(db))))
+            || self.routine_uses_type(db, schema, name)
     }
 
     pub fn drop_user_type_in_db(&mut self, db: &str, schema: &str, name: &str) -> CasResult<()> {
@@ -4219,15 +5467,16 @@ impl CatalogManager {
         let used = self.tables.values().any(|t| {
             t.database.eq_ignore_ascii_case(db)
                 && t.columns.iter().any(|c| c.user_type.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(&uname)))
-        });
+        }) || (ut.clr.is_some() && self.clr_type_in_use(db, schema, name));
         if used {
             return Err(CasError::Sql {
                 number: 3732,
                 message: format!("Cannot drop type '{}' because it is currently in use.", name),
             });
         }
-        self.user_types.remove(&key);
-        self.persist()
+        let removed = self.user_types.remove(&key);
+        let properties = self.extended_properties.clone();
+        self.persist_drop(properties, |catalog| { catalog.user_types.extend(removed.map(|removed| (key, removed))); })
     }
 
     pub fn get_user_type_in_db(&self, db: &str, schema: &str, name: &str) -> Option<&UserTypeMeta> {
@@ -4423,10 +5672,12 @@ impl CatalogManager {
 
     pub fn drop_synonym_in_db(&mut self, db: &str, schema: &str, name: &str) -> CasResult<()> {
         let key = Self::obj_key(db, schema, name);
-        self.synonyms
+        let removed = self.synonyms
             .remove(&key)
             .ok_or_else(|| CasError::NotFound(format!("synonym '{}.{}'", schema, name)))?;
-        self.persist()
+        let properties = self.extended_properties.clone();
+        self.forget_properties(&removed.database, 1, removed.object_id);
+        self.persist_drop(properties, |catalog| { catalog.synonyms.insert(key, removed); })
     }
 
     pub fn get_synonym(&self, schema: &str, name: &str) -> Option<&SynonymMeta> {
@@ -4463,7 +5714,7 @@ impl CatalogManager {
 
     pub fn get_object_id(&self, db: &str, schema: &str, name: &str) -> Option<i32> {
         let k = Self::obj_key(db, schema, name);
-        if let Some(t) = self.tables.get(&k) {
+        if let Some(t) = self.tables.get(&k).filter(|t| !t.internal) {
             return Some(t.object_id);
         }
         if let Some(v) = self.views.get(&k) {
@@ -4484,7 +5735,8 @@ impl CatalogManager {
         if let Some(s) = self.synonyms.get(&k) {
             return Some(s.object_id);
         }
-        for tbl in self.tables.values() {
+        if let Some(aggregate) = self.get_clr_aggregate(db, schema, name) { return Some(aggregate.object_id); }
+        for tbl in self.tables.values().filter(|t| !t.internal) {
             if tbl.database.eq_ignore_ascii_case(db) && tbl.schema.eq_ignore_ascii_case(schema) {
                 if let Some(c) = tbl
                     .constraints
@@ -4499,7 +5751,10 @@ impl CatalogManager {
     }
 
     pub fn get_object_name(&self, db: &str, object_id: i32) -> Option<(String, String)> {
-        for t in self.tables.values() {
+        if let Some(aggregate) = self.get_database(db).and_then(|database| database.clr_aggregates.iter().find(|meta| meta.object_id == object_id)) {
+            return Some((aggregate.schema.clone(), aggregate.name.clone()));
+        }
+        for t in self.tables.values().filter(|t| !t.internal) {
             if t.database.eq_ignore_ascii_case(db) {
                 if t.object_id == object_id {
                     return Some((t.schema.clone(), t.name.clone()));
@@ -4589,7 +5844,7 @@ impl CatalogManager {
     }
 
     /// Resolves `@level0type/@level0name .. @level2type/@level2name` of `sp_*extendedproperty` to `(class, major_id, minor_id)`.
-    /// ponytail: level2 só COLUMN tem minor_id real; INDEX/CONSTRAINT/TRIGGER/PARAMETER caem em minor 0 (class 1).
+    /// ponytail: level2 só COLUMN tem minor_id real; INDEX/TRIGGER/PARAMETER caem em minor 0 (class 1).
     pub fn resolve_extended_property_target(
         &self,
         db: &str,
@@ -4624,7 +5879,36 @@ impl CatalogManager {
                 .ok_or_else(|| bad(col))?;
             return Ok((1, oid, cid));
         }
+        if t2.eq_ignore_ascii_case("CONSTRAINT") {
+            let constraint = n2.unwrap_or("");
+            let id = self.get_table_in_db(db, schema, obj)
+                .and_then(|t| t.constraints.iter().find(|c| c.name.eq_ignore_ascii_case(constraint)))
+                .map(|c| c.object_id)
+                .ok_or_else(|| bad(constraint))?;
+            return Ok((1, id, 0));
+        }
         Ok((1, oid, 0))
+    }
+
+    fn forget_properties(&mut self, db: &str, class: i32, major_id: i32) {
+        self.extended_properties.retain(|p| !(p.class == class && p.major_id == major_id && p.database.eq_ignore_ascii_case(db)));
+    }
+
+    /// A coluna de índice `index` (base 0) saiu: as propriedades dela somem e as das seguintes recuam. Quem chama grava.
+    fn drop_column_properties(&mut self, db: &str, object_id: i32, index: usize) {
+        let gone = index as i32 + 1;
+        let of_table = |p: &ExtendedPropertyMeta| p.class == 1 && p.major_id == object_id && p.database.eq_ignore_ascii_case(db);
+        self.extended_properties.retain(|p| !(of_table(p) && p.minor_id == gone));
+        for p in self.extended_properties.iter_mut().filter(|p| of_table(p) && p.minor_id > gone) {
+            p.minor_id -= 1;
+        }
+    }
+
+    fn object_alive(&self, db: &str, id: i32) -> bool {
+        macro_rules! has {
+            ($map:ident) => { self.$map.values().any(|o| o.object_id == id && o.database.eq_ignore_ascii_case(db)) };
+        }
+        has!(tables) || has!(views) || has!(procedures) || has!(functions) || has!(triggers) || has!(sequences) || has!(synonyms)
     }
 
     fn find_extended_property(&self, p: &ExtendedPropertyMeta) -> Option<usize> {
@@ -4652,30 +5936,50 @@ impl CatalogManager {
         let db = &database.name;
         Ok(DatabaseSnapshot {
             schemas: self.list_schemas_in_db(db),
-            tables: self.list_tables_in_db(db, None),
+            tables: {
+                let mut tables: Vec<_> = self.all_tables_in_db(db).cloned().collect();
+                tables.sort_by_key(|t| t.object_id);
+                tables
+            },
             views: self.list_views_in_db(db, None),
             procedures: self.list_procedures_in_db(db, None),
             functions: self.list_functions_in_db(db, None),
             triggers: self.list_triggers_in_db(db, None),
             sequences: self.list_sequences_in_db(db, None),
             synonyms: self.list_synonyms_in_db(db, None),
+            user_types: self.list_user_types_in_db(db),
+            extended_properties: self.list_extended_properties(db),
             database,
         })
     }
 
     pub fn import_database_snapshot(
         &mut self,
-        snapshot: DatabaseSnapshot,
+        mut snapshot: DatabaseSnapshot,
         target_db_name: Option<&str>,
         replace: bool,
     ) -> CasResult<()> {
+        snapshot.reset_schema_owners();
         if snapshot.tables.iter().any(|table| table.partition_map.is_some()) {
             return Err(CasError::Invalid("A importação lógica local não aceita mapas de partição de outro catálogo".into()));
+        }
+        if snapshot.has_new_features() {
+            self.storage.ensure_new_format()?;
+        }
+        if snapshot.database.ledger.is_none() && snapshot.tables.iter().any(|table| table.ledger.is_some()) {
+            snapshot.database.ledger = Some(Box::new(DatabaseLedgerMeta { enabled: false, previous_names: Vec::new() }));
         }
         let target_name = target_db_name
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| snapshot.database.name.clone());
+        for column in snapshot.tables.iter_mut().flat_map(|t| &mut t.columns)
+            .chain(snapshot.views.iter_mut().flat_map(|v| &mut v.columns))
+            .chain(snapshot.user_types.iter_mut().flat_map(|ty| &mut ty.columns)) {
+            if let Some(ty) = column.clr_type.as_mut().filter(|ty| ty.database.eq_ignore_ascii_case(&snapshot.database.name)) {
+                ty.database.clone_from(&target_name);
+            }
+        }
         let target_key = Self::db_key(&target_name);
 
         if let Some(existing) = self.databases.get(&target_key) {
@@ -4718,6 +6022,7 @@ impl CatalogManager {
                 .retain(|_, s| !s.database.eq_ignore_ascii_case(&existing_name));
 
             let mut updated_db = snapshot.database.clone();
+            updated_db.remember_ledger_name(&target_name);
             updated_db.name = target_name.clone();
             updated_db.database_id = existing.database_id;
             updated_db.is_system = existing_is_system;
@@ -4737,6 +6042,7 @@ impl CatalogManager {
             let db_id = self.next_database_id;
             self.next_database_id += 1;
             let mut new_db = snapshot.database.clone();
+            new_db.remember_ledger_name(&target_name);
             new_db.database_id = db_id;
             new_db.name = target_name.clone();
             new_db.is_system = false;
@@ -4754,8 +6060,20 @@ impl CatalogManager {
             self.databases.insert(target_key, new_db);
         }
 
+        // Agregados e assemblies usam o mesmo contador e mantêm o número que veio do backup.
+        let clr_ids = snapshot.database.clr_aggregates.iter().map(|aggregate| aggregate.object_id)
+            .chain(snapshot.database.assemblies.iter().map(|assembly| assembly.id));
+        if let Some(max_id) = clr_ids.max() {
+            self.next_object_id = self.next_object_id.max(max_id + 1);
+        }
+
         // Import tables and ensure corresponding storage tables exist
         for mut tbl in snapshot.tables {
+            if let Some(activation) = tbl.queue.as_mut().and_then(|queue| queue.activation.as_mut()) {
+                if activation.procedure_database.as_deref().is_some_and(|db| db.eq_ignore_ascii_case(&snapshot.database.name)) {
+                    activation.procedure_database = None;
+                }
+            }
             tbl.database = target_name.clone();
             // Número novo: o `object_id` vem do backup e pode ser o de uma tabela que já existe.
             tbl.storage_key = self.free_storage_key(&target_name, &tbl.schema, &tbl.name).1;
@@ -4863,6 +6181,36 @@ impl CatalogManager {
             self.synonyms.insert(key, syn);
         }
 
+        // No `REPLACE`, os tipos e as propriedades do destino saem.
+        self.user_types.retain(|_, t| !t.database.eq_ignore_ascii_case(&target_name));
+        self.extended_properties.retain(|p| !p.database.eq_ignore_ascii_case(&target_name));
+        for mut ut in snapshot.user_types {
+            ut.database = target_name.clone();
+            if ut.object_id == 0 {
+                ut.object_id = self.alloc_object_id();
+            } else if ut.object_id >= self.next_object_id {
+                self.next_object_id = ut.object_id + 1;
+            }
+            if ut.is_table_type && ut.table_object_id == 0 {
+                ut.table_object_id = self.alloc_object_id();
+            } else if ut.table_object_id >= self.next_object_id {
+                self.next_object_id = ut.table_object_id + 1;
+            }
+            for c in &mut ut.constraints {
+                c.database = target_name.clone();
+                if c.object_id >= self.next_object_id {
+                    self.next_object_id = c.object_id + 1;
+                }
+            }
+            let key = Self::obj_key(&target_name, &ut.schema, &ut.name);
+            self.insert_user_type(key, ut);
+        }
+        // `major_id`/`minor_id` continuam válidos: `object_id`, `schema_id` e a posição das colunas vêm do backup.
+        self.extended_properties.extend(snapshot.extended_properties.into_iter().map(|mut p| {
+            p.database = target_name.clone();
+            p
+        }));
+
         self.persist()
     }
 
@@ -4872,30 +6220,35 @@ impl CatalogManager {
         serde_json::to_vec(&self.ddl_snap(db, schema, name)).unwrap_or_default()
     }
 
+    pub fn ddl_capture_view_move(&self, db: &str, schema: &str, name: &str) -> Vec<u8> {
+        let mut snap = self.ddl_snap(db, schema, name);
+        if snap.view.is_some() {
+            snap.table_triggers = self.list_triggers_for_table(db, schema, name);
+        }
+        serde_json::to_vec(&snap).unwrap_or_default()
+    }
+
     /// Para comando que não mexe em tabela existente (`CREATE TYPE t`, ou `CREATE VIEW t` recusado): a tabela de mesmo nome não
     /// está travada, e devolver a imagem dela desfaria o que outra sessão confirmasse.
     pub fn ddl_capture_beside_table(&self, db: &str, schema: &str, name: &str) -> Vec<u8> {
         let mut s = self.ddl_snap(db, schema, name);
         s.keep_table = s.table.take().is_some();
         s.table_triggers.clear();
+        let ids = s.object_ids();
+        if let Some(properties) = &mut s.properties {
+            properties.retain(|p| ids.contains(&p.major_id));
+        }
         serde_json::to_vec(&s).unwrap_or_default()
     }
 
     fn ddl_snap(&self, db: &str, schema: &str, name: &str) -> DdlSnap {
         let key = Self::obj_key(db, schema, name);
         let table = self.tables.get(&key).cloned();
-        let table_triggers: Vec<TriggerMeta> = match &table {
-            Some(t) => self
-                .triggers
-                .values()
-                .filter(|tr| Self::trigger_on(tr, t))
-                .cloned()
-                .collect(),
-            None => Vec::new(),
-        };
-        DdlSnap {
+        let view = self.views.get(&key).cloned();
+        let table_triggers = if table.is_some() { self.list_triggers_for_table(db, schema, name) } else { Vec::new() };
+        let mut snap = DdlSnap {
             db: db.to_string(),
-            view: self.views.get(&key).cloned(),
+            view,
             procedure: self.procedures.get(&key).cloned(),
             function: self.functions.get(&key).cloned(),
             trigger: self.triggers.get(&key).cloned(),
@@ -4906,8 +6259,19 @@ impl CatalogManager {
             table,
             table_triggers,
             schemas: None,
+            dropped_fixed_schemas: Vec::new(),
+            database_features: None,
+            database_feature_scope: None,
             keep_table: false,
-        }
+            properties: None,
+            property: None,
+        };
+        let mut ids = snap.object_ids();
+        ids.extend(snap.table.iter().flat_map(|t| &t.constraints).map(|c| c.object_id));
+        snap.properties = Some(self.extended_properties.iter()
+            .filter(|p| p.class == 1 && ids.contains(&p.major_id) && p.database.eq_ignore_ascii_case(db))
+            .cloned().collect());
+        snap
     }
 
     /// RT2: captura a lista de schemas do banco (CREATE/DROP SCHEMA).
@@ -4925,15 +6289,52 @@ impl CatalogManager {
             user_type: None,
             table_triggers: Vec::new(),
             schemas: self.databases.get(&Self::db_key(db)).map(|d| d.schemas.clone()),
+            dropped_fixed_schemas: self.databases.get(&Self::db_key(db)).map(|d| d.dropped_fixed_schemas.clone()).unwrap_or_default(),
+            database_features: None,
+            database_feature_scope: None,
             keep_table: false,
+            properties: Some(self.extended_properties.iter()
+                .filter(|p| p.class == 3 && p.database.eq_ignore_ascii_case(db)).cloned().collect()),
+            property: None,
         };
         serde_json::to_vec(&s).unwrap_or_default()
     }
 
+    /// Imagem de uma única propriedade estendida, para o ROLLBACK de `sp_*extendedproperty`.
+    pub fn ddl_capture_property(&self, p: &ExtendedPropertyMeta) -> Vec<u8> {
+        let mut snap = self.ddl_snap(&p.database, "", "");
+        snap.properties = None;
+        snap.property = Some((p.clone(), self.find_extended_property(p).map(|i| self.extended_properties[i].clone())));
+        serde_json::to_vec(&snap).unwrap_or_default()
+    }
+
+    pub fn ddl_capture_database_features(&self, db: &str, scope: DatabaseFeatureScope) -> CasResult<Vec<u8>> {
+        let database = self.get_database(db).ok_or_else(|| CasError::NotFound(db.to_owned()))?;
+        let features = match scope {
+            DatabaseFeatureScope::Broker => DatabaseFeatures { broker: database.broker.clone(), ..DatabaseFeatures::default() },
+            DatabaseFeatureScope::Clr => DatabaseFeatures { assemblies: database.assemblies.clone(),
+                clr_aggregates: database.clr_aggregates.clone(), ..DatabaseFeatures::default() },
+        };
+        let mut snap = self.ddl_snap(db, "", "");
+        snap.database_features = Some(features);
+        snap.database_feature_scope = Some(scope);
+        Ok(serde_json::to_vec(&snap)?)
+    }
+
+    pub fn ddl_snapshot_has_owner(snap: &[u8], db: &str, principal: i32) -> CasResult<bool> {
+        let snap: DdlSnap = serde_json::from_slice(snap)?;
+        Ok(snap.db.eq_ignore_ascii_case(db) && (snap.schemas.as_ref().is_some_and(|schemas| schemas.iter().any(|s| s.principal_id == principal))
+            || snap.database_features.as_ref().is_some_and(|features| {
+                principal_owns_clr_or_broker(&features.assemblies, features.broker.as_deref(), principal)
+            })))
+    }
+
     fn trigger_on(tr: &TriggerMeta, t: &TableMeta) -> bool {
-        tr.database.eq_ignore_ascii_case(&t.database)
-            && tr.table_schema.eq_ignore_ascii_case(&t.schema)
-            && tr.table_name.eq_ignore_ascii_case(&t.name)
+        Self::trigger_target(tr, &t.database, &t.schema, &t.name)
+    }
+
+    fn trigger_target(tr: &TriggerMeta, db: &str, schema: &str, name: &str) -> bool {
+        tr.database.eq_ignore_ascii_case(db) && tr.table_schema.eq_ignore_ascii_case(schema) && tr.table_name.eq_ignore_ascii_case(name)
     }
 
     /// RT2: devolve o objeto ao estado capturado por `ddl_capture`. Se a tabela voltou sem storage,
@@ -4942,14 +6343,75 @@ impl CatalogManager {
         let s: DdlSnap =
             serde_json::from_slice(snap).map_err(|e| CasError::Serde(e.to_string()))?;
         let mut out = DdlRestored::default();
+        if let Some((p, old)) = s.property {
+            if let Some(index) = self.find_extended_property(&p) {
+                self.extended_properties.remove(index);
+            }
+            self.extended_properties.extend(old);
+            self.persist()?;
+            return Ok(out);
+        }
+        if let Some(features) = s.database_features {
+            if let Some(db) = self.databases.get_mut(&Self::db_key(&s.db)) {
+                match s.database_feature_scope {
+                    Some(DatabaseFeatureScope::Broker) => db.broker = features.broker,
+                    Some(DatabaseFeatureScope::Clr) => {
+                        db.assemblies = features.assemblies;
+                        db.clr_aggregates = features.clr_aggregates;
+                        out.clr_database_id = Some(db.database_id);
+                    }
+                    None => {
+                        features.restore(db); // WAL anterior ao recorte por recurso.
+                        out.clr_database_id = Some(db.database_id);
+                    }
+                }
+            }
+            self.persist()?;
+            return Ok(out);
+        }
         if let Some(sc) = s.schemas {
             if let Some(d) = self.databases.get_mut(&Self::db_key(&s.db)) {
+                let before: Vec<i32> = d.schemas.iter().map(|x| x.schema_id).collect();
                 d.schemas = sc;
+                d.dropped_fixed_schemas = s.dropped_fixed_schemas;
+                d.ensure_builtin_schemas(); // imagem da 0.2.3 não tem os de papel fixo
+                let after: Vec<i32> = d.schemas.iter().map(|x| x.schema_id).collect();
+                for id in before.iter().filter(|id| !after.contains(id)) {
+                    self.forget_properties(&s.db, 3, *id);
+                }
+                // Só os schemas que voltam: os demais podem ter mudado em outra sessão.
+                let back: Vec<i32> = after.into_iter().filter(|id| !before.contains(id)).collect();
+                for id in &back {
+                    self.forget_properties(&s.db, 3, *id);
+                }
+                self.extended_properties.extend(s.properties.into_iter().flatten().filter(|p| back.contains(&p.major_id)));
             }
             self.persist()?;
             return Ok(out);
         }
         let cur = self.tables.get(&s.key).filter(|_| !s.keep_table).cloned();
+        // As propriedades só voltam para o que saiu ou mudou de colunas: as demais podem ter mudado em outra sessão.
+        let columns = |t: &TableMeta| t.columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+        let stale: Vec<i32> = s.object_ids().into_iter().filter(|&id| {
+            !self.object_alive(&s.db, id) || s.table.as_ref().filter(|t| t.object_id == id).is_some_and(|old| {
+                self.tables.values().any(|now| now.object_id == id && now.database.eq_ignore_ascii_case(&old.database) && columns(now) != columns(old))
+            })
+        }).collect();
+        let exists = |id: i32| self.tables.values().any(|t| t.database.eq_ignore_ascii_case(&s.db) && t.constraints.iter().any(|c| c.object_id == id));
+        let stale: Vec<i32> = stale.into_iter()
+            .chain(s.table.iter().flat_map(|t| &t.constraints).map(|c| c.object_id).filter(|&id| !exists(id)))
+            .collect();
+        // Restrição criada depois da imagem sai com as propriedades dela.
+        let added: Vec<i32> = cur.iter().flat_map(|t| &t.constraints).map(|c| c.object_id)
+            .filter(|id| s.table.iter().flat_map(|t| &t.constraints).all(|c| c.object_id != *id)).collect();
+        let current: Vec<i32> = cur.iter().map(|o| o.object_id)
+            .chain(self.views.get(&s.key).map(|o| o.object_id))
+            .chain(self.procedures.get(&s.key).map(|o| o.object_id))
+            .chain(self.functions.get(&s.key).map(|o| o.object_id))
+            .chain(self.triggers.get(&s.key).map(|o| o.object_id))
+            .chain(self.sequences.get(&s.key).map(|o| o.object_id))
+            .chain(self.synonyms.get(&s.key).map(|o| o.object_id))
+            .collect();
         if let Some(c) = &cur {
             self.triggers.retain(|_, tr| !Self::trigger_on(tr, c));
         }
@@ -4999,6 +6461,9 @@ impl CatalogManager {
                     })?;
                     out.recreated = true;
                 }
+                if t.ledger.is_some() {
+                    self.update_heap_columns(&t)?;
+                }
                 self.tables.insert(s.key.clone(), t.clone());
                 out.table = Some(t);
             }
@@ -5011,7 +6476,15 @@ impl CatalogManager {
         }
         for tr in s.table_triggers {
             let k = Self::obj_key(&tr.database, &tr.schema, &tr.name);
-            self.triggers.insert(k, tr);
+            if s.view.is_some() {
+                // A imagem de movimentação da visão só restaura o alvo do gatilho.
+                if let Some(current) = self.triggers.get_mut(&k).filter(|current| current.object_id == tr.object_id) {
+                    current.table_schema = tr.table_schema;
+                    current.table_name = tr.table_name;
+                }
+            } else {
+                self.triggers.insert(k, tr);
+            }
         }
         macro_rules! put {
             ($map:ident, $v:expr) => {
@@ -5030,7 +6503,10 @@ impl CatalogManager {
         put!(functions, s.function);
         put!(sequences, s.sequence);
         put!(synonyms, s.synonym);
-        put!(user_types, s.user_type);
+        match s.user_type {
+            Some(x) => self.insert_user_type(s.key.clone(), x),
+            None => { self.user_types.remove(&s.key); }
+        }
         match s.trigger {
             Some(x) => {
                 self.triggers.insert(s.key.clone(), x);
@@ -5038,6 +6514,20 @@ impl CatalogManager {
             None => {
                 self.triggers.remove(&s.key);
             }
+        }
+        for id in current {
+            if !self.object_alive(&s.db, id) {
+                self.forget_properties(&s.db, 1, id);
+            }
+        }
+        for id in added {
+            self.forget_properties(&s.db, 1, id);
+        }
+        if let Some(properties) = s.properties {
+            for id in &stale {
+                self.forget_properties(&s.db, 1, *id);
+            }
+            self.extended_properties.extend(properties.into_iter().filter(|p| stale.contains(&p.major_id)));
         }
         self.persist()?;
         Ok(out)
@@ -5057,11 +6547,19 @@ impl CatalogManager {
                 col.identity_current = if col.identity_increment < 0 { col.identity_current.min(end) } else { col.identity_current.max(end) };
             }
         }
+        // Os schemas de papel fixo intactos sao recriados na abertura.
+        let mut databases = self.databases.clone();
+        for database in databases.values_mut() {
+            database.schemas.retain(|s| {
+                !FIXED_ROLE_SCHEMAS.iter().any(|&(id, name)| s.schema_id == id && s.principal_id == id && s.name == name)
+            });
+        }
         CatalogFile {
             catalog_version: CATALOG_VERSION,
             pending_storage_drops: self.pending_storage_drops.clone(),
+            server_features: self.server_features.clone(),
             extended_properties: self.extended_properties.clone(),
-            databases: self.databases.clone(),
+            databases,
             tables,
             views: self.views.clone(),
             procedures: self.procedures.clone(),
@@ -5172,11 +6670,13 @@ mod tests {
         let dir = temp_dir("pendente");
         let mut catalog = CatalogManager::open(dir.clone()).unwrap();
         catalog.create_table("dbo", "t", vec![ColumnMeta::new("id", "int", false, false)]).unwrap();
-        let table = catalog.get_table("dbo", "t").unwrap().clone();
+        let mut table = catalog.get_table("dbo", "t").unwrap().clone();
         let held = std::fs::OpenOptions::new().read(true).share_mode(1)
             .open(dir.join("catalog_meta.json")).unwrap();
         assert!(catalog.create_database("pendente").is_err());
-        assert!(catalog.database_exists("pendente") && catalog.catalog_dirty);
+        assert!(!catalog.database_exists("pendente") && catalog.catalog_dirty);
+        table.modified_at_ms = 12345;
+        assert!(catalog.replace_table(table.clone()).is_err());
         catalog.plan_table_change(&table, |cat| {
             cat.alter_table_add_column("dbo", "t", ColumnMeta::new("ensaio", "int", true, false))
         }).unwrap();
@@ -5186,7 +6686,8 @@ mod tests {
         catalog.flush_pending().unwrap();
         drop(catalog);
         let reopened = CatalogManager::open(dir.clone()).unwrap();
-        assert!(reopened.database_exists("pendente"));
+        assert!(!reopened.database_exists("pendente"));
+        assert_eq!(reopened.get_table("dbo", "t").unwrap().modified_at_ms, 12345);
         assert_eq!(reopened.get_table("dbo", "t").unwrap().columns.len(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -5631,6 +7132,7 @@ mod tests {
             .unwrap();
 
             cat.create_procedure(ProcedureMeta {
+                external: None,
                 object_id: 0,
                 database: "AppDB".into(),
                 schema: "sales".into(),
@@ -5657,6 +7159,9 @@ mod tests {
             .unwrap();
 
             cat.create_function(FunctionMeta {
+                external: None,
+                return_columns: Vec::new(),
+                null_on_null_input: None,
                 object_id: 0,
                 database: "AppDB".into(),
                 schema: "sales".into(),
@@ -5677,6 +7182,7 @@ mod tests {
             .unwrap();
 
             cat.create_trigger(TriggerMeta {
+                external: None,
                 object_id: 0,
                 database: "AppDB".into(),
                 schema: "sales".into(),
@@ -5804,11 +7310,61 @@ mod tests {
     }
 
     #[test]
+    fn test_database_snapshot_types_and_extended_properties() {
+        let dir = temp_dir("snapshot_types");
+        let mut cat = CatalogManager::open(dir.clone()).unwrap();
+        cat.create_database("SourceDB").unwrap();
+        let table_type = serde_json::from_value(serde_json::json!({
+            "schema": "dbo", "name": "lista", "is_table_type": true,
+        })).unwrap();
+        let created = cat.create_user_type_in_db("SourceDB", table_type).unwrap();
+        cat.add_extended_property(ExtendedPropertyMeta {
+            database: "SourceDB".into(), class: 0, major_id: 0, minor_id: 0, name: "Desc".into(), value: "x".into(),
+        }).unwrap();
+
+        let snap = cat.export_database_snapshot("SourceDB").unwrap();
+        for replace in [false, true] {
+            cat.import_database_snapshot(snap.clone(), Some("RestoredDB"), replace).unwrap();
+            let types = cat.list_user_types_in_db("RestoredDB");
+            assert_eq!(types.len(), 1);
+            assert_eq!((types[0].object_id, types[0].table_object_id), (created.object_id, created.table_object_id));
+            assert_eq!(cat.list_extended_properties("RestoredDB").len(), 1);
+        }
+
+        // Backup antigo, sem os campos: restaura e o `REPLACE` tira os do destino.
+        let mut old = serde_json::to_value(&snap).unwrap();
+        old.as_object_mut().unwrap().remove("user_types");
+        old.as_object_mut().unwrap().remove("extended_properties");
+        cat.import_database_snapshot(serde_json::from_value(old).unwrap(), Some("RestoredDB"), true).unwrap();
+        assert!(cat.list_user_types_in_db("RestoredDB").is_empty());
+        assert!(cat.list_extended_properties("RestoredDB").is_empty());
+        assert_eq!(cat.list_user_types_in_db("SourceDB").len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_drop_keeps_other_database_properties() {
+        let dir = temp_dir("props_other_db");
+        let mut cat = CatalogManager::open(dir.clone()).unwrap();
+        let view = cat.create_view("dbo", "v", "SELECT 1 AS a").unwrap();
+        for database in [view.database.as_str(), "outro"] {
+            cat.add_extended_property(ExtendedPropertyMeta {
+                database: database.into(), class: 1, major_id: view.object_id, minor_id: 0, name: "Desc".into(), value: "x".into(),
+            }).unwrap();
+        }
+        cat.drop_view("dbo", "v").unwrap();
+        assert!(cat.list_extended_properties(&view.database).is_empty());
+        assert_eq!(cat.list_extended_properties("outro").len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_database_snapshot_export_and_import() {
         let dir = temp_dir("snapshot");
         let mut cat = CatalogManager::open(dir.clone()).unwrap();
         cat.create_database("SourceDB").unwrap();
-        cat.create_schema_in_db("SourceDB", "app").unwrap();
+        cat.create_schema_owned("SourceDB", "app", 42).unwrap();
         cat.create_table_in_db(
             "SourceDB",
             "app",
@@ -5836,6 +7392,8 @@ mod tests {
         cat.import_database_snapshot(snap.clone(), Some("RestoredDB"), false)
             .unwrap();
         assert!(cat.database_exists("RestoredDB"));
+        assert_eq!(cat.get_schema("RestoredDB", "app").unwrap().principal_id, 1);
+        assert_eq!(cat.get_schema("RestoredDB", "guest").unwrap().principal_id, 2);
         assert!(cat.table_exists_in_db("RestoredDB", "app", "Customers"));
         assert!(cat.get_view_in_db("RestoredDB", "app", "v_Customers").is_some());
 
@@ -5952,6 +7510,7 @@ mod tests {
         cat.create_procedure_in_db(
             "ShopDB",
             ProcedureMeta {
+                external: None,
                 object_id: 0,
                 database: "ShopDB".into(),
                 schema: "store".into(),
@@ -5968,6 +7527,9 @@ mod tests {
         cat.create_function_in_db(
             "ShopDB",
             FunctionMeta {
+                external: None,
+                return_columns: Vec::new(),
+                null_on_null_input: None,
                 object_id: 0,
                 database: "ShopDB".into(),
                 schema: "store".into(),
@@ -5986,6 +7548,7 @@ mod tests {
         cat.create_trigger_in_db(
             "ShopDB",
             TriggerMeta {
+                external: None,
                 object_id: 0,
                 database: "ShopDB".into(),
                 schema: "store".into(),
@@ -6032,7 +7595,7 @@ mod tests {
 
         // 2. sys.schemas
         let (_, rows) = query_system_view(&cat, "ShopDB", "SYS", "SCHEMAS").unwrap();
-        assert_eq!(rows.len(), 5); // dbo, guest, INFORMATION_SCHEMA, sys, store
+        assert_eq!(rows.len(), 14); // dbo, guest, INFORMATION_SCHEMA, sys, store e os 9 de papel fixo
 
         // 3. sys.tables
         let (_, rows) = query_system_view(&cat, "ShopDB", "sys", "tables").unwrap();
@@ -6164,7 +7727,7 @@ mod tests {
         assert_eq!(is_cols.len(), 8);
         let (_, is_schemata) =
             query_system_view(&cat, "ShopDB", "INFORMATION_SCHEMA", "SCHEMATA").unwrap();
-        assert_eq!(is_schemata.len(), 5);
+        assert_eq!(is_schemata.len(), 14);
         let (_, is_views) =
             query_system_view(&cat, "ShopDB", "INFORMATION_SCHEMA", "VIEWS").unwrap();
         assert_eq!(is_views.len(), 1);
@@ -6230,6 +7793,49 @@ mod tests {
         assert!(!cat2.database_exists("OldDB"));
         assert_eq!(cat2.get_database("NewDB").unwrap().collation_name, "Latin1_General_CI_AS");
         assert!(cat2.table_exists_in_db("NewDB", "dbo", "t"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schemas_de_papel_fixo() {
+        let dir = temp_dir("papeis");
+        let fixed = |cat: &CatalogManager, db: &str| cat.list_schemas_in_db(db).iter().filter(|s| s.schema_id >= 16384).count();
+        let id = |cat: &CatalogManager, db: &str, name: &str| cat.get_schema(db, name).map(|s| s.schema_id);
+        let file = || std::fs::read_to_string(dir.join("catalog_meta.json")).unwrap();
+        {
+            let mut cat = CatalogManager::open(dir.clone()).unwrap();
+            cat.create_database("a").unwrap();
+            cat.create_database("b").unwrap();
+            assert_eq!((fixed(&cat, "a"), fixed(&cat, "master")), (9, 9));
+            assert!(!file().contains("db_"));
+            assert_eq!(cat.create_schema_in_db("a", "s").unwrap().schema_id, FIRST_USER_SCHEMA_ID);
+            for name in ["dbo", "guest"] {
+                assert!(matches!(cat.drop_schema_in_db("a", name), Err(CasError::Sql { number: 15150, .. })));
+            }
+            let before = cat.ddl_capture_schemas("a");
+            cat.drop_schema_in_db("a", "db_owner").unwrap();
+            cat.ddl_restore(&before).unwrap();
+            assert_eq!(id(&cat, "a", "db_owner"), Some(16384));
+            assert!(cat.get_database("a").unwrap().dropped_fixed_schemas.is_empty());
+            // Imagem da 0.2.3: sem os schemas de papel fixo.
+            let mut old: serde_json::Value = serde_json::from_slice(&cat.ddl_capture_schemas("a")).unwrap();
+            old["schemas"].as_array_mut().unwrap().retain(|s| s["schema_id"].as_i64().unwrap() < 16384);
+            cat.ddl_restore(&serde_json::to_vec(&old).unwrap()).unwrap();
+            assert_eq!(fixed(&cat, "a"), 9);
+            cat.drop_schema_in_db("a", "db_owner").unwrap();
+            // Schema do usuario com o nome de um padrao, como num catalogo anterior.
+            cat.drop_schema_in_db("b", "db_datareader").unwrap();
+            let db = cat.databases.get_mut("b").unwrap();
+            db.dropped_fixed_schemas.clear();
+            db.schemas.push(SchemaMeta { schema_id: 5, database: "b".into(), name: "db_datareader".into(), principal_id: 1 });
+            cat.persist().unwrap();
+        }
+        let mut cat = CatalogManager::open(dir.clone()).unwrap();
+        assert_eq!((fixed(&cat, "a"), id(&cat, "a", "db_owner")), (8, None));
+        assert_eq!((fixed(&cat, "b"), id(&cat, "b", "db_datareader")), (8, Some(5)));
+        assert_eq!(cat.create_schema_in_db("a", "db_owner").unwrap().schema_id, 16384);
+        assert!(cat.get_database("a").unwrap().dropped_fixed_schemas.is_empty());
+        assert_eq!(cat.create_schema_in_db("a", "s2").unwrap().schema_id, FIRST_USER_SCHEMA_ID + 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

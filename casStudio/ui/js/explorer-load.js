@@ -4,15 +4,20 @@ import { studio } from './studio.js';
 import * as M from './explorer-meta.js';
 
 const DB_SCOPED = new Set(['assemblies', 'xml-schemas', 'fulltext', 'partition-schemes', 'partition-functions', 'asym-keys', 'certificates', 'sym-keys', 'db-audit-specs', 'security-policies']);
+const FIXED_ROLE_SCHEMAS = ['db_owner', 'db_accessadmin', 'db_securityadmin', 'db_ddladmin', 'db_backupoperator', 'db_datareader', 'db_datawriter', 'db_denydatareader', 'db_denydatawriter'];
 const OBJ_EXPAND = new Set(['table', 'view', 'procedure', 'function']);
 const OBJ_ICON = { rule: 'constraint', default: 'constraint' };
 
 export const rowBool = M.isTrue;
 
+const CLR_TYPES = new Set(['PC', 'FS', 'FT', 'AF', 'TA']);
+
 function objDesc(item, r) {
+  const objectType = String(r.type || '').trim();
+  const clr = CLR_TYPES.has(objectType);
   return {
-    kind: item, label: M.objectLabel(r), icon: OBJ_ICON[item] || item, expandable: OBJ_EXPAND.has(item),
-    schema: r.schema, name: r.name, objectType: String(r.type || '').trim(), extra: r,
+    kind: item, label: M.objectLabel(r) + (clr ? ' (CLR)' : ''), icon: clr ? 'file' : OBJ_ICON[item] || item, expandable: OBJ_EXPAND.has(item),
+    schema: r.schema, name: r.name, objectType, extra: r,
   };
 }
 
@@ -83,8 +88,22 @@ export async function childrenOf(n, filter) {
     const rows = await q(M.objectsSql(f, filter));
     return [...head, ...rows.map((r) => ({ ...objDesc(sp.item, r), system: !!sp.system }))];
   }
+  const broker = String(f).replace(/-system$/, '');
+  if (M.BROKER_FOLDERS[broker]) {
+    const sp = M.BROKER_FOLDERS[broker];
+    const system = f !== broker;
+    const isSystem = (r) => (sp.item === 'queue' ? rowBool(r.is_ms_shipped) : M.isBrokerSystemName(r.name));
+    const rows = (await q(sp.sql)).filter((r) => isSystem(r) === system);
+    const head = system ? [] : [{ kind: 'folder', folder: `${f}-system`, label: sp.system, icon: 'folder', expandable: true }];
+    return [...head, ...rows.map((r) => ({
+      kind: sp.item, label: r.schema ? M.objectLabel(r) : r.name, icon: sp.icon, expandable: false,
+      schema: r.schema || null, name: r.name, extra: r, system,
+      disabled: sp.item === 'queue' && !(rowBool(r.is_receive_enabled) && rowBool(r.is_enqueue_enabled)),
+    }))];
+  }
   const colsOf = () => [n.schema, n.parentName ?? n.name];
   switch (f) {
+    case 'service-broker': return M.serviceBrokerChildren();
     case 'security': return M.securityChildren();
     case 'server-objects': return M.serverObjectsChildren();
     case 'management': return M.managementChildren();
@@ -107,6 +126,8 @@ export async function childrenOf(n, filter) {
       const list = await listDiagrams(S, n.db);
       return list.map((d) => ({ kind: 'diagram', label: d.name, icon: 'diagram', expandable: false, name: d.name, extra: d }));
     }
+    case 'ledger-tables':
+      return (await q(M.sqlLedgerTables())).map((r) => ({ ...objDesc('table', r), label: `${M.objectLabel(r)} (${r.ledger_type_desc})` }));
     case 'columns': {
       const [s, t] = colsOf();
       return (await q(M.sqlColumns(s, t))).map((r) => ({ kind: 'column', label: M.columnLabel(r), icon: M.columnIcon(r), expandable: false, schema: s, name: r.name, parentName: t, extra: r }));
@@ -153,7 +174,7 @@ export async function childrenOf(n, filter) {
     case 'app-roles':
       return (await q(M.sqlAppRoles())).map((r) => ({ kind: 'role', label: r.name, icon: 'role', expandable: false, name: r.name, objectType: 'A', extra: r }));
     case 'schemas':
-      return (await q(M.sqlSchemas())).map((r) => ({ kind: 'schema', label: r.name, icon: 'schema', expandable: false, name: r.name, extra: r, system: ['sys', 'INFORMATION_SCHEMA', 'guest'].includes(r.name) }));
+      return (await q(M.sqlSchemas())).map((r) => ({ kind: 'schema', label: r.name, icon: 'schema', expandable: false, name: r.name, extra: r, system: ['sys', 'INFORMATION_SCHEMA', 'guest'].includes(r.name) || FIXED_ROLE_SCHEMAS.includes(r.name) }));
     case 'logins':
       return (await studio.query(S, M.sqlLogins(filter))).map((r) => ({ kind: 'login', label: r.name, icon: 'login', expandable: false, name: r.name, extra: r, disabled: rowBool(r.is_disabled) }));
     case 'jobs':

@@ -633,10 +633,15 @@ fn sha1_digest(data: &[u8]) -> Vec<u8> {
     h.iter().flat_map(|v| v.to_be_bytes()).collect()
 }
 
+pub fn sha2_512(bytes: &[u8]) -> [u8; 64] {
+    use sha2::{Digest, Sha512};
+    Sha512::digest(bytes).into()
+}
+
 /// `HASHBYTES('MD5'|'SHA1'|'SHA2_256'|'SHA2_512', input)`.
 /// ponytail: MD5/SHA1 implementados aqui (nao ha crate no workspace); SHA2 via crate `sha2`.
 fn fn_hashbytes(args: &[SqlValue]) -> CasResult<SqlValue> {
-    use sha2::{Digest, Sha256, Sha512};
+    use sha2::{Digest, Sha256};
     expect_args("HASHBYTES", args, 2)?;
     if args[0].is_null() || args[1].is_null() {
         return Ok(SqlValue::Null);
@@ -647,7 +652,7 @@ fn fn_hashbytes(args: &[SqlValue]) -> CasResult<SqlValue> {
         "MD5" => md5_digest(&data),
         "SHA" | "SHA1" => sha1_digest(&data),
         "SHA2_256" => Sha256::digest(&data).to_vec(),
-        "SHA2_512" => Sha512::digest(&data).to_vec(),
+        "SHA2_512" => sha2_512(&data).to_vec(),
         _ => {
             return Err(CasError::Sql {
                 number: 15404,

@@ -62,6 +62,56 @@ fn depois_de(ms: u64) -> impl Fn(&Engine) -> bool + Send + 'static {
     move |_| inicio.elapsed() >= Duration::from_millis(ms)
 }
 
+#[test]
+fn cancelamento_desfaz_output_temporario_depois_da_gravacao() {
+    let b = Banco::novo();
+    let mut admin = b.engine.new_session();
+    b.ver(&mut admin, "CREATE TRIGGER td_update ON d AFTER UPDATE AS WAITFOR DELAY '00:00:20'");
+    // Coloca uma linha sem disparar o gatilho de INSERT usado pelos demais testes.
+    b.ver(&mut admin, "DROP TRIGGER td; INSERT d VALUES(1)");
+    for (inicio, contagem) in [("", "0"), ("BEGIN TRAN", "1")] {
+        for alvo in ["#o", "@o"] {
+            let mut s = b.engine.new_session();
+            let criar = if alvo == "#o" { "CREATE TABLE #o(id int)" } else { "DECLARE @o TABLE(id int)" };
+            b.ver(&mut s, &format!("{criar}; INSERT {alvo} VALUES(9)"));
+            if !inicio.is_empty() { b.ver(&mut s, inicio); }
+            let sql = format!("UPDATE d SET id=2 OUTPUT inserted.id INTO {alvo}");
+            assert_eq!(b.cancelar(&mut s, &sql, depois_de(150)), 3617);
+            let linhas = &s.temp_tables[alvo].1;
+            assert_eq!(linhas.len(), 1);
+            assert_eq!(linhas[0][0].to_string_repr(), "9");
+            assert_eq!(b.ver(&mut s, "SELECT id, @@TRANCOUNT FROM d"), format!("1,{contagem}"));
+            b.engine.close_session(&mut s);
+        }
+    }
+}
+
+#[test]
+fn cancelamento_interrompe_dml_temporario_sem_publicar() {
+    let b = Banco::novo();
+    let digito = "(VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9))";
+    let fonte = ["a", "b", "c", "d", "e"].map(|alias| format!("{digito} AS {alias}(n)")).join(" CROSS JOIN ");
+    for inicio in ["", "BEGIN TRAN"] {
+        for alvo in ["#t", "@t"] {
+            let mut s = b.engine.new_session();
+            let criar = if alvo == "#t" { "CREATE TABLE #t(i int)" } else { "DECLARE @t TABLE(i int)" };
+            b.ver(&mut s, &format!("{criar}; INSERT {alvo} SELECT CAST(1 AS int) FROM {fonte}"));
+            if !inicio.is_empty() { b.ver(&mut s, inicio); }
+            let filtro = "ABS(i)+ABS(i)+ABS(i)+ABS(i)=4";
+            for sql in [format!("UPDATE {alvo} SET i=i+1 WHERE {filtro}"), format!("DELETE {alvo} WHERE {filtro}"),
+                format!("MERGE {alvo} AS t USING (SELECT 2 AS i UNION ALL SELECT 3 UNION ALL SELECT 4 \
+                    UNION ALL SELECT 5 UNION ALL SELECT 6) AS s ON t.i=s.i \
+                    WHEN MATCHED THEN UPDATE SET i=3;")] {
+                assert_eq!(b.cancelar(&mut s, &sql, depois_de(30)), 3617, "{sql}");
+                let linhas = &s.temp_tables[alvo].1;
+                assert_eq!(linhas.len(), 100_000);
+                assert!(linhas.iter().all(|row| row[0].to_i64().unwrap() == 1));
+            }
+            b.engine.close_session(&mut s);
+        }
+    }
+}
+
 /// Lote, linhas de `t` que ficam, @@TRANCOUNT e XACT_STATE() no lote seguinte.
 #[test]
 fn nada_roda_depois_do_cancelamento() {
@@ -123,19 +173,21 @@ fn laco_sem_fim_para_por_cancelamento_e_kill() {
     let mut errados = Vec::new();
     for laco in ["DECLARE @i int; WHILE 1 = 1 SET @i = 0", "WHILE 1 = 1 CONTINUE", "volta: GOTO volta", "WHILE 1 = 1 PRINT 'x'", "WHILE 1 = 1 BEGIN BEGIN TRY WHILE 1 = 1 CONTINUE END TRY BEGIN CATCH END CATCH END"] {
         let sql = format!("{laco}; INSERT t VALUES (1)");
+        // O laço com PRINT bate no limite de mensagens do lote (701) se o pedido demora.
+        let espera = if laco.contains("PRINT") { 300 } else { 1500 };
         for (como, esperado) in [("cancelamento", 3617), ("KILL", 596)] {
             let mut s = b.engine.new_session();
             let numero = if como == "KILL" {
                 let (engine, spid) = (b.engine.clone(), s.session_id);
                 let quem = std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_millis(1500));
+                    std::thread::sleep(Duration::from_millis(espera));
                     engine.diag.kill_session(spid.into());
                 });
                 let r = b.engine.execute_in_session(&mut s, &sql);
                 quem.join().unwrap();
                 r.map_or_else(|e| classify_error(&e).0, |_| 0)
             } else {
-                b.cancelar(&mut s, &sql, depois_de(1500))
+                b.cancelar(&mut s, &sql, depois_de(espera))
             };
             b.engine.close_session(&mut s);
             let linhas = b.ver(&mut b.engine.new_session(), "SELECT COUNT(*) FROM t; DELETE t");

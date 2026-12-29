@@ -2,18 +2,20 @@ use crate::{procedural, query, CteMap, Engine, ResultSet, SessionState};
 use cassql_catalog::CatalogManager;
 use cassql_core::{CasError, CasResult};
 use cassql_funcs::{eval_function, FuncContext};
+use cassql_plan::{BindContext, Binder, BoundColumn, BoundTableRef};
 use cassql_sql_lexer::{tokenize_spanned, Token};
 use cassql_sql_parser::{
-    AssignOp, BinOp, DataType, Expr, FunctionArg, Literal, MaxOrLen, ObjectName, Quantifier,
+    AssignOp, BinOp, DataType, Expr, FunctionArg, Literal, MaxOrLen, ObjectName, Quantifier, Query,
     UnaryOp,
 };
 use cassql_storage::encode_sql_value;
 use cassql_types::{
-    cast, convert, sql_cmp, sql_eq, sql_ge, sql_gt, sql_le, sql_lt, sql_ne, try_cast, try_convert,
+    cast, sql_cmp, sql_eq, sql_ge, sql_gt, sql_le, sql_lt, sql_ne,
     Collation, SqlBool, SqlType, SqlValue,
 };
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 // QRY: cache de subconsultas NAO correlacionadas dentro de uma mesma consulta de nivel 0
 // (`x IN (SELECT ..)`, `(SELECT MAX(..))`, EXISTS sem referencia ao externo). Sem isso a subconsulta
@@ -44,6 +46,142 @@ struct SubqCache {
 
 thread_local! {
     static SUBQ_CACHE: std::cell::RefCell<SubqCache> = std::cell::RefCell::new(SubqCache::default());
+    static BINARY_TEXT_TYPES: std::cell::RefCell<Option<BinaryTextTypes>> = const { std::cell::RefCell::new(None) };
+}
+
+#[derive(Default)]
+struct BinaryTextTypes {
+    // A referência mantém a identidade do AST válida até o fim da instrução.
+    subqueries: HashMap<usize, (Arc<Query>, UnicodeText)>,
+    functions: HashMap<String, HashMap<Vec<String>, UnicodeText>>,
+    // Separado de `subqueries`: a inferência CLR liga sem as CTEs.
+    udt_subqueries: HashMap<usize, (Arc<Query>, Option<cassql_types::ClrUdtType>)>,
+}
+
+pub(crate) struct BinaryTextScope(Option<BinaryTextTypes>);
+
+impl BinaryTextScope {
+    pub(crate) fn enter() -> Self {
+        Self(BINARY_TEXT_TYPES.with(|cache| cache.replace(Some(BinaryTextTypes::default()))))
+    }
+}
+
+impl Drop for BinaryTextScope {
+    fn drop(&mut self) {
+        BINARY_TEXT_TYPES.with(|cache| cache.replace(self.0.take()));
+    }
+}
+
+fn bound_text_column(name: &str, data_type: SqlType) -> BoundColumn {
+    BoundColumn {
+        name: name.to_string(), table_alias: None, data_type, nullable: true,
+        is_pk: false, is_identity: false, is_computed: false, has_default: false, ordinal: 0,
+    }
+}
+
+fn bind_text_row(row: &RowContext<'_>) -> Vec<BoundTableRef> {
+    let mut tables: Vec<BoundTableRef> = Vec::new();
+    for col in &row.columns {
+        let alias = col.table_alias.as_deref().unwrap_or("");
+        let (schema, name) = alias.rsplit_once('.').unwrap_or(("", alias));
+        let index = tables.iter().position(|t| t.name.eq_ignore_ascii_case(name) && t.schema.eq_ignore_ascii_case(schema));
+        let index = index.unwrap_or_else(|| {
+            tables.push(BoundTableRef {
+                schema: schema.to_string(), name: name.to_string(), alias: None,
+                columns: Vec::new(), is_system_view: false,
+            });
+            tables.len() - 1
+        });
+        let columns = &mut tables[index].columns;
+        if !columns.iter().any(|c| c.name.eq_ignore_ascii_case(&col.column_name)) {
+            let ty = if let Some(ty) = &col.clr_type { SqlType::ClrUdt(Box::new((**ty).clone())) }
+                else { match col.unicode {
+                    UnicodeText::None => SqlType::SqlVariant,
+                    UnicodeText::Bounded => SqlType::NVarChar { max: Some(4000) },
+                    UnicodeText::Max => SqlType::NVarChar { max: None },
+                } };
+            columns.push(bound_text_column(&col.column_name, ty));
+        }
+    }
+    tables
+}
+
+fn scalar_subquery_unicode(engine: &Engine, session: &SessionState, row: &RowContext<'_>, ctes: &CteMap, query: &Arc<Query>) -> UnicodeText {
+    let key = Arc::as_ptr(query) as usize;
+    if let Some(unicode) = BINARY_TEXT_TYPES.with(|cache| {
+        let cache = cache.borrow();
+        cache.as_ref()?.subqueries.get(&key).map(|(_, unicode)| *unicode)
+    }) {
+        return unicode;
+    }
+
+    let unicode = bind_subquery_type(engine, session, row, ctes, query).as_ref().map_or(UnicodeText::None, unicode_sql_type);
+    BINARY_TEXT_TYPES.with(|cache| {
+        if let Some(cache) = cache.borrow_mut().as_mut() { cache.subqueries.insert(key, (query.clone(), unicode)); }
+    });
+    unicode
+}
+
+fn bind_subquery_type(engine: &Engine, session: &SessionState, row: &RowContext<'_>, ctes: &CteMap, query: &Query) -> CasResult<SqlType> {
+    let mut context = BindContext::new();
+    for (name, (table, _)) in &session.temp_tables {
+        context.add_cte(name, table.columns.iter().enumerate().map(|(i, c)| BoundColumn::from_catalog_meta(c, None, i)).collect());
+    }
+    for (name, rs) in ctes {
+        context.add_cte(name, rs.columns.iter().map(|c| bound_text_column(&c.name, c.sql_type.clone())).collect());
+    }
+    for (name, value) in &session.variables {
+        if let (Some(name), SqlValue::String(ty)) = (name.strip_prefix("decl:"), value) {
+            context.declare_variable(name, parse_sql_type_str(ty));
+        } else if let Some(name) = name.strip_prefix("udt:") {
+            if let Some(ty) = procedural::clr_var_type(&session.variables, name) { context.declare_variable(name, SqlType::ClrUdt(Box::new(ty))); }
+        }
+    }
+    // RowContext informa a classe Unicode das colunas externas, sem os demais tipos declarados.
+    let mut scopes = vec![row];
+    while let Some(outer) = scopes.last().and_then(|row| row.outer) {
+        scopes.push(outer);
+    }
+    for row in scopes.into_iter().rev() {
+        context.push_outer_scope(bind_text_row(row));
+    }
+    let catalog = engine.catalog.lock().unwrap();
+    let query = Binder::new(&catalog, session.names_db.as_ref().unwrap_or(&session.current_db)).bind_query_with_context(query, &context)?;
+    Ok(match query.output_columns.as_slice() { [column] => column.data_type.clone(), _ => SqlType::SqlVariant })
+}
+
+fn scalar_subquery_udt(engine: &Engine, session: &SessionState, row: &RowContext<'_>, query: &Arc<Query>) -> Option<cassql_types::ClrUdtType> {
+    let key = Arc::as_ptr(query) as usize;
+    if let Some(ty) = BINARY_TEXT_TYPES.with(|cache| cache.borrow().as_ref()?.udt_subqueries.get(&key).map(|(_, ty)| ty.clone())) {
+        return ty;
+    }
+    let ty = match bind_subquery_type(engine, session, row, &CteMap::new(), query) {
+        Ok(SqlType::ClrUdt(ty)) => Some(*ty),
+        _ => None,
+    };
+    BINARY_TEXT_TYPES.with(|cache| {
+        if let Some(cache) = cache.borrow_mut().as_mut() { cache.udt_subqueries.insert(key, (query.clone(), ty.clone())); }
+    });
+    ty
+}
+
+fn scalar_function_unicode(engine: &Engine, session: &SessionState, name: &ObjectName) -> UnicodeText {
+    let db = name.database().unwrap_or(session.names_db.as_ref().unwrap_or(&session.current_db));
+    if let Some(unicode) = BINARY_TEXT_TYPES.with(|cache| {
+        let cache = cache.borrow();
+        cache.as_ref()?.functions.get(db)?.get(name.parts.as_slice()).copied()
+    }) {
+        return unicode;
+    }
+    let schema = name.schema().unwrap_or("dbo");
+    let unicode = engine.catalog.lock().unwrap().get_function_in_db(db, schema, name.name())
+        .filter(|f| f.kind == cassql_catalog::FunctionKind::Scalar).map_or(UnicodeText::None, |f| unicode_type(&f.return_type));
+    BINARY_TEXT_TYPES.with(|cache| {
+        if let Some(cache) = cache.borrow_mut().as_mut() {
+            cache.functions.entry(db.to_string()).or_default().insert(name.parts.clone(), unicode);
+        }
+    });
+    unicode
 }
 
 /// Guarda de escopo: o cache vive enquanto existir ao menos uma consulta em andamento nesta thread.
@@ -69,6 +207,22 @@ impl Drop for SubqScope {
                 c.map.clear();
             }
         });
+    }
+}
+
+/// Cache à parte durante a chamada de uma função: o resultado de uma subconsulta do corpo depende
+/// dos argumentos daquela chamada. Devolve o cache de quem chamou quando sai de escopo.
+pub(crate) struct SubqIsolated(SubqCache);
+
+impl SubqIsolated {
+    pub(crate) fn enter() -> Self {
+        Self(SUBQ_CACHE.with(|c| std::mem::take(&mut *c.borrow_mut())))
+    }
+}
+
+impl Drop for SubqIsolated {
+    fn drop(&mut self) {
+        SUBQ_CACHE.with(|c| *c.borrow_mut() = std::mem::take(&mut self.0));
     }
 }
 
@@ -112,6 +266,13 @@ fn build_subq_result(rs: ResultSet, collation: Collation) -> SubqResult {
     SubqResult { rs, index, has_null }
 }
 
+/// `NEWID` ou `CRYPT_GEN_RANDOM` em qualquer nível da árvore da subconsulta.
+// ponytail: procura no texto de depuração, por não haver visitante da AST; não vê o que está dentro de uma visão.
+fn calls_random(query: &cassql_sql_parser::Query) -> bool {
+    let tree = format!("{query:?}").to_ascii_lowercase();
+    ["newid", "crypt_gen_random"].iter().any(|name| tree.contains(&format!("function {{ name: objectname {{ parts: [\"{name}\"]")))
+}
+
 /// Executa uma subconsulta de expressao reaproveitando o resultado quando ela nao depende da linha externa.
 pub(crate) fn run_subquery(
     engine: &Engine,
@@ -133,6 +294,10 @@ pub(crate) fn run_subquery(
     match known {
         Some(Some(r)) => return Ok(r),
         Some(None) => {} // correlacionada: executa por linha
+        // Valor novo a cada linha: entra no cache como a correlacionada, e a árvore é examinada uma vez só.
+        None if active && calls_random(subquery) => {
+            SUBQ_CACHE.with(|c| c.borrow_mut().map.insert(ptr, SubqEntry { query: subquery.clone(), result: None }));
+        }
         None if active => {
             // tenta sem o contexto externo; falhar (207 etc.) indica correlacao -> marca e cai no caminho normal
             let attempt = match query::execute_query_with_outer(engine, session, subquery, ctes, None) {
@@ -169,6 +334,45 @@ pub(crate) fn run_subquery(
 pub struct ColumnBinding {
     pub table_alias: Option<String>,
     pub column_name: String,
+    pub unicode: UnicodeText,
+    pub clr_type: Option<Arc<cassql_types::ClrUdtType>>,
+}
+
+#[cfg(test)]
+#[test]
+fn clone_do_vinculo_compartilha_metadados_clr() {
+    let ty = Arc::new(cassql_types::ClrUdtType { database: "ClrDemo".into(), schema: "dbo".into(),
+        name: "Ponto".into(), assembly_qualified_name: "Ponto, Exemplo".into(), maximum: 9, byte_ordered: true });
+    let binding = ColumnBinding { table_alias: None, column_name: "p".into(), unicode: UnicodeText::None, clr_type: Some(ty.clone()) };
+    assert!(Arc::ptr_eq(binding.clone().clr_type.as_ref().unwrap(), &ty));
+}
+
+/// Distingue texto ANSI, Unicode de tamanho limitado e Unicode sem esse limite.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum UnicodeText {
+    #[default]
+    None,
+    Bounded,
+    Max,
+}
+
+pub(crate) fn unicode_sql_type(t: &SqlType) -> UnicodeText {
+    match t {
+        SqlType::NVarChar { max: Some(_) } | SqlType::NChar { .. } => UnicodeText::Bounded,
+        SqlType::NVarChar { max: None } | SqlType::Xml => UnicodeText::Max,
+        _ => UnicodeText::None,
+    }
+}
+
+/// O mesmo que `unicode_sql_type`, pelo nome do tipo no catálogo.
+pub(crate) fn unicode_type(type_name: &str) -> UnicodeText {
+    let (base, size) = type_name.split_once('(').unwrap_or((type_name, ""));
+    match base.trim().trim_matches(['[', ']']).to_ascii_lowercase().as_str() {
+        "nvarchar" if size.trim_end().trim_end_matches(')').trim().eq_ignore_ascii_case("max") => UnicodeText::Max,
+        "nvarchar" | "nchar" | "sysname" => UnicodeText::Bounded,
+        "ntext" | "xml" => UnicodeText::Max,
+        _ => UnicodeText::None,
+    }
 }
 
 /// Row context passed to the expression evaluator, with optional outer scope for correlated subqueries / APPLY.
@@ -243,6 +447,24 @@ impl<'a> RowContext<'a> {
         None
     }
 
+    /// Se a coluna é nvarchar/nchar/xml; acha-a na mesma ordem de `resolve_unqualified`/`resolve_qualified`.
+    fn unicode(&self, parts: &[String]) -> UnicodeText {
+        let Some(col_name) = parts.last() else { return UnicodeText::None };
+        let tbl_name = parts.len().checked_sub(2).map(|i| &parts[i]);
+        let found = self.columns.iter().find(|c| {
+            c.column_name.eq_ignore_ascii_case(col_name)
+                && tbl_name.is_none_or(|t| {
+                    c.table_alias.as_ref().is_some_and(|a| {
+                            a.eq_ignore_ascii_case(t) || a.rsplit_once('.').is_some_and(|(_, s)| s.eq_ignore_ascii_case(t))
+                        })
+                })
+        });
+        match found {
+            Some(c) => c.unicode,
+            None => self.outer.map_or(UnicodeText::None, |o| o.unicode(parts)),
+        }
+    }
+
     pub fn resolve_qualified(&self, parts: &[String]) -> Option<SqlValue> {
         if parts.is_empty() {
             return None;
@@ -271,6 +493,13 @@ impl<'a> RowContext<'a> {
             return outer.resolve_qualified(parts);
         }
         None
+    }
+
+    fn resolves_qualified(&self, parts: &[String]) -> bool {
+        let [.., table, name] = parts else { return false };
+        self.columns.iter().any(|col| col.column_name.eq_ignore_ascii_case(name) && col.table_alias.as_deref().is_some_and(|alias|
+            alias.eq_ignore_ascii_case(table) || alias.rsplit_once('.').is_some_and(|(_, short)| short.eq_ignore_ascii_case(table))))
+            || self.outer.is_some_and(|outer| outer.resolves_qualified(parts))
     }
 }
 
@@ -641,6 +870,7 @@ pub fn sql_type_to_string(st: &SqlType) -> String {
         SqlType::RowVersion => "rowversion".into(),
         SqlType::Json => "json".into(),
         SqlType::Vector { dims } => format!("vector({})", dims),
+        SqlType::ClrUdt(ty) => format!("[{}].[{}]", ty.schema.replace(']', "]]"), ty.name.replace(']', "]]")),
     }
 }
 
@@ -821,6 +1051,19 @@ pub fn expr_to_sql(expr: &Expr) -> String {
             args,
             ..
         } => {
+            if let Some((target, op, member, arguments)) = encoded_udt_member(name, args) {
+                let args = arguments.iter().filter_map(|arg| match arg {
+                    FunctionArg::Expr(expr) => Some(expr_to_sql(expr)),
+                    FunctionArg::Star => None,
+                }).collect::<Vec<_>>().join(", ");
+                let target = expr_to_sql(&target);
+                let member = member.replace(']', "]]");
+                return match op {
+                    ClrUdtOp::Get => format!("({target}).[{member}]"),
+                    ClrUdtOp::Static => format!("{target}::[{member}]({args})"),
+                    _ => format!("({target}).[{member}]({args})"),
+                };
+            }
             let d = if *distinct { "DISTINCT " } else { "" };
             let a = args
                 .iter()
@@ -1429,7 +1672,17 @@ pub fn eval_expr(
             message: "Unexpected wildcard '*' in scalar expression.".into(),
         }),
         Expr::Identifier(name) => eval_identifier_expr(engine, session, name, row),
-        Expr::CompoundIdentifier(parts) => eval_compound_identifier_expr(parts, row),
+        Expr::CompoundIdentifier(parts) => {
+            if let Some(value) = row.resolve_qualified(parts) { return Ok(value); }
+            if parts.len() >= 2 {
+                let target = udt_receiver(&parts[..parts.len() - 1]);
+                if udt_expr_type(engine, session, row, &target)?.is_some() {
+                    return eval_udt_member(engine, session, row, ctes, overrides, &target,
+                        cassql_platform::clr_host::ClrUdtOp::Get, &parts[parts.len() - 1], &[]);
+                }
+            }
+            eval_compound_identifier_expr(parts, row)
+        }
         Expr::Variable(name) => eval_variable(engine, session, name),
         Expr::Collate { expr: inner, .. } => {
             eval_expr(engine, session, inner, row, ctes, overrides)
@@ -1484,8 +1737,9 @@ pub fn eval_expr(
         } => {
             let collation = session.collation;
             let lv = eval_expr(engine, session, left, row, ctes, overrides)?;
+            let ty = udt_expr_type(engine, session, row, left)?;
             let sub = run_subquery(engine, session, subquery, ctes, row)?;
-            eval_quantified_compare(&lv, *op, *quantifier, &sub.rs, collation)
+            eval_quantified_compare(engine, session, (lv, ty.as_ref()), *op, *quantifier, &sub.rs, collation)
         }
         Expr::Case {
             operand,
@@ -1565,9 +1819,6 @@ fn eval_identifier_expr(
 
 #[inline(never)]
 fn eval_compound_identifier_expr(parts: &[String], row: &RowContext<'_>) -> CasResult<SqlValue> {
-    if let Some(val) = row.resolve_qualified(parts) {
-        return Ok(val);
-    }
     // QRY: qualificador inexistente = 4104; qualificador valido com coluna inexistente = 207.
     if parts.len() >= 2 && !row.has_qualifier(&parts[parts.len() - 2]) {
         return Err(CasError::Sql {
@@ -1603,6 +1854,8 @@ fn eval_unary_expr(
             } else if let SqlValue::Bool(b) = v {
                 // `~bit` stays bit (SMO reads `~is_not_trusted` as bit).
                 Ok(SqlValue::Bool(!b))
+            } else if let (SqlValue::I8(b), false) = (&v, cassql_core::det::is_active() && !cassql_core::det::is_raft_sql_v2()) {
+                Ok(SqlValue::I8(!b))
             } else {
                 Ok(SqlValue::I64(!v.to_i64()?))
             }
@@ -1650,6 +1903,9 @@ fn eval_binary_expr(
 
     let lv = eval_expr(engine, session, left, row, ctes, overrides)?;
     let rv = eval_expr(engine, session, right, row, ctes, overrides)?;
+    let lty = value_udt_type(engine, session, row, left, &lv)?;
+    let rty = value_udt_type(engine, session, row, right, &rv)?;
+    let (lv, rv) = udt_comparison(engine, session, op, (lv, lty.as_ref()), (rv, rty.as_ref()))?;
 
     match op {
         BinOp::Eq => Ok(sql_bool_to_value(sql_eq(&lv, &rv, effective_collation)?)),
@@ -1702,6 +1958,42 @@ fn eval_binary_expr(
         BinOp::Concat => eval_concat_pipes(&lv, &rv),
         BinOp::And | BinOp::Or => unreachable!(),
     }
+}
+
+pub(super) fn check_udt_order(ty: Option<&cassql_types::ClrUdtType>, clause: &str) -> CasResult<()> {
+    if let Some(ty) = ty.filter(|ty| !ty.byte_ordered) {
+        let (number, message) = if clause == "DISTINCT" {
+            (421, format!("O tipo '{}' não pode ser selecionado como DISTINCT, pois não é comparável.", ty.name))
+        } else {
+            (249, format!("O tipo '{}' não é comparável. Não pode ser usado em {clause}.", ty.name))
+        };
+        return Err(CasError::Sql { number, message });
+    }
+    Ok(())
+}
+
+pub(super) fn udt_comparison_error(ty: &cassql_types::ClrUdtType, op: BinOp) -> CasError {
+    CasError::Sql { number: 403, message: format!("Operador {op:?} inválido para o tipo CLR '{}'.", ty.name) }
+}
+
+pub(super) fn udt_mismatch() -> CasError {
+    CasError::Sql { number: 402, message: "Tipos incompatíveis na comparação de valores CLR.".into() }
+}
+
+fn udt_comparison(engine: &Engine, session: &SessionState, op: BinOp,
+    (mut left, lty): (SqlValue, Option<&cassql_types::ClrUdtType>),
+    (mut right, rty): (SqlValue, Option<&cassql_types::ClrUdtType>)) -> CasResult<(SqlValue, SqlValue)> {
+    if let Some(ty) = lty.or(rty) {
+        if !matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge) || !ty.byte_ordered {
+            return Err(udt_comparison_error(ty, op));
+        }
+        if lty.zip(rty).is_some_and(|(left, right)| left != right) {
+            return Err(udt_mismatch());
+        }
+        if lty.is_none() && !left.is_null() { left = crate::clr::coerce_udt(engine, session, ty, left)?; }
+        if rty.is_none() && !right.is_null() { right = crate::clr::coerce_udt(engine, session, ty, right)?; }
+    }
+    Ok((left, right))
 }
 
 /// `a || b` (SQL Server 2025): NULL se qualquer lado for NULL, ignorando SET CONCAT_NULL_YIELDS_NULL.
@@ -1762,6 +2054,8 @@ fn eval_is_distinct_from_expr(
         .unwrap_or(collation);
     let lv = eval_expr(engine, session, left, row, ctes, overrides)?;
     let rv = eval_expr(engine, session, right, row, ctes, overrides)?;
+    let (lty, rty) = (value_udt_type(engine, session, row, left, &lv)?, value_udt_type(engine, session, row, right, &rv)?);
+    let (lv, rv) = udt_comparison(engine, session, BinOp::Eq, (lv, lty.as_ref()), (rv, rty.as_ref()))?;
     let equal = match (lv.is_null(), rv.is_null()) {
         (true, true) => true,
         (true, false) | (false, true) => false,
@@ -1783,16 +2077,34 @@ fn eval_in_list_expr(
     ctes: &CteMap,
     overrides: Option<&HashMap<String, SqlValue>>,
 ) -> CasResult<SqlValue> {
-    let collation = session.collation;
     let tv = eval_expr(engine, session, target, row, ctes, overrides)?;
+    let ty = value_udt_type(engine, session, row, target, &tv)?;
+    check_udt_order(ty.as_ref(), "IN")?;
+    let item_types = if ty.is_some() {
+        let types = list.iter().map(|expr| udt_expr_type(engine, session, row, expr)).collect::<CasResult<Vec<_>>>()?;
+        for item_type in types.iter().flatten() {
+            check_udt_order(Some(item_type), "IN")?;
+            if ty.as_ref().is_some_and(|ty| ty != item_type) { return Err(udt_mismatch()); }
+        }
+        Some(types)
+    } else { None };
+    let collation = session.collation;
     if tv.is_null() {
         return Ok(SqlValue::Null);
     }
     let in_coll = extract_collation(target).unwrap_or(collation);
     let mut has_unknown = false;
-    for item in list {
+    for (index, item) in list.iter().enumerate() {
         let iv = eval_expr(engine, session, item, row, ctes, overrides)?;
-        match sql_eq(&tv, &iv, extract_collation(item).unwrap_or(in_coll))? {
+        let inferred;
+        let item_ty = if let Some(types) = &item_types { types[index].as_ref() }
+            else { inferred = value_udt_type(engine, session, row, item, &iv)?; inferred.as_ref() };
+        let collation = extract_collation(item).unwrap_or(in_coll);
+        let equal = if ty.is_some() || item_ty.is_some() {
+            let (left, right) = udt_comparison(engine, session, BinOp::Eq, (tv.clone(), ty.as_ref()), (iv, item_ty))?;
+            sql_eq(&left, &right, collation)?
+        } else { sql_eq(&tv, &iv, collation)? };
+        match equal {
             SqlBool::True => return Ok(SqlValue::Bool(!negated)),
             SqlBool::Unknown => has_unknown = true,
             SqlBool::False => {}
@@ -1817,10 +2129,15 @@ fn eval_in_subquery_expr(
     ctes: &CteMap,
     overrides: Option<&HashMap<String, SqlValue>>,
 ) -> CasResult<SqlValue> {
-    let collation = session.collation;
     let tv = eval_expr(engine, session, target, row, ctes, overrides)?;
+    let ty = value_udt_type(engine, session, row, target, &tv)?;
+    check_udt_order(ty.as_ref(), "IN")?;
+    let collation = session.collation;
     let sub = run_subquery(engine, session, subquery, ctes, row)?;
     let rs = &sub.rs;
+    let rhs_ty = match rs.columns.first().map(|col| &col.sql_type) { Some(SqlType::ClrUdt(ty)) => Some(ty.as_ref()), _ => None };
+    check_udt_order(rhs_ty, "IN")?;
+    if ty.as_ref().zip(rhs_ty).is_some_and(|(left, right)| left != right) { return Err(udt_mismatch()); }
     if rs.rows.is_empty() {
         return Ok(SqlValue::Bool(negated));
     }
@@ -1828,7 +2145,7 @@ fn eval_in_subquery_expr(
         return Ok(SqlValue::Null);
     }
     // QRY: indice hash do resultado (cache de subconsulta nao correlacionada), mesma familia de tipo.
-    if let Some((kind, set)) = &sub.index {
+    if let Some((kind, set)) = sub.index.as_ref().filter(|_| ty.is_none() && rhs_ty.is_none()) {
         let same = matches!(
             (kind, &tv),
             (SubqKind::Int, SqlValue::I8(_) | SqlValue::I16(_) | SqlValue::I32(_) | SqlValue::I64(_))
@@ -1848,7 +2165,8 @@ fn eval_in_subquery_expr(
     let mut has_unknown = false;
     for r in &rs.rows {
         let iv = r.first().cloned().unwrap_or(SqlValue::Null);
-        match sql_eq(&tv, &iv, collation)? {
+        let (left, right) = udt_comparison(engine, session, BinOp::Eq, (tv.clone(), ty.as_ref()), (iv, rhs_ty))?;
+        match sql_eq(&left, &right, collation)? {
             SqlBool::True => return Ok(SqlValue::Bool(!negated)),
             SqlBool::Unknown => has_unknown = true,
             SqlBool::False => {}
@@ -1878,12 +2196,17 @@ fn eval_between_expr(
     let tv = eval_expr(engine, session, target, row, ctes, overrides)?;
     let lv = eval_expr(engine, session, low, row, ctes, overrides)?;
     let hv = eval_expr(engine, session, high, row, ctes, overrides)?;
+    let target_ty = value_udt_type(engine, session, row, target, &tv)?;
+    let low_ty = value_udt_type(engine, session, row, low, &lv)?;
+    let high_ty = value_udt_type(engine, session, row, high, &hv)?;
     let bcoll = extract_collation(target)
         .or_else(|| extract_collation(low))
         .or_else(|| extract_collation(high))
         .unwrap_or(collation);
-    let ge = sql_ge(&tv, &lv, bcoll)?;
-    let le = sql_le(&tv, &hv, bcoll)?;
+    let (left, right) = udt_comparison(engine, session, BinOp::Ge, (tv.clone(), target_ty.as_ref()), (lv, low_ty.as_ref()))?;
+    let ge = sql_ge(&left, &right, bcoll)?;
+    let (left, right) = udt_comparison(engine, session, BinOp::Le, (tv, target_ty.as_ref()), (hv, high_ty.as_ref()))?;
+    let le = sql_le(&left, &right, bcoll)?;
     let res = ge.and(le);
     let final_b = if negated { res.not() } else { res };
     Ok(sql_bool_to_value(final_b))
@@ -1943,14 +2266,20 @@ fn eval_case_expr(
         .map(|(_, t)| t)
         .chain(else_result)
         .collect();
-    let mut picked: Option<SqlValue> = None;
+    let mut picked = None;
     if let Some(op_expr) = operand {
         let op_val = eval_expr(engine, session, op_expr, row, ctes, overrides)?;
         if !op_val.is_null() {
+            let ty = value_udt_type(engine, session, row, op_expr, &op_val)?;
             for (when_expr, then_expr) in when_clauses {
                 let wv = eval_expr(engine, session, when_expr, row, ctes, overrides)?;
-                if sql_eq(&op_val, &wv, collation)? == SqlBool::True {
-                    picked = Some(eval_expr(engine, session, then_expr, row, ctes, overrides)?);
+                let wty = value_udt_type(engine, session, row, when_expr, &wv)?;
+                let equal = if ty.is_some() || wty.is_some() {
+                    let (left, right) = udt_comparison(engine, session, BinOp::Eq, (op_val.clone(), ty.as_ref()), (wv, wty.as_ref()))?;
+                    sql_eq(&left, &right, collation)?
+                } else { sql_eq(&op_val, &wv, collation)? };
+                if equal == SqlBool::True {
+                    picked = Some(then_expr);
                     break;
                 }
             }
@@ -1960,19 +2289,78 @@ fn eval_case_expr(
             if eval_predicate(engine, session, when_expr, row, ctes, overrides)?
                 == SqlBool::True
             {
-                picked = Some(eval_expr(engine, session, then_expr, row, ctes, overrides)?);
+                picked = Some(then_expr);
                 break;
             }
         }
     }
-    let v = match picked {
-        Some(v) => v,
-        None => match else_result {
-            Some(el) => eval_expr(engine, session, el, row, ctes, overrides)?,
-            None => SqlValue::Null,
+    let selected = picked.or(else_result);
+    let value = match selected { Some(expr) => eval_expr(engine, session, expr, row, ctes, overrides)?, None => SqlValue::Null };
+    promote_result(engine, session, row, &branches, selected, value)
+}
+
+/// Se o texto da expressão é nvarchar/nchar/xml (decide os bytes na conversão para binário).
+pub(super) fn unicode_expr(engine: &Engine, session: &SessionState, row: &RowContext<'_>, ctes: &CteMap, expr: &Expr) -> UnicodeText {
+    let check = |e: &Expr| unicode_expr(engine, session, row, ctes, e);
+    match expr {
+        Expr::Literal(Literal::NString(s)) => {
+            if s.len() > 4000 && cassql_types::convert::utf16_len(s) > 4000 { UnicodeText::Max } else { UnicodeText::Bounded }
+        }
+        Expr::Literal(Literal::String(_)) => UnicodeText::None,
+        Expr::Cast { data_type, .. } | Expr::Convert { data_type, .. } => unicode_sql_type(&cast_target_type(data_type)),
+        Expr::Variable(name) => procedural::exact_var_type(&session.variables, name).as_ref().map_or(UnicodeText::None, unicode_sql_type),
+        Expr::Binary { left, op: BinOp::Add | BinOp::Concat, right } => check(left).max(check(right)),
+        Expr::Case { when_clauses, else_result, .. } => {
+            when_clauses.iter().map(|(_, r)| r).chain(else_result.as_deref()).map(check).max().unwrap_or_default()
+        }
+        Expr::Function { name, args, .. } if name.parts.len() == 1 => match name.name().to_ascii_uppercase().as_str() {
+            "NCHAR" | "QUOTENAME" | "FORMAT" | "DB_NAME" | "OBJECT_NAME" | "SCHEMA_NAME" | "USER_NAME" | "SUSER_NAME"
+            | "SUSER_SNAME" | "ORIGINAL_LOGIN" | "HOST_NAME" | "APP_NAME" | "ERROR_MESSAGE" | "JSON_VALUE" => UnicodeText::Bounded,
+            "JSON_QUERY" => UnicodeText::Max,
+            "ISNULL" => {
+                let i = usize::from(matches!(args.first(), Some(FunctionArg::Expr(Expr::Literal(Literal::Null)))));
+                match args.get(i) { Some(FunctionArg::Expr(e)) => check(e), _ => UnicodeText::None }
+            }
+            "COALESCE" | "IIF" | "CONCAT" | "UPPER" | "LOWER" | "LTRIM" | "RTRIM" | "TRIM" | "SUBSTRING" | "LEFT"
+            | "RIGHT" | "REPLACE" | "REPLICATE" | "REVERSE" | "STUFF" | "MAX" | "MIN" | "STRING_AGG" | "CONCAT_WS"
+            | "TRANSLATE" | "NULLIF" | "CHOOSE" | "LAG" | "LEAD" | "FIRST_VALUE" | "LAST_VALUE" => {
+                args.iter().filter_map(|a| match a { FunctionArg::Expr(e) => Some(check(e)), _ => None }).max().unwrap_or_default()
+            }
+            _ => scalar_function_unicode(engine, session, name),
         },
-    };
-    promote_branches(&branches, v)
+        Expr::Function { name, .. } => scalar_function_unicode(engine, session, name),
+        Expr::Collate { expr, .. } => check(expr),
+        Expr::Identifier(ident) => row.unicode(std::slice::from_ref(ident)),
+        Expr::CompoundIdentifier(idents) => row.unicode(idents),
+        Expr::Subquery(query) => scalar_subquery_unicode(engine, session, row, ctes, query),
+        _ => UnicodeText::None,
+    }
+}
+
+/// Troca texto Unicode pelos bytes UTF-16 quando o destino é binary/varbinary.
+#[allow(clippy::too_many_arguments)]
+fn unicode_to_binary(engine: &Engine, session: &SessionState, row: &RowContext<'_>, ctes: &CteMap, expr: &Expr, target: &SqlType, style: Option<i32>, v: SqlValue) -> SqlValue {
+    match v {
+        SqlValue::String(s)
+            if matches!(target, SqlType::Binary { .. } | SqlType::VarBinary { .. })
+                && matches!(style, None | Some(0))
+                && !(cassql_core::det::is_active() && !cassql_core::det::is_raft_sql_v2())
+                && unicode_expr(engine, session, row, ctes, expr) != UnicodeText::None =>
+        {
+            SqlValue::Bytes(cassql_types::convert::utf16_bytes(&s))
+        }
+        other => other,
+    }
+}
+
+pub(super) fn convert_in_db(engine: &Engine, session: &SessionState, value: &SqlValue, target: &SqlType, style: Option<i32>) -> CasResult<SqlValue> {
+    let utf8 = matches!(target, SqlType::VarChar { .. } | SqlType::Char { .. })
+        && match &session.utf8_databases {
+            Some(databases) => databases.iter().any(|db| db.eq_ignore_ascii_case(&session.current_db)),
+            None => engine.catalog.lock().unwrap().get_database(&session.current_db)
+                .is_some_and(|db| Collation::uses_utf8(&db.collation_name)),
+        };
+    cassql_types::convert::convert_collated(value, target, style, utf8)
 }
 
 #[inline(never)]
@@ -1989,6 +2377,9 @@ fn eval_cast_expr(
 ) -> CasResult<SqlValue> {
     let v = eval_expr(engine, session, inner, row, ctes, overrides)?;
     let target = cast_target_type(data_type);
+    if let Some(result) = udt_conversion(engine, session, row, data_type, inner, &target, &v, None)? {
+        return handle_try_udt(result, is_try);
+    }
     // P3: CAST(x AS json|vector(n)) valida o valor.
     let v = match data_type {
         DataType::Custom(o) => match check_native_type(o.name(), v) {
@@ -1998,11 +2389,9 @@ fn eval_cast_expr(
         },
         _ => v,
     };
-    if is_try {
-        Ok(try_cast(&v, &target))
-    } else {
-        cast(&v, &target)
-    }
+    let v = unicode_to_binary(engine, session, row, ctes, inner, &target, None, v);
+    let result = convert_in_db(engine, session, &v, &target, None);
+    if is_try { Ok(result.unwrap_or(SqlValue::Null)) } else { result }
 }
 
 #[inline(never)]
@@ -2031,11 +2420,290 @@ fn eval_convert_expr(
         }
         None => None,
     };
-    if is_try {
-        Ok(try_convert(&v, &target, style_num))
-    } else {
-        convert(&v, &target, style_num)
+    if let Some(result) = udt_conversion(engine, session, row, data_type, inner, &target, &v, style_num)? {
+        return handle_try_udt(result, is_try);
     }
+    let v = match v {
+        SqlValue::DateTimeOffset(ticks, offset)
+            if matches!(style_num, Some(21 | 25 | 121))
+                && matches!(target, SqlType::Char { .. } | SqlType::VarChar { .. } | SqlType::NChar { .. } | SqlType::NVarChar { .. })
+                && !(cassql_core::det::is_active() && !cassql_core::det::is_raft_sql_v2()) => {
+            let source = match inner {
+                Expr::Variable(name) => procedural::exact_var_type(&session.variables, name),
+                Expr::Cast { data_type, .. } | Expr::Convert { data_type, .. } => Some(cast_target_type(data_type)),
+                _ => None,
+            };
+            if let Some(SqlType::DateTimeOffset { scale }) = source {
+                SqlValue::String(cassql_types::datetime::format_datetimeoffset(ticks, offset, Some(scale)))
+            } else {
+                SqlValue::DateTimeOffset(ticks, offset)
+            }
+        }
+        value => value,
+    };
+    let v = unicode_to_binary(engine, session, row, ctes, inner, &target, style_num, v);
+    let result = convert_in_db(engine, session, &v, &target, style_num);
+    if is_try { Ok(result.unwrap_or(SqlValue::Null)) } else { result }
+}
+
+fn handle_try_udt(result: CasResult<SqlValue>, is_try: bool) -> CasResult<SqlValue> {
+    match result {
+        Err(CasError::Sql { number: 206 | 6234 | 6235 | 6522, .. }) if is_try => Ok(SqlValue::Null),
+        result => result,
+    }
+}
+
+fn value_udt_type(engine: &Engine, session: &SessionState, row: &RowContext<'_>, expr: &Expr, value: &SqlValue)
+    -> CasResult<Option<cassql_types::ClrUdtType>> {
+    if matches!(value, SqlValue::Null | SqlValue::Bytes(_)) { udt_expr_type(engine, session, row, expr) } else { Ok(None) }
+}
+
+pub(super) fn check_clr_assignment(source: &cassql_types::ClrUdtType, target: &str,
+    target_udt: Option<&cassql_types::ClrUdtType>, column: bool) -> CasResult<()> {
+    if target_udt == Some(source) { return Ok(()); }
+    let base = target.split('(').next().unwrap_or(target).trim();
+    let (number, message) = match base.to_ascii_lowercase().as_str() {
+        "xml" if column => return Err(crate::clr::udt_value_unavailable()),
+        "char" | "varchar" | "nchar" | "nvarchar" | "binary" | "varbinary" if target_udt.is_none() =>
+            (257, format!("Conversão implícita de '{}' para {target} não permitida. Use CONVERT.", source.name)),
+        _ => (206, format!("Tipo '{}' incompatível com {target}.", source.name)),
+    };
+    Err(CasError::Sql { number, message })
+}
+
+pub(crate) fn udt_expr_type(engine: &Engine, session: &SessionState, row: &RowContext<'_>, expr: &Expr) -> CasResult<Option<cassql_types::ClrUdtType>> {
+    if !cassql_catalog::has_clr_types() { return Ok(None); }
+    let bound = |qualifier: Option<&str>, name: &str| {
+        let mut scope = Some(row);
+        while let Some(current) = scope {
+            if let Some(column) = current.columns.iter().find(|column| column.column_name.eq_ignore_ascii_case(name)
+                && qualifier.is_none_or(|q| column.table_alias.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(q)
+                    || a.rsplit_once('.').is_some_and(|(_, name)| name.eq_ignore_ascii_case(q))))) {
+                return column.clr_type.as_deref().cloned();
+            }
+            scope = current.outer;
+        }
+        None
+    };
+    Ok(match expr {
+        Expr::Variable(name) => crate::procedural::clr_var_type(&session.variables, name),
+        Expr::Identifier(name) => bound(None, name),
+        Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
+            if row.resolves_qualified(parts) {
+                bound(Some(&parts[parts.len() - 2]), &parts[parts.len() - 1])
+            } else {
+                let Some(ty) = udt_expr_type(engine, session, row, &udt_receiver(&parts[..parts.len() - 1]))? else { return Ok(None) };
+                let member = crate::clr::udt_member(engine, session, &ty, cassql_platform::clr_host::ClrUdtOp::Get, &parts[parts.len() - 1])?;
+                member.result.1.then_some(ty)
+            }
+        }
+        Expr::Cast { data_type: DataType::Custom(name), .. } | Expr::Convert { data_type: DataType::Custom(name), .. } =>
+            crate::clr::find_udt(engine, session.names_db.as_deref().unwrap_or(&session.current_db), name),
+        Expr::Subquery(query) => scalar_subquery_udt(engine, session, row, query),
+        Expr::Case { when_clauses, else_result, .. } => return branch_udt_type(engine, session, row,
+            when_clauses.iter().map(|(_, expr)| expr).chain(else_result.as_deref())),
+        Expr::Function { name, args, over: None, .. } if name.parts.len() >= 2 => {
+            if let Some((target, op, name, _)) = encoded_udt_member(name, args) {
+                let Some(ty) = udt_target_type(engine, session, row, &target, op)? else { return Ok(None) };
+                let member = crate::clr::udt_member(engine, session, &ty, op, name)?;
+                return Ok(member.result.1.then_some(ty));
+            }
+            let db = name.database().unwrap_or(session.names_db.as_deref().unwrap_or(&session.current_db));
+            let schema = name.schema().unwrap_or("dbo");
+            let return_type = {
+                let cat = engine.catalog.lock().unwrap();
+                cat.get_function_in_db(db, schema, name.name()).map(|f| f.return_type.clone())
+                    .or_else(|| cat.get_clr_aggregate(db, schema, name.name()).map(|a| a.return_type.clone()))
+            };
+            if let Some(return_type) = return_type { return Ok(crate::clr::find_named_udt(engine, db, &return_type)); }
+            let Some(ty) = udt_expr_type(engine, session, row, &udt_receiver(&name.parts[..name.parts.len() - 1]))? else { return Ok(None) };
+            let member = crate::clr::udt_member(engine, session, &ty, cassql_platform::clr_host::ClrUdtOp::Invoke, name.name())?;
+            member.result.1.then_some(ty)
+        }
+        Expr::Function { name, args, .. } if name.parts.len() == 1 => {
+            let (start, count) = match name.name().to_ascii_uppercase().as_str() {
+                "MIN" | "MAX" | "LAG" | "LEAD" | "FIRST_VALUE" | "LAST_VALUE" | "NULLIF" => (0, 1),
+                "ISNULL" => (usize::from(matches!(args.first(), Some(FunctionArg::Expr(Expr::Literal(Literal::Null))))), 1),
+                "IIF" | "CHOOSE" => (1, args.len()),
+                "COALESCE" => (0, args.len()),
+                _ => return Ok(None),
+            };
+            return branch_udt_type(engine, session, row, args.iter().skip(start).take(count).filter_map(|arg| match arg {
+                FunctionArg::Expr(expr) => Some(expr), FunctionArg::Star => None,
+            }));
+        }
+        _ => None,
+    })
+}
+
+pub(super) fn udt_receiver(parts: &[String]) -> Expr {
+    match parts {
+        [name] if name.starts_with('@') => Expr::Variable(name.clone()),
+        [name] => Expr::Identifier(name.clone()),
+        _ => Expr::CompoundIdentifier(parts.to_vec()),
+    }
+}
+
+use cassql_platform::clr_host::{ClrUdtCall, ClrUdtOp};
+
+fn encoded_udt_member<'a>(name: &'a ObjectName, args: &'a [FunctionArg]) -> Option<(Expr, ClrUdtOp, &'a str, &'a [FunctionArg])> {
+    let [prefix, member] = name.parts.as_slice() else { return None };
+    let (FunctionArg::Expr(target), args) = args.split_first()? else { return None };
+    let op = match prefix.strip_prefix('\u{1}')? {
+        "udt:static" => ClrUdtOp::Static, "udt:get" => ClrUdtOp::Get, "udt:call" => ClrUdtOp::Invoke,
+        "udt:set" => ClrUdtOp::Set, "udt:mutate" => ClrUdtOp::Mutate, _ => return None,
+    };
+    Some((target.clone(), op, member, args))
+}
+
+fn udt_target_type(engine: &Engine, session: &SessionState, row: &RowContext<'_>, target: &Expr, op: ClrUdtOp) -> CasResult<Option<cassql_types::ClrUdtType>> {
+    if op == ClrUdtOp::Static {
+        let parts = match target { Expr::Identifier(name) => vec![name.clone()], Expr::CompoundIdentifier(parts) => parts.clone(), _ => return Ok(None) };
+        Ok(crate::clr::find_udt(engine, session.names_db.as_deref().unwrap_or(&session.current_db), &ObjectName::from_parts(parts)))
+    } else { udt_expr_type(engine, session, row, target) }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_udt_member(engine: &Engine, session: &mut SessionState, row: &RowContext<'_>, ctes: &CteMap,
+    overrides: Option<&HashMap<String, SqlValue>>, target: &Expr, op: ClrUdtOp, name: &str, args: &[FunctionArg]) -> CasResult<SqlValue> {
+    let ty = udt_target_type(engine, session, row, target, op)?.ok_or_else(crate::clr::udt_value_unavailable)?;
+    let signature = crate::clr::udt_member(engine, session, &ty, op, name)?;
+    let args = eval_func_args(engine, session, args, row, ctes, overrides)?;
+    let receiver = if op == ClrUdtOp::Static { None } else { Some(eval_expr(engine, session, target, row, ctes, overrides)?) };
+    call_udt_member(engine, session, &ty, op, name, signature, receiver, args)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn call_udt_member(engine: &Engine, session: &SessionState, ty: &cassql_types::ClrUdtType, op: ClrUdtOp, name: &str,
+    signature: cassql_platform::clr_host::ClrUdtMember, receiver: Option<SqlValue>, args: Vec<SqlValue>) -> CasResult<SqlValue> {
+    let values = udt_arguments(engine, session, ty, &signature, receiver, args)?;
+    let mut rows = udt_member_rows(engine, session, ty, op, name, &signature, &[values])?;
+    rows.pop().ok_or_else(crate::clr::udt_value_unavailable)
+}
+
+fn udt_arguments(engine: &Engine, session: &SessionState, ty: &cassql_types::ClrUdtType,
+    signature: &cassql_platform::clr_host::ClrUdtMember, receiver: Option<SqlValue>, args: Vec<SqlValue>) -> CasResult<Vec<SqlValue>> {
+    if args.len() != signature.arguments.len() { return Err(crate::clr::udt_value_unavailable()); }
+    let mut values = receiver.into_iter().collect::<Vec<_>>();
+    for (arg, &(kind, udt)) in args.into_iter().zip(&signature.arguments) {
+        values.push(if udt { crate::clr::coerce_udt(engine, session, ty, arg)? }
+            else { cassql_types::implicit_convert(&arg, &crate::clr::member_sql_type(kind))? });
+    }
+    Ok(values)
+}
+
+fn udt_member_rows(engine: &Engine, session: &SessionState, ty: &cassql_types::ClrUdtType, op: ClrUdtOp, name: &str,
+    signature: &cassql_platform::clr_host::ClrUdtMember, rows: &[Vec<SqlValue>]) -> CasResult<Vec<SqlValue>> {
+    use cassql_platform::clr_host::ClrType;
+    let kinds = (op != ClrUdtOp::Static).then_some(ClrType::Binary).into_iter().chain(signature.arguments.iter().map(|param| param.0)).collect::<Vec<_>>();
+    let (result, udt_result) = signature.result;
+    crate::clr::udt_rows(engine, session, ty, ClrUdtCall { op, member: name, arguments: &kinds, result, udt_result }, rows)
+}
+
+#[allow(clippy::type_complexity)]
+pub(super) fn udt_projection<'a>(engine: &Engine, session: &SessionState, row: &RowContext<'_>, expr: &'a Expr)
+    -> CasResult<Option<(Expr, ClrUdtOp, &'a str, &'a [FunctionArg], cassql_types::ClrUdtType)>> {
+    let (target, op, member, args) = match expr {
+        Expr::CompoundIdentifier(parts) if parts.len() >= 2 && !row.resolves_qualified(parts) =>
+            (udt_receiver(&parts[..parts.len() - 1]), ClrUdtOp::Get, parts[parts.len() - 1].as_str(), &[][..]),
+        Expr::Function { name, args, over: None, .. } if name.parts.len() >= 2 => {
+            if let Some(encoded) = encoded_udt_member(name, args) { encoded }
+            else {
+                let db = name.database().unwrap_or(&session.current_db);
+                let schema = name.schema().unwrap_or("dbo");
+                let cat = engine.catalog.lock().unwrap();
+                if cat.get_function_in_db(db, schema, name.name()).is_some() || cat.get_clr_aggregate(db, schema, name.name()).is_some() { return Ok(None); }
+                (udt_receiver(&name.parts[..name.parts.len() - 1]), ClrUdtOp::Invoke, name.name(), args.as_slice())
+            }
+        }
+        _ => return Ok(None),
+    };
+    let Some(ty) = udt_target_type(engine, session, row, &target, op)? else { return Ok(None) };
+    Ok(Some((target, op, member, args, ty)))
+}
+
+#[allow(clippy::type_complexity)]
+pub(super) fn batch_udt_projection(engine: &Engine, session: &mut SessionState, expr: &Expr, bindings: &[ColumnBinding],
+    block: &mut [(Vec<SqlValue>, HashMap<String, SqlValue>)], ctes: &CteMap, outer: Option<&RowContext<'_>>) -> CasResult<()> {
+    let context = RowContext { columns: bindings.to_vec(), values: Vec::new(), outer };
+    let Some((target, op, name, args, ty)) = udt_projection(engine, session, &context, expr)? else { return Ok(()) };
+    let signature = crate::clr::udt_member(engine, session, &ty, op, name)?;
+    let key = expr_key(expr);
+    let mut rows = Vec::with_capacity(block.len());
+    for (values, overrides) in block.iter() {
+        let context = RowContext { columns: bindings.to_vec(), values: values.clone(), outer };
+        let receiver = if op == ClrUdtOp::Static { None } else { Some(eval_expr(engine, session, &target, &context, ctes, Some(overrides))?) };
+        let args = eval_func_args(engine, session, args, &context, ctes, Some(overrides))?;
+        rows.push(udt_arguments(engine, session, &ty, &signature, receiver, args)?);
+    }
+    let values = udt_member_rows(engine, session, &ty, op, name, &signature, &rows)?;
+    for ((_, overrides), value) in block.iter_mut().zip(values) { overrides.insert(key.clone(), value); }
+    Ok(())
+}
+
+pub(super) fn set_udt_member(engine: &Engine, session: &SessionState, ty: &cassql_types::ClrUdtType, name: &str, receiver: SqlValue, value: SqlValue) -> CasResult<SqlValue> {
+    let signature = crate::clr::udt_member(engine, session, ty, ClrUdtOp::Set, name)?;
+    call_udt_member(engine, session, ty, ClrUdtOp::Set, name, signature, Some(receiver), vec![value])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn udt_conversion(engine: &Engine, session: &SessionState, row: &RowContext<'_>, data_type: &DataType,
+    inner: &Expr, target: &SqlType, value: &SqlValue, style: Option<i32>) -> CasResult<Option<CasResult<SqlValue>>> {
+    let qualified = |ty: &cassql_types::ClrUdtType| format!("{}.{}.{}", ty.database, ty.schema, ty.name);
+    let denied = |from: String, to: String| CasError::Sql { number: 529, message: format!(
+        "Explicit conversion from data type {from} to {to} is not allowed.") };
+    if let DataType::Custom(name) = data_type {
+        if let Some(udt) = crate::clr::find_udt(engine, session.names_db.as_deref().unwrap_or(&session.current_db), name) {
+            if let Some(from) = udt_expr_type(engine, session, row, inner)? {
+                if from != udt { return Ok(Some(Err(denied(qualified(&from), qualified(&udt))))); }
+            } else {
+                let from = match inner {
+                    Expr::Variable(name) => procedural::exact_var_type(&session.variables, name),
+                    Expr::Literal(Literal::Null) => None,
+                    _ => crate::query::infer_known_col_type(inner, &[], &[]),
+                }.or_else(|| (!value.is_null()).then(|| value.sql_type()));
+                if let Some(from) = from.filter(|from| !matches!(from,
+                    SqlType::Char { .. } | SqlType::VarChar { .. } | SqlType::NChar { .. } | SqlType::NVarChar { .. }
+                    | SqlType::Binary { .. } | SqlType::VarBinary { .. })) {
+                    return Ok(Some(Err(denied(sql_type_to_string(&from), qualified(&udt)))));
+                }
+            }
+            return Ok(Some(if style.unwrap_or(0) == 0 { crate::clr::coerce_udt(engine, session, &udt, value.clone()) }
+                else { Err(crate::clr::udt_value_unavailable()) }));
+        }
+    }
+    let Some(udt) = udt_expr_type(engine, session, row, inner)? else { return Ok(None) };
+    Ok(Some((|| {
+        crate::clr::authorize_type(engine, session, &udt)?;
+        if !matches!(data_type, DataType::Binary(_) | DataType::VarBinary(_) | DataType::Char(_) | DataType::Varchar(_)
+            | DataType::NChar(_) | DataType::NVarchar(_) | DataType::Xml) {
+            return Err(denied(qualified(&udt), data_type_to_string(data_type)));
+        }
+        if style.unwrap_or(0) != 0 { return Err(crate::clr::udt_value_unavailable()); }
+        match target {
+            SqlType::Binary { len } | SqlType::VarBinary { max: Some(len) } => {
+                if let SqlValue::Bytes(bytes) = value {
+                    if *len < bytes.len() {
+                        return Err(CasError::Sql { number: 9801, message: format!("A conversão de {} para binário truncaria o valor.", qualified(&udt)) });
+                    }
+                    if *len > bytes.len() && matches!(target, SqlType::Binary { .. }) {
+                        return Err(CasError::Sql { number: 6207, message: format!("A conversão de {} para binário de tamanho fixo preencheria o valor.", qualified(&udt)) });
+                    }
+                }
+                cast(value, target)
+            }
+            SqlType::VarBinary { max: None } => cast(value, target),
+            SqlType::Char { .. } | SqlType::VarChar { .. } | SqlType::NChar { .. } | SqlType::NVarChar { .. } => {
+                use cassql_platform::clr_host::{ClrType, ClrUdtCall, ClrUdtOp};
+                if value.is_null() { return Ok(SqlValue::Null); }
+                let value = crate::clr::udt_value(engine, session, &udt, ClrUdtCall {
+                    op: ClrUdtOp::Text, member: "", arguments: &[ClrType::Binary], result: ClrType::Text, udt_result: false,
+                }, value.clone())?;
+                cast(&value, target)
+            }
+            _ => Err(crate::clr::udt_value_unavailable()),
+        }
+    })()))
 }
 
 #[inline(never)]
@@ -2111,12 +2779,17 @@ fn eval_variable(engine: &Engine, session: &SessionState, name: &str) -> CasResu
 }
 
 fn eval_quantified_compare(
-    lv: &SqlValue,
+    engine: &Engine,
+    session: &SessionState,
+    (lv, ty): (SqlValue, Option<&cassql_types::ClrUdtType>),
     op: BinOp,
     quantifier: Quantifier,
     rs: &ResultSet,
     collation: Collation,
 ) -> CasResult<SqlValue> {
+    let right = match rs.columns.first().map(|col| &col.sql_type) { Some(SqlType::ClrUdt(ty)) => Some(ty.as_ref()), _ => None };
+    if let Some(ty) = ty.or(right).filter(|ty| !ty.byte_ordered) { return Err(udt_comparison_error(ty, op)); }
+    if ty.zip(right).is_some_and(|(left, right)| left != right) { return Err(udt_mismatch()); }
     let is_all = matches!(quantifier, Quantifier::All);
     if rs.rows.is_empty() {
         return Ok(SqlValue::Bool(is_all));
@@ -2124,6 +2797,8 @@ fn eval_quantified_compare(
     let mut has_unknown = false;
     for r in &rs.rows {
         let rv = r.first().cloned().unwrap_or(SqlValue::Null);
+        let (left, rv) = udt_comparison(engine, session, op, (lv.clone(), ty), (rv, right))?;
+        let lv = &left;
         let cmp_res = match op {
             BinOp::Eq => sql_eq(lv, &rv, collation)?,
             BinOp::Ne => sql_ne(lv, &rv, collation)?,
@@ -2241,6 +2916,27 @@ fn promote_branches(branches: &[&Expr], v: SqlValue) -> CasResult<SqlValue> {
     }
 }
 
+fn branch_udt_type<'a>(engine: &Engine, session: &SessionState, row: &RowContext<'_>, branches: impl Iterator<Item = &'a Expr>)
+    -> CasResult<Option<cassql_types::ClrUdtType>> {
+    let mut result = None;
+    for expr in branches {
+        if let Some(ty) = udt_expr_type(engine, session, row, expr)? {
+            if result.as_ref().is_some_and(|other| other != &ty) { return Err(udt_mismatch()); }
+            result = Some(ty);
+        }
+    }
+    Ok(result)
+}
+
+fn promote_result(engine: &Engine, session: &SessionState, row: &RowContext<'_>, branches: &[&Expr],
+    selected: Option<&Expr>, value: SqlValue) -> CasResult<SqlValue> {
+    if let Some(ty) = branch_udt_type(engine, session, row, branches.iter().copied())? {
+        if value.is_null() || matches!(selected, Some(expr) if udt_expr_type(engine, session, row, expr)?.is_some()) { return Ok(value); }
+        return crate::clr::coerce_udt(engine, session, &ty, value);
+    }
+    promote_branches(branches, value)
+}
+
 fn extract_collation(expr: &Expr) -> Option<Collation> {
     if let Expr::Collate { collation, .. } = expr {
         Collation::from_name(collation)
@@ -2258,8 +2954,32 @@ fn eval_function_expr(
     ctes: &CteMap,
     overrides: Option<&HashMap<String, SqlValue>>,
 ) -> CasResult<SqlValue> {
+    if let Some((target, op, member, args)) = encoded_udt_member(name, args) {
+        return eval_udt_member(engine, session, row, ctes, overrides, &target, op, member, args);
+    }
+    if name.parts.len() >= 2 {
+        let db = name.database().unwrap_or(&session.current_db);
+        let schema = name.schema().unwrap_or("dbo");
+        let function_exists = {
+            let cat = engine.catalog.lock().unwrap();
+            cat.get_function_in_db(db, schema, name.name()).is_some() || cat.get_clr_aggregate(db, schema, name.name()).is_some()
+        };
+        if !function_exists {
+            let target = udt_receiver(&name.parts[..name.parts.len() - 1]);
+            if udt_expr_type(engine, session, row, &target)?.is_some() {
+                return eval_udt_member(engine, session, row, ctes, overrides, &target, ClrUdtOp::Invoke, name.name(), args);
+            }
+        }
+    }
     let fname = name.name();
     let upper = fname.to_ascii_uppercase();
+    if name.parts.len() == 1 && upper == "GET_TRANSMISSION_STATUS" {
+        let values = eval_func_args(engine, session, args, row, ctes, overrides)?;
+        let [handle] = values.as_slice() else {
+            return Err(CasError::Sql { number: 174, message: "GET_TRANSMISSION_STATUS requer um argumento.".into() });
+        };
+        return crate::broker::transmission_status(engine, session, handle);
+    }
 
     // CAT2: `WHERE CURRENT OF c` (parser => CURRENT_OF('c')): verdadeiro só na linha da tabela alvo que casa com a linha
     // corrente do cursor. ponytail: identidade por valores das colunas em comum (sem chave física); com linhas duplicadas
@@ -2287,6 +3007,44 @@ fn eval_function_expr(
     }
 
     // 1. Short-circuiting conditional built-ins
+    if name.parts.len() == 1 && matches!(upper.as_str(), "ISNULL" | "NULLIF" | "CHOOSE") {
+        let expressions: Vec<_> = args.iter().filter_map(|arg| match arg { FunctionArg::Expr(expr) => Some(expr), _ => None }).collect();
+        if expressions.len() == args.len() && expressions.len() >= 2 {
+            let branches = match upper.as_str() {
+                "CHOOSE" => &expressions[1..],
+                "ISNULL" if matches!(expressions[0], Expr::Literal(Literal::Null)) => &expressions[1..2],
+                _ => &expressions[..1],
+            };
+            let result_type = branch_udt_type(engine, session, row, branches.iter().copied())?;
+            let rhs_type = if upper == "NULLIF" { udt_expr_type(engine, session, row, expressions[1])? } else { None };
+            if let Some(ty) = result_type.as_ref().or(rhs_type.as_ref()) {
+                let first = eval_expr(engine, session, expressions[0], row, ctes, overrides)?;
+                let selected = match upper.as_str() {
+                    "NULLIF" if expressions.len() == 2 => {
+                        let second = eval_expr(engine, session, expressions[1], row, ctes, overrides)?;
+                        let (left, right) = udt_comparison(engine, session, BinOp::Eq, (first.clone(), result_type.as_ref()), (second, rhs_type.as_ref()))?;
+                        return if sql_eq(&left, &right, session.collation)? == SqlBool::True { Ok(SqlValue::Null) } else { Ok(first) };
+                    }
+                    "ISNULL" if expressions.len() == 2 => {
+                        if !first.is_null() { return Ok(first); }
+                        Some(expressions[1])
+                    }
+                    "CHOOSE" => {
+                        if first.is_null() { return Ok(SqlValue::Null); }
+                        usize::try_from(first.to_i64()?).ok().filter(|&index| index != 0).and_then(|index| expressions.get(index)).copied()
+                    }
+                    _ => return Err(CasError::Sql { number: 174, message: format!("Quantidade inválida de argumentos para {upper}.") }),
+                };
+                let Some(expr) = selected else { return Ok(SqlValue::Null) };
+                let value = eval_expr(engine, session, expr, row, ctes, overrides)?;
+                return match udt_expr_type(engine, session, row, expr)? {
+                    Some(from) if &from != ty => Err(udt_mismatch()),
+                    Some(_) => Ok(value),
+                    None => crate::clr::coerce_udt(engine, session, ty, value),
+                };
+            }
+        }
+    }
     if name.parts.len() == 1 && upper == "IIF" {
         if args.len() != 3 {
             return Err(CasError::Sql {
@@ -2307,7 +3065,7 @@ fn eval_function_expr(
         return match branch {
             FunctionArg::Expr(e) => {
                 let v = eval_expr(engine, session, e, row, ctes, overrides)?;
-                promote_branches(&both, v)
+                promote_result(engine, session, row, &both, Some(e), v)
             }
             _ => Err(CasError::Invalid("IIF does not accept '*'".into())),
         };
@@ -2322,7 +3080,7 @@ fn eval_function_expr(
             if let FunctionArg::Expr(e) = a {
                 let v = eval_expr(engine, session, e, row, ctes, overrides)?;
                 if !v.is_null() {
-                    return promote_branches(&all, v);
+                    return promote_result(engine, session, row, &all, Some(e), v);
                 }
             }
         }
@@ -2459,6 +3217,29 @@ fn eval_function_expr(
                     .unwrap_or(SqlValue::Null));
             }
             // Hook for the designer/SMO: real answers from the catalog (cassql-funcs only has constants).
+            "ASSEMBLYPROPERTY" => {
+                let values = eval_func_args(engine, session, args, row, ctes, overrides)?;
+                return crate::clr::property(engine, session, &values);
+            }
+            "INDEXPROPERTY" => {
+                let values = eval_func_args(engine, session, args, row, ctes, overrides)?;
+                if let [id, index, property] = values.as_slice() {
+                    if !id.is_null() && !index.is_null() && property.to_string_repr().trim().eq_ignore_ascii_case("IsDisabled") {
+                        let name = index.to_string_repr();
+                        let (schema, table, disabled) = {
+                            let cat = engine.catalog.lock().unwrap();
+                            let id = i32::try_from(id.to_i64()?).ok();
+                            let Some((schema, table)) = id.and_then(|id| cat.get_object_name(&session.current_db, id)) else { return Ok(SqlValue::Null); };
+                            let Some(index) = cat.get_index(&session.current_db, &schema, &table, &name) else { return Ok(SqlValue::Null); };
+                            (schema, table, index.is_disabled)
+                        };
+                        return Ok(if crate::sec::metadata_visible(engine, session, &session.current_db, &schema, &table) {
+                            SqlValue::I32(i32::from(disabled))
+                        } else { SqlValue::Null });
+                    }
+                }
+                return eval_function(&upper, &values, &build_func_context(engine, session));
+            }
             "OBJECTPROPERTY" | "OBJECTPROPERTYEX" | "COLUMNPROPERTY" => {
                 let eval_args = eval_func_args(engine, session, args, row, ctes, overrides)?;
                 let is_col = upper == "COLUMNPROPERTY";
@@ -2506,8 +3287,15 @@ fn eval_function_expr(
                         let code_of = |d: &str, sc: &str, n: &str| -> Option<String> {
                             if cat.get_table_in_db(d, sc, n).is_some() { return Some("U".into()); }
                             if cat.get_view_in_db(d, sc, n).is_some() { return Some("V".into()); }
-                            if cat.get_procedure_in_db(d, sc, n).is_some() { return Some("P".into()); }
-                            if let Some(f) = cat.get_function_in_db(d, sc, n) { return Some(f.kind.sql_type_code().into()); }
+                            if let Some(p) = cat.get_procedure_in_db(d, sc, n) { return Some(if p.external.is_some() { "PC" } else { "P" }.into()); }
+                            if let Some(f) = cat.get_function_in_db(d, sc, n) {
+                                let code = match (f.external.is_some(), f.kind) {
+                                    (true, cassql_catalog::FunctionKind::Scalar) => "FS", (true, _) => "FT", (false, kind) => kind.sql_type_code(),
+                                };
+                                return Some(code.into());
+                            }
+                            if let Some(t) = cat.get_trigger_in_db(d, sc, n) { return Some(if t.external.is_some() { "TA" } else { "TR" }.into()); }
+                            if cat.get_clr_aggregate(d, sc, n).is_some() { return Some("AF".into()); }
                             None
                         };
                         let mut code = code_of(&session.current_db, &sch, &nm);
@@ -2655,6 +3443,16 @@ fn eval_function_expr(
                         SqlValue::I16(len as i16)
                     })
                     .unwrap_or(SqlValue::Null));
+            }
+            "TYPE_ID" => {
+                let eval_args = eval_func_args(engine, session, args, row, ctes, overrides)?;
+                let system = eval_function(&upper, &eval_args, &build_func_context(engine, session))?;
+                return Ok(match (system, eval_args.first()) {
+                    (SqlValue::Null, Some(name)) if !name.is_null() => {
+                        crate::sec::user_type_id(engine, session, &name.to_string_repr()).map_or(SqlValue::Null, SqlValue::I32)
+                    }
+                    (system, _) => system,
+                });
             }
             // TYP: funcoes que leem catalogo/sessao (cassql-funcs so tem o que e puro).
             "IDENT_SEED" | "IDENT_INCR" | "IDENT_CURRENT" | "INDEX_COL" | "OBJECT_DEFINITION" | "SESSION_CONTEXT" => {
@@ -2850,7 +3648,7 @@ fn eval_function_expr(
             "CONNECTIONPROPERTY" if name.parts.len() == 1 => {
                 let eval_args = eval_func_args(engine, session, args, row, ctes, overrides)?;
                 if let [value] = eval_args.as_slice() {
-                    if cassql_core::det::current().is_some() {
+                    if crate::replica_read(session) {
                         return Ok(SqlValue::Null);
                     }
                     let property = value.to_string_repr().trim().to_ascii_lowercase();
@@ -2950,20 +3748,44 @@ fn eval_function_expr(
                 let access = exists && crate::sec::check_foreign_db(engine, session, &db_name).is_ok();
                 return Ok(SqlValue::I32(if access { 1 } else { 0 }));
             }
-            // ponytail: o valor nao carrega o tipo SQL; so literais N'..' e REPLICATE de literal sao
-            // tratados aqui (DATALENGTH em bytes UTF-16; REPLICATE limitado a 8000/4000 sem tipo max).
+            "DATALENGTH" if !(cassql_core::det::is_active() && !cassql_core::det::is_raft_sql_v2()) => {
+                if let [FunctionArg::Expr(input)] = args {
+                    if unicode_expr(engine, session, row, ctes, input) == UnicodeText::Max {
+                        let val = eval_expr(engine, session, input, row, ctes, overrides)?;
+                        return match val {
+                            SqlValue::String(s) => Ok(SqlValue::I64((cassql_types::convert::utf16_len(&s) * 2) as i64)),
+                            other => eval_function("DATALENGTH", &[other], &build_func_context(engine, session)),
+                        };
+                    }
+                    if let Expr::Literal(Literal::NString(s)) = input {
+                        return Ok(SqlValue::I32((s.encode_utf16().count() * 2) as i32));
+                    }
+                }
+            }
             "DATALENGTH" if args.len() == 1 && matches!(&args[0], FunctionArg::Expr(Expr::Literal(Literal::NString(_)))) => {
                 if let FunctionArg::Expr(Expr::Literal(Literal::NString(s))) = &args[0] {
                     return Ok(SqlValue::I32((s.encode_utf16().count() * 2) as i32));
                 }
             }
-            "REPLICATE" if args.len() == 2 && matches!(&args[0], FunctionArg::Expr(Expr::Literal(Literal::String(_) | Literal::NString(_)))) => {
+            "REPLICATE" if matches!(args, [FunctionArg::Expr(_), _]) => {
+                let FunctionArg::Expr(input) = &args[0] else { unreachable!() };
                 let eval_args = eval_func_args(engine, session, args, row, ctes, overrides)?;
+                let may_exceed = match eval_args.as_slice() {
+                    [SqlValue::String(s), count] if !s.is_empty() && !count.is_null() =>
+                        count.to_i64()? > (4000 / s.len()) as i64,
+                    _ => false,
+                };
+                if may_exceed && unicode_expr(engine, session, row, ctes, input) == UnicodeText::Bounded {
+                    return cassql_funcs::string_funcs::replicate_bounded_unicode(&eval_args);
+                }
                 let fctx = build_func_context(engine, session);
                 let v = eval_function("REPLICATE", &eval_args, &fctx)?;
-                let cap = if matches!(&args[0], FunctionArg::Expr(Expr::Literal(Literal::NString(_)))) { 4000 } else { 8000 };
                 return Ok(match v {
-                    SqlValue::String(s) if s.chars().count() > cap => SqlValue::String(s.chars().take(cap).collect()),
+                    SqlValue::String(mut s) if matches!(input, Expr::Literal(Literal::String(_))) && s.len() > 8000 => {
+                        let end = if s.as_bytes()[..8000].is_ascii() { 8000 } else { s.char_indices().nth(8000).map_or(s.len(), |(end, _)| end) };
+                        s.truncate(end);
+                        SqlValue::String(s)
+                    }
                     other => other,
                 });
             }
@@ -3009,9 +3831,19 @@ fn eval_function_expr(
                     eval_args[i] = SqlValue::String(procedural::DEFAULT_ARG_MARK.to_string());
                 }
             }
-            crate::sec::check_foreign_object(engine, session, (&udf.database, &udf.schema, &udf.name), cassql_auth::Permission::Execute)?;
-            return crate::sec::in_module(engine, session, &udf.database, &udf.definition_sql, |s| {
-                procedural::exec_scalar_udf(engine, s, &udf, &eval_args)
+            let object = (udf.database.as_str(), udf.schema.as_str(), udf.name.as_str());
+            if udf.external.is_some() {
+                crate::clr::local_only()?;
+                crate::sec::authorize_clr_call(engine, session, object, cassql_auth::Permission::Execute)?;
+            } else {
+                crate::sec::check_foreign_object(engine, session, object, cassql_auth::Permission::Execute)?;
+            }
+            let written = |i| match args.get(i) { Some(FunctionArg::Expr(e)) => Some(e), _ => None };
+            crate::clr::check_argument_types(engine, session, row, (0..args.len()).map(written), &udf.database, &udf.params)?;
+            return procedural::with_table_args(engine, session, &udf, written, &eval_args, |session| {
+                crate::sec::in_module(engine, session, &udf.database, &udf.definition_sql, |s| {
+                    procedural::exec_scalar_udf(engine, s, &udf, &eval_args)
+                })
             });
         }
     }

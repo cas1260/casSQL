@@ -1529,6 +1529,7 @@ fn v_stmt(s: &Statement, v: &mut dyn Vis) {
             v_expr(on, v);
         }
         Statement::TruncateTable { table } => v.table(table),
+        Statement::Broker(command) => v_broker(command, v),
         Statement::Block(b) => b.iter().for_each(|x| v_stmt(x, v)),
         Statement::If { condition, then_branch, else_branch } => {
             v_expr(condition, v);
@@ -1544,6 +1545,16 @@ fn v_stmt(s: &Statement, v: &mut dyn Vis) {
         Statement::TryCatch { try_body, catch_body } => {
             try_body.iter().chain(catch_body.iter()).for_each(|x| v_stmt(x, v));
         }
+        _ => {}
+    }
+}
+
+fn v_broker(command: &BrokerStmt, v: &mut dyn Vis) {
+    match command {
+        BrokerStmt::CreateQueue { name, .. } | BrokerStmt::AlterQueue { name, .. } | BrokerStmt::DropQueue { name } => v.table(name),
+        BrokerStmt::CreateService { queue, .. } | BrokerStmt::AlterService { queue: Some(queue), .. }
+        | BrokerStmt::Receive { queue, .. } | BrokerStmt::GetConversationGroup { queue, .. } => v.table(queue),
+        BrokerStmt::WaitFor { statement, .. } => v_broker(statement, v),
         _ => {}
     }
 }
@@ -3195,6 +3206,43 @@ fn stmt_name(s: &Statement) -> &'static str {
     use Statement as S;
     match s {
         S::Query(_) => "SELECT",
+        S::Broker(command) => match command {
+            BrokerStmt::Endpoint { change, .. } => match change {
+                cassql_sql_parser::BrokerDdl::Create { .. } => "CREATE ENDPOINT",
+                cassql_sql_parser::BrokerDdl::Alter(_) => "ALTER ENDPOINT",
+                cassql_sql_parser::BrokerDdl::Drop => "DROP ENDPOINT",
+            },
+            BrokerStmt::Route { change, .. } => match change {
+                cassql_sql_parser::BrokerDdl::Create { .. } => "CREATE ROUTE",
+                cassql_sql_parser::BrokerDdl::Alter(_) => "ALTER ROUTE",
+                cassql_sql_parser::BrokerDdl::Drop => "DROP ROUTE",
+            },
+            BrokerStmt::RemoteBinding { change, .. } => match change {
+                cassql_sql_parser::BrokerDdl::Create { .. } => "CREATE REMOTE SERVICE BINDING",
+                cassql_sql_parser::BrokerDdl::Alter(_) => "ALTER REMOTE SERVICE BINDING",
+                cassql_sql_parser::BrokerDdl::Drop => "DROP REMOTE SERVICE BINDING",
+            },
+            BrokerStmt::CreateMessageType { .. } => "CREATE MESSAGE TYPE",
+            BrokerStmt::AlterMessageType { .. } => "ALTER MESSAGE TYPE",
+            BrokerStmt::DropMessageType { .. } => "DROP MESSAGE TYPE",
+            BrokerStmt::CreateContract { .. } => "CREATE CONTRACT",
+            BrokerStmt::DropContract { .. } => "DROP CONTRACT",
+            BrokerStmt::CreateQueue { .. } => "CREATE QUEUE",
+            BrokerStmt::AlterQueue { .. } => "ALTER QUEUE",
+            BrokerStmt::DropQueue { .. } => "DROP QUEUE",
+            BrokerStmt::CreateService { .. } => "CREATE SERVICE",
+            BrokerStmt::AlterService { .. } => "ALTER SERVICE",
+            BrokerStmt::DropService { .. } => "DROP SERVICE",
+            BrokerStmt::BeginDialog { .. } => "BEGIN DIALOG",
+            BrokerStmt::BeginConversationTimer { .. } => "BEGIN CONVERSATION TIMER",
+            BrokerStmt::Send { .. } => "SEND",
+            BrokerStmt::EndConversation { .. } => "END CONVERSATION",
+            BrokerStmt::Receive { .. } => "RECEIVE",
+            BrokerStmt::GetConversationGroup { .. } => "GET CONVERSATION GROUP",
+            BrokerStmt::MoveConversation { .. } => "MOVE CONVERSATION",
+            BrokerStmt::WaitFor { .. } => "WAITFOR",
+        },
+        S::Clr(_) => "CLR",
         S::Insert { .. } => "INSERT",
         S::Update { .. } => "UPDATE",
         S::Delete { .. } => "DELETE",

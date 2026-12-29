@@ -53,7 +53,7 @@ impl RecoveryEngine {
 
         for rec in records {
             match &rec.rtype {
-                WalRecordType::Checkpoint => {
+                WalRecordType::Checkpoint | WalRecordType::PartialCut => {
                     last_checkpoint_lsn = Some(
                         last_checkpoint_lsn.map_or(rec.lsn, |prev| prev.max(rec.lsn)),
                     );

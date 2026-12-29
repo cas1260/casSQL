@@ -19,6 +19,7 @@ if (string.IsNullOrEmpty(senha))
 
 string host = destino.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 ? $"[{destino.Address}]" : destino.Address.ToString();
 string servidor = $"tcp:{host},{destino.Port}";
+int falhas = 0;
 try
 {
     var sql = new SqlConnectionStringBuilder
@@ -30,6 +31,8 @@ try
     await Verificar(() => new SqlConnection(sql.ConnectionString), "SqlClient 8.0.0", "@valor");
     ExecuteSql(sql.ConnectionString);
     SqlConnection.ClearAllPools();
+    falhas += BrokerELedger(() => new SqlConnection(sql.ConnectionString), "SqlClient 8.0.0", completo: true);
+    SqlConnection.ClearAllPools();
 
     foreach (int versao in new[] { 17, 18 })
     {
@@ -40,8 +43,9 @@ try
             ["Encrypt"] = "no", ["TrustServerCertificate"] = "yes",
         };
         await Verificar(() => new OdbcConnection(odbc.ConnectionString), $"ODBC {versao}", "?");
+        falhas += BrokerELedger(() => new OdbcConnection(odbc.ConnectionString), $"ODBC {versao}", completo: false);
     }
-    return 0;
+    return falhas == 0 ? 0 : 1;
 }
 catch (Exception erro)
 {
@@ -175,6 +179,160 @@ static void Parametro(DbConnection conexao, string marcador, int valor)
     comando.Parameters.Add(parametro);
     Conferir(Convert.ToInt32(comando.ExecuteScalar()) == valor, "Parâmetro devolveu valor incorreto");
 }
+
+// Os dois recursos não valem em tempdb: cada driver usa um banco descartável.
+int BrokerELedger(Func<DbConnection> conectar, string nome, bool completo)
+{
+    string banco = $"drv_{Guid.NewGuid():N}";
+    int erros = 0;
+    using var conexao = conectar();
+    conexao.Open();
+    Linhas(conexao, $"CREATE DATABASE {banco}");
+    try
+    {
+        Linhas(conexao, $"USE {banco}");
+        foreach (var (recurso, teste) in new (string, Action<DbConnection, bool>)[] { ("Service Broker", Broker), ("Ledger", Ledger) })
+        {
+            try
+            {
+                teste(conexao, completo);
+                Console.WriteLine($"{nome}: {recurso} aprovado");
+            }
+            catch (Exception erro)
+            {
+                erros++;
+                Console.Error.WriteLine($"{nome}: {recurso} FALHOU: {erro.Message.Replace(senha, "[oculto]", StringComparison.Ordinal)}");
+            }
+        }
+    }
+    finally
+    {
+        // Conexão nova: a do teste pode ter ficado inutilizável.
+        conexao.Close();
+        SqlConnection.ClearAllPools();
+        using var limpeza = conectar();
+        limpeza.Open();
+        Linhas(limpeza, "USE master");
+        Linhas(limpeza, $"DROP DATABASE {banco}");
+    }
+    return erros;
+}
+
+static void Broker(DbConnection c, bool completo)
+{
+    foreach (var ddl in new[]
+    {
+        "CREATE MESSAGE TYPE [//drv/Texto] VALIDATION = NONE",
+        "CREATE CONTRACT [//drv/Contrato] ([//drv/Texto] SENT BY INITIATOR)",
+        "CREATE QUEUE dbo.FilaDestino",
+        "CREATE QUEUE dbo.FilaOrigem",
+        "CREATE SERVICE [//drv/Origem] ON QUEUE dbo.FilaOrigem",
+        "CREATE SERVICE [//drv/Destino] ON QUEUE dbo.FilaDestino ([//drv/Contrato])",
+    })
+        Linhas(c, ddl);
+
+    const string texto = "Ação: coração, maçã e pingüim às três";
+    Linhas(c, """
+        DECLARE @h uniqueidentifier;
+        BEGIN DIALOG @h FROM SERVICE [//drv/Origem] TO SERVICE '//drv/Destino'
+            ON CONTRACT [//drv/Contrato] WITH ENCRYPTION = OFF;
+        SEND ON CONVERSATION @h MESSAGE TYPE [//drv/Texto] (@p0);
+        """, texto);
+
+    const string receber = "WAITFOR (RECEIVE TOP (1) conversation_handle, message_sequence_number, message_body FROM dbo.FilaDestino), TIMEOUT ";
+    var recebidas = Linhas(c, receber + "3000");
+    Conferir(recebidas is [[Guid h, long and 0, byte[] corpo]] && h != Guid.Empty && System.Text.Encoding.Unicode.GetString(corpo) == texto,
+        $"RECEIVE devolveu {Descrever(recebidas)}");
+
+    var relogio = System.Diagnostics.Stopwatch.StartNew();
+    var vazio = Linhas(c, receber + "1000");
+    Conferir(vazio.Count == 0 && relogio.ElapsedMilliseconds is >= 900 and < 4000,
+        $"WAITFOR vazio: {vazio.Count} linhas em {relogio.ElapsedMilliseconds} ms");
+
+    if (!completo)
+        return;
+    using var espera = c.CreateCommand();
+    espera.CommandText = receber + "30000";
+    espera.CommandTimeout = 40;
+    relogio.Restart();
+    var emExecucao = Task.Run(() => { using var r = espera.ExecuteReader(); while (r.Read()) { } });
+    Conferir(!emExecucao.Wait(500), "WAITFOR longo não ficou em execução");
+    espera.Cancel();
+    bool interrompido = false;
+    try { emExecucao.GetAwaiter().GetResult(); }
+    catch (DbException) { interrompido = true; }
+    Conferir(interrompido && relogio.Elapsed < TimeSpan.FromSeconds(7), $"cancelamento do WAITFOR: {relogio.ElapsedMilliseconds} ms, exceção={interrompido}");
+    Conferir(Linhas(c, "SELECT @p0", 5) is [[5]], "conexão inutilizável após cancelar o WAITFOR");
+}
+
+static void Ledger(DbConnection c, bool completo)
+{
+    Linhas(c, "CREATE TABLE dbo.contas (id int NOT NULL PRIMARY KEY, saldo decimal(12,2) NOT NULL) WITH (LEDGER = ON (LEDGER_VIEW = dbo.contas_livro))");
+    Linhas(c, "INSERT INTO dbo.contas (id, saldo) VALUES (@p0, @p1)", 1, 100.00m);
+    var esperado = new List<string> { "INSERT 1 100" };
+    if (completo)
+    {
+        Linhas(c, "INSERT INTO dbo.contas (id, saldo) VALUES (@p0, @p1)", 2, 50.00m);
+        Linhas(c, "UPDATE dbo.contas SET saldo = @p0 WHERE id = @p1", 80.00m, 1);
+        Linhas(c, "DELETE FROM dbo.contas WHERE id = @p0", 2);
+        esperado.AddRange(["INSERT 2 50", "DELETE 1 100", "INSERT 1 80", "DELETE 2 50"]);
+    }
+    var livro = Linhas(c, "SELECT ledger_operation_type_desc, id, saldo FROM dbo.contas_livro")
+        .Select(l => FormattableString.Invariant($"{l[0]} {l[1]} {(decimal)l[2]:0.##}")).Order().ToList();
+    Conferir(livro.SequenceEqual(esperado.Order()), $"visão do Ledger: {string.Join("; ", livro)}");
+
+    var gerado = Linhas(c, "EXEC sys.sp_generate_database_ledger_digest");
+    Conferir(gerado is [[string _, ..]], $"digest não veio como texto: {Descrever(gerado)}");
+    var digest = (string)gerado[0][0];
+    var verificado = Linhas(c, "EXEC sys.sp_verify_database_ledger @p0", digest);
+    Conferir(verificado.Count == 1, $"verificação devolveu {Descrever(verificado)}");
+
+    // Um digest com o resumo trocado precisa ser acusado.
+    var falso = System.Text.RegularExpressions.Regex.Replace(digest, "(\"hash\"\\s*:\\s*\"(?:0x)?)([0-9A-Fa-f])",
+        m => m.Groups[1].Value + (m.Groups[2].Value == "0" ? "1" : "0"));
+    Conferir(falso != digest, $"campo hash não encontrado no digest: {digest}");
+    bool acusou = false;
+    try { Linhas(c, "EXEC sys.sp_verify_database_ledger @p0", falso); }
+    catch (InvalidOperationException erro) when (erro.InnerException is DbException) { acusou = true; }
+    Conferir(acusou, "a verificação aceitou um digest alterado");
+}
+
+// Lê todos os resultados (erros tardios do lote aparecem) e diz qual SQL falhou.
+static List<object[]> Linhas(DbConnection conexao, string sql, params object[] valores)
+{
+    using var comando = conexao.CreateCommand();
+    comando.CommandTimeout = 30;
+    comando.CommandText = conexao is OdbcConnection ? System.Text.RegularExpressions.Regex.Replace(sql, @"@p\d", "?") : sql;
+    for (int i = 0; i < valores.Length; i++)
+    {
+        var p = comando.CreateParameter();
+        p.ParameterName = $"@p{i}";
+        p.Value = valores[i];
+        comando.Parameters.Add(p);
+    }
+    try
+    {
+        var linhas = new List<object[]>();
+        using var leitor = comando.ExecuteReader();
+        do
+        {
+            while (leitor.Read())
+            {
+                var linha = new object[leitor.FieldCount];
+                leitor.GetValues(linha);
+                linhas.Add(linha);
+            }
+        } while (leitor.NextResult());
+        return linhas;
+    }
+    catch (DbException erro)
+    {
+        throw new InvalidOperationException($"{erro.Message} | SQL: {sql}", erro);
+    }
+}
+
+static string Descrever(List<object[]> linhas) =>
+    $"{linhas.Count} linhas " + string.Join("; ", linhas.Select(l => string.Join(", ", l.Select(v => $"{v} ({v.GetType().Name})"))));
 
 static void Conferir(bool condicao, string mensagem)
 {

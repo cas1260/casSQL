@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
+pub mod clr_host;
+
 /// Executa somente o binário local configurado, com dados do pedido pelos pipes.
 pub async fn entra_helper<T: serde::de::DeserializeOwned>(
     executable: &Path, request: &impl Serialize, limit: std::time::Duration,
@@ -435,6 +437,7 @@ LimitNOFILE=16384
 TimeoutStopSec=30
 KillSignal=SIGTERM
 NoNewPrivileges=true
+OOMPolicy=continue
 
 [Install]
 WantedBy=multi-user.target

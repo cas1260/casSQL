@@ -1,5 +1,5 @@
 use cassql_catalog::{is_system_view, query_system_view, CatalogManager, ColumnMeta, TableMeta};
-use cassql_core::{CasError, CasResult};
+use cassql_core::{CasError, CasResult, det};
 use cassql_sql_parser::{
     parse_sql, AssignOp, BinOp, DataType, Expr, FunctionArg, GroupByExpr, InsertSource, Join,
     JoinType, Literal, MaxOrLen, ObjectName, OffsetFetch, OrderByExpr, Query, Select, SelectItem,
@@ -31,7 +31,7 @@ impl BoundColumn {
         Self {
             name: meta.name.clone(),
             table_alias,
-            data_type: parse_sql_type(&meta.type_name),
+            data_type: meta.sql_type(parse_sql_type),
             nullable: meta.nullable,
             is_pk: meta.is_pk,
             is_identity: meta.is_identity,
@@ -201,6 +201,7 @@ pub struct BoundDelete {
     pub where_clause: Option<Expr>,
 }
 
+#[allow(clippy::large_enum_variant)]
 /// Top-level bound statement produced by [`Binder::bind_statement`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum BoundStatement {
@@ -223,6 +224,7 @@ pub struct BindContext {
     pub variables: HashMap<String, SqlType>,
     pub outer_tables: Vec<BoundTableRef>,
     pub select_aliases: HashMap<String, SqlType>,
+    pub outer_scope_ends: Vec<usize>,
 }
 
 impl BindContext {
@@ -234,17 +236,25 @@ impl BindContext {
     pub fn child_for_subquery(&self) -> Self {
         let mut outer = self.outer_tables.clone();
         outer.extend(self.tables.clone());
+        let mut outer_scope_ends = self.outer_scope_ends.clone();
+        outer_scope_ends.push(outer.len());
         Self {
             tables: Vec::new(),
             ctes: self.ctes.clone(),
             variables: self.variables.clone(),
             outer_tables: outer,
             select_aliases: HashMap::new(),
+            outer_scope_ends,
         }
     }
 
     pub fn add_table(&mut self, table: BoundTableRef) {
         self.tables.push(table);
+    }
+
+    pub fn push_outer_scope(&mut self, tables: Vec<BoundTableRef>) {
+        self.outer_tables.extend(tables);
+        self.outer_scope_ends.push(self.outer_tables.len());
     }
 
     pub fn add_cte(&mut self, name: impl Into<String>, columns: Vec<BoundColumn>) {
@@ -277,8 +287,10 @@ impl BindContext {
             if let Some(res) = Self::resolve_qualified_in(&self.tables, qual, col_name)? {
                 return Ok(res);
             }
-            if let Some(res) = Self::resolve_qualified_in(&self.outer_tables, qual, col_name)? {
-                return Ok(res);
+            for scope in self.outer_scopes() {
+                if let Some(res) = Self::resolve_qualified_in(scope, qual, col_name)? {
+                    return Ok(res);
+                }
             }
             return Err(sql_error_207(&format!("{}.{}", qual.join("."), col_name)));
         }
@@ -299,18 +311,14 @@ impl BindContext {
         }
 
         // Fallback to outer scope (correlated subquery).
-        let mut outer_matches: Vec<(&BoundTableRef, &BoundColumn)> = Vec::new();
-        for tbl in &self.outer_tables {
-            if let Some(col) = tbl.find_column(col_name) {
-                outer_matches.push((tbl, col));
+        for scope in self.outer_scopes() {
+            let mut found = scope.iter().filter_map(|tbl| tbl.find_column(col_name).map(|col| (tbl, col)));
+            if let Some((tbl, col)) = found.next() {
+                if found.next().is_some() {
+                    return Err(sql_error_209(col_name));
+                }
+                return Ok((col.clone(), tbl.effective_name().to_string()));
             }
-        }
-        if outer_matches.len() == 1 {
-            let (tbl, col) = outer_matches[0];
-            return Ok((col.clone(), tbl.effective_name().to_string()));
-        }
-        if outer_matches.len() > 1 {
-            return Err(sql_error_209(col_name));
         }
 
         // Fallback to SELECT aliases (used during ORDER BY binding).
@@ -332,6 +340,16 @@ impl BindContext {
         }
 
         Err(sql_error_207(col_name))
+    }
+
+    fn outer_scopes(&self) -> impl Iterator<Item = &[BoundTableRef]> {
+        let mut end = self.outer_tables.len();
+        self.outer_scope_ends.iter().rev().copied().chain(std::iter::once(0)).map(move |start| {
+            let start = start.min(end);
+            let scope = &self.outer_tables[start..end];
+            end = start;
+            scope
+        })
     }
 
     fn resolve_qualified_in(
@@ -725,6 +743,9 @@ fn is_aggregate_function_name(name: &str) -> bool {
 pub struct Binder<'a> {
     catalog: &'a CatalogManager,
     current_db: String,
+    view_depth: u8,
+    /// A última dedução passou por algo de tipo desconhecido; `NULL` literal não conta.
+    unknown: std::cell::Cell<bool>,
 }
 
 impl<'a> Binder<'a> {
@@ -732,6 +753,8 @@ impl<'a> Binder<'a> {
         Self {
             catalog,
             current_db: current_db.into(),
+            view_depth: 0,
+            unknown: Default::default(),
         }
     }
 
@@ -923,6 +946,10 @@ impl<'a> Binder<'a> {
                     message: "All queries combined using a UNION, INTERSECT or EXCEPT operator must have an equal number of expressions in their target lists.".to_string(),
                 });
             }
+            for (left, right) in anchor_cols.iter_mut().zip(&right_cols) {
+                left.data_type = merge_result_types(&left.data_type, &right.data_type);
+                left.nullable |= right.nullable;
+            }
             BoundQuery {
                 ctes: Vec::new(),
                 body: BoundSetExpr::SetOperation {
@@ -1056,6 +1083,7 @@ impl<'a> Binder<'a> {
             variables: parent_ctx.variables.clone(),
             outer_tables: parent_ctx.outer_tables.clone(),
             select_aliases: HashMap::new(),
+            outer_scope_ends: parent_ctx.outer_scope_ends.clone(),
         };
 
         // 1. Bind FROM and JOIN clauses.
@@ -1437,9 +1465,12 @@ impl<'a> Binder<'a> {
                     .enumerate()
                     .map(|(i, c)| BoundColumn::from_catalog_meta(c, Some(view.name.clone()), i))
                     .collect()
+            } else if self.view_depth >= 8 {
+                return Err(sql_error_208(&obj.full_name()));
             } else if let Ok(stmts) = parse_sql(&view.definition_sql) {
                 if let Some(Statement::Query(q)) = stmts.first() {
-                    let bq = self.bind_query(q)?;
+                    let binder = Self { catalog: self.catalog, current_db: view.database.clone(), view_depth: self.view_depth + 1, unknown: Default::default() };
+                    let bq = binder.bind_query(q)?;
                     bq.output_columns
                         .into_iter()
                         .enumerate()
@@ -1750,12 +1781,25 @@ impl<'a> Binder<'a> {
     // ------------------------------------------------------------------------
 
     /// Validates all identifier references inside `expr` and infers its SQL Server result [`SqlType`].
+    /// Tipo de coluna calculada: `sql_variant` se alguma parte da expressão não tem tipo conhecido, porque o valor é convertido
+    /// para o tipo deduzido.
+    pub fn infer_computed_type(&self, expr: &Expr, ctx: &BindContext) -> SqlType {
+        self.unknown.set(false);
+        let ty = self.infer_expr_type(expr, ctx).unwrap_or(SqlType::SqlVariant);
+        if self.unknown.get() { SqlType::SqlVariant } else { ty }
+    }
+
+    fn note_unknown(&self, ty: SqlType) -> SqlType {
+        if ty == SqlType::SqlVariant { self.unknown.set(true); }
+        ty
+    }
+
     pub fn infer_expr_type(&self, expr: &Expr, ctx: &BindContext) -> CasResult<SqlType> {
         match expr {
             Expr::Literal(lit) => Ok(infer_literal_type(lit)),
             Expr::Identifier(name) => {
                 let (col, _) = ctx.resolve_column(None, name)?;
-                Ok(col.data_type)
+                Ok(self.note_unknown(col.data_type))
             }
             Expr::CompoundIdentifier(parts) => {
                 if parts.is_empty() {
@@ -1768,7 +1812,7 @@ impl<'a> Binder<'a> {
                 let qual = &parts[..parts.len() - 1];
                 let col_name = &parts[parts.len() - 1];
                 let (col, _) = ctx.resolve_column(Some(qual), col_name)?;
-                Ok(col.data_type)
+                Ok(self.note_unknown(col.data_type))
             }
             Expr::Variable(var) => {
                 if let Some(ty) = ctx.get_variable(var) {
@@ -1781,6 +1825,7 @@ impl<'a> Binder<'a> {
                 let inner = self.infer_expr_type(expr, ctx)?;
                 match op {
                     UnaryOp::Not => Ok(SqlType::Bit),
+                    UnaryOp::Minus if inner == SqlType::TinyInt => Ok(SqlType::SmallInt),
                     UnaryOp::Plus | UnaryOp::Minus | UnaryOp::BitNot => Ok(inner),
                 }
             }
@@ -1875,8 +1920,10 @@ impl<'a> Binder<'a> {
             Expr::Cast {
                 expr, data_type, ..
             } => {
+                let unknown = self.unknown.get();
                 self.infer_expr_type(expr, ctx)?;
-                Ok(ast_data_type_to_sql_type(data_type))
+                self.unknown.set(unknown);
+                Ok(self.note_unknown(self.cast_type(data_type)))
             }
             Expr::Convert {
                 data_type,
@@ -1884,11 +1931,13 @@ impl<'a> Binder<'a> {
                 style,
                 ..
             } => {
+                let unknown = self.unknown.get();
                 self.infer_expr_type(expr, ctx)?;
                 if let Some(st) = style {
                     self.infer_expr_type(st, ctx)?;
                 }
-                Ok(ast_data_type_to_sql_type(data_type))
+                self.unknown.set(unknown);
+                Ok(self.note_unknown(self.cast_type(data_type)))
             }
             Expr::Function {
                 name,
@@ -1906,7 +1955,7 @@ impl<'a> Binder<'a> {
                             if arg_idx == 0
                                 && matches!(
                                     fname_upper.as_str(),
-                                    "DATEADD" | "DATEDIFF" | "DATEDIFF_BIG" | "DATEPART" | "DATENAME"
+                                    "DATEADD" | "DATEDIFF" | "DATEDIFF_BIG" | "DATEPART" | "DATENAME" | "DATETRUNC" | "DATE_BUCKET"
                                 )
                                 && matches!(e, Expr::Identifier(_))
                             {
@@ -1925,7 +1974,7 @@ impl<'a> Binder<'a> {
                         self.infer_expr_type(&ob.expr, ctx)?;
                     }
                 }
-                Ok(self.infer_function_return_type(name, &arg_types))
+                Ok(self.note_unknown(self.infer_function_return_type(name, &arg_types)))
             }
             Expr::Subquery(q) => {
                 let bq = self.bind_query_with_context(q, ctx)?;
@@ -1942,7 +1991,40 @@ impl<'a> Binder<'a> {
         }
     }
 
+    fn cast_type(&self, data_type: &DataType) -> SqlType {
+        if let DataType::Custom(name) = data_type {
+            let db = name.database().unwrap_or(&self.current_db);
+            if let Some(ty) = self.catalog.find_user_type(db, name.schema(), name.name()).and_then(cassql_catalog::UserTypeMeta::clr_type) {
+                return SqlType::ClrUdt(Box::new(ty));
+            }
+        }
+        // Sem tamanho, CAST e CONVERT usam 30; na declaração de coluna é 1.
+        match data_type {
+            DataType::Char(None) => SqlType::Char { len: 30 },
+            DataType::NChar(None) => SqlType::NChar { len: 30 },
+            DataType::Binary(None) => SqlType::Binary { len: 30 },
+            DataType::Varchar(None) => SqlType::VarChar { max: Some(30) },
+            DataType::NVarchar(None) => SqlType::NVarChar { max: Some(30) },
+            DataType::VarBinary(None) => SqlType::VarBinary { max: Some(30) },
+            other => ast_data_type_to_sql_type(other),
+        }
+    }
+
     fn infer_function_return_type(&self, name: &ObjectName, arg_types: &[SqlType]) -> SqlType {
+        if name.parts.len() > 1 {
+            let db = name.database().unwrap_or(&self.current_db);
+            let schema = name.schema().unwrap_or("dbo");
+            let return_type = self.catalog.get_function_in_db(db, schema, name.name()).map(|f| f.return_type.as_str())
+                .or_else(|| self.catalog.get_clr_aggregate(db, schema, name.name()).map(|a| a.return_type.as_str()));
+            if let Some(return_type) = return_type {
+                let plain = return_type.replace(['[', ']'], "");
+                let (schema, name) = plain.rsplit_once('.').map_or((None, plain.as_str()), |(schema, name)| (Some(schema), name));
+                if let Some(ty) = self.catalog.find_user_type(db, schema, name).filter(|ty| !ty.is_table_type) {
+                    return ty.clr_type().map_or_else(|| parse_sql_type(&ty.base_type), |clr| SqlType::ClrUdt(Box::new(clr)));
+                }
+                return parse_sql_type(return_type);
+            }
+        }
         let upper = name.name().to_ascii_uppercase();
         match upper.as_str() {
             // Aggregates
@@ -1980,7 +2062,7 @@ impl<'a> Binder<'a> {
                 .first()
                 .cloned()
                 .unwrap_or(SqlType::SqlVariant),
-            "STRING_AGG" => SqlType::NVarChar { max: None },
+            "STRING_AGG" => string_type_of(arg_types.first()),
             // SQL Server 2025: PRODUCT segue a tabela de tipos de retorno da documentação.
             "PRODUCT" => match arg_types.first() {
                 Some(SqlType::BigInt) => SqlType::BigInt,
@@ -2017,26 +2099,43 @@ impl<'a> Binder<'a> {
                 .first()
                 .cloned()
                 .unwrap_or(SqlType::SqlVariant),
+            "LEAST" | "GREATEST" => arg_types
+                .iter()
+                .fold(SqlType::SqlVariant, |acc, ty| merge_result_types(&acc, ty)),
             "CHOOSE" => arg_types
                 .iter()
                 .skip(1)
                 .fold(SqlType::SqlVariant, |acc, ty| merge_result_types(&acc, ty)),
 
             // String functions
-            "UPPER" | "LOWER" | "LTRIM" | "RTRIM" | "TRIM" | "LEFT" | "RIGHT" | "SUBSTRING"
-            | "REPLACE" | "TRANSLATE" | "STUFF" | "CONCAT" | "CONCAT_WS" | "REPLICATE"
-            | "SPACE" | "REVERSE" | "QUOTENAME" | "FORMAT" | "NCHAR" | "DATENAME"
+            "SUBSTRING" if arg_types.first().is_some_and(|ty| binary_len(ty).is_some()) => SqlType::VarBinary { max: None },
+            "UPPER" | "LOWER" | "LTRIM" | "RTRIM" | "LEFT" | "RIGHT" | "SUBSTRING"
+            | "REPLICATE" | "REVERSE" => string_type_of(arg_types.first()),
+            "TRIM" => string_type_of(arg_types.last()),
+            "CONCAT" | "CONCAT_WS" | "REPLACE" | "STUFF" | "TRANSLATE" => {
+                string_type_of(arg_types.iter().find(|t| is_unicode_sql_type(t)).or(arg_types.first()))
+            }
+            "SPACE" => SqlType::VarChar { max: None },
+            "QUOTENAME" | "FORMAT" | "NCHAR" | "DATENAME"
             | "JSON_VALUE" | "JSON_QUERY" | "JSON_MODIFY" | "DB_NAME" | "SUSER_SNAME"
             | "USER_NAME" | "HOST_NAME" | "APP_NAME" | "OBJECT_NAME" | "SCHEMA_NAME"
-            | "ERROR_MESSAGE" | "ERROR_PROCEDURE" | "REGEXP_REPLACE" | "REGEXP_SUBSTR" => {
+            | "ERROR_MESSAGE" | "ERROR_PROCEDURE" | "REGEXP_REPLACE" | "REGEXP_SUBSTR"
+            | "STRING_ESCAPE" | "PARSENAME" => {
                 SqlType::NVarChar { max: None }
             }
             "CHAR" => SqlType::Char { len: 1 },
 
             // Integer-returning built-ins
+            f @ ("LEN" | "DATALENGTH" | "CHARINDEX" | "PATINDEX")
+                if !(cassql_core::det::is_active() && !cassql_core::det::is_raft_sql_v2())
+                    && match arg_types.get(usize::from(matches!(f, "CHARINDEX" | "PATINDEX"))) {
+                        Some(SqlType::VarChar { max: None } | SqlType::NVarChar { max: None }) => true,
+                        Some(SqlType::VarBinary { max: None }) => f != "PATINDEX",
+                        _ => false,
+                    } => SqlType::BigInt,
             "LEN" | "DATALENGTH" | "CHARINDEX" | "PATINDEX" | "ASCII" | "UNICODE" | "YEAR"
             | "MONTH" | "DAY" | "DATEPART" | "DATEDIFF" | "ISDATE" | "ISJSON" | "ISNUMERIC"
-            | "DB_ID" | "OBJECT_ID" | "SCHEMA_ID" | "SIGN" | "ERROR_NUMBER" | "ERROR_SEVERITY"
+            | "DB_ID" | "OBJECT_ID" | "SCHEMA_ID" | "ERROR_NUMBER" | "ERROR_SEVERITY"
             | "ERROR_STATE" | "ERROR_LINE" | "REGEXP_INSTR" | "REGEXP_COUNT" => SqlType::Int,
             "DATEDIFF_BIG" => SqlType::BigInt,
 
@@ -2059,11 +2158,28 @@ impl<'a> Binder<'a> {
             "VECTOR_NORMALIZE" => arg_types.first().cloned().unwrap_or(SqlType::Vector { dims: 0 }),
 
             // Numeric / Math functions
-            "ABS" | "CEILING" | "FLOOR" | "ROUND" => arg_types
-                .first()
-                .cloned()
-                .unwrap_or(SqlType::Float { n: 53 }),
-            "SQRT" | "SQUARE" | "POWER" | "LOG" | "LOG10" | "EXP" | "PI" | "RAND" | "SIN"
+            "ABS" | "CEILING" | "FLOOR" | "ROUND" => match arg_types.first() {
+                Some(SqlType::TinyInt | SqlType::SmallInt | SqlType::Int) => SqlType::Int,
+                Some(SqlType::BigInt) => SqlType::BigInt,
+                Some(SqlType::Money | SqlType::SmallMoney) => SqlType::Money,
+                Some(SqlType::Decimal { precision, .. } | SqlType::Numeric { precision, .. }) if matches!(upper.as_str(), "CEILING" | "FLOOR") => {
+                    SqlType::Decimal { precision: *precision, scale: 0 }
+                }
+                Some(ty @ (SqlType::Decimal { .. } | SqlType::Numeric { .. } | SqlType::SqlVariant)) => ty.clone(),
+                _ => SqlType::Float { n: 53 },
+            },
+            // `SIGN` e `POWER` devolvem o tipo da base, como o avaliador.
+            "SIGN" | "POWER" => match arg_types.first() {
+                Some(SqlType::Bit | SqlType::TinyInt | SqlType::SmallInt | SqlType::Int) => SqlType::Int,
+                Some(SqlType::BigInt) => SqlType::BigInt,
+                Some(SqlType::Money | SqlType::SmallMoney) => SqlType::Money,
+                Some(SqlType::Decimal { precision, scale } | SqlType::Numeric { precision, scale }) => SqlType::Decimal {
+                    precision: if upper == "SIGN" { *precision } else { 38 },
+                    scale: *scale,
+                },
+                _ => SqlType::Float { n: 53 },
+            },
+            "SQRT" | "SQUARE" | "LOG" | "LOG10" | "EXP" | "PI" | "RAND" | "SIN"
             | "COS" | "TAN" | "ASIN" | "ACOS" | "ATAN" | "ATN2" | "RADIANS" | "DEGREES"
             | "STDEV" | "STDEVP" | "VAR" | "VARP" => SqlType::Float { n: 53 },
 
@@ -2074,12 +2190,24 @@ impl<'a> Binder<'a> {
             "SYSDATETIME" | "SYSUTCDATETIME" | "DATETIME2FROMPARTS" => {
                 SqlType::DateTime2 { scale: 7 }
             }
-            "SYSDATETIMEOFFSET" | "SWITCHOFFSET" | "TODATETIMEOFFSET" => {
+            "SWITCHOFFSET" | "TODATETIMEOFFSET" if arg_types.first().is_some_and(|ty| date_scale(ty) > 0) => {
+                SqlType::DateTimeOffset { scale: date_scale(&arg_types[0]) }
+            }
+            "SYSDATETIMEOFFSET" | "SWITCHOFFSET" | "TODATETIMEOFFSET" | "DATETIMEOFFSETFROMPARTS" => {
                 SqlType::DateTimeOffset { scale: 7 }
             }
+            "SMALLDATETIMEFROMPARTS" => SqlType::SmallDateTime,
             "EOMONTH" | "DATEFROMPARTS" | "CURRENT_DATE" => SqlType::Date,
             "TIMEFROMPARTS" => SqlType::Time { scale: 7 },
+            "DATEADD" if arg_types.get(2).is_some_and(is_character_sql_type) => SqlType::DateTime,
+            "DATETRUNC" if arg_types.get(1).is_some_and(is_character_sql_type) => SqlType::DateTime2 { scale: 7 },
             "DATEADD" => arg_types.get(2).cloned().unwrap_or(SqlType::DateTime),
+            "DATETRUNC" => arg_types.get(1).cloned().unwrap_or(SqlType::SqlVariant),
+            "DATE_BUCKET" => arg_types.get(2).cloned().unwrap_or(SqlType::SqlVariant),
+
+            "CHECKSUM" | "BINARY_CHECKSUM" => SqlType::Int,
+            "HASHBYTES" => SqlType::VarBinary { max: Some(8000) },
+            "SOUNDEX" | "STR" => SqlType::VarChar { max: None },
 
             // Identity / GUID / System
             "NEWID" => SqlType::UniqueIdentifier,
@@ -2175,7 +2303,7 @@ fn infer_literal_type(lit: &Literal) -> SqlType {
             max: Some(s.len().max(1)),
         },
         Literal::NString(s) => SqlType::NVarChar {
-            max: Some(s.chars().count().max(1)),
+            max: Some(cassql_types::convert::utf16_len(s).max(1)).filter(|&len| len <= 4000),
         },
         Literal::Hex(b) => SqlType::VarBinary {
             max: Some(b.len().max(1)),
@@ -2227,7 +2355,87 @@ fn merge_result_types(a: &SqlType, b: &SqlType) -> SqlType {
     if matches!(b, SqlType::SqlVariant) {
         return a.clone();
     }
-    higher_precedence(a, b)
+    if det::is_active() && !det::is_raft_sql_v2() {
+        return higher_precedence(a, b);
+    }
+    if let Some(((p1, s1), (p2, s2))) = decimal_pair(a, b) {
+        let int = p1.saturating_sub(s1).max(p2.saturating_sub(s2));
+        return fit_decimal(int.into(), s1.max(s2).into(), 0);
+    }
+    if a == b { return a.clone(); }
+    // Texto e binário ficam com o maior dos tamanhos, e as datas, com a maior das escalas.
+    if let Some((x, y)) = binary_len(a).zip(binary_len(b)) {
+        return SqlType::VarBinary { max: x.zip(y).map(|(x, y)| x.max(y)) };
+    }
+    let text = |ty: &SqlType| match ty {
+        SqlType::Char { len } | SqlType::NChar { len } => Some(Some(*len)),
+        SqlType::VarChar { max } | SqlType::NVarChar { max } => Some(*max),
+        _ => None,
+    };
+    if let Some((x, y)) = text(a).zip(text(b)) {
+        let max = x.zip(y).map(|(x, y)| x.max(y));
+        return if is_unicode_sql_type(a) || is_unicode_sql_type(b) {
+            SqlType::NVarChar { max: max.filter(|&len| len <= 4000) }
+        } else {
+            SqlType::VarChar { max }
+        };
+    }
+    let scale = date_scale(a).max(date_scale(b));
+    match higher_precedence(a, b) {
+        SqlType::Time { .. } => SqlType::Time { scale },
+        SqlType::DateTime2 { .. } => SqlType::DateTime2 { scale },
+        SqlType::DateTimeOffset { .. } => SqlType::DateTimeOffset { scale },
+        other => other,
+    }
+}
+
+/// Casas dos segundos; zero também para o que não é data nem hora.
+fn date_scale(ty: &SqlType) -> u8 {
+    match ty {
+        SqlType::Time { scale } | SqlType::DateTime2 { scale } | SqlType::DateTimeOffset { scale } => *scale,
+        SqlType::DateTime => 3,
+        _ => 0,
+    }
+}
+
+/// Tamanho de tipo binário (`Some(None)` é `max`); `None` para os outros tipos.
+fn binary_len(ty: &SqlType) -> Option<Option<usize>> {
+    match ty {
+        SqlType::Binary { len } => Some(Some(*len)),
+        SqlType::VarBinary { max } => Some(*max),
+        _ => None,
+    }
+}
+
+/// Precisão e escala dos dois lados numa conta exata em que ao menos um é `decimal`.
+fn decimal_pair(a: &SqlType, b: &SqlType) -> Option<((u8, u8), (u8, u8))> {
+    let exact = |ty: &SqlType| Some(match ty {
+        SqlType::Decimal { precision, scale } | SqlType::Numeric { precision, scale } => (*precision, *scale),
+        SqlType::Bit => (1, 0),
+        SqlType::TinyInt => (3, 0),
+        SqlType::SmallInt => (5, 0),
+        SqlType::Int => (10, 0),
+        SqlType::BigInt => (19, 0),
+        SqlType::SmallMoney => (10, 4),
+        SqlType::Money => (19, 4),
+        _ => return None,
+    });
+    let decimal = |ty: &SqlType| matches!(ty, SqlType::Decimal { .. } | SqlType::Numeric { .. });
+    if decimal(a) || decimal(b) { exact(a).zip(exact(b)) } else { None }
+}
+
+/// Acima de 38 dígitos o SQL Server corta a escala para preservar a parte inteira.
+fn fit_decimal(int: u16, scale: u16, min_scale: u16) -> SqlType {
+    let scale = scale.min(38u16.saturating_sub(int).max(min_scale));
+    SqlType::Decimal { precision: (int + scale).min(38) as u8, scale: scale as u8 }
+}
+
+fn string_type_of(input: Option<&SqlType>) -> SqlType {
+    if input.is_some_and(is_unicode_sql_type) {
+        SqlType::NVarChar { max: None }
+    } else {
+        SqlType::VarChar { max: None }
+    }
 }
 
 fn infer_binary_op_type(lt: &SqlType, op: BinOp, rt: &SqlType) -> SqlType {
@@ -2247,6 +2455,8 @@ fn infer_binary_op_type(lt: &SqlType, op: BinOp, rt: &SqlType) -> SqlType {
                 } else {
                     SqlType::VarChar { max: None }
                 }
+            } else if let Some((x, y)) = binary_len(lt).zip(binary_len(rt)) {
+                SqlType::VarBinary { max: x.zip(y).map(|(x, y)| (x + y).min(8000)) }
             } else {
                 promote_arithmetic_type(lt, rt, op)
             }
@@ -2274,53 +2484,35 @@ fn promote_arithmetic_type(lt: &SqlType, rt: &SqlType, op: BinOp) -> SqlType {
     if matches!(rt, SqlType::SqlVariant) {
         return lt.clone();
     }
-    if let (
-        SqlType::Decimal {
-            precision: p1,
-            scale: s1,
+    if let Some(((p1, s1), (p2, s2))) = decimal_pair(lt, rt) {
+        let [p1, s1, p2, s2] = [p1, s1, p2, s2].map(u16::from);
+        let (i1, i2) = (p1.saturating_sub(s1), p2.saturating_sub(s2));
+        if det::is_active() && !det::is_raft_sql_v2() {
+            if ![lt, rt].into_iter().all(|ty| matches!(ty, SqlType::Decimal { .. } | SqlType::Numeric { .. })) {
+                return higher_precedence(lt, rt);
+            }
+            let (precision, scale) = match op {
+                BinOp::Add | BinOp::Sub => (i1.max(i2) + 1 + s1.max(s2), s1.max(s2)),
+                BinOp::Mul => (p1 + p2 + 1, s1 + s2),
+                BinOp::Div => (38, 6.max(s1 + p2 + 1)),
+                _ => (p1.max(p2), s1.max(s2)),
+            };
+            return SqlType::Decimal { precision: precision.min(38) as u8, scale: scale.min(38) as u8 };
         }
-        | SqlType::Numeric {
-            precision: p1,
-            scale: s1,
-        },
-        SqlType::Decimal {
-            precision: p2,
-            scale: s2,
-        }
-        | SqlType::Numeric {
-            precision: p2,
-            scale: s2,
-        },
-    ) = (lt, rt)
-    {
-        let (prec, scale) = match op {
+        let scale = s1.max(s2);
+        return match op {
             BinOp::Add | BinOp::Sub => {
-                let s = (*s1).max(*s2);
-                let int_digits = p1
-                    .saturating_sub(*s1)
-                    .max(p2.saturating_sub(*s2))
-                    .saturating_add(1);
-                (int_digits.saturating_add(s).min(38), s)
+                let int = i1.max(i2);
+                let scale = scale.min(38_u16.saturating_sub(int));
+                SqlType::Decimal { precision: (int + scale + 1).min(38) as u8, scale: scale as u8 }
             }
-            BinOp::Mul => {
-                let s = s1.saturating_add(*s2).min(38);
-                let p = p1.saturating_add(*p2).saturating_add(1).min(38);
-                (p, s)
-            }
-            BinOp::Div => {
-                let s = 6u8.max(s1.saturating_add(*p2).saturating_add(1)).min(38);
-                (38, s)
-            }
-            _ => ((*p1).max(*p2), (*s1).max(*s2)),
-        };
-        return SqlType::Decimal {
-            precision: prec,
-            scale,
+            BinOp::Mul => fit_decimal(i1 + i2 + 1, s1 + s2, 6),
+            BinOp::Div => fit_decimal(i1 + s2, 6.max(s1 + p2 + 1), 6),
+            _ => fit_decimal(i1.min(i2), scale, 0),
         };
     }
     higher_precedence(lt, rt)
 }
-
 fn flatten_group_by(group_by: &[GroupByExpr]) -> Vec<Expr> {
     let mut out = Vec::new();
     for gb in group_by {
@@ -2747,7 +2939,7 @@ mod tests {
         assert_eq!(
             q.output_columns[1].data_type,
             SqlType::Decimal {
-                precision: 10,
+                precision: 13,
                 scale: 2
             }
         );
@@ -2759,7 +2951,7 @@ mod tests {
         assert_eq!(
             q.output_columns[4].data_type,
             SqlType::Decimal {
-                precision: 10,
+                precision: 12,
                 scale: 2
             }
         );

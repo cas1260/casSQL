@@ -5,6 +5,8 @@ import { withDefaults, joinBatches, normKind, frame } from './scripting-gen.js';
 import * as TB from './scripting-table.js';
 import * as OB from './scripting-obj.js';
 import * as M from './scripting-meta.js';
+import { isBrokerKind, scriptBroker } from './scripting-broker.js';
+import { scriptAssembly } from './scripting-assembly.js';
 export const ACTIONS = ['CREATE', 'ALTER', 'DROP', 'DROP_CREATE', 'SELECT', 'INSERT', 'UPDATE', 'DELETE', 'EXECUTE'];
 const noAction = (kind, action) => new Error(`A ação ${action} não está disponível para este tipo de objeto (${kind}).`);
 
@@ -47,6 +49,14 @@ export async function scriptBatches(server, db, obj, action, opts = {}) {
   }
   if (action !== 'CREATE' && action !== 'ALTER' && action !== 'DROP') throw noAction(kind, action);
   const parent = obj.parent;
+  if (isBrokerKind(kind)) {
+    if (action === 'ALTER') throw noAction(kind, action);
+    return scriptBroker(server, db, kind, schema, name, action, o);
+  }
+  if (kind === 'assembly') {
+    if (action === 'ALTER') throw noAction(kind, action);
+    return scriptAssembly(server, db, name, action, o);
+  }
   switch (kind) {
     case 'table': {
       if (action === 'ALTER') throw noAction(kind, action);

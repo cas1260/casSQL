@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, RwLock};
@@ -28,6 +28,9 @@ const DEFAULT_BOOTSTRAP_SA_PASSWORD: &str = "CasSQL!Admin2025";
 pub const SQL_ERR_LOGIN_FAILED: i32 = 18456;
 /// SQL Server password policy violation error number.
 pub const SQL_ERR_PASSWORD_POLICY: i32 = 15118;
+
+mod audit;
+mod legacy_023;
 
 const SECURITY_FILE_NAME: &str = "security.json";
 const AUDIT_LOG_FILE_NAME: &str = "security_audit.log";
@@ -387,6 +390,29 @@ pub enum Permission {
     ViewAnySecurityDefinition,
     ViewServerPerformanceState,
     ViewServerSecurityState,
+    // Service Broker, CLR e Ledger (banco, salvo RECEIVE na fila e SEND no serviço).
+    Receive,
+    Send,
+    CreateQueue,
+    CreateService,
+    CreateContract,
+    CreateMessageType,
+    CreateRoute,
+    AlterAnyRoute,
+    CreateRemoteServiceBinding,
+    AlterAnyRemoteServiceBinding,
+    CreateAssembly,
+    CreateAggregate,
+    CreateType,
+    EnableLedger,
+    AlterLedger,
+    ViewLedgerContent,
+    GenerateLedgerDigest,
+    AlterLedgerConfiguration,
+    AlterAnyContract,
+    AlterAnyMessageType,
+    AlterAnyService,
+    AlterAnyAssembly,
 }
 
 /// SEC: `(permissao, nome T-SQL, sys.server_permissions.type)` das permissoes so de servidor.
@@ -436,7 +462,13 @@ const SERVER_PERMS: &[(Permission, &str, &str)] = &[
 ];
 
 impl Permission {
-    /// SEC: todas as permissoes de servidor (para `sys.fn_builtin_permissions('SERVER')`).
+    /// Não existe na 0.2.3: a pasta leva a marca `permissions` e o cluster usa o formato novo.
+    /// As variantes novas ficam no fim do `enum`, a partir de `Receive`.
+    pub fn is_new_in_024(self) -> bool {
+        self >= Permission::Receive
+    }
+
+    /// SEC: permissões de servidor reconhecidas pelo motor (para `sys.fn_my_permissions`).
     pub fn server_permissions() -> impl Iterator<Item = (Permission, &'static str, &'static str)> {
         SERVER_PERMS.iter().copied()
     }
@@ -447,6 +479,27 @@ impl Permission {
             || self == Permission::All
             || self == Permission::Control
             || (self == Permission::ControlServer && requested.is_server_level())
+            || !legacy_023::ativo() && matches!((self, requested),
+                (Permission::AlterAnyRoute, Permission::CreateRoute)
+                | (Permission::AlterAnyRemoteServiceBinding, Permission::CreateRemoteServiceBinding)
+                | (Permission::AlterAnyContract, Permission::CreateContract)
+                | (Permission::AlterAnyAssembly, Permission::CreateAssembly)
+                | (Permission::AlterAnyMessageType, Permission::CreateMessageType)
+                | (Permission::AlterAnyService, Permission::CreateService)
+                | (Permission::AlterAnyEndpoint, Permission::CreateEndpoint)
+                // ALTER do banco também cobre o que os ALTER ANY abaixo cobrem.
+                | (Permission::Alter, Permission::AlterAnyRoute | Permission::CreateRoute
+                    | Permission::AlterAnyRemoteServiceBinding | Permission::CreateRemoteServiceBinding
+                    | Permission::AlterAnyContract | Permission::CreateContract
+                    | Permission::AlterAnyAssembly
+                    | Permission::AlterAnyMessageType | Permission::CreateMessageType
+                    | Permission::AlterAnyService | Permission::CreateService
+                    | Permission::CreateQueue
+                    | Permission::CreateTable | Permission::CreateView | Permission::CreateProcedure | Permission::CreateFunction
+                    | Permission::CreateSchema | Permission::CreateRole | Permission::CreateAggregate | Permission::CreateAssembly | Permission::CreateType
+                    | Permission::AlterAnyUser | Permission::AlterAnyRole | Permission::AlterAnySchema)
+                | (Permission::AlterAnySchema, Permission::CreateSchema)
+                | (Permission::AlterAnyRole, Permission::CreateRole))
     }
 
     /// SEC: permissoes que existem apenas em escopo de servidor.
@@ -475,7 +528,30 @@ impl Permission {
             Permission::CreateView => "CRVW",
             Permission::CreateProcedure => "CRPR",
             Permission::CreateFunction => "CRFN",
-            Permission::CreateSchema => "CRSC",
+            Permission::CreateSchema => "CRSM",
+            Permission::Receive => "RC  ",
+            Permission::Send => "SN  ",
+            Permission::CreateQueue => "CRQU",
+            Permission::CreateService => "CRSV",
+            Permission::CreateContract => "CRSC",
+            Permission::CreateMessageType => "CRMT",
+            Permission::AlterAnyContract => "ALSC",
+            Permission::AlterAnyAssembly => "ALAS",
+            Permission::AlterAnyMessageType => "ALMT",
+            Permission::AlterAnyService => "ALSV",
+            Permission::CreateRoute => "CRRT",
+            Permission::AlterAnyRoute => "ALRT",
+            Permission::CreateRemoteServiceBinding => "CRSB",
+            Permission::AlterAnyRemoteServiceBinding => "ALSB",
+            Permission::CreateAssembly => "CRAS",
+            Permission::CreateAggregate => "CRAG",
+            Permission::CreateType => "CRTY",
+            Permission::EnableLedger => "EL  ",
+            Permission::AlterLedger => "ALR ",
+            Permission::ViewLedgerContent => "VLC ",
+            // ponytail: código sem documentação da Microsoft; trocar quando lido de um SQL Server 2022.
+            Permission::GenerateLedgerDigest => "GLD ",
+            Permission::AlterLedgerConfiguration => "ALC ",
             Permission::CreateRole => "CRRL",
             Permission::CreateDatabase => "CRDB",
             Permission::BackupDatabase => "BADB",
@@ -506,6 +582,7 @@ pub struct Caller {
     pub as_user: Option<String>,
     /// Banco em que `as_user` vale; nos outros ele é o guest (TRUSTWORTHY não existe aqui).
     pub as_db: Option<String>,
+    pub as_principal_id: Option<i32>,
 }
 
 impl Caller {
@@ -514,6 +591,7 @@ impl Caller {
             login: login.to_string(),
             as_user: None,
             as_db: None,
+            as_principal_id: None,
         }
     }
 }
@@ -531,7 +609,7 @@ pub struct AuthFailure {
 pub fn sec_error_class(number: i32) -> Option<(u8, u8)> {
     match number {
         229 | 230 | 297 | 262 | 916 => Some((5, 14)),
-        15247 => Some((1, 16)),
+        4606 | 4611 | 4618 | 15173 | 15247 | 15284 => Some((1, 16)),
         15144 | 15150 | 15151 | 15517 | 15406 | 15007 | 15008 | 15009 | 15010 | 15011 | 15023 | 15025 | 15281 | 15350 | 15377 => {
             Some((1, 16))
         }
@@ -572,6 +650,28 @@ impl fmt::Display for Permission {
             Permission::AlterAnyRole => "ALTER ANY ROLE",
             Permission::AlterAnySchema => "ALTER ANY SCHEMA",
             Permission::ViewDatabaseState => "VIEW DATABASE STATE",
+            Permission::Receive => "RECEIVE",
+            Permission::Send => "SEND",
+            Permission::CreateQueue => "CREATE QUEUE",
+            Permission::CreateService => "CREATE SERVICE",
+            Permission::CreateContract => "CREATE CONTRACT",
+            Permission::CreateMessageType => "CREATE MESSAGE TYPE",
+            Permission::AlterAnyContract => "ALTER ANY CONTRACT",
+            Permission::AlterAnyAssembly => "ALTER ANY ASSEMBLY",
+            Permission::AlterAnyMessageType => "ALTER ANY MESSAGE TYPE",
+            Permission::AlterAnyService => "ALTER ANY SERVICE",
+            Permission::CreateRoute => "CREATE ROUTE",
+            Permission::AlterAnyRoute => "ALTER ANY ROUTE",
+            Permission::CreateRemoteServiceBinding => "CREATE REMOTE SERVICE BINDING",
+            Permission::AlterAnyRemoteServiceBinding => "ALTER ANY REMOTE SERVICE BINDING",
+            Permission::CreateAssembly => "CREATE ASSEMBLY",
+            Permission::CreateAggregate => "CREATE AGGREGATE",
+            Permission::CreateType => "CREATE TYPE",
+            Permission::EnableLedger => "ENABLE LEDGER",
+            Permission::AlterLedger => "ALTER LEDGER",
+            Permission::ViewLedgerContent => "VIEW LEDGER CONTENT",
+            Permission::GenerateLedgerDigest => "GENERATE LEDGER DIGEST",
+            Permission::AlterLedgerConfiguration => "ALTER LEDGER CONFIGURATION",
             _ => unreachable!("permissao de servidor tratada por SERVER_PERMS"),
         };
         f.write_str(s)
@@ -617,6 +717,28 @@ impl FromStr for Permission {
             "ALTER ANY ROLE" => Ok(Permission::AlterAnyRole),
             "ALTER ANY SCHEMA" => Ok(Permission::AlterAnySchema),
             "VIEW DATABASE STATE" => Ok(Permission::ViewDatabaseState),
+            "RECEIVE" => Ok(Permission::Receive),
+            "SEND" => Ok(Permission::Send),
+            "CREATE QUEUE" => Ok(Permission::CreateQueue),
+            "CREATE SERVICE" => Ok(Permission::CreateService),
+            "CREATE CONTRACT" => Ok(Permission::CreateContract),
+            "CREATE MESSAGE TYPE" => Ok(Permission::CreateMessageType),
+            "ALTER ANY CONTRACT" => Ok(Permission::AlterAnyContract),
+            "ALTER ANY ASSEMBLY" => Ok(Permission::AlterAnyAssembly),
+            "ALTER ANY MESSAGE TYPE" => Ok(Permission::AlterAnyMessageType),
+            "ALTER ANY SERVICE" => Ok(Permission::AlterAnyService),
+            "CREATE ROUTE" => Ok(Permission::CreateRoute),
+            "ALTER ANY ROUTE" => Ok(Permission::AlterAnyRoute),
+            "CREATE REMOTE SERVICE BINDING" => Ok(Permission::CreateRemoteServiceBinding),
+            "ALTER ANY REMOTE SERVICE BINDING" => Ok(Permission::AlterAnyRemoteServiceBinding),
+            "CREATE ASSEMBLY" => Ok(Permission::CreateAssembly),
+            "CREATE AGGREGATE" => Ok(Permission::CreateAggregate),
+            "CREATE TYPE" => Ok(Permission::CreateType),
+            "ENABLE LEDGER" => Ok(Permission::EnableLedger),
+            "ALTER LEDGER" => Ok(Permission::AlterLedger),
+            "VIEW LEDGER CONTENT" => Ok(Permission::ViewLedgerContent),
+            "GENERATE LEDGER DIGEST" => Ok(Permission::GenerateLedgerDigest),
+            "ALTER LEDGER CONFIGURATION" => Ok(Permission::AlterLedgerConfiguration),
             other => SERVER_PERMS
                 .iter()
                 .find(|(_, name, _)| *name == other)
@@ -626,12 +748,19 @@ impl FromStr for Permission {
     }
 }
 
-/// Grant/Deny state of a permission entry.
+/// Estado de uma entrada de permissão. A 0.2.3 recusa `Revoke` ao ler o arquivo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PermissionState {
     Grant,
     Deny,
     GrantWithGrantOption,
+    Revoke,
+}
+
+impl PermissionState {
+    fn is_grant(self) -> bool {
+        matches!(self, Self::Grant | Self::GrantWithGrantOption)
+    }
 }
 
 /// Authenticated session returned on successful login.
@@ -851,7 +980,7 @@ struct DatabaseRoleRecord {
 }
 
 /// SEC: classe do securavel de uma permissao (valores de `sys.database_permissions.class`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
 pub enum PermClass {
     #[default]
     Database,
@@ -859,6 +988,12 @@ pub enum PermClass {
     Schema,
     User,
     Role,
+    /// Serviço do Service Broker; o nome diferencia maiúsculas.
+    Service,
+    Assembly,
+    Contract,
+    MessageType,
+    Type,
 }
 
 impl PermClass {
@@ -868,6 +1003,11 @@ impl PermClass {
             PermClass::Object => 1,
             PermClass::Schema => 3,
             PermClass::User | PermClass::Role => 4,
+            PermClass::Assembly => 5,
+            PermClass::MessageType => 15,
+            PermClass::Contract => 16,
+            PermClass::Type => 6,
+            PermClass::Service => 17,
         }
     }
     pub fn desc(self) -> &'static str {
@@ -876,6 +1016,38 @@ impl PermClass {
             PermClass::Object => "OBJECT_OR_COLUMN",
             PermClass::Schema => "SCHEMA",
             PermClass::User | PermClass::Role => "DATABASE_PRINCIPAL",
+            PermClass::Assembly => "ASSEMBLY",
+            PermClass::MessageType => "MESSAGE_TYPE",
+            PermClass::Contract => "SERVICE_CONTRACT",
+            PermClass::Type => "TYPE",
+            PermClass::Service => "SERVICE",
+        }
+    }
+
+    pub fn securable_prefix(self) -> Option<&'static str> {
+        match self {
+            Self::Assembly => Some("ASSEMBLY"),
+            Self::Service => Some("SERVICE"),
+            Self::Contract => Some("CONTRACT"),
+            Self::MessageType => Some("MESSAGE TYPE"),
+            Self::Type => Some("TYPE"),
+            _ => None,
+        }
+    }
+
+    /// O tipo herda as permissões do schema dele.
+    fn in_schema_of(self, schema: Option<&str>, object: &str) -> bool {
+        self == Self::Type && object.split_once('.').zip(schema).is_some_and(|((of, _), schema)| of.eq_ignore_ascii_case(schema))
+    }
+
+    fn parent_permission(self, permission: Permission) -> Permission {
+        match (self, permission) {
+            (Self::Assembly, Permission::Alter) => Permission::AlterAnyAssembly,
+            (Self::Contract, Permission::Alter) => Permission::AlterAnyContract,
+            (Self::MessageType, Permission::Alter) => Permission::AlterAnyMessageType,
+            (Self::Service, Permission::Alter) => Permission::AlterAnyService,
+            (Self::Contract | Self::MessageType | Self::Service | Self::Type, Permission::TakeOwnership) => Permission::Control,
+            _ => permission,
         }
     }
 }
@@ -894,7 +1066,7 @@ struct PermissionEntry {
     /// SEC: entrada por coluna (mesmo que as colunas tenham sido todas revogadas depois).
     #[serde(default)]
     col_scoped: bool,
-    /// SEC: quem concedeu (vazio = dbo).
+    /// SEC: quem concedeu (vazio = dono atual do securável).
     #[serde(default)]
     grantor: String,
 }
@@ -910,6 +1082,12 @@ struct ServerPermissionEntry {
     /// SEC: alvo da permissao (ex.: IMPERSONATE ON LOGIN::x).
     #[serde(default)]
     object: Option<String>,
+}
+
+impl ServerPermissionEntry {
+    fn granting_principal(&self) -> &str {
+        if self.grantor.is_empty() { "sa" } else { &self.grantor }
+    }
 }
 
 fn default_owner() -> String {
@@ -940,6 +1118,24 @@ pub enum PermissionFate {
 }
 
 impl PermissionEntry {
+    fn granting_principal<'a>(&'a self, owner: &'a str) -> &'a str {
+        if self.grantor.is_empty() { owner } else { &self.grantor }
+    }
+
+    fn source(&self) -> (&str, &str, Permission) {
+        (&self.grantee, &self.grantor, self.permission)
+    }
+
+    fn covers_option(&self, class: PermClass, object: &Option<String>, permission: Permission, columns: &[String]) -> bool {
+        self.state == PermissionState::GrantWithGrantOption
+            && ((self.class == class && (self.object == *object || (class == PermClass::Object && object_matches(&self.object, object)))
+                && self.permission.covers(permission))
+                || ((self.class == PermClass::Database && class.securable_prefix().is_some()
+                    || self.class == PermClass::Schema && object.as_deref().is_some_and(|o| class.in_schema_of(self.object.as_deref(), o)))
+                    && self.permission.covers(class.parent_permission(permission))))
+            && (!self.col_scoped || (!columns.is_empty() && columns.iter().all(|col| self.columns.iter().any(|c| c.eq_ignore_ascii_case(col)))))
+    }
+
     /// Comando que refaz a permissão.
     fn grant_statement(&self) -> String {
         let quote = |name: &str| format!("[{}]", name.replace(']', "]]"));
@@ -947,6 +1143,8 @@ impl PermissionEntry {
         let on = match (self.class, object.split_once('.')) {
             (PermClass::Object, Some((schema, name))) => format!("{}.{}", quote(schema), quote(name)),
             (PermClass::Schema, _) => format!("SCHEMA::{}", quote(object)),
+            (PermClass::Type, Some((schema, name))) => format!("TYPE::{}.{}", quote(schema), quote(name)),
+            (class, _) if class.securable_prefix().is_some() => format!("{}::{}", class.securable_prefix().unwrap(), quote(object)),
             _ => quote(object),
         };
         let columns: Vec<String> = self.columns.iter().map(|c| quote(c)).collect();
@@ -956,8 +1154,19 @@ impl PermissionEntry {
     }
 
     fn is_on(&self, class: PermClass, object: &str) -> bool {
-        self.class == class && self.object.is_some() && object_matches(&self.object, &Some(object.to_ascii_lowercase()))
+        self.class == class && match class {
+            PermClass::Database => self.object.is_none(),
+            PermClass::Schema | PermClass::User | PermClass::Role => self.object.as_deref().is_some_and(|entry| entry.eq_ignore_ascii_case(object)),
+            _ => self.object.as_deref().is_some_and(|entry| match class {
+                class if class.securable_prefix().is_some() => securable_matches(class, entry, object),
+                _ => object_matches(&self.object, &Some(object.to_ascii_lowercase())),
+            }),
+        }
     }
+}
+
+fn securable_matches(class: PermClass, entry: &str, object: &str) -> bool {
+    if class == PermClass::Service { entry == object } else { entry.eq_ignore_ascii_case(object) }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -968,6 +1177,36 @@ struct PermissionImage {
     entries: Vec<PermissionEntry>,
     #[serde(default)]
     ids: Option<BTreeMap<String, i32>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PrincipalImage {
+    db: String,
+    users: BTreeMap<String, DatabaseUserRecord>,
+    roles: BTreeMap<String, DatabaseRoleRecord>,
+    logins: BTreeMap<String, i32>,
+}
+
+/// Logins, papéis e permissões de servidor. Os nomes dos campos não se repetem nas outras imagens.
+#[derive(Serialize, Deserialize)]
+struct ServerImage {
+    /// Banco cujo dono o comando troca.
+    db: Option<String>,
+    server_logins: BTreeMap<String, LoginRecord>,
+    server_roles: BTreeMap<String, ServerRoleRecord>,
+    server_permissions: Vec<ServerPermissionEntry>,
+    /// ID do login dono do banco em `db`.
+    owner: Option<i32>,
+    /// Banco, ID do usuário, ID do login e SID: DROP LOGIN desfaz o vínculo.
+    links: Vec<(String, i32, i32, String)>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SecurityImage {
+    Permissions(PermissionImage),
+    Principals(PrincipalImage),
+    Server(ServerImage),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1074,11 +1313,50 @@ impl DatabaseSecurity {
     fn principal_id(&self, key: &str) -> Option<i32> {
         self.users.get(key).map(|u| u.principal_id).or_else(|| self.roles.get(key).map(|r| r.principal_id))
     }
+
+    fn principal_name(&self, id: i32) -> Option<&str> {
+        self.users.iter().find(|(_, p)| p.principal_id == id).map(|(name, _)| name.as_str())
+            .or_else(|| self.roles.iter().find(|(_, p)| p.principal_id == id).map(|(name, _)| name.as_str()))
+    }
+
+    fn option_covers(&self, p: &PermissionEntry, spec: &PermSpec) -> bool {
+        p.covers_option(spec.class, &spec.object, spec.permission, &spec.columns)
+            && !self.option_revoked(p, &spec.columns)
+    }
+
+    fn option_revoked(&self, p: &PermissionEntry, columns: &[String]) -> bool {
+        !p.col_scoped && self.permissions.iter().any(|r| r.state == PermissionState::Revoke
+            && r.class == p.class && r.object == p.object && r.source() == p.source()
+            && (columns.is_empty() || r.columns.iter().any(|col| columns.iter().any(|c| c.eq_ignore_ascii_case(col)))))
+    }
+
+    fn check_grantor_drop(&self, principal: &str) -> CasResult<()> {
+        if !legacy_023::ativo() && self.permissions.iter().any(|p| p.grantor == principal) {
+            return Err(sql_err(15284, "The database principal has granted or denied permissions to objects in the database and cannot be dropped."));
+        }
+        Ok(())
+    }
+
+    fn principal_permissions<'a>(&'a self, class: PermClass, principal: &'a str) -> impl Iterator<Item = &'a PermissionEntry> {
+        self.permissions.iter().filter(move |p| p.grantee == principal || p.is_on(class, principal))
+    }
+
+    fn check_drop_targets(&self, class: PermClass, principal: &str, targets: Option<&[(PermClass, String)]>) -> CasResult<()> {
+        // Pode chegar um GRANT em outro objeto enquanto a sessão espera as travas dos anteriores.
+        if targets.is_some_and(|targets| self.principal_permissions(class, principal).any(|p|
+            !targets.iter().any(|(class, name)| p.is_on(*class, name)))) {
+            return Err(sql_err(1222, "As permissões do principal mudaram durante o DROP. Repita o comando."));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 struct AuthState {
     version: u32,
+    // A 0.2.3 descarta a marca se regravar o arquivo. A marca anterior também exige nova normalização.
+    #[serde(default, rename = "owner_grantors_normalized", skip_serializing_if = "std::ops::Not::not")]
+    grantors_normalized: bool,
     next_server_principal_id: i32,
     policy: PasswordPolicy,
     logins: BTreeMap<String, LoginRecord>,
@@ -1087,9 +1365,44 @@ struct AuthState {
     /// SEC: GRANT/DENY de escopo de servidor.
     #[serde(default)]
     server_permissions: Vec<ServerPermissionEntry>,
+    /// Eventos gravados junto da política e ainda não retirados depois da exportação (ver `audit`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_audit: Vec<audit::PendingAudit>,
 }
 
 impl AuthState {
+    fn check_server_grantor_drop(&self, key: &str, name: &str) -> CasResult<()> {
+        if self.server_permissions.iter().any(|p| p.granting_principal() == key) {
+            return Err(sql_err(15173, format!("Server principal '{name}' has granted one or more permission(s). Revoke the permission(s) before dropping the server principal.")));
+        }
+        Ok(())
+    }
+
+    fn normalize_legacy_grantors(&mut self) {
+        if self.grantors_normalized { return; }
+        for db in self.databases.values_mut() {
+            let mut options: BTreeMap<String, Vec<PermissionEntry>> = BTreeMap::new();
+            for p in db.permissions.iter().filter(|p| p.state == PermissionState::GrantWithGrantOption) {
+                options.entry(p.grantee.clone()).or_default().push(p.clone());
+            }
+            for p in &mut db.permissions {
+                if !options.get(&p.grantor).into_iter().flatten().any(|option| {
+                    option.covers_option(p.class, &p.object, p.permission, &p.columns)
+                }) {
+                    p.grantor.clear();
+                }
+            }
+        }
+        let options: BTreeSet<_> = self.server_permissions.iter().filter(|p| p.state == PermissionState::GrantWithGrantOption)
+            .map(|p| (p.grantee.clone(), p.permission, p.object.clone())).collect();
+        for p in &mut self.server_permissions {
+            if p.grantor != "sa" && !options.contains(&(p.grantor.clone(), p.permission, p.object.clone())) {
+                p.grantor = "sa".into();
+            }
+        }
+        self.grantors_normalized = true;
+    }
+
     fn bootstrap(sa_password: &str) -> Self {
         let now = det::now_utc();
         let mut server_roles = BTreeMap::new();
@@ -1139,12 +1452,14 @@ impl AuthState {
 
         Self {
             version: 1,
+            grantors_normalized: true,
             next_server_principal_id: 256,
             policy: PasswordPolicy::default(),
             logins,
             server_roles,
             databases,
             server_permissions: Vec::new(),
+            pending_audit: Vec::new(),
         }
     }
 }
@@ -1166,6 +1481,7 @@ pub struct AuthManager {
     /// Estado em vigor para onde uma gravação recusada volta: o do disco, mais as tentativas de senha ainda
     /// não gravadas, que não podem se perder.
     saved: Mutex<AuthState>,
+    audit: audit::AuditExport,
 }
 
 /// SEC: um nivel de `EXECUTE AS` (a pilha permite REVERT).
@@ -1241,7 +1557,16 @@ impl AuthManager {
         data_dir: impl AsRef<Path>,
         sa_password: Option<&str>,
     ) -> CasResult<Self> {
-        let data_dir = data_dir.as_ref().to_path_buf();
+        Self::open_inner(data_dir.as_ref(), sa_password, true)
+    }
+
+    /// Mantém os concedentes originais para que o replay do formato antigo não mude de resultado.
+    pub fn open_for_raft(data_dir: impl AsRef<Path>) -> CasResult<Self> {
+        Self::open_inner(data_dir.as_ref(), None, false)
+    }
+
+    fn open_inner(data_dir: &Path, sa_password: Option<&str>, normalize_grantors: bool) -> CasResult<Self> {
+        let data_dir = data_dir.to_path_buf();
         fs::create_dir_all(&data_dir)?;
         let security_path = data_dir.join(SECURITY_FILE_NAME);
         let audit_path = data_dir.join(AUDIT_LOG_FILE_NAME);
@@ -1249,6 +1574,7 @@ impl AuthManager {
         let (state, bootstrapped) = if security_path.try_exists()? {
             let content = fs::read_to_string(&security_path)?;
             let mut loaded: AuthState = serde_json::from_str(&content)?;
+            if normalize_grantors { loaded.normalize_legacy_grantors(); }
             let now = det::now_utc();
             for &(role_name, role_id) in BUILTIN_SERVER_ROLES {
                 loaded
@@ -1296,6 +1622,7 @@ impl AuthManager {
             cluster_failures: Mutex::default(),
             versions: RwLock::default(),
             saved: Mutex::new(state.clone()),
+            audit: Default::default(),
         };
         mgr.note_permissions(&*mgr.rd()?);
 
@@ -1314,6 +1641,8 @@ impl AuthManager {
                 database: Some("master".to_string()),
             })?;
         }
+        // Pendentes de uma execução anterior.
+        mgr.export_pending();
         // Inclui arquivos gravados por versões que não restringiam a DACL no Windows.
         for path in [&mgr.security_path, &mgr.audit_path] {
             if path.exists() { cassql_core::private_fs::protect(path); }
@@ -1661,6 +1990,7 @@ impl AuthManager {
         {
             return Err(sql_err(15174, "Transfira a propriedade dos bancos antes de remover o login Windows."));
         }
+        guard.check_server_grantor_drop(&key, name)?;
         let removed = guard
             .logins
             .remove(&key)
@@ -1790,6 +2120,7 @@ impl AuthManager {
             return Err(sql_err(15174, "Transfira a propriedade antes de remover o papel de servidor."));
         }
 
+        guard.check_server_grantor_drop(&role_key, role_name)?;
         let removed = guard.server_roles.remove(&role_key).expect("checked above");
         guard
             .server_permissions
@@ -1862,6 +2193,9 @@ impl AuthManager {
             for perm in guard.server_permissions.iter_mut() {
                 if perm.grantee == old_key {
                     perm.grantee = new_key.clone();
+                }
+                if perm.grantor == old_key {
+                    perm.grantor = new_key.clone();
                 }
                 if perm.object.as_deref() == Some(old_key.as_str()) {
                     perm.object = Some(new_key.clone());
@@ -1963,6 +2297,9 @@ impl AuthManager {
         let key = normalize_ident(name);
         let (max_attempts, lockout) = (guard.policy.max_failed_attempts,
             std::time::Duration::from_secs(guard.policy.lockout_duration_secs.max(1) as u64));
+        // A auditoria grava em disco: nada de levar a trava do estado até lá.
+        let login = guard.cluster_login(&key, None).ok().cloned();
+        drop(guard);
         let failure = |reason: &str| {
             let _ = self.append_audit(&AuditEvent::LoginFailure {
                 timestamp: det::now_utc(), login_name: name.to_string(), reason: reason.into(),
@@ -1978,7 +2315,7 @@ impl AuthManager {
                 return Err(failure("cluster_login_locked_out"));
             }
         }
-        let Ok(login) = guard.cluster_login(&key, None) else { return Err(failure("cluster_login_unavailable")) };
+        let Some(login) = login else { return Err(failure("cluster_login_unavailable")) };
         if !login.password_hash.as_ref().is_some_and(|hash| hash.verify(password)) {
             let mut failures = self.cluster_failures.lock().unwrap_or_else(|error| error.into_inner());
             // ponytail: limite de entradas evita crescimento com nomes inventados; contador por IP só se houver ataque distribuído real.
@@ -2289,6 +2626,10 @@ impl AuthManager {
 
     /// Drop a database user (cannot drop `dbo`).
     pub fn drop_user(&self, db: &str, user_name: &str) -> CasResult<()> {
+        self.drop_user_locked(db, user_name, None)
+    }
+
+    fn drop_user_locked(&self, db: &str, user_name: &str, targets: Option<&[(PermClass, String)]>) -> CasResult<()> {
         let db_key = normalize_ident(db);
         let user_key = normalize_ident(user_name);
         if user_key == "dbo" {
@@ -2306,6 +2647,8 @@ impl AuthManager {
             .databases
             .get_mut(&db_key)
             .ok_or_else(|| CasError::NotFound(format!("database '{}'", db)))?;
+        db_sec.check_grantor_drop(&user_key)?;
+        db_sec.check_drop_targets(PermClass::User, &user_key, targets)?;
         let removed = db_sec
             .users
             .remove(&user_key)
@@ -2314,7 +2657,7 @@ impl AuthManager {
         for role in db_sec.roles.values_mut() {
             role.members.remove(&user_key);
         }
-        db_sec.permissions.retain(|p| p.grantee != user_key && !(p.class == PermClass::User && p.object.as_deref() == Some(user_key.as_str())));
+        db_sec.permissions.retain(|p| p.grantee != user_key && !p.is_on(PermClass::User, &user_key));
 
         self.persist_state_locked(&mut guard)?;
         drop(guard);
@@ -2395,6 +2738,10 @@ impl AuthManager {
 
     /// Drop a user-defined database role (cannot drop fixed database roles).
     pub fn drop_role(&self, db: &str, role_name: &str) -> CasResult<()> {
+        self.drop_role_locked(db, role_name, None)
+    }
+
+    fn drop_role_locked(&self, db: &str, role_name: &str, targets: Option<&[(PermClass, String)]>) -> CasResult<()> {
         let db_key = normalize_ident(db);
         let role_key = normalize_ident(role_name);
 
@@ -2417,6 +2764,8 @@ impl AuthManager {
             }
         }
 
+        db_sec.check_grantor_drop(&role_key)?;
+        db_sec.check_drop_targets(PermClass::Role, &role_key, targets)?;
         let removed = db_sec
             .roles
             .remove(&role_key)
@@ -2425,7 +2774,7 @@ impl AuthManager {
         for role in db_sec.roles.values_mut() {
             role.members.remove(&role_key);
         }
-        db_sec.permissions.retain(|p| p.grantee != role_key && !(p.class == PermClass::Role && p.object.as_deref() == Some(role_key.as_str())));
+        db_sec.permissions.retain(|p| p.grantee != role_key && !p.is_on(PermClass::Role, &role_key));
 
         self.persist_state_locked(&mut guard)?;
         drop(guard);
@@ -2615,13 +2964,9 @@ impl AuthManager {
             )));
         }
 
-        // Replace any existing identical (grantee, object, permission) rule.
-        if let Some(existing) = db_sec.permissions.iter_mut().find(|p| {
-            p.grantee == grantee_key && p.object == obj_norm && p.permission == perm
-        }) {
-            existing.state = perm_state;
-        } else {
-            db_sec.permissions.push(PermissionEntry {
+        db_sec.permissions.retain(|p| p.grantee != grantee_key || p.object != obj_norm
+            || p.permission != perm || !p.grantor.is_empty());
+        db_sec.permissions.push(PermissionEntry {
                 grantee: grantee_key.clone(),
                 object: obj_norm.clone(),
                 permission: perm,
@@ -2630,8 +2975,7 @@ impl AuthManager {
                 columns: Vec::new(),
                 col_scoped: false,
                 grantor: String::new(),
-            });
-        }
+        });
 
         self.persist_state_locked(&mut guard)?;
         drop(guard);
@@ -2640,6 +2984,7 @@ impl AuthManager {
             PermissionState::Grant => "GRANT",
             PermissionState::Deny => "DENY",
             PermissionState::GrantWithGrantOption => "GRANT_WITH_GRANT_OPTION",
+            PermissionState::Revoke => "REVOKE",
         };
         self.append_audit(&AuditEvent::PermissionChange {
             timestamp: det::now_utc(),
@@ -2745,6 +3090,15 @@ impl AuthManager {
         };
 
         let effective = db_sec.effective_principals(user_key);
+        if let Some(object) = &obj_norm {
+            let (schema, name) = object.split_once('.').unwrap_or(("dbo", object));
+            let ctx = Ctx { sysadmin: false, dbo: false, control: false, user: user_key.clone(), effective };
+            return if AuthState::verdict(db_sec, &ctx, schema, name, perm, &[]) == Verdict::Allowed {
+                Ok(())
+            } else {
+                Err(permission_denied_error(login, db, Some(object), perm))
+            };
+        }
 
         // Rule 2: Explicit DENY (direct or via any role) ALWAYS overrides GRANT.
         for entry in &db_sec.permissions {
@@ -2940,37 +3294,6 @@ impl AuthManager {
         })
     }
 
-    /// Read all recorded audit events from `<data_dir>/security_audit.log`.
-    pub fn read_audit_log(&self) -> CasResult<Vec<AuditEvent>> {
-        if !self.audit_path.exists() {
-            return Ok(Vec::new());
-        }
-        let file = fs::File::open(&self.audit_path)?;
-        let reader = BufReader::new(file);
-        let mut events = Vec::new();
-        for line in reader.lines() {
-            let line = line?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            let event: AuditEvent = serde_json::from_str(&line)?;
-            events.push(event);
-        }
-        Ok(events)
-    }
-
-    fn append_audit(&self, event: &AuditEvent) -> CasResult<()> {
-        let mut line = serde_json::to_string(event)?;
-        line.push('\n');
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.audit_path)?;
-        file.write_all(line.as_bytes())?;
-        file.sync_data()?;
-        Ok(())
-    }
-
     pub fn permission_versions(&self) -> PermissionVersions {
         self.versions.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -2992,6 +3315,7 @@ impl AuthManager {
     }
 
     fn persist_state_locked(&self, state: &mut AuthState) -> CasResult<()> {
+        self.prune_audit(state);
         let result = (|| {
             det::ensure_writable()?;
             fs::create_dir_all(&self.data_dir)?;
@@ -3019,6 +3343,7 @@ impl AuthManager {
             return Err(error);
         }
         *self.saved.lock().unwrap_or_else(|e| e.into_inner()) = state.clone();
+        self.forget_audit(state);
         self.note_permissions(state);
         Ok(())
     }
@@ -3053,7 +3378,7 @@ struct Ctx {
     effective: BTreeSet<String>,
 }
 
-fn implied_perm(effective: &BTreeSet<String>, perm: Permission) -> (bool, bool) {
+fn implied_perm(effective: &BTreeSet<String>, perm: Permission, database_scope: bool) -> (bool, bool) {
     let has = |r: &str| effective.contains(r);
     let deny = (has("db_denydatareader") && perm == Permission::Select)
         || (has("db_denydatawriter")
@@ -3062,6 +3387,12 @@ fn implied_perm(effective: &BTreeSet<String>, perm: Permission) -> (bool, bool) 
         || (has("db_datawriter")
             && matches!(perm, Permission::Insert | Permission::Update | Permission::Delete))
         || (has("db_ddladmin")
+            // Formato antigo: a lista da 0.2.3, sem exceção no banco.
+            && if legacy_023::ativo() { matches!(
+                perm,
+                Permission::CreateTable | Permission::CreateView | Permission::CreateProcedure | Permission::CreateFunction
+                    | Permission::CreateSchema | Permission::Alter | Permission::References | Permission::ViewDefinition
+            ) } else { (!database_scope || perm != Permission::Alter)
             && matches!(
                 perm,
                 Permission::CreateTable
@@ -3069,10 +3400,23 @@ fn implied_perm(effective: &BTreeSet<String>, perm: Permission) -> (bool, bool) 
                     | Permission::CreateProcedure
                     | Permission::CreateFunction
                     | Permission::CreateSchema
+                    | Permission::CreateQueue
+                    | Permission::CreateService
+                    | Permission::CreateContract
+                    | Permission::CreateMessageType
+                    | Permission::AlterAnyContract | Permission::AlterAnyMessageType | Permission::AlterAnyService
+                    | Permission::CreateRoute | Permission::AlterAnyRoute
+                    | Permission::CreateRemoteServiceBinding | Permission::AlterAnyRemoteServiceBinding
+                    | Permission::CreateAssembly
+                    | Permission::AlterAnyAssembly
+                    | Permission::CreateAggregate
+                    | Permission::CreateType
+                    | Permission::AlterAnySchema
+                    | Permission::EnableLedger
+                    | Permission::AlterLedger
                     | Permission::Alter
                     | Permission::References
-                    | Permission::ViewDefinition
-            ))
+            ) })
         || (has("db_backupoperator")
             && matches!(perm, Permission::BackupDatabase | Permission::BackupLog))
         || (has("db_securityadmin")
@@ -3119,6 +3463,12 @@ impl AuthState {
     fn resolve_ctx(&self, caller: &Caller, db_key: &str) -> Option<Ctx> {
         // Fora do banco em que foi assumido, o usuário não é ninguém: sobra o guest. O login dele também não vale.
         let home = caller.as_db.as_deref().is_some_and(|db| normalize_ident(db) == db_key);
+        if let Some(id) = caller.as_principal_id {
+            let user = caller.as_user.as_deref()?;
+            if !home || self.db_view(db_key).users.get(&normalize_ident(user)).is_none_or(|user| user.principal_id != id) {
+                return None;
+            }
+        }
         let as_user = caller.as_user.as_deref().map(|user| if home { user } else { "" });
         self.resolve_ctx_with_guest_policy(&normalize_ident(&caller.login), as_user, db_key, false)
     }
@@ -3146,7 +3496,7 @@ impl AuthState {
                     && (p.state == PermissionState::Deny) == deny
                     && ctx.effective.contains(&p.grantee)
             });
-            if !(ctx.sysadmin || ctx.dbo || ctx.user == target_key || entry(false) || (ctx.control && !entry(true))) {
+            if !(ctx.sysadmin || ctx.dbo || ctx.user == target_key || ((ctx.control || entry(false)) && !entry(true))) {
                 return None;
             }
         }
@@ -3228,14 +3578,22 @@ impl AuthState {
             return Verdict::Allowed;
         }
         let target = format!("{}.{}", schema, name);
-        let (imp_grant, imp_deny) = implied_perm(&ctx.effective, perm);
-        let mut table_grant = imp_grant || ctx.control;
+        let antigo = legacy_023::ativo();
+        let database_scope = schema.is_empty() && name.is_empty();
+        let (imp_grant, imp_deny) = implied_perm(&ctx.effective, perm, database_scope);
+        // O contexto do banco só existe se o usuário já pode entrar nele.
+        let mut inherited_grant = imp_grant || ctx.control || (!antigo && database_scope && perm == Permission::Connect);
         let mut table_deny_hard = imp_deny;
         let mut obj_deny = false;
-        let mut col_grant: BTreeSet<String> = BTreeSet::new();
-        let mut col_deny: BTreeSet<String> = BTreeSet::new();
+        let mut col_grant = BTreeSet::new();
+        let mut col_deny = BTreeSet::new();
+        let mut object_grants = Vec::new();
+        let mut revokes = BTreeMap::<_, BTreeSet<_>>::new();
         for p in &db.permissions {
-            if !ctx.effective.contains(&p.grantee) || !p.permission.covers(perm) {
+            // ALTER ANY SCHEMA no banco vale como ALTER em cada schema, não no banco.
+            let any_schema = !antigo && perm == Permission::Alter && !schema.is_empty()
+                && p.class == PermClass::Database && p.permission == Permission::AlterAnySchema;
+            if !ctx.effective.contains(&p.grantee) || !(any_schema || p.permission.covers(perm)) {
                 continue;
             }
             let in_scope = match p.class {
@@ -3247,36 +3605,33 @@ impl AuthState {
             if !in_scope {
                 continue;
             }
-            let is_grant = matches!(
-                p.state,
-                PermissionState::Grant | PermissionState::GrantWithGrantOption
-            );
-            if p.columns.is_empty() {
-                if is_grant {
-                    table_grant = true;
-                } else if p.class == PermClass::Object {
-                    obj_deny = true;
-                } else {
-                    table_deny_hard = true;
-                }
-            } else {
-                for c in &p.columns {
-                    if is_grant {
-                        col_grant.insert(c.clone());
-                    } else {
-                        col_deny.insert(c.clone());
-                    }
-                }
+            match (p.state, p.col_scoped || !p.columns.is_empty()) {
+                (PermissionState::Revoke, _) => revokes.entry(p.source()).or_default().extend(p.columns.iter().map(String::as_str)),
+                (PermissionState::Deny, true) => col_deny.extend(p.columns.iter().map(String::as_str)),
+                (PermissionState::Deny, false) if p.class == PermClass::Object => obj_deny = true,
+                (PermissionState::Deny, false) => table_deny_hard = true,
+                (_, true) => col_grant.extend(p.columns.iter().map(String::as_str)),
+                (_, false) if p.class == PermClass::Object => object_grants.push(p.source()),
+                (_, false) => inherited_grant = true,
             }
         }
+        let table_grant = inherited_grant || !object_grants.is_empty();
+        // REVOKE suprime apenas o GRANT do mesmo beneficiário e concedente, não os demais caminhos.
+        let mut removed = BTreeSet::new();
+        if !inherited_grant && !object_grants.is_empty() && !revokes.is_empty() {
+            removed.extend(revokes.values().flatten().copied());
+            removed.retain(|c| !col_grant.contains(c) && object_grants.iter().all(|source| {
+                revokes.get(source).is_some_and(|columns| columns.contains(c))
+            }));
+        }
         if cols.is_empty() {
-            return if table_deny_hard || obj_deny || !table_grant {
+            return if table_deny_hard || obj_deny || !table_grant || !removed.is_empty() {
                 Verdict::Denied
             } else {
                 Verdict::Allowed
             };
         }
-        let any_col_entry = !col_grant.is_empty() || !col_deny.is_empty();
+        let any_col_entry = !col_grant.is_empty() || !col_deny.is_empty() || (!obj_deny && !removed.is_empty());
         // `[""]` = "alguma coluna" (`COUNT(*)`, `WHERE 1 = 0`, MERGE, UPDATE/DELETE com FROM): basta uma coluna com GRANT e sem
         // DENY. Antes só a tabela inteira valia, e quem tinha `SELECT (id)` recebia 230 na coluna `''` (NEO5A/NEO5B r19).
         if cols.len() == 1 && cols[0].is_empty() && !table_deny_hard {
@@ -3291,10 +3646,10 @@ impl AuthState {
         }
         for c in cols {
             let c = c.to_ascii_lowercase();
-            let blocked = col_deny.contains(&c)
+            let blocked = col_deny.contains(c.as_str())
                 || table_deny_hard
-                || (obj_deny && !col_grant.contains(&c))
-                || !(table_grant || col_grant.contains(&c));
+                || (obj_deny && !col_grant.contains(c.as_str()))
+                || !(col_grant.contains(c.as_str()) || (table_grant && !removed.contains(c.as_str())));
             if blocked {
                 return if any_col_entry {
                     Verdict::DeniedColumn(c)
@@ -3304,6 +3659,49 @@ impl AuthState {
             }
         }
         Verdict::Allowed
+    }
+
+    /// Serviço ou assembly: valem as entradas do banco e as do próprio securável; DENY prevalece.
+    fn securable_verdict(db: &DatabaseSecurity, ctx: &Ctx, class: PermClass, object: &str, perm: Permission) -> bool {
+        if ctx.sysadmin || ctx.dbo {
+            return true;
+        }
+        let (granted, denied) = AuthState::securable_state(db, ctx, class, object, perm);
+        granted && !denied
+    }
+
+    /// (concedida, negada) no serviço ou assembly.
+    fn securable_state(db: &DatabaseSecurity, ctx: &Ctx, class: PermClass, object: &str, perm: Permission) -> (bool, bool) {
+        let (mut granted, mut denied) = implied_perm(&ctx.effective, perm, class == PermClass::Database);
+        granted |= ctx.control;
+        for p in &db.permissions {
+            let covers = if p.class == PermClass::Database || p.class == PermClass::Schema && class.in_schema_of(p.object.as_deref(), object) {
+                p.permission.covers(class.parent_permission(perm))
+            } else {
+                p.is_on(class, object) && p.permission.covers(perm)
+            };
+            if covers && ctx.effective.contains(&p.grantee) {
+                match p.state {
+                    PermissionState::Deny => denied = true,
+                    PermissionState::Grant | PermissionState::GrantWithGrantOption => granted = true,
+                    PermissionState::Revoke => (),
+                }
+            }
+        }
+        (granted, denied)
+    }
+
+    fn controls(db: &DatabaseSecurity, ctx: &Ctx, spec: &PermSpec) -> bool {
+        let object = spec.object.as_deref().unwrap_or("");
+        match spec.class {
+            class if class.securable_prefix().is_some() => Self::securable_verdict(db, ctx, class, object, Permission::Control),
+            PermClass::Object => {
+                let (schema, name) = object.split_once('.').unwrap_or(("dbo", object));
+                Self::verdict(db, ctx, schema, name, Permission::Control, &[]) == Verdict::Allowed
+            }
+            PermClass::Schema => Self::verdict(db, ctx, object, "", Permission::Control, &[]) == Verdict::Allowed,
+            _ => Self::verdict(db, ctx, "", "", Permission::Control, &[]) == Verdict::Allowed,
+        }
     }
 
     /// Permissao de escopo de servidor (sysadmin, papeis fixos e GRANT/DENY de servidor).
@@ -3335,6 +3733,7 @@ impl AuthState {
                     Permission::AlterSettings
                         | Permission::ViewServerState
                         | Permission::AlterAnyEndpoint
+                        | Permission::CreateEndpoint
                         | Permission::AlterResources
                         | Permission::AlterServerState
                         | Permission::Shutdown
@@ -3360,7 +3759,8 @@ impl AuthState {
             }
             match e.state {
                 PermissionState::Deny => denied = true,
-                _ => granted = true,
+                PermissionState::Grant | PermissionState::GrantWithGrantOption => granted = true,
+                PermissionState::Revoke => (),
             }
         }
         granted && !denied
@@ -3393,8 +3793,61 @@ pub struct PermSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PermVerb {
     Grant { with_grant_option: bool },
-    Deny,
-    Revoke { cascade: bool },
+    Deny { cascade: bool },
+    Revoke { cascade: bool, grant_option_for: bool },
+}
+
+impl PermVerb {
+    fn audit_action(self) -> &'static str {
+        match self {
+            Self::Grant { .. } => "GRANT",
+            Self::Deny { .. } => "DENY",
+            Self::Revoke { grant_option_for: true, .. } => "REVOKE GRANT OPTION FOR",
+            Self::Revoke { .. } => "REVOKE",
+        }
+    }
+
+    fn revoke_option_action(downgraded: bool, removed: bool) -> &'static str {
+        match (downgraded, removed) {
+            (true, true) => "REVOKE GRANT OPTION FOR; REVOKE",
+            (true, false) => "REVOKE GRANT OPTION FOR",
+            (false, true) => "REVOKE",
+            (false, false) => "REVOKE GRANT OPTION FOR (NO CHANGE)",
+        }
+    }
+}
+
+/// Concedentes que perderam a opção neste escopo. Um ciclo só fica de pé se
+/// ainda for alcançável a partir de uma concessão independente.
+fn lost_grantors<'a>(root: &'a str, deny: bool, options: impl Iterator<Item = (&'a str, &'a str)>) -> BTreeSet<&'a str> {
+    let mut outgoing = BTreeMap::<_, Vec<_>>::new();
+    let mut incoming = Vec::new();
+    for (grantor, grantee) in options {
+        outgoing.entry(grantor).or_default().push(grantee);
+        incoming.push((grantor, grantee));
+    }
+    let walk = |mut pending: Vec<&'a str>| {
+        let mut seen = BTreeSet::new();
+        while let Some(user) = pending.pop() {
+            if seen.insert(user) {
+                pending.extend(outgoing.get(user).into_iter().flatten().copied().filter(|u| !deny || *u != root));
+            }
+        }
+        seen
+    };
+    let mut affected = walk(vec![root]);
+    let supported = walk(incoming.into_iter().filter_map(|(grantor, grantee)| {
+        (!affected.contains(grantor) && (!deny || grantee != root)).then_some(grantee)
+    }).collect());
+    affected.retain(|grantor| !supported.contains(grantor));
+    affected
+}
+
+fn require_cascade(cascade: bool) -> CasResult<()> {
+    if !cascade {
+        return Err(sql_err(4611, "To revoke or deny grantable privileges, specify the CASCADE option."));
+    }
+    Ok(())
 }
 
 /// SEC: linha de `sys.database_permissions` / `sys.server_permissions` (ids resolvidos pelo executor).
@@ -3406,6 +3859,7 @@ pub struct PermRow {
     pub column: Option<String>,
     pub grantee_id: i32,
     pub grantor_id: i32,
+    pub grantor_is_owner: bool,
     pub permission: Permission,
     pub state: PermissionState,
 }
@@ -3456,7 +3910,7 @@ impl AuthManager {
 
     pub fn caller(&self, spid: u16, login: &str) -> Caller {
         let (as_user, as_db) = self.sess().get(&spid).and_then(|s| s.as_user.clone()).unzip();
-        Caller { login: login.to_string(), as_user, as_db }
+        Caller { login: login.to_string(), as_user, as_db, as_principal_id: None }
     }
 
     pub fn original_login(&self, spid: u16, current: &str) -> String {
@@ -3612,9 +4066,33 @@ impl AuthManager {
             return Verdict::Denied;
         };
         let dbs = guard.db_view(&db_key);
-        let schema = schema.map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "dbo".to_string());
+        // Sem schema nem nome a pergunta é do banco: as concessões no schema `dbo` não valem.
+        let schema = schema.map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| if name.is_some() { "dbo".to_string() } else { String::new() });
         let name = name.map(|s| s.to_ascii_lowercase()).unwrap_or_default();
         AuthState::verdict(&dbs, &ctx, &schema, &name, perm, cols)
+    }
+
+    /// TAKE OWNERSHIP sobre um schema. Como no SQL Server, o GRANT de TAKE OWNERSHIP no banco não desce ao schema.
+    pub fn can_take_schema(&self, caller: &Caller, db: &str, schema: &str) -> bool {
+        let Ok(guard) = self.rd() else { return false };
+        let db_key = normalize_ident(db);
+        let Some(ctx) = guard.resolve_ctx(caller, &db_key) else { return false };
+        let mut probe = guard.db_view(&db_key).into_owned();
+        probe.permissions.retain(|p| {
+            p.class != PermClass::Database || p.permission != Permission::TakeOwnership || p.state == PermissionState::Deny
+        });
+        AuthState::verdict(&probe, &ctx, &schema.to_ascii_lowercase(), "", Permission::TakeOwnership, &[]) == Verdict::Allowed
+    }
+
+    /// Colunas com esta permissão efetiva, usando a mesma decisão do executor.
+    pub fn permitted_columns<'a>(&self, caller: &Caller, (db, schema, name): (&str, &str, &str), perm: Permission, columns: &'a [String]) -> Vec<&'a str> {
+        let Ok(guard) = self.rd() else { return Vec::new() };
+        let db_key = normalize_ident(db);
+        let Some(ctx) = guard.resolve_ctx(caller, &db_key) else { return Vec::new() };
+        let dbs = guard.db_view(&db_key);
+        let (schema, name) = (schema.to_ascii_lowercase(), name.to_ascii_lowercase());
+        columns.iter().filter(|column| AuthState::verdict(&dbs, &ctx, &schema, &name, perm, std::slice::from_ref(column)) == Verdict::Allowed)
+            .map(String::as_str).collect()
     }
 
     /// Autoriza acesso a um objeto (SELECT/INSERT/UPDATE/DELETE/EXECUTE/REFERENCES/ALTER...).
@@ -3697,6 +4175,46 @@ impl AuthManager {
         }
     }
 
+    /// Autoriza uma permissão sobre um serviço (`SEND`...) ou um assembly. Erros: 916 e 229.
+    /// O dono do objeto (`AUTHORIZATION`) fica no catálogo: quem chama o confere antes.
+    pub fn authorize_securable(&self, caller: &Caller, db: &str, class: PermClass, object: &str, perm: Permission) -> CasResult<()> {
+        self.authorize_owned(caller, db, class, object, perm, None)
+    }
+
+    /// Como `authorize_securable`, mas o `owner` (no tipo, o dono do schema) vale como concessão; DENY prevalece.
+    pub fn authorize_owned(&self, caller: &Caller, db: &str, class: PermClass, object: &str, perm: Permission, owner: Option<i32>) -> CasResult<()> {
+        if class.securable_prefix().is_none() {
+            return Err(CasError::Invalid(format!("unsupported securable class: {}", class.desc())));
+        }
+        let guard = self.rd()?;
+        let db_key = normalize_ident(db);
+        let Some(ctx) = guard.resolve_ctx(caller, &db_key) else {
+            return Err(db_access_error(&caller.login, db));
+        };
+        let dbs = guard.db_view(&db_key);
+        let owns = owner.is_some() && ctx.effective.iter().any(|principal| dbs.principal_id(principal) == owner);
+        let (granted, denied) = AuthState::securable_state(&dbs, &ctx, class, object, perm);
+        if ctx.sysadmin || ctx.dbo || ((granted || owns) && !denied) {
+            Ok(())
+        } else {
+            Err(sql_err(229, format!("The {} permission was denied on the object '{}', database '{}', schema 'dbo'.", perm, object, db)))
+        }
+    }
+
+    /// Um diálogo sem credenciais no destino só tem os direitos de `public`.
+    pub fn authorize_anonymous_broker_send(&self, db: &str, service: &str) -> CasResult<()> {
+        let guard = self.rd()?;
+        let dbs = guard.db_view(&normalize_ident(db));
+        let ctx = Ctx { sysadmin: false, dbo: false, control: false, user: "public".into(), effective: BTreeSet::from(["public".into()]) };
+        if !AuthState::securable_verdict(&dbs, &ctx, PermClass::Database, "", Permission::Connect) {
+            return Err(sql_err(916, "A função public não tem CONNECT no destino do diálogo."));
+        }
+        if !AuthState::securable_verdict(&dbs, &ctx, PermClass::Service, service, Permission::Send) {
+            return Err(sql_err(229, "A função public não tem SEND no serviço de destino."));
+        }
+        Ok(())
+    }
+
     /// Permissao de servidor do login (sem erro).
     pub fn has_server_permission(&self, caller: &Caller, perm: Permission) -> bool {
         if caller.as_user.is_some() {
@@ -3765,7 +4283,6 @@ impl AuthManager {
     }
 
     /// ALTER AUTHORIZATION ON DATABASE e `sp_changedbowner`: exige TAKE OWNERSHIP no banco e poder assumir o login que o recebe.
-    /// ponytail: o ROLLBACK não desfaz, como nos demais comandos de segurança fora de objeto.
     pub fn change_database_owner(&self, caller: &Caller, db: &str, login: &str) -> CasResult<()> {
         let missing = |kind: &str, name: &str| sql_err(15151, format!("Cannot find the {kind} '{name}', because it does not exist or you do not have permission."));
         let (db_key, login_key) = (normalize_ident(db), normalize_ident(login));
@@ -3855,6 +4372,150 @@ impl AuthManager {
     // ---------------------------------------------------- permissões de um securável
     // Elas são guardadas pelo nome. O DROP não as apaga: quem cria, renomeia ou transfere para o nome limpa a sobra.
 
+    /// Usuários, papéis e membros, sem o contador de IDs: uma identidade descartada nunca é reutilizada.
+    pub fn principal_image(&self, db: &str) -> CasResult<String> {
+        let guard = self.rd()?;
+        let key = normalize_ident(db);
+        let dbs = guard.db_view(&key);
+        let logins = dbs.users.values().filter_map(|u| guard.logins.get(&u.login_name)
+            .map(|login| (u.login_name.clone(), login.principal_id))).collect();
+        Ok(serde_json::to_string(&PrincipalImage { db: key, users: dbs.users.clone(), roles: dbs.roles.clone(), logins })?)
+    }
+
+    /// Securáveis cujas permissões podem sair no DROP deste usuário ou papel.
+    pub fn principal_permission_targets(&self, db: &str, class: PermClass, principal: &str) -> CasResult<BTreeSet<(PermClass, String)>> {
+        let guard = self.rd()?;
+        let principal = normalize_ident(principal);
+        let dbs = guard.db_view(&normalize_ident(db));
+        Ok(dbs.principal_permissions(class, &principal).map(|p| {
+            let object = p.object.as_deref().unwrap_or_default();
+            let object = if p.class == PermClass::Object && !object.contains('.') { format!("dbo.{object}") } else { object.into() };
+            (p.class, object)
+        }).collect())
+    }
+
+    /// O securável também pode estar numa imagem de REVOKE ainda não confirmado, mesmo sem permissão no estado atual.
+    pub fn principal_permission_undo_target(image: &str, db: &str, class: PermClass, principal: &str, id: Option<i32>) -> Option<(PermClass, String)> {
+        let image: PermissionImage = serde_json::from_str(image).ok()?;
+        if !image.db.eq_ignore_ascii_case(db) { return None; }
+        let principal = normalize_ident(principal);
+        let same = |name: &str| name == principal || id.is_some_and(|id| image.ids.as_ref().and_then(|ids| ids.get(name)) == Some(&id));
+        (image.entries.iter().any(|p| same(&p.grantee) || same(&p.grantor))
+            || (class == image.class && image.object == principal)).then_some((image.class, image.object))
+    }
+
+    /// Só leva o hash da senha do login `secret`: é o único que o comando pode mudar ou apagar.
+    pub fn server_image(&self, secret: Option<&str>, owner_db: Option<&str>) -> CasResult<String> {
+        let guard = self.rd()?;
+        let secret = secret.map(normalize_ident);
+        let db = owner_db.map(normalize_ident);
+        let id = |name: &str| guard.logins.get(&normalize_ident(name)).map(|login| login.principal_id);
+        let mut server_logins = guard.logins.clone();
+        for (key, login) in &mut server_logins {
+            if secret.as_ref() != Some(key) { login.password_hash = None; }
+        }
+        Ok(serde_json::to_string(&ServerImage {
+            owner: db.as_ref().and_then(|db| id(&guard.databases.get(db)?.owner_login)),
+            db,
+            server_logins,
+            server_roles: guard.server_roles.clone(),
+            server_permissions: guard.server_permissions.clone(),
+            links: guard.databases.iter().flat_map(|(db, sec)| sec.users.values()
+                .filter_map(move |u| Some((db.clone(), u.principal_id, id(&u.login_name)?, u.windows_sid_hex.clone())))).collect(),
+        })?)
+    }
+
+    /// Quem não tem papel nem permissão no servidor não muda membros nem permissões dele.
+    pub fn has_server_authority(&self, caller: &Caller) -> bool {
+        let key = normalize_ident(&caller.login);
+        self.rd().is_ok_and(|g| g.logins.get(&key).is_some_and(|l| l.server_roles.iter().any(|r| r != "public"))
+            || g.server_permissions.iter().any(|p| (p.grantee == key || p.grantee == "public") && p.state != PermissionState::Deny
+                && (p.permission != Permission::ConnectSql || p.state == PermissionState::GrantWithGrantOption)))
+    }
+
+    /// Tentativas de senha e bloqueio mudam fora da transação e não voltam. O contador de IDs também não.
+    fn restore_server(&self, mut image: ServerImage) -> CasResult<()> {
+        let mut guard = self.wr()?;
+        let mut next = guard.clone();
+        let current: BTreeMap<_, _> = next.logins.values().map(|l| (l.principal_id, l)).collect();
+        for login in image.server_logins.values_mut() {
+            let Some(now) = current.get(&login.principal_id) else { continue };
+            (login.failed_attempts, login.locked_until) = (now.failed_attempts, now.locked_until);
+            if login.password_hash.is_none() { login.password_hash.clone_from(&now.password_hash); }
+        }
+        let before: BTreeMap<_, _> = next.logins.iter().map(|(key, l)| (key.clone(), l.principal_id)).collect();
+        let restored: BTreeMap<_, _> = image.server_logins.iter().map(|(key, l)| (l.principal_id, (key, &l.name))).collect();
+        // Os vínculos seguem o ID do login: o nome pode voltar, e o login criado na transação some.
+        for (db, dbs) in &mut next.databases {
+            let id = if image.db.as_ref() == Some(db) { image.owner } else { before.get(&normalize_ident(&dbs.owner_login)).copied() };
+            if let Some(id) = id {
+                dbs.owner_login = restored.get(&id).map_or_else(default_owner, |(_, name)| (*name).clone());
+                if let Some(dbo) = dbs.users.get_mut("dbo") { dbo.login_name = normalize_ident(&dbs.owner_login); }
+            }
+            for (_, u) in dbs.users.iter_mut().filter(|(key, _)| *key != "dbo") {
+                let Some(id) = before.get(&u.login_name) else { continue };
+                if let Some((key, _)) = restored.get(id) {
+                    u.login_name.clone_from(key);
+                } else {
+                    u.login_name.clear();
+                    u.windows_sid_hex.clear();
+                }
+            }
+        }
+        for (db, user, id, sid) in &image.links {
+            let (Some(dbs), Some((key, _))) = (next.databases.get_mut(db), restored.get(id)) else { continue };
+            if let Some(u) = dbs.users.values_mut().find(|u| u.principal_id == *user && u.login_name.is_empty()) {
+                u.login_name.clone_from(key);
+                u.windows_sid_hex.clone_from(sid);
+            }
+        }
+        next.logins = image.server_logins;
+        next.server_roles = image.server_roles;
+        next.server_permissions = image.server_permissions;
+        self.persist_state_locked(&mut next)?;
+        *guard = next;
+        Ok(())
+    }
+
+    fn restore_principals(&self, mut image: PrincipalImage) -> CasResult<()> {
+        let mut guard = self.wr()?;
+        let AuthState { databases, logins, .. } = &mut *guard;
+        let Some(dbs) = databases.get_mut(&image.db) else { return Ok(()) };
+        // Outra sessão pode ter removido ou recriado o login. Nunca devolva um vínculo a outro login com o nome anterior.
+        let logins: BTreeMap<_, _> = logins.iter().map(|(name, login)| (login.principal_id, name)).collect();
+        for u in image.users.values_mut() {
+            if u.login_name.is_empty() { continue; }
+            if let Some(name) = image.logins.get(&u.login_name).and_then(|id| logins.get(id)) {
+                u.login_name.clone_from(name);
+            } else {
+                u.login_name.clear();
+                u.windows_sid_hex.clear();
+            }
+        }
+        let names: BTreeMap<_, _> = image.users.iter().map(|(name, user)| (user.principal_id, name))
+            .chain(image.roles.iter().map(|(name, role)| (role.principal_id, name))).collect();
+        let permissions = std::mem::take(&mut dbs.permissions);
+        let remap = |name: &mut String| {
+            if name.is_empty() || name == "guest" { return true; }
+            let Some(before) = dbs.principal_id(name).and_then(|id| names.get(&id)) else { return false };
+            name.clone_from(before);
+            true
+        };
+        dbs.permissions = permissions.into_iter().filter_map(|mut p| {
+            if !remap(&mut p.grantee) || !remap(&mut p.grantor) { return None; }
+            if matches!(p.class, PermClass::User | PermClass::Role) && p.object.as_mut().is_some_and(|name| !remap(name)) {
+                return None;
+            }
+            Some(p)
+        }).collect();
+        dbs.users = image.users;
+        dbs.roles = image.roles;
+        if let Some(dbo) = dbs.users.get_mut("dbo") {
+            dbo.login_name = normalize_ident(&dbs.owner_login);
+        }
+        self.persist_state_locked(&mut guard)
+    }
+
     /// `edit` diz se mudou algo. Sem conseguir gravar, a memória volta ao que era.
     fn edit_permissions(&self, db: &str, edit: impl FnOnce(&mut DatabaseSecurity) -> bool) -> CasResult<()> {
         let db_key = normalize_ident(db);
@@ -3874,25 +4535,31 @@ impl AuthManager {
         let entries: Vec<_> = dbs.permissions.iter().filter(|p| p.is_on(class, object)).cloned().collect();
         let ids = entries.iter().flat_map(|p| [&p.grantee, &p.grantor])
             .filter_map(|name| dbs.principal_id(name).map(|id| (name.clone(), id))).collect();
-        Ok(serde_json::to_string(&PermissionImage { db: db.to_string(), class, object: object.to_ascii_lowercase(), entries, ids: Some(ids) })?)
+        let object = if class == PermClass::Service { object.to_string() } else { object.to_ascii_lowercase() };
+        Ok(serde_json::to_string(&PermissionImage { db: db.to_string(), class, object, entries, ids: Some(ids) })?)
     }
 
     /// Volta à imagem. Quem recebeu a permissão e foi removido do banco nesse meio tempo não volta.
     pub fn restore_permissions(&self, image: &str) -> CasResult<()> {
-        let image: PermissionImage = serde_json::from_str(image)?;
+        let image = match serde_json::from_str(image)? {
+            SecurityImage::Permissions(image) => image,
+            SecurityImage::Principals(image) => return self.restore_principals(image),
+            SecurityImage::Server(image) => return self.restore_server(image),
+        };
         self.edit_permissions(&image.db, |dbs| {
             dbs.permissions.retain(|p| !p.is_on(image.class, &image.object));
-            let same_principal = |name: &str| {
-                name == "guest" || dbs.principal_id(name).is_some_and(|id| {
-                    image.ids.as_ref().is_none_or(|ids| ids.get(name) == Some(&id))
-                })
+            let restored_name = |name: &str| {
+                let Some(ids) = &image.ids else {
+                    return (name == "guest" || dbs.has_principal(name)).then(|| name.to_owned());
+                };
+                let Some(id) = ids.get(name) else { return (name == "guest").then(|| name.to_owned()); };
+                dbs.users.iter().find(|(_, u)| u.principal_id == *id).map(|(key, _)| key)
+                    .or_else(|| dbs.roles.iter().find(|(_, r)| r.principal_id == *id).map(|(key, _)| key)).cloned()
             };
-            let back: Vec<_> = image.entries.into_iter().filter(|p| same_principal(&p.grantee)).map(|mut p| {
-                // Outro principal (ou um novo) com o nome de quem concedeu não assume a concessão.
-                if image.ids.as_ref().is_some_and(|ids| ids.get(&p.grantor).copied() != dbs.principal_id(&p.grantor)) {
-                    p.grantor.clear();
-                }
-                p
+            let back: Vec<_> = image.entries.into_iter().filter_map(|mut p| {
+                p.grantee = restored_name(&p.grantee)?;
+                p.grantor = restored_name(&p.grantor).unwrap_or_default();
+                Some(p)
             }).collect();
             dbs.permissions.extend(back);
             true
@@ -3941,7 +4608,7 @@ impl AuthManager {
         })
     }
 
-    /// Objetos (`schema.nome`) e schemas que têm alguma permissão guardada.
+    /// Objetos (`schema.nome`), schemas, serviços e assemblies que têm alguma permissão guardada.
     pub fn permission_names(&self, db: &str) -> Vec<(PermClass, String)> {
         let Ok(guard) = self.rd() else { return Vec::new() };
         let dbs = guard.db_view(&normalize_ident(db));
@@ -3949,7 +4616,8 @@ impl AuthManager {
             dbs.permissions.iter().filter(|p| p.class == class).filter_map(|p| p.object.clone())
                 .map(|name| if class == PermClass::Object && !name.contains('.') { format!("dbo.{name}") } else { name }).collect()
         };
-        [PermClass::Object, PermClass::Schema].into_iter().flat_map(|class| names(class).into_iter().map(move |name| (class, name))).collect()
+        [PermClass::Object, PermClass::Schema, PermClass::Service, PermClass::Assembly, PermClass::Contract, PermClass::MessageType, PermClass::Type]
+            .into_iter().flat_map(|class| names(class).into_iter().map(move |name| (class, name))).collect()
     }
 
     /// Aplica o destino das permissões de cada nome. Devolve os GRANT retirados, como comandos.
@@ -3967,7 +4635,7 @@ impl AuthManager {
                         }
                         false
                     }
-                    Some((.., PermissionFate::Doubt)) if p.state != PermissionState::Deny => {
+                    Some((.., PermissionFate::Doubt)) if p.state.is_grant() => {
                         lost.push(p.grant_statement());
                         true
                     }
@@ -3986,7 +4654,29 @@ impl AuthManager {
 
     /// O chamador pode conceder? Conferido antes de travar o nome do objeto.
     pub fn may_grant(&self, caller: &Caller, db: &str, spec: &PermSpec) -> bool {
-        self.rd().is_ok_and(|g| self.can_grant(&g, caller, &normalize_ident(db), spec))
+        self.may_grant_on(caller, db, spec, 1)
+    }
+
+    pub fn may_grant_on(&self, caller: &Caller, db: &str, spec: &PermSpec, owner: i32) -> bool {
+        self.rd().is_ok_and(|g| self.can_grant(&g, caller, &normalize_ident(db), spec, owner, false))
+    }
+
+    /// No servidor: o chamador pode conceder `perm`? Com só a opção de concessão, o DENY fica de fora.
+    pub fn may_grant_server(&self, caller: &Caller, perm: Permission, object_login: Option<&str>, deny: bool) -> bool {
+        let login = normalize_ident(&caller.login);
+        let obj = object_login.map(normalize_ident);
+        caller.as_user.is_none() && self.rd().is_ok_and(|g| g.server_perm(&login, Permission::ControlServer, None)
+            || (!deny && g.server_permissions.iter().any(|p| p.permission == perm && p.object == obj && p.grantee == login
+                && p.state == PermissionState::GrantWithGrantOption)))
+    }
+
+    pub fn grant_denied(db: &str, spec: &PermSpec) -> CasError {
+        if spec.class == PermClass::Database {
+            return sql_err(15247, "User does not have permission to perform this action.");
+        }
+        let what = spec.object.as_deref().unwrap_or(db);
+        let what = if spec.class == PermClass::Object { what.split_once('.').map_or(what, |(_, name)| name) } else { what };
+        sql_err(15151, format!("Cannot find the object '{what}', because it does not exist or you do not have permission."))
     }
 
     // ---------------------------------------------------- GRANT / DENY / REVOKE
@@ -3998,7 +4688,10 @@ impl AuthManager {
         caller: &Caller,
         db_key: &str,
         spec: &PermSpec,
+        owner: i32,
+        deny: bool,
     ) -> bool {
+        if legacy_023::ativo() { return self.can_grant_023(guard, caller, db_key, spec); }
         let Some(ctx) = guard.resolve_ctx(caller, db_key) else {
             return false;
         };
@@ -4006,29 +4699,22 @@ impl AuthManager {
             return true;
         }
         let dbs = guard.db_view(db_key);
-        let target = spec.object.clone();
-        let object = target.as_deref().unwrap_or("");
+        if ctx.effective.iter().any(|principal| dbs.principal_id(principal) == Some(owner)) { return true; }
+        let object = spec.object.as_deref().unwrap_or("");
         let (schema, name) = match spec.class {
             PermClass::Object => object.split_once('.').unwrap_or(("dbo", object)),
             PermClass::Schema => (object, ""),
             _ => ("", ""),
         };
-        if matches!(AuthState::verdict(&dbs, &ctx, schema, name, spec.permission, &spec.columns), Verdict::Denied) {
-            return false;
-        }
-        if ctx.control || ctx.effective.contains("db_securityadmin") { return true; }
-        dbs.permissions.iter().any(|p| {
-            p.state == PermissionState::GrantWithGrantOption
-                && ctx.effective.contains(&p.grantee)
-                && p.permission.covers(spec.permission)
-                && p.class == spec.class
-                && (p.object == target
-                    || (p.class == PermClass::Object && object_matches(&p.object, &target))
-                    || (p.class == PermClass::Database))
-                // A opção de concessão por coluna não autoriza conceder a tabela inteira.
-                && (!p.col_scoped || (!spec.columns.is_empty()
-                    && spec.columns.iter().all(|col| p.columns.contains(&col.to_ascii_lowercase()))))
-        })
+        let denied = match spec.class {
+            class if class.securable_prefix().is_some() => AuthState::securable_state(&dbs, &ctx, class, object, spec.permission).1,
+            PermClass::Role | PermClass::User => AuthState::verdict(&dbs, &ctx, schema, name, spec.permission, &spec.columns) == Verdict::Denied,
+            _ => AuthState::verdict(&dbs, &ctx, schema, name, spec.permission, &spec.columns) != Verdict::Allowed,
+        };
+        if ctx.effective.contains("db_securityadmin") { return true; }
+        if denied { return false; }
+        ctx.control || AuthState::controls(&dbs, &ctx, spec)
+            || (!deny && dbs.permissions.iter().any(|p| ctx.effective.contains(&p.grantee) && dbs.option_covers(p, spec)))
     }
 
     /// GRANT/DENY/REVOKE completo no escopo do banco. `grantor_as` = `AS principal`.
@@ -4045,51 +4731,44 @@ impl AuthManager {
     }
 
     pub fn apply_permissions(&self, caller: &Caller, db: &str, entries: &[(String, PermSpec)], verb: PermVerb, grantor_as: Option<&str>) -> CasResult<()> {
+        self.apply_permissions_on(caller, db, entries, verb, grantor_as, 1)
+    }
+
+    pub fn apply_permissions_on(&self, caller: &Caller, db: &str, entries: &[(String, PermSpec)], verb: PermVerb, grantor_as: Option<&str>, owner: i32) -> CasResult<()> {
         let db_key = normalize_ident(db);
-        let mut guard = self.wr()?;
-        let mut next = guard.clone();
-        for (grantee, spec) in entries {
-            self.change_permission(&mut next, caller, &db_key, grantee, spec, (verb, grantor_as))?;
-        }
-        self.persist_state_locked(&mut next)?;
-        *guard = next;
-        drop(guard);
-        for (grantee, spec) in entries {
-            self.append_audit(&AuditEvent::PermissionChange {
-                timestamp: det::now_utc(), database: db_key.clone(), grantee: normalize_ident(grantee),
-                object: spec.object.clone(), permission: spec.permission,
-                action: match verb {
-                    PermVerb::Grant { .. } => "GRANT",
-                    PermVerb::Deny => "DENY",
-                    PermVerb::Revoke { .. } => "REVOKE",
-                }.into(),
-            })?;
-        }
-        Ok(())
+        // Política e eventos vão na mesma gravação; a exportação vem depois, já sem a trava do estado.
+        let result = (|| {
+            let mut guard = self.wr()?;
+            let mut next = guard.clone();
+            let mut events = Vec::with_capacity(entries.len());
+            for (grantee, spec) in entries {
+                let action = self.change_permission(&mut next, caller, &db_key, grantee, spec, (verb, grantor_as, owner))?;
+                events.push(AuditEvent::PermissionChange {
+                    timestamp: det::now_utc(), database: db_key.clone(), grantee: normalize_ident(grantee),
+                    object: spec.object.clone(), permission: spec.permission, action: action.into(),
+                });
+            }
+            self.queue_audit(&mut next, events.into_iter())?;
+            self.persist_state_locked(&mut next)?;
+            *guard = next;
+            Ok(())
+        })();
+        // Também na recusa: com a fila cheia, é o que tenta esvaziá-la.
+        self.export_pending();
+        result
     }
 
     fn change_permission(&self, guard: &mut AuthState, caller: &Caller, db_key: &str, grantee: &str, spec: &PermSpec,
-        (verb, grantor_as): (PermVerb, Option<&str>)) -> CasResult<()> {
+        (verb, grantor_as, owner): (PermVerb, Option<&str>, i32)) -> CasResult<&'static str> {
+        if legacy_023::ativo() { return self.change_permission_023(guard, caller, db_key, grantee, spec, (verb, grantor_as)); }
+        guard.normalize_legacy_grantors();
         let grantee_key = normalize_ident(grantee);
-        // quem pode conceder?
-        if !self.can_grant(guard, caller, db_key, spec) {
-            let what = spec.object.clone().unwrap_or_else(|| db_key.to_string());
-            return Err(if spec.class == PermClass::Database {
-                sql_err(15247, "User does not have permission to perform this action.")
-            } else {
-                sql_err(
-                    15151,
-                    format!(
-                        "Cannot find the object '{}', because it does not exist or you do not have permission.",
-                        what
-                    ),
-                )
-            });
+        let deny = matches!(verb, PermVerb::Deny { .. });
+        let denied = || Self::grant_denied(db_key, spec);
+        if !self.can_grant(guard, caller, db_key, spec, owner, deny) {
+            return Err(denied());
         }
-        let grantor = grantor_as.map(normalize_ident).unwrap_or_else(|| {
-            guard.resolve_ctx(caller, db_key)
-                .map(|ctx| ctx.user).unwrap_or_default()
-        });
+        let ctx = guard.resolve_ctx(caller, db_key).expect("can_grant conferiu o contexto");
         let now = det::now_utc();
         // Recusa antes de criar o registro do banco em memória.
         if !guard.db_view(db_key).has_principal(&grantee_key) && grantee_key != "guest" {
@@ -4103,27 +4782,78 @@ impl AuthManager {
         }
         let dbs = guard.databases.entry(db_key.to_string()).or_insert_with(|| DatabaseSecurity::new_bootstrapped(now));
         dbs.ensure_builtin_roles(now);
+        let owner = dbs.principal_name(owner).unwrap_or("dbo").to_owned();
+        let administrator = ctx.dbo || ctx.control || ctx.effective.contains("db_securityadmin") || ctx.effective.contains(&owner);
+        let has_option = |principal: &str| dbs.permissions.iter().any(|p| p.grantee == principal && dbs.option_covers(p, spec));
+        let grantor = if let Some(principal) = grantor_as {
+            let principal = normalize_ident(principal);
+            if !dbs.has_principal(&principal) || (!ctx.effective.contains(&principal) && principal != ctx.user
+                && !ctx.dbo && !ctx.control && !ctx.effective.contains("db_securityadmin")) {
+                return Err(sql_err(4618, format!("You do not have permission to use {principal} in the AS clause.")));
+            }
+            if principal != "dbo" && principal != owner && (deny || !has_option(&principal)) {
+                return Err(denied());
+            }
+            if principal == owner { String::new() } else { principal }
+        } else if administrator || AuthState::controls(dbs, &ctx, spec) {
+            String::new()
+        } else if has_option(&ctx.user) {
+            ctx.user
+        } else if let Some(option) = dbs.permissions.iter().find(|p| ctx.effective.contains(&p.grantee)
+            && dbs.option_covers(p, spec)) {
+            return Err(sql_err(4618, format!("Use {} in the AS clause to grant this permission.", option.grantee)));
+        } else {
+            return Err(denied());
+        };
+        let mut action = verb.audit_action();
         let cols: Vec<String> = spec.columns.iter().map(|c| c.to_ascii_lowercase()).collect();
-        let same = |p: &PermissionEntry| {
-            p.grantee == grantee_key
-                && p.class == spec.class
+        let scope = |p: &PermissionEntry| {
+            p.class == spec.class
                 && p.object == spec.object
                 && p.permission == spec.permission
         };
+        let principal = if grantor.is_empty() { &owner } else { &grantor };
+        let same = |p: &PermissionEntry| scope(p) && p.grantee == grantee_key && p.granting_principal(&owner) == principal;
+        let covered = |p: &PermissionEntry| cols.is_empty() || (p.col_scoped && p.columns.iter().any(|c| cols.contains(c)));
+        let cascade = match verb {
+            PermVerb::Deny { cascade } if dbs.permissions.iter().any(|p| scope(p) && p.grantee == grantee_key
+                && p.state == PermissionState::GrantWithGrantOption
+                && (cols.is_empty() || !p.col_scoped || covered(p))) => Some((cascade, true)),
+            PermVerb::Revoke { cascade, grant_option_for } if dbs.permissions.iter().any(|p| same(p)
+                && p.state == PermissionState::GrantWithGrantOption
+                && (covered(p) || (!grant_option_for && !p.col_scoped))) => Some((cascade, false)),
+            _ => None,
+        };
+        if let Some((cascade, _)) = cascade { require_cascade(cascade)?; }
         match verb {
-            PermVerb::Grant { .. } | PermVerb::Deny => {
+            PermVerb::Grant { .. } | PermVerb::Deny { .. } => {
                 let st = match verb {
                     PermVerb::Grant { with_grant_option: true } => PermissionState::GrantWithGrantOption,
                     PermVerb::Grant { .. } => PermissionState::Grant,
                     _ => PermissionState::Deny,
                 };
-                // Escopo "objeto inteiro" e escopo por coluna sao entradas distintas.
+                let keep_option = |p: &PermissionEntry| st == PermissionState::Grant && p.state == PermissionState::GrantWithGrantOption;
+                let table_granted = dbs.permissions.iter().any(|p| same(p) && !p.col_scoped && p.state.is_grant());
                 if cols.is_empty() {
-                    dbs.permissions.retain(|p| !(same(p) && !p.col_scoped));
+                    dbs.permissions.retain(|p| !same(p) || (!p.col_scoped && keep_option(p)));
+                    if dbs.permissions.iter().any(|p| same(p) && !p.col_scoped && keep_option(p)) {
+                        return Ok(action);
+                    }
                 } else {
-                    // GRANT/DENY de uma coluna tira a coluna de entradas do estado oposto.
-                    for p in dbs.permissions.iter_mut().filter(|p| same(p) && p.col_scoped && p.state != st) {
-                        p.columns.retain(|c| !cols.contains(c));
+                    // Uma concessão simples não tira uma opção já dada pelo mesmo concedente.
+                    for p in dbs.permissions.iter_mut().filter(|p| same(p) && p.col_scoped && (p.state != st || table_granted)) {
+                        if !keep_option(p) {
+                            p.columns.retain(|c| !cols.contains(c));
+                        }
+                    }
+                }
+                let mut cols = cols.clone();
+                if st == PermissionState::Grant && !cols.is_empty() {
+                    cols.retain(|c| !table_granted
+                        && !dbs.permissions.iter().any(|p| same(p) && p.col_scoped && keep_option(p) && p.columns.contains(c)));
+                    if cols.is_empty() {
+                        dbs.permissions.retain(|p| !scope(p) || !p.col_scoped || !p.columns.is_empty());
+                        return Ok(action);
                     }
                 }
                 let target = if cols.is_empty() {
@@ -4153,27 +4883,100 @@ impl AuthManager {
                     }),
                 }
             }
-            PermVerb::Revoke { cascade } => {
-                if cols.is_empty() {
-                    dbs.permissions.retain(|p| !(same(p) && !p.col_scoped));
+            PermVerb::Revoke { grant_option_for, .. } => {
+                if grant_option_for {
+                    let removed = dbs.permissions.iter().any(|p| same(p) && covered(p) && p.state == PermissionState::Grant);
+                    let downgraded_any = dbs.permissions.iter().any(|p| same(p) && covered(p) && p.state == PermissionState::GrantWithGrantOption);
+                    if cols.is_empty() {
+                        dbs.permissions.retain(|p| !(same(p) && p.state == PermissionState::Grant));
+                    } else {
+                        for p in dbs.permissions.iter_mut().filter(|p| same(p) && p.col_scoped && p.state == PermissionState::Grant) {
+                            p.columns.retain(|c| !cols.contains(c));
+                        }
+                    }
+                    action = PermVerb::revoke_option_action(downgraded_any, removed);
+                    let mut downgraded = Vec::new();
+                    for p in dbs.permissions.iter_mut().filter(|p| same(p)
+                        && covered(p) && p.state == PermissionState::GrantWithGrantOption) {
+                        if cols.is_empty() || p.columns.iter().all(|c| cols.contains(c)) {
+                            p.state = PermissionState::Grant;
+                        } else {
+                            let selected: Vec<_> = p.columns.iter().filter(|c| cols.contains(c)).cloned().collect();
+                            if !selected.is_empty() {
+                                p.columns.retain(|c| !selected.contains(c));
+                                downgraded.push(PermissionEntry { state: PermissionState::Grant, columns: selected, ..p.clone() });
+                            }
+                        }
+                    }
+                    dbs.permissions.extend(downgraded);
+                } else if cols.is_empty() {
+                    dbs.permissions.retain(|p| !same(p));
                 } else {
                     for p in dbs.permissions.iter_mut().filter(|p| same(p) && p.col_scoped) {
                         p.columns.retain(|c| !cols.contains(c));
                     }
-                }
-                if cascade {
-                    dbs.permissions.retain(|p| {
-                        !(p.grantor == grantee_key
-                            && p.class == spec.class
-                            && p.object == spec.object
-                            && p.permission == spec.permission)
-                    });
+                    if spec.class == PermClass::Object {
+                        // A exceção leva o `grantor` gravado na concessão: `option_revoked` compara o nome cru.
+                        let sources: BTreeSet<_> = dbs.permissions.iter().filter(|p| same(p) && !p.col_scoped)
+                            .map(|p| p.grantor.clone()).collect();
+                        for source in sources {
+                            if let Some(p) = dbs.permissions.iter_mut().find(|p| same(p) && p.grantor == source
+                                && p.state == PermissionState::Revoke) {
+                                for column in &cols {
+                                    if !p.columns.contains(column) { p.columns.push(column.clone()); }
+                                }
+                            } else {
+                                dbs.permissions.push(PermissionEntry {
+                                    grantee: grantee_key.clone(), object: spec.object.clone(), permission: spec.permission,
+                                    state: PermissionState::Revoke, class: spec.class, col_scoped: true,
+                                    columns: cols.clone(), grantor: source,
+                                });
+                            }
+                        }
+                    }
                 }
             }
         }
+        if let Some((_, deny)) = cascade {
+            let mut targets: BTreeSet<_> = cols.iter().cloned().map(Some).collect();
+            if cols.is_empty() {
+                targets.insert(None);
+                targets.extend(dbs.permissions.iter().filter(|p| scope(p)).flat_map(|p| p.columns.iter().cloned().map(Some)));
+            }
+            let mut removed = BTreeSet::new();
+            let mut removed_columns = BTreeMap::<_, BTreeSet<_>>::new();
+            for column in targets {
+                let includes = |p: &PermissionEntry| !p.col_scoped || column.as_ref().is_some_and(|c| p.columns.contains(c));
+                let cascades = |p: &PermissionEntry| scope(p) && if p.col_scoped { includes(p) } else { column.is_none() };
+                let requested = column.as_slice();
+                let options = dbs.permissions.iter().filter(|p| scope(p) && includes(p) && p.state == PermissionState::GrantWithGrantOption
+                    && (column.is_none() || !dbs.option_revoked(p, requested)))
+                    .map(|p| (p.granting_principal(&owner), p.grantee.as_str()));
+                let lost = lost_grantors(&grantee_key, deny, options);
+                // Todos os escopos usam o mesmo grafo, inclusive quando uma concessão
+                // da tabela inteira sustenta outra de uma coluna.
+                for (index, p) in dbs.permissions.iter().enumerate().filter(|(_, p)| cascades(p) && lost.contains(p.granting_principal(&owner))) {
+                    if let Some(col) = &column {
+                        removed_columns.entry(index).or_default().insert(col.clone());
+                    } else {
+                        debug_assert!(!p.col_scoped);
+                        removed.insert(index);
+                    }
+                }
+            }
+            let mut index = 0;
+            dbs.permissions.retain_mut(|p| {
+                if let Some(columns) = removed_columns.get(&index) {
+                    p.columns.retain(|c| !columns.contains(c));
+                }
+                let keep = !removed.contains(&index);
+                index += 1;
+                keep
+            });
+        }
         // entradas por coluna que ficaram sem nenhuma coluna somem
-        dbs.permissions.retain(|p| !(p.col_scoped && p.columns.is_empty()));
-        Ok(())
+        dbs.permissions.retain(|p| !scope(p) || !p.col_scoped || !p.columns.is_empty());
+        Ok(action)
     }
 
     /// GRANT/DENY/REVOKE de escopo de servidor (login ou papel de servidor como grantee).
@@ -4185,7 +4988,7 @@ impl AuthManager {
         object_login: Option<&str>,
         verb: PermVerb,
     ) -> CasResult<()> {
-        self.apply_server_permissions(caller, &[(grantee.to_string(), perm)], object_login, verb)
+        self.apply_server_permissions(caller, &[(grantee.to_string(), perm)], object_login, verb, None)
     }
 
     /// Como `apply_server_permission`, para várias concessões: todos os beneficiários são conferidos antes de gravar.
@@ -4195,52 +4998,97 @@ impl AuthManager {
         entries: &[(String, Permission)],
         object_login: Option<&str>,
         verb: PermVerb,
+        grantor_as: Option<&str>,
     ) -> CasResult<()> {
-        if !self.has_server_permission(caller, Permission::ControlServer) {
-            return Err(sql_err(15247, "User does not have permission to perform this action."));
-        }
-        let mut guard = self.wr()?;
-        for (grantee, _) in entries {
-            let grantee_key = normalize_ident(grantee);
-            if !guard.logins.contains_key(&grantee_key) && !guard.server_roles.contains_key(&grantee_key) {
-                return Err(sql_err(
-                    15151,
-                    format!(
-                        "Cannot find the server principal '{}', because it does not exist or you do not have permission.",
-                        grantee
-                    ),
-                ));
-            }
-        }
+        if legacy_023::ativo() { return self.apply_server_permissions_023(caller, entries, object_login, verb); }
         let obj = object_login.map(normalize_ident);
-        for (grantee, perm) in entries {
-            let (grantee_key, perm, obj) = (normalize_ident(grantee), *perm, obj.clone());
-            guard
-                .server_permissions
-                .retain(|e| !(e.grantee == grantee_key && e.permission == perm && e.object == obj));
-            match verb {
-                PermVerb::Grant { with_grant_option } => guard.server_permissions.push(ServerPermissionEntry {
-                    grantee: grantee_key,
-                    permission: perm,
-                    state: if with_grant_option {
-                        PermissionState::GrantWithGrantOption
-                    } else {
-                        PermissionState::Grant
-                    },
-                    grantor: "sa".to_string(),
-                    object: obj,
-                }),
-                PermVerb::Deny => guard.server_permissions.push(ServerPermissionEntry {
-                    grantee: grantee_key,
-                    permission: perm,
-                    state: PermissionState::Deny,
-                    grantor: "sa".to_string(),
-                    object: obj,
-                }),
-                PermVerb::Revoke { .. } => {}
+        let result = (|| {
+            let mut guard = self.wr()?;
+            let login = normalize_ident(&caller.login);
+            let mut next = guard.clone();
+            next.normalize_legacy_grantors();
+            let admin = next.server_perm(&login, Permission::ControlServer, None);
+            let mut events = Vec::with_capacity(entries.len());
+            for (grantee, permission) in entries {
+                let grantee_key = normalize_ident(grantee);
+                let exists = |name: &str| next.logins.contains_key(name) || next.server_roles.contains_key(name);
+                let scope = |p: &ServerPermissionEntry| p.permission == *permission && p.object == obj;
+                let has_option = |principal: &str| next.server_permissions.iter().any(|p| scope(p) && p.grantee == principal
+                    && p.state == PermissionState::GrantWithGrantOption);
+                let grantor = grantor_as.map_or_else(|| if admin { "sa".into() } else { login.clone() }, normalize_ident);
+                let acts_for_grantor = grantor == login || (grantor_as.is_some()
+                    && next.logins.get(&login).is_some_and(|record| record.server_roles.contains(&grantor)));
+                let grantor_admin = grantor == "sa" || next.login_is_sysadmin(&grantor);
+                let deny = matches!(verb, PermVerb::Deny { .. });
+                let can_delegate = caller.as_user.is_none() && (admin || (acts_for_grantor && !deny
+                    && next.server_perm(&login, *permission, obj.as_deref())))
+                    && (grantor_admin || (!deny && has_option(&grantor)));
+                if !can_delegate {
+                    return Err(sql_err(15247, "User does not have permission to perform this action."));
+                }
+                for name in [&grantee_key, &grantor] {
+                    if !exists(name) {
+                        return Err(sql_err(15151, format!("Cannot find the server principal '{name}', because it does not exist or you do not have permission.")));
+                    }
+                }
+                let same = |p: &ServerPermissionEntry| scope(p) && p.grantee == grantee_key && p.granting_principal() == grantor;
+                let mut action = verb.audit_action();
+                let cascade = match verb {
+                    PermVerb::Deny { cascade } if next.server_permissions.iter().any(|p| scope(p) && p.grantee == grantee_key
+                        && p.state == PermissionState::GrantWithGrantOption) => Some((cascade, true)),
+                    PermVerb::Revoke { cascade, .. } if next.server_permissions.iter().any(|p| same(p)
+                        && p.state == PermissionState::GrantWithGrantOption) => Some((cascade, false)),
+                    _ => None,
+                };
+                if let Some((cascade, _)) = cascade { require_cascade(cascade)?; }
+                if matches!(verb, PermVerb::Grant { .. }) && admin {
+                    next.server_permissions.retain(|p| !(scope(p) && p.grantee == grantee_key && p.state == PermissionState::Deny));
+                }
+                match verb {
+                    PermVerb::Revoke { grant_option_for: true, .. } => {
+                        let removed = next.server_permissions.iter().any(|p| same(p) && p.state == PermissionState::Grant);
+                        next.server_permissions.retain(|p| !(same(p) && p.state == PermissionState::Grant));
+                        let mut downgraded = false;
+                        for p in next.server_permissions.iter_mut().filter(|p| same(p) && p.state == PermissionState::GrantWithGrantOption) {
+                            p.state = PermissionState::Grant;
+                            downgraded = true;
+                        }
+                        action = PermVerb::revoke_option_action(downgraded, removed);
+                    }
+                    PermVerb::Revoke { .. } => next.server_permissions.retain(|p| !same(p)),
+                    PermVerb::Grant { with_grant_option: false } if next.server_permissions.iter().any(|p| same(p)
+                        && p.state == PermissionState::GrantWithGrantOption) => {},
+                    PermVerb::Grant { .. } | PermVerb::Deny { .. } => {
+                        next.server_permissions.retain(|p| !same(p));
+                        next.server_permissions.push(ServerPermissionEntry {
+                            grantee: grantee_key.clone(), permission: *permission, grantor: grantor.clone(), object: obj.clone(),
+                            state: match verb {
+                                PermVerb::Grant { with_grant_option: true } => PermissionState::GrantWithGrantOption,
+                                PermVerb::Grant { .. } => PermissionState::Grant,
+                                _ => PermissionState::Deny,
+                            },
+                        });
+                    }
+                }
+                if let Some((_, deny)) = cascade {
+                    let options = next.server_permissions.iter().filter(|p| scope(p) && p.state == PermissionState::GrantWithGrantOption)
+                        .map(|p| (p.granting_principal(), p.grantee.as_str()));
+                    let lost: BTreeSet<_> = lost_grantors(&grantee_key, deny, options).into_iter().map(str::to_owned).collect();
+                    let dependent = |p: &ServerPermissionEntry| scope(p) && lost.contains(p.granting_principal());
+                    next.server_permissions.retain(|p| !dependent(p));
+                }
+                events.push(AuditEvent::PermissionChange {
+                    timestamp: det::now_utc(), database: "master".into(), grantee: grantee_key,
+                    object: obj.clone(), permission: *permission, action: action.into(),
+                });
             }
-        }
-        self.persist_state_locked(&mut guard)
+            self.queue_audit(&mut next, events.into_iter())?;
+            self.persist_state_locked(&mut next)?;
+            *guard = next;
+            Ok(())
+        })();
+        self.export_pending();
+        result
     }
 
     // --------------------------------------------------------------- principals
@@ -4398,6 +5246,9 @@ impl AuthManager {
                     if p.grantee == user_key {
                         p.grantee = nk.clone();
                     }
+                    if p.grantor == user_key && !legacy_023::ativo() {
+                        p.grantor = nk.clone();
+                    }
                     if p.class == PermClass::User && p.object.as_deref() == Some(user_key.as_str()) {
                         p.object = Some(nk.clone());
                     }
@@ -4409,6 +5260,10 @@ impl AuthManager {
 
     /// DROP USER com erros do SQL Server (15151).
     pub fn drop_user_ex(&self, db: &str, user_name: &str) -> CasResult<()> {
+        self.drop_user_with_targets(db, user_name, None)
+    }
+
+    pub fn drop_user_with_targets(&self, db: &str, user_name: &str, targets: Option<&[(PermClass, String)]>) -> CasResult<()> {
         let db_key = normalize_ident(db);
         let user_key = normalize_ident(user_name);
         if user_key == "dbo" || user_key == "guest" {
@@ -4426,11 +5281,15 @@ impl AuthManager {
             ));
         }
         drop(guard);
-        self.drop_user(db, user_name)
+        self.drop_user_locked(db, user_name, targets)
     }
 
     /// DROP ROLE com erros do SQL Server (15151 / 15144 / 15150).
     pub fn drop_role_ex(&self, db: &str, role_name: &str) -> CasResult<()> {
+        self.drop_role_with_targets(db, role_name, None)
+    }
+
+    pub fn drop_role_with_targets(&self, db: &str, role_name: &str, targets: Option<&[(PermClass, String)]>) -> CasResult<()> {
         let db_key = normalize_ident(db);
         let role_key = normalize_ident(role_name);
         let guard = self.rd()?;
@@ -4449,7 +5308,7 @@ impl AuthManager {
         }
         drop(dbs);
         drop(guard);
-        self.drop_role(db, role_name)
+        self.drop_role_locked(db, role_name, targets)
     }
 
     /// ALTER ROLE ... WITH NAME = x.
@@ -4478,6 +5337,9 @@ impl AuthManager {
         for p in dbs.permissions.iter_mut() {
             if p.grantee == ok {
                 p.grantee = nk.clone();
+            }
+            if p.grantor == ok && !legacy_023::ativo() {
+                p.grantor = nk.clone();
             }
             if p.class == PermClass::Role && p.object.as_deref() == Some(ok.as_str()) {
                 p.object = Some(nk.clone());
@@ -4569,7 +5431,7 @@ impl AuthManager {
                 ctx.effective.contains(&p.grantee)
                     && p.class == PermClass::Database
                     && matches!(p.state, PermissionState::Grant | PermissionState::GrantWithGrantOption)
-                    && (p.permission == need || p.permission == Permission::Control)
+                    && if legacy_023::ativo() { p.permission == need || p.permission == Permission::Control } else { p.permission.covers(need) }
             })
     }
 
@@ -4706,6 +5568,9 @@ impl AuthManager {
                     if e.grantee == key {
                         e.grantee = nk.clone();
                     }
+                    if e.grantor == key {
+                        e.grantor = nk.clone();
+                    }
                     if e.object.as_deref() == Some(key.as_str()) {
                         e.object = Some(nk.clone());
                     }
@@ -4733,6 +5598,7 @@ impl AuthManager {
         {
             return Err(sql_err(15174, "Transfira a propriedade antes de remover o login."));
         }
+        guard.check_server_grantor_drop(&key, name)?;
         if guard.logins.remove(&key).is_none() {
             return Err(sql_err(
                 15151,
@@ -4909,8 +5775,30 @@ impl AuthManager {
             Permission::AlterAnyUser,
             Permission::AlterAnyRole,
             Permission::AlterAnySchema,
+            Permission::TakeOwnership,
+            Permission::CreateDatabase,
+            Permission::CreateQueue,
+            Permission::CreateService,
+            Permission::CreateContract,
+            Permission::CreateMessageType,
+            Permission::CreateRoute,
+            Permission::AlterAnyRoute,
+            Permission::CreateRemoteServiceBinding,
+            Permission::AlterAnyRemoteServiceBinding,
+            Permission::CreateAssembly,
+            Permission::CreateAggregate,
+            Permission::CreateType,
+            Permission::EnableLedger,
+            Permission::AlterLedger,
+            Permission::ViewLedgerContent,
+            Permission::GenerateLedgerDigest,
+            Permission::AlterLedgerConfiguration,
+            Permission::AlterAnyContract,
+            Permission::AlterAnyAssembly,
+            Permission::AlterAnyMessageType,
+            Permission::AlterAnyService,
         ];
-        let list = if name.is_some() { OBJ } else { DBP };
+        let list = if schema.is_some() || name.is_some() { OBJ } else { DBP };
         list.iter()
             .copied()
             .filter(|p| self.can(caller, db, schema, name, *p, &[]) == Verdict::Allowed)
@@ -5047,6 +5935,7 @@ impl AuthManager {
                 column: None,
                 grantee_id: u.principal_id,
                 grantor_id: 1,
+                grantor_is_owner: false,
                 permission: Permission::Connect,
                 state: PermissionState::Grant,
             });
@@ -5060,6 +5949,7 @@ impl AuthManager {
                 column: None,
                 grantee_id: id_of(&p.grantee),
                 grantor_id,
+                grantor_is_owner: p.grantor.is_empty(),
                 permission: p.permission,
                 state: p.state,
             };
@@ -5094,6 +5984,7 @@ impl AuthManager {
                 column: None,
                 grantee_id: l.principal_id,
                 grantor_id: 1,
+                grantor_is_owner: false,
                 permission: Permission::ConnectSql,
                 state: PermissionState::Grant,
             });
@@ -5105,6 +5996,7 @@ impl AuthManager {
             column: None,
             grantee_id: 2,
             grantor_id: 1,
+            grantor_is_owner: false,
             permission: Permission::ViewAnyDatabase,
             state: PermissionState::Grant,
         });
@@ -5115,7 +6007,8 @@ impl AuthManager {
                 object: e.object.clone(),
                 column: None,
                 grantee_id: id_of(&e.grantee),
-                grantor_id: 1,
+                grantor_id: id_of(e.granting_principal()),
+                grantor_is_owner: false,
                 permission: e.permission,
                 state: e.state,
             });
@@ -5238,6 +6131,41 @@ fn permission_denied_error(
 mod tests {
     use super::*;
 
+    #[test]
+    fn toda_permissao_que_a_023_nao_conhece_e_marcada_como_nova() {
+        // `FromStr for Permission` da v0.2.3.
+        const NOMES_023: &[&str] = &[
+            "SELECT", "INSERT", "UPDATE", "DELETE", "EXECUTE", "EXEC", "ALTER", "CONTROL", "CREATE TABLE", "CREATETABLE",
+            "CREATE VIEW", "CREATEVIEW", "CREATE PROCEDURE", "CREATE PROC", "CREATEPROCEDURE", "BACKUP DATABASE",
+            "BACKUPDATABASE", "VIEW DEFINITION", "VIEWDEFINITION", "ALL", "ALL PRIVILEGES", "REFERENCES", "TAKE OWNERSHIP",
+            "CREATE FUNCTION", "CREATE SCHEMA", "CREATE ROLE", "CREATE DATABASE", "BACKUP LOG", "CONNECT", "IMPERSONATE",
+            "ALTER ANY USER", "ALTER ANY ROLE", "ALTER ANY SCHEMA", "VIEW DATABASE STATE",
+            "CONTROL SERVER", "CREATE ANY DATABASE", "ALTER ANY DATABASE", "VIEW ANY DATABASE", "VIEW SERVER STATE",
+            "ALTER ANY LOGIN", "ALTER ANY SERVER ROLE", "CONNECT SQL", "VIEW ANY DEFINITION", "ALTER SERVER STATE",
+            "ALTER SETTINGS", "ADMINISTER BULK OPERATIONS", "ALTER ANY AVAILABILITY GROUP", "ALTER ANY CONNECTION",
+            "ALTER ANY CREDENTIAL", "ALTER ANY ENDPOINT", "ALTER ANY EVENT NOTIFICATION", "ALTER ANY EVENT SESSION",
+            "ALTER ANY LINKED SERVER", "ALTER ANY SERVER AUDIT", "ALTER RESOURCES", "ALTER TRACE", "AUTHENTICATE SERVER",
+            "CONNECT ANY DATABASE", "CREATE ANY EVENT SESSION", "CREATE AVAILABILITY GROUP",
+            "CREATE DDL EVENT NOTIFICATION", "CREATE ENDPOINT", "CREATE LOGIN", "CREATE SERVER ROLE",
+            "CREATE TRACE EVENT NOTIFICATION", "EXTERNAL ACCESS ASSEMBLY", "IMPERSONATE ANY LOGIN",
+            "SELECT ALL USER SECURABLES", "SHUTDOWN", "UNSAFE ASSEMBLY",
+            "VIEW ANY CRYPTOGRAPHICALLY SECURED DEFINITION", "VIEW ANY ERROR LOG", "VIEW ANY PERFORMANCE DEFINITION",
+            "VIEW ANY SECURITY DEFINITION", "VIEW SERVER PERFORMANCE STATE", "VIEW SERVER SECURITY STATE",
+        ];
+        // Os nomes aceitos hoje saem do próprio fonte: um nome novo entra na conferência sozinho.
+        let fonte = include_str!("lib.rs");
+        let inicio = fonte.find("impl FromStr for Permission").unwrap();
+        let bracos = &fonte[inicio..inicio + fonte[inicio..].find("other => SERVER_PERMS").unwrap()];
+        let nomes: Vec<&str> = bracos.lines().map(str::trim).filter(|l| l.starts_with('"'))
+            .flat_map(|l| l.split("=>").next().unwrap().split('"').skip(1).step_by(2))
+            .chain(Permission::server_permissions().map(|(_, nome, _)| nome))
+            .collect();
+        assert!(NOMES_023.iter().all(|nome| nomes.contains(nome)));
+        for nome in nomes {
+            assert_eq!(nome.parse::<Permission>().unwrap().is_new_in_024(), !NOMES_023.contains(&nome), "{nome}");
+        }
+    }
+
     fn temp_dir(label: &str) -> PathBuf {
         let mut r = [0u8; 8];
         det::fill_bytes(&mut r);
@@ -5280,7 +6208,7 @@ mod tests {
         let reader = Caller::login("leitor");
         assert!(auth.has_server_permission(&reader, Permission::ConnectSql));
         assert!(auth.apply_server_permission(
-            &Caller::login("sa"), "leitor", Permission::ConnectSql, None, PermVerb::Deny,
+            &Caller::login("sa"), "leitor", Permission::ConnectSql, None, PermVerb::Deny { cascade: false },
         ).is_err());
         assert!(auth.has_server_permission(&reader, Permission::ConnectSql));
 
@@ -5353,7 +6281,7 @@ mod tests {
         let grant = PermVerb::Grant { with_grant_option: false };
         auth.apply_server_permission(&admin, "administracao", Permission::ControlServer, None, grant).unwrap();
         auth.apply_server_permission(&admin, &delegate.login, Permission::AlterAnyServerRole, None, grant).unwrap();
-        auth.apply_server_permission(&admin, "restricao", Permission::ControlServer, None, PermVerb::Deny).unwrap();
+        auth.apply_server_permission(&admin, "restricao", Permission::ControlServer, None, PermVerb::Deny { cascade: false }).unwrap();
         let change = |caller, role, add| auth.add_server_role_member_ex(caller, role, &target.login, add);
         let denied = |caller, role, add| {
             let before = fs::read(dir.join(SECURITY_FILE_NAME)).unwrap();
@@ -5420,11 +6348,11 @@ mod tests {
         assert!(auth.authenticate_cluster("reader", &password).is_ok());
         let spec = PermSpec { class: PermClass::Database, object: None, columns: Vec::new(), permission: Permission::Connect };
         for principal in ["guest", "public"] {
-            auth.apply_permission(&Caller::login("sa"), "master", principal, &spec, PermVerb::Deny, None).unwrap();
+            auth.apply_permission(&Caller::login("sa"), "master", principal, &spec, PermVerb::Deny { cascade: false }, None).unwrap();
             assert!(matches!(auth.authorize_cluster_login("reader", Some(id)), Err(CasError::Sql { number: 18456, .. })));
             assert!(matches!(auth.authenticate_cluster("reader", &password), Err(CasError::Sql { number: 18456, .. })));
             assert_eq!(auth.current_db_user(&Caller::login("reader"), "master").as_deref(), Some("guest"));
-            auth.apply_permission(&Caller::login("sa"), "master", principal, &spec, PermVerb::Revoke { cascade: false }, None).unwrap();
+            auth.apply_permission(&Caller::login("sa"), "master", principal, &spec, PermVerb::Revoke { cascade: false, grant_option_for: false }, None).unwrap();
             assert!(auth.authorize_cluster_login("reader", Some(id)).is_ok());
         }
     }
@@ -5526,9 +6454,9 @@ mod tests {
         let rename = LoginOpts { new_name: Some("outro_login".into()), ..Default::default() };
         assert!(mgr.alter_login(account, &rename, false).is_err());
         let admin = mgr.caller(0, "sa");
-        mgr.apply_server_permission(&admin, account, Permission::ConnectSql, None, PermVerb::Deny).unwrap();
+        mgr.apply_server_permission(&admin, account, Permission::ConnectSql, None, PermVerb::Deny { cascade: false }).unwrap();
         assert!(mgr.authenticate_windows_sid(&login.sid).is_err());
-        mgr.apply_server_permission(&admin, account, Permission::ConnectSql, None, PermVerb::Revoke { cascade: false }).unwrap();
+        mgr.apply_server_permission(&admin, account, Permission::ConnectSql, None, PermVerb::Revoke { cascade: false, grant_option_for: false }).unwrap();
         assert!(mgr.authenticate_windows_sid(&login.sid).is_ok());
         mgr.set_login_disabled(account, true).unwrap();
         drop(mgr);
@@ -5785,9 +6713,9 @@ mod tests {
         assert!(m.authorize_object(&a, "d1", "dbo", "seg", Permission::Insert, &[]).is_err());
 
         // DENY vence GRANT; REVOKE remove o DENY e o GRANT sobra? (REVOKE tira a entrada inteira)
-        m.apply_permission(&sa, "d1", "tsec_a", &spec("dbo.seg", Permission::Select, &[]), PermVerb::Deny, None).unwrap();
+        m.apply_permission(&sa, "d1", "tsec_a", &spec("dbo.seg", Permission::Select, &[]), PermVerb::Deny { cascade: false }, None).unwrap();
         assert!(m.authorize_object(&a, "d1", "dbo", "seg", Permission::Select, &[]).is_err());
-        m.apply_permission(&sa, "d1", "tsec_a", &spec("dbo.seg", Permission::Select, &[]), PermVerb::Revoke { cascade: false }, None).unwrap();
+        m.apply_permission(&sa, "d1", "tsec_a", &spec("dbo.seg", Permission::Select, &[]), PermVerb::Revoke { cascade: false, grant_option_for: false }, None).unwrap();
         assert!(m.authorize_object(&a, "d1", "dbo", "seg", Permission::Select, &[]).is_err());
 
         // por coluna: GRANT SELECT (id) -> 230 em outra coluna
@@ -5815,6 +6743,272 @@ mod tests {
 
         // usuario sem GRANT WITH GRANT OPTION nao concede (15247/15151)
         assert!(m.apply_permission(&a, "d1", "tsec_b", &spec("dbo.seg", Permission::Select, &[]), PermVerb::Grant { with_grant_option: false }, None).is_err());
+    }
+
+    #[test]
+    fn revoke_grant_option_assembly_preserva_references() {
+        let dir = temp_dir("revoke_assembly");
+        let _g = TempGuard(dir.clone());
+        let m = AuthManager::open_with_sa_password(&dir, Some("SaPass!123")).unwrap();
+        let sa = Caller::login("sa");
+        let id = m.create_user_ex("master", "rev_user", "", None).unwrap();
+        let spec = PermSpec { class: PermClass::Assembly, object: Some("rev_assembly".into()), columns: vec![], permission: Permission::References };
+        m.apply_permission(&sa, "master", "rev_user", &spec, PermVerb::Grant { with_grant_option: true }, None).unwrap();
+        m.apply_permission(&sa, "master", "rev_user", &spec, PermVerb::Revoke { cascade: true, grant_option_for: true }, None).unwrap();
+        assert!(m.database_permission_rows("master").iter().any(|r| r.grantee_id == id && r.class == PermClass::Assembly
+            && r.permission == Permission::References && r.state == PermissionState::Grant));
+    }
+
+    #[test]
+    fn revoke_sem_as_alcanca_concessao_de_quem_virou_dono() {
+        let dir = temp_dir("revoke_dono");
+        let _g = TempGuard(dir.clone());
+        let m = AuthManager::open_with_sa_password(&dir, Some("SaPass!123")).unwrap();
+        let sa = Caller::login("sa");
+        let dono = m.create_user_ex("master", "dono", "", None).unwrap();
+        let alvo = m.create_user_ex("master", "alvo", "", None).unwrap();
+        let spec = PermSpec { class: PermClass::Object, object: Some("dbo.t".into()), columns: vec![], permission: Permission::Select };
+        m.apply_permission(&sa, "master", "dono", &spec, PermVerb::Grant { with_grant_option: true }, None).unwrap();
+        m.apply_permission(&sa, "master", "alvo", &spec, PermVerb::Grant { with_grant_option: false }, Some("dono")).unwrap();
+        let revoke = PermVerb::Revoke { cascade: false, grant_option_for: false };
+        let coluna = PermSpec { columns: vec!["a".into()], ..spec.clone() };
+        m.apply_permissions_on(&sa, "master", &[("alvo".into(), coluna)], revoke, None, dono).unwrap();
+        assert!(m.database_permission_rows("master").iter().any(|r| r.grantee_id == alvo
+            && r.state == PermissionState::Revoke && r.grantor_id == dono));
+        m.apply_permissions_on(&sa, "master", &[("alvo".into(), spec)], revoke, None, dono).unwrap();
+        assert!(!m.database_permission_rows("master").iter().any(|r| r.grantee_id == alvo && r.permission == Permission::Select));
+    }
+
+    #[test]
+    fn cascade_le_arquivo_de_seguranca_023() {
+        let dir = temp_dir("cascade_023");
+        let _g = TempGuard(dir.clone());
+        let m = AuthManager::open_with_sa_password(&dir, Some("SaPass!123")).unwrap();
+        let id = m.create_user_ex("master", "filho", "", None).unwrap();
+        m.create_user_ex("master", "pai", "", None).unwrap();
+        drop(m);
+        let path = dir.join(SECURITY_FILE_NAME);
+        // Campos de AuthState em a68d64f: a 0.2.3 descarta os campos que não conhece ao regravar.
+        #[derive(Serialize, Deserialize)]
+        struct AuthState023 {
+            version: u32,
+            next_server_principal_id: i32,
+            policy: PasswordPolicy,
+            logins: BTreeMap<String, LoginRecord>,
+            server_roles: BTreeMap<String, ServerRoleRecord>,
+            databases: BTreeMap<String, DatabaseSecurity023>,
+            #[serde(default)]
+            server_permissions: Vec<ServerPermissionEntry>,
+        }
+        #[derive(Serialize, Deserialize)]
+        struct DatabaseSecurity023 {
+            next_principal_id: i32,
+            users: BTreeMap<String, DatabaseUserRecord>,
+            roles: BTreeMap<String, DatabaseRoleRecord>,
+            permissions: Vec<PermissionEntry023>,
+            owner_login: String,
+        }
+        #[derive(Serialize, Deserialize)]
+        struct PermissionEntry023 {
+            grantee: String,
+            object: Option<String>,
+            permission: Permission,
+            state: PermissionState023,
+            #[serde(default)]
+            class: PermClass,
+            #[serde(default)]
+            columns: Vec<String>,
+            #[serde(default)]
+            col_scoped: bool,
+            #[serde(default)]
+            grantor: String,
+        }
+        #[derive(Serialize, Deserialize)]
+        enum PermissionState023 { Grant, Deny, GrantWithGrantOption }
+
+        let original = fs::read_to_string(&path).unwrap();
+        let current: serde_json::Value = serde_json::from_str(&original).unwrap();
+        assert_eq!(current["owner_grantors_normalized"], true);
+        assert_eq!(current["version"], 1);
+        let legacy: AuthState023 = serde_json::from_str(&original).unwrap();
+        let mut old = serde_json::to_value(legacy).unwrap();
+        assert!(old.get("owner_grantors_normalized").is_none());
+        old["databases"]["master"]["permissions"] = serde_json::json!([
+            {"grantee":"pai", "object":"dbo.seg", "permission":"Select", "state":"GrantWithGrantOption", "class":"Object", "grantor":""},
+            {"grantee":"filho", "object":"dbo.seg", "permission":"Select", "state":"Grant", "class":"Object", "grantor":"pai"},
+            {"grantee":"filho", "object":"dbo.seg", "permission":"Update", "state":"Deny", "class":"Object", "grantor":"pai"},
+            {"grantee":"filho", "object":"dbo.seg", "permission":"Insert", "state":"Grant", "class":"Object", "grantor":"pai"}
+        ]);
+        let old_file: AuthState023 = serde_json::from_value(old).unwrap();
+        fs::write(&path, serde_json::to_vec(&old_file).unwrap()).unwrap();
+        let m = AuthManager::open(&dir).unwrap();
+        assert!(m.database_permission_rows("master").iter().filter(|p| p.grantee_id == id && matches!(p.permission, Permission::Update | Permission::Insert))
+            .all(|p| p.grantor_id == 1));
+        let owner = m.create_user_ex("master", "titular", "", None).unwrap();
+        let sa = Caller::login("sa");
+        let apply = |grantee: &str, p, cols: &[&str], verb| m.apply_permissions_on(&sa, "master",
+            &[(grantee.into(), spec("dbo.seg", p, cols))], verb, None, owner);
+        let revoke = PermVerb::Revoke { cascade: false, grant_option_for: false };
+        let grant = PermVerb::Grant { with_grant_option: false };
+        apply("filho", Permission::Update, &[], grant).unwrap();
+        apply("filho", Permission::Insert, &[], PermVerb::Deny { cascade: false }).unwrap();
+        let rows = m.database_permission_rows("master");
+        assert!(rows.iter().any(|r| r.grantee_id == id && r.permission == Permission::Update && r.state == PermissionState::Grant && r.grantor_is_owner));
+        assert!(rows.iter().any(|r| r.grantee_id == id && r.permission == Permission::Insert && r.state == PermissionState::Deny && r.grantor_is_owner));
+        apply("filho", Permission::Update, &["a"], revoke).unwrap();
+        let err = serde_json::from_slice::<AuthState023>(&fs::read(&path).unwrap()).err().unwrap();
+        assert!(err.to_string().contains("unknown variant `Revoke`"));
+        apply("filho", Permission::Update, &[], revoke).unwrap();
+        apply("filho", Permission::Insert, &[], revoke).unwrap();
+        assert!(!m.database_permission_rows("master").iter().any(|r| r.grantee_id == id && matches!(r.permission, Permission::Update | Permission::Insert)));
+        let spec = spec("dbo.seg", Permission::Select, &[]);
+        assert!(m.database_permission_rows("master").iter().any(|r| r.grantee_id == id && r.permission == Permission::Select));
+        m.apply_permissions_on(&sa, "master", &[("pai".into(), spec)],
+            PermVerb::Revoke { cascade: true, grant_option_for: true }, None, owner).unwrap();
+        drop(m);
+        let saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["owner_grantors_normalized"], true);
+        assert_eq!(saved["version"], 1);
+        let m = AuthManager::open(&dir).unwrap();
+        assert!(m.database_permission_rows("master").iter().all(|r| r.grantee_id != id || r.permission == Permission::Connect));
+        drop(m);
+        let legacy: AuthState023 = serde_json::from_value(saved).unwrap();
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let m = AuthManager::open(&dir).unwrap();
+        assert!(m.database_permission_rows("master").iter().any(|r| r.permission == Permission::Select && r.grantor_is_owner));
+    }
+
+    #[test]
+    fn revoke_v2_converge_quando_nos_abrem_antes_e_depois_do_grant_antigo() {
+        let antes = TempGuard(temp_dir("grant_antigo_antes"));
+        let depois = TempGuard(temp_dir("grant_antigo_depois"));
+        let abrir = |dir: &Path| AuthManager::open_with_sa_password(dir, Some("SaPass!123")).unwrap();
+        let atualizado = abrir(&antes.0);
+        let legado = abrir(&depois.0);
+        let sa = Caller::login("sa");
+        let delegador = Caller::login("delegador");
+        let entries = [("alvo".into(), spec("dbo.seg", Permission::Select, &[]))];
+        let seed = det::DetSeed::fresh();
+        for m in [&atualizado, &legado] {
+            for name in ["delegador", "alvo"] {
+                m.create_login(name, "Abc12345", None).unwrap();
+                m.create_user_ex("master", name, name, None).unwrap();
+            }
+            m.add_role_member("master", "db_securityadmin", "delegador").unwrap();
+            m.apply_permissions(&sa, "master", &[("delegador".into(), entries[0].1.clone())],
+                PermVerb::Grant { with_grant_option: false }, None).unwrap();
+            det::scope(seed, || m.apply_permissions(&delegador, "master", &entries,
+                PermVerb::Grant { with_grant_option: false }, None)).unwrap();
+            assert_eq!(m.rd().unwrap().databases["master"].permissions.iter()
+                .find(|p| p.grantee == "alvo").unwrap().grantor, "delegador");
+        }
+        let path = legado.security_path.clone();
+        drop(legado);
+        // A 0.2.3 não grava a marca de normalização.
+        let mut state: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        state.as_object_mut().unwrap().remove("owner_grantors_normalized");
+        fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
+        let replay = AuthManager::open_for_raft(&depois.0).unwrap();
+        assert_eq!(replay.rd().unwrap().databases["master"].permissions.iter()
+            .find(|p| p.grantee == "alvo").unwrap().grantor, "delegador");
+        let reaberto = abrir(&depois.0);
+        let seed = det::DetSeed::fresh();
+        for m in [&atualizado, &reaberto, &replay] {
+            det::scope(seed, || det::raft_sql_v2_scope(1, || m.apply_permissions(&sa, "master", &entries,
+                PermVerb::Revoke { cascade: false, grant_option_for: false }, None))).unwrap();
+        }
+        let tem_grant = |m: &AuthManager| m.rd().unwrap().databases["master"].permissions.iter()
+            .any(|p| p.grantee == "alvo");
+        assert_eq!([tem_grant(&atualizado), tem_grant(&reaberto), tem_grant(&replay)], [false; 3]);
+    }
+
+    #[test]
+    fn membro_de_papel_de_servidor_concede_so_com_as_e_opcao() {
+        let dir = temp_dir("grant_as_papel_servidor");
+        let _g = TempGuard(dir.clone());
+        let m = AuthManager::open_with_sa_password(&dir, Some("SaPass!123")).unwrap();
+        let sa = Caller::login("sa");
+        let role = m.create_server_role("delegador", None).unwrap();
+        m.create_server_role("sem_opcao", None).unwrap();
+        for name in ["membro", "outro", "alvo"] { m.create_login(name, "Abc12345", None).unwrap(); }
+        for name in ["delegador", "sem_opcao"] { m.add_server_role_member_ex(&sa, name, "membro", true).unwrap(); }
+        let permission = Permission::ViewServerState;
+        for (name, with_grant_option) in [("delegador", true), ("sem_opcao", false)] {
+            m.apply_server_permission(&sa, name, permission, None, PermVerb::Grant { with_grant_option }).unwrap();
+        }
+        let grant = |login, as_principal| m.apply_server_permissions(&Caller::login(login), &[("alvo".into(), permission)], None,
+            PermVerb::Grant { with_grant_option: false }, as_principal);
+        for (login, as_principal) in [("membro", None), ("membro", Some("membro")), ("membro", Some("sem_opcao")),
+            ("outro", Some("delegador")), ("sa", Some("outro"))] {
+            assert!(matches!(grant(login, as_principal), Err(CasError::Sql { number: 15247, .. })));
+        }
+        grant("membro", Some("delegador")).unwrap();
+        let alvo = m.login_principal_id("alvo").unwrap();
+        assert!(m.server_permission_rows().iter().any(|p| p.grantor_id == role && p.grantee_id == alvo && p.permission == permission));
+        let delegate = PermVerb::Grant { with_grant_option: true };
+        m.apply_server_permission(&sa, "membro", permission, None, delegate).unwrap();
+        for (login, principal) in [("membro", None), ("membro", Some("membro")), ("sa", Some("membro")), ("sa", Some("delegador"))] {
+            let r = m.apply_server_permissions(&Caller::login(login), &[("outro".into(), permission)], None, PermVerb::Deny { cascade: false }, principal);
+            assert!(matches!(r, Err(CasError::Sql { number: 15247, .. })));
+        }
+        grant("membro", None).unwrap();
+        m.apply_server_permission(&Caller::login("membro"), "alvo", permission, None,
+            PermVerb::Revoke { cascade: false, grant_option_for: false }).unwrap();
+        assert_eq!(m.server_permission_rows().iter().filter(|p| p.grantee_id == alvo && p.permission == permission).count(), 1);
+    }
+
+    #[test]
+    fn cascade_servidor_usa_o_concedente_real() {
+        let dir = temp_dir("cascade_servidor");
+        let _g = TempGuard(dir.clone());
+        let m = AuthManager::open_with_sa_password(&dir, Some("SaPass!123")).unwrap();
+        let sa = Caller::login("sa");
+        for name in ["pai", "filho", "neto"] {
+            m.create_login(name, "Abc12345", None).unwrap();
+        }
+        let perm = Permission::ViewServerState;
+        for (from, to) in [("sa", "pai"), ("pai", "filho"), ("filho", "neto")] {
+            m.apply_server_permission(&Caller::login(from), to, perm, None, PermVerb::Grant { with_grant_option: true }).unwrap();
+        }
+        let deny = |cascade| m.apply_server_permission(&sa, "pai", perm, None, PermVerb::Deny { cascade });
+        assert!(matches!(deny(false), Err(CasError::Sql { number: 4611, .. })));
+        assert!(m.has_server_permission(&Caller::login("neto"), perm));
+        deny(true).unwrap();
+        for name in ["pai", "filho", "neto"] {
+            assert!(!m.has_server_permission(&Caller::login(name), perm));
+        }
+    }
+
+    #[test]
+    fn principal_concedente_nao_sai_e_renomeacao_preserva_os_tres_vinculos() {
+        let dir = temp_dir("identidade_concedente");
+        let _g = TempGuard(dir.clone());
+        let m = AuthManager::open_with_sa_password(&dir, Some("SaPass!123")).unwrap();
+        let sa = Caller::login("sa");
+        m.create_user_ex("master", "alvo", "", None).unwrap();
+        m.create_role("master", "origem").unwrap();
+        let grant = PermVerb::Grant { with_grant_option: false };
+        let role = PermSpec { class: PermClass::Role, object: Some("origem".into()), columns: vec![], permission: Permission::Alter };
+        let with_option = PermVerb::Grant { with_grant_option: true };
+        m.apply_permission(&sa, "master", "origem", &role, with_option, None).unwrap();
+        m.apply_permission(&sa, "master", "alvo", &role, grant, Some("origem")).unwrap();
+        assert!(matches!(m.drop_role_ex("master", "origem"), Err(CasError::Sql { number: 15284, .. })));
+        m.rename_role("master", "origem", "destino").unwrap();
+        let guard = m.rd().unwrap();
+        let db = guard.db_view("master");
+        assert!(db.permissions.iter().any(|p| p.grantor == "destino" && p.object.as_deref() == Some("destino")));
+        assert!(db.permissions.iter().any(|p| p.grantee == "destino" && p.object.as_deref() == Some("destino")));
+        drop(db);
+        drop(guard);
+
+        for name in ["origem", "alvo"] { m.create_login(name, "Abc12345", None).unwrap(); }
+        m.apply_server_permission(&sa, "origem", Permission::ViewDefinition, Some("origem"), with_option).unwrap();
+        m.apply_server_permissions(&sa, &[("alvo".into(), Permission::ViewDefinition)], Some("origem"), grant, Some("origem")).unwrap();
+        assert!(matches!(m.drop_login_ex("origem"), Err(CasError::Sql { number: 15173, .. })));
+        m.alter_login("origem", &LoginOpts { new_name: Some("destino".into()), ..Default::default() }, false).unwrap();
+        let guard = m.rd().unwrap();
+        assert!(guard.server_permissions.iter().any(|p| p.grantor == "destino" && p.object.as_deref() == Some("destino")));
+        assert!(guard.server_permissions.iter().any(|p| p.grantee == "destino" && p.object.as_deref() == Some("destino")));
     }
 
     // SEC: CREATE DATABASE exige dbcreator/sysadmin; papeis de servidor; EXECUTE AS/REVERT.
@@ -6069,5 +7263,149 @@ mod tests {
 
         let drop_missing = mgr2.drop_server_role("ops_admins").unwrap_err();
         assert!(matches!(drop_missing, CasError::Sql { number: 15151, .. }));
+    }
+
+    #[test]
+    fn hierarquia_de_permissoes_do_service_broker() {
+        use Permission::*;
+        for (cobre, coberta) in [(AlterAnyContract, CreateContract), (AlterAnyMessageType, CreateMessageType), (AlterAnyService, CreateService),
+            (Alter, CreateQueue), (Alter, CreateService), (Alter, AlterAnyContract), (AlterAnyEndpoint, CreateEndpoint)] {
+            assert!(cobre.covers(coberta), "{cobre} deveria cobrir {coberta}");
+        }
+        assert!(!Alter.covers(CreateEndpoint));
+        assert!(!AlterAnyService.covers(CreateQueue));
+
+        let dir = temp_dir("broker_perm");
+        let _guard = TempGuard(dir.clone());
+        let mgr = AuthManager::open_with_sa_password(&dir, Some("Senha!Forte2026")).unwrap();
+        for name in ["ddl", "obj"] {
+            mgr.create_login(name, "Senha!Forte2026", None).unwrap();
+            mgr.create_user("master", name, name).unwrap();
+        }
+        mgr.add_role_member_ex("master", "db_ddladmin", "ddl").unwrap();
+        let spec = PermSpec { class: PermClass::Schema, object: Some("dbo".into()), columns: Vec::new(), permission: Alter };
+        mgr.apply_permission(&Caller::login("sa"), "master", "obj", &spec, PermVerb::Grant { with_grant_option: false }, None).unwrap();
+        for perm in [AlterAnyContract, AlterAnyMessageType, AlterAnyService, CreateService] {
+            mgr.authorize_database(&Caller::login("ddl"), "master", perm).unwrap();
+        }
+        // ALTER no schema não é permissão de banco.
+        assert!(mgr.authorize_database(&Caller::login("obj"), "master", CreateService).is_err());
+    }
+
+    #[test]
+    fn alterar_qualquer_assembly_cobre_criacao_e_alteracao() {
+        use Permission::*;
+        let dir = temp_dir("alter_any_assembly");
+        let _guard = TempGuard(dir.clone());
+        let mgr = AuthManager::open_with_sa_password(&dir, Some("Senha!Forte2026")).unwrap();
+        mgr.create_login("autor", "Senha!Forte2026", None).unwrap();
+        mgr.create_user("master", "autor", "autor").unwrap();
+        let spec = PermSpec { class: PermClass::Database, object: None, columns: Vec::new(), permission: AlterAnyAssembly };
+        mgr.apply_permission(&Caller::login("sa"), "master", "autor", &spec, PermVerb::Grant { with_grant_option: false }, None).unwrap();
+        let caller = Caller::login("autor");
+        assert_eq!("ALTER ANY ASSEMBLY".parse::<Permission>().unwrap(), AlterAnyAssembly);
+        assert_eq!(AlterAnyAssembly.type_code(false), "ALAS");
+        assert!(Alter.covers(AlterAnyAssembly));
+        assert!(mgr.authorize_database(&caller, "master", CreateAssembly).is_ok());
+        assert!(mgr.authorize_securable(&caller, "master", PermClass::Assembly, "outro", Alter).is_ok());
+        assert!(mgr.authorize_securable(&caller, "master", PermClass::Assembly, "outro", Control).is_err());
+    }
+
+    #[test]
+    fn permissao_no_schema_vale_para_o_tipo() {
+        use Permission::*;
+        use PermClass::{Database, Schema, Type};
+        let dir = temp_dir("tipo_schema");
+        let _guard = TempGuard(dir.clone());
+        let mgr = AuthManager::open_with_sa_password(&dir, Some("Senha!Forte2026")).unwrap();
+        let grant = PermVerb::Grant { with_grant_option: false };
+        let deny = PermVerb::Deny { cascade: false };
+        let spec = |class, permission| {
+            let object = match class { Schema => Some("vendas".into()), Type => Some("vendas.ponto".into()), _ => None };
+            PermSpec { class, object, columns: Vec::new(), permission }
+        };
+        let user = |name: &str, entries: &[(PermClass, Permission, PermVerb)]| {
+            mgr.create_login(name, "Senha!Forte2026", None).unwrap();
+            let id = mgr.create_user("master", name, name).unwrap();
+            for &(class, permission, verb) in entries {
+                mgr.apply_permission(&Caller::login("sa"), "master", name, &spec(class, permission), verb, None).unwrap();
+            }
+            (Caller::login(name), id)
+        };
+        type Caso<'a> = (&'a [(PermClass, Permission, PermVerb)], bool);
+        let casos: [Caso; 11] = [
+            (&[(Schema, Execute, grant)], true),
+            (&[(Schema, Control, grant)], true),
+            (&[(Database, Execute, grant)], true),
+            (&[(Type, Execute, grant)], true),
+            (&[], false),
+            (&[(Schema, Alter, grant)], false),
+            (&[(Schema, References, grant)], false),
+            (&[(Type, Execute, grant), (Schema, Execute, deny)], false),
+            (&[(Type, Execute, grant), (Schema, Control, deny)], false),
+            (&[(Schema, Execute, grant), (Type, Execute, deny)], false),
+            (&[(Database, Execute, grant), (Schema, Execute, deny)], false),
+        ];
+        for (i, (entries, aceito)) in casos.into_iter().enumerate() {
+            let (caller, _) = user(&format!("u{i}"), entries);
+            assert_eq!(mgr.authorize_securable(&caller, "master", Type, "vendas.ponto", Execute).is_ok(), aceito, "caso {i}");
+        }
+
+        let (opcao, _) = user("opcao", &[(Schema, Execute, PermVerb::Grant { with_grant_option: true })]);
+        assert!(mgr.may_grant(&opcao, "master", &spec(Type, Execute)));
+
+        let (dono, id) = user("dono", &[]);
+        let usa = || mgr.authorize_owned(&dono, "master", Type, "vendas.ponto", Execute, Some(id));
+        usa().unwrap();
+        mgr.apply_permission(&Caller::login("sa"), "master", "public", &spec(Type, Execute), deny, None).unwrap();
+        assert!(usa().is_err());
+    }
+
+    #[test]
+    fn hierarquia_de_permissoes_de_banco() {
+        use Permission::*;
+        for coberta in [CreateTable, CreateView, CreateProcedure, CreateFunction, CreateSchema, CreateRole, CreateAggregate,
+            CreateAssembly, AlterAnyUser, AlterAnyRole, AlterAnySchema] {
+            assert!(Alter.covers(coberta), "ALTER deveria cobrir {coberta}");
+        }
+        assert!(AlterAnySchema.covers(CreateSchema) && AlterAnyRole.covers(CreateRole));
+        assert!(!Alter.covers(BackupDatabase) && !Alter.covers(AlterLedger) && !Alter.covers(Select));
+
+        let dir = temp_dir("banco_perm");
+        let _guard = TempGuard(dir.clone());
+        let mgr = AuthManager::open_with_sa_password(&dir, Some("Senha!Forte2026")).unwrap();
+        for name in ["banco", "esquema", "todos", "dono"] {
+            mgr.create_login(name, "Senha!Forte2026", None).unwrap();
+            mgr.create_user("master", name, name).unwrap();
+        }
+        mgr.add_role_member_ex("master", "db_owner", "dono").unwrap();
+        let apply = |user: &str, class, object: Option<&str>, permission, verb| {
+            let spec = PermSpec { class, object: object.map(Into::into), columns: Vec::new(), permission };
+            mgr.apply_permission(&Caller::login("sa"), "master", user, &spec, verb, None).unwrap();
+        };
+        let grant = PermVerb::Grant { with_grant_option: false };
+        apply("banco", PermClass::Database, None, Alter, grant);
+        apply("esquema", PermClass::Schema, Some("dbo"), Alter, grant);
+        apply("todos", PermClass::Database, None, AlterAnySchema, grant);
+
+        let banco = Caller::login("banco");
+        mgr.authorize_database(&banco, "master", CreateTable).unwrap();
+        assert!(mgr.can_manage_principals(&banco, "master", true));
+        mgr.authorize_schema_alter(&Caller::login("todos"), "master", "outro").unwrap();
+
+        // ALTER no schema não é permissão de banco (erro 262).
+        let esquema = Caller::login("esquema");
+        let erro = mgr.authorize_database(&esquema, "master", CreateTable).unwrap_err();
+        assert!(matches!(erro, CasError::Sql { number: 262, .. }));
+        assert_eq!(mgr.can(&esquema, "master", None, None, AlterAnySchema, &[]), Verdict::Denied);
+
+        for user in ["banco", "dono"] {
+            apply(user, PermClass::Database, None, Alter, PermVerb::Deny { cascade: false });
+        }
+        assert!(mgr.authorize_database(&banco, "master", CreateTable).is_err());
+        assert!(!mgr.can_manage_principals(&banco, "master", true));
+        for login in ["dono", "sa"] {
+            mgr.authorize_database(&Caller::login(login), "master", CreateTable).unwrap();
+        }
     }
 }

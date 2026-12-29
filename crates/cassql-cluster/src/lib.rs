@@ -3,6 +3,7 @@
 mod disk;
 mod network;
 mod state;
+mod sql_v2;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -28,12 +29,13 @@ use tokio::sync::{oneshot, watch, OwnedRwLockWriteGuard, OwnedSemaphorePermit, R
 use crate::disk::{DirectoryLock, LogStore};
 use crate::network::{Network, Server};
 use crate::state::StateMachine;
-pub use crate::network::{PeerTls, ShardPeerId, ShardTransport};
+pub use crate::network::{BrokerTransport, PeerTls, ShardPeerId, ShardTransport};
 pub use crate::state::{ShardDecision, ShardRecord, ShardTransition};
 
 const AEAD_OVERHEAD: usize = 28;
 const MAX_FRAME: usize = 64 * 1024 * 1024;
 const MAX_ENTRY_FRAME: usize = MAX_FRAME - 1024;
+pub const MAX_SQL_PAYLOAD_BYTES: usize = (MAX_ENTRY_FRAME - 256) / 4;
 const SHUTDOWN_APPLY_WAIT: Duration = Duration::from_secs(2);
 const SNAPSHOT_LOG_THRESHOLD: u64 = 1024;
 const SNAPSHOT_RETAINED_LOGS: u64 = 64;
@@ -45,6 +47,7 @@ const SNAPSHOT_PRESSURE_RETRY: Duration = Duration::from_secs(1);
 #[serde(untagged)]
 enum Payload {
     Sql(Vec<u8>),
+    SqlV2 { sql_v2: Vec<u8> },
     ReplaceNode(RecordedReplacement),
     Shard(ShardTransition),
 }
@@ -85,7 +88,7 @@ impl fmt::Debug for Payload {
 impl fmt::Display for Payload {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Sql(bytes) => write!(f, "{} bytes", bytes.len()),
+            Self::Sql(bytes) | Self::SqlV2 { sql_v2: bytes } => write!(f, "{} bytes SQL", bytes.len()),
             Self::ReplaceNode(record) => write!(f, "Substituição Raft {}", record.replacement.request),
             Self::Shard(change) => write!(f, "Transição de shard {}", change.shard_transaction),
         }
@@ -108,6 +111,11 @@ pub trait Applier: Send + Sync + 'static {
     /// Confere autoridade no mesmo ponto de ordenação em que a intenção Raft é aplicada.
     fn authorize_replacement(&self, _operator: &ReplacementOperator) -> bool { false }
     fn shard_group(&self) -> Option<u64> { None }
+    fn supports_sql_v2(&self) -> bool { false }
+    fn sql_v2_enabled(&self) -> bool { false }
+    fn apply_sql_v2(&self, _index: u64, _epoch: LeaderEpoch, _payload: &[u8]) {
+        panic!("aplicador Raft não suporta SQL V2");
+    }
     /// Aplica uma entrada confirmada em ordem de índice, fora do runtime assíncrono.
     /// Deve ser determinística e tornar seus efeitos duráveis antes de retornar.
     /// Após reinício, entradas já aplicadas não são reaplicadas.
@@ -154,6 +162,9 @@ pub trait Applier: Send + Sync + 'static {
 
 pub trait SnapshotRecovery {
     fn apply(&mut self, index: u64, epoch: LeaderEpoch, payload: Option<&[u8]>);
+    fn apply_sql_v2(&mut self, _index: u64, _epoch: LeaderEpoch, _payload: &[u8]) -> io::Result<()> {
+        Err(io::Error::other("recuperação Raft não suporta SQL V2"))
+    }
     fn authorize_replacement(&self, _operator: &ReplacementOperator) -> bool { false }
     fn checkpoint(&mut self) -> io::Result<Option<RecoveryProof>>;
     fn preserve_checkpoint(&mut self);
@@ -209,6 +220,7 @@ impl fmt::Debug for ClusterOptions {
 
 pub struct ClusterNode {
     node_id: u64,
+    applier: Arc<dyn Applier>,
     raft: ClusterRaft,
     leader: watch::Receiver<Option<u64>>,
     server: Server,
@@ -394,8 +406,9 @@ impl ClusterNode {
 
         let bootstrap = !learner && pristine && members.first_key_value().map(|(&id, _)| id) == Some(opts.node_id);
         let admission = Arc::new(RwLock::new(()));
+        network.sql_v2 = snapshot_applier.supports_sql_v2();
         let server = network.clone().serve(listener, raft.clone(), members.clone(), admission.clone(),
-            snapshots.then(|| (directory_path.clone(), snapshot_applier)));
+            snapshots.then(|| (directory_path.clone(), snapshot_applier.clone())));
         if bootstrap {
             match raft.initialize(members.clone()).await {
                 Ok(()) | Err(RaftError::APIError(InitializeError::NotAllowed(_))) => {}
@@ -427,7 +440,7 @@ impl ClusterNode {
             snapshot_tasks.spawn(snapshot_under_pressure(raft.clone(), admission.clone(), bytes.clone(), snapshot_byte_limit));
         }
 
-        Ok(Self { node_id: opts.node_id, raft, leader, server, directory_released, directory_path, cipher, network, peers: members,
+        Ok(Self { node_id: opts.node_id, applier: snapshot_applier, raft, leader, server, directory_released, directory_path, cipher, network, peers: members,
             dynamic, replacement: tokio::sync::Mutex::new(()),
             admission, snapshot_log_bytes, snapshot_byte_limit, snapshot_tasks })
     }
@@ -451,7 +464,7 @@ impl ClusterNode {
         let _permit = self.proposal_permit()?;
         self.check_snapshot_space()?;
         // Uma sequência JSON pode gastar quatro bytes por byte da carga (dígitos e vírgula).
-        if payload.len() > (MAX_ENTRY_FRAME - 256) / 4 {
+        if payload.len() > MAX_SQL_PAYLOAD_BYTES {
             return Err(CasError::Storage("carga Raft excede o tamanho máximo da entrada".into()));
         }
         self.raft.client_write(Payload::Sql(payload)).await
@@ -461,13 +474,17 @@ impl ClusterNode {
 
     /// Admite uma operação de sessão somente na época que criou a transação.
     pub async fn propose_in_epoch(&self, payload: Vec<u8>, epoch: LeaderEpoch) -> CasResult<u64> {
+        self.write_in_epoch(Payload::Sql(payload), epoch).await
+    }
+
+    async fn write_in_epoch(&self, payload: Payload, epoch: LeaderEpoch) -> CasResult<u64> {
         let _permit = self.proposal_permit()?;
-        if payload.len() > (MAX_ENTRY_FRAME - 256) / 4 {
+        if matches!(&payload, Payload::Sql(bytes) | Payload::SqlV2 { sql_v2: bytes } if bytes.len() > MAX_SQL_PAYLOAD_BYTES) {
             return Err(CasError::Storage("carga Raft excede o tamanho máximo da entrada".into()));
         }
         let leader = openraft::impls::leader_id_adv::LeaderId { term: epoch.term, node_id: epoch.node_id };
         let (responder, response) = openraft::impls::ProgressResponder::complete_only();
-        self.raft.write(Payload::Sql(payload)).with_leader(leader).responder(responder).await
+        self.raft.write(payload).with_leader(leader).responder(responder).await
             .map_err(storage_error)?;
         response.await.map_err(storage_error)?
             .map(|result| result.log_id.index)
@@ -534,6 +551,9 @@ impl ClusterNode {
         }
         if intent.retired_id == self.node_id {
             return Err(CasError::Invalid("A substituição deve ser concluída por um líder que permaneça no grupo".into()));
+        }
+        if self.applier.sql_v2_enabled() && !self.network.supports_sql_v2(intent.new_id, &intent.raft_addr.to_string()).await {
+            return Err(sql_v2::unavailable());
         }
         if previous.is_none() {
             if self.peers.values().any(|peer| peer.addr == intent.raft_addr.to_string())
@@ -615,7 +635,7 @@ impl ClusterNode {
     /// Confirma uma fronteira com quórum e aguarda sua aplicação, inclusive no seguidor.
     pub async fn authorize_read(&self, limit: Duration) -> CasResult<()> {
         let unavailable = || CasError::Sql { number: 976, message: "Política do cluster indisponível para leitura.".into() };
-        tokio::time::timeout(limit, async {
+        let attempt = || async {
             let leader = self.current_leader().ok_or_else(unavailable)?;
             let boundary = if leader == self.node_id {
                 read_index(&self.raft).await.map_err(|_| unavailable())?
@@ -629,8 +649,14 @@ impl ClusterNode {
             }
             Linearizer::new(leader, boundary, None, None).await_ready(&self.raft).await.map_err(|_| unavailable())?;
             if self.current_leader() != Some(leader) { return Err(unavailable()); }
-            Ok(())
-        }).await.map_err(|_| unavailable())?
+            Ok::<(), CasError>(())
+        };
+        // Sem líder conhecido ou com eleição em curso, a confirmação é repetida até o prazo.
+        tokio::time::timeout(limit, async {
+            while attempt().await.is_err() {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        }).await.map_err(|_| unavailable())
     }
 
     pub fn is_leader(&self) -> bool {

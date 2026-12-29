@@ -17,7 +17,8 @@ pub use login::{
 };
 pub use packet::{
     encode_prelogin_response, encode_prelogin_response_full, parse_prelogin, prelogin_response,
-    read_packet, read_packet_async, read_packet_with_limit_async, write_packet, write_packet_async,
+    read_packet, read_packet_async, read_packet_with_limit_async, read_packet_with_type_limit_async, write_packet,
+    write_packet_async,
     write_packet_with_options_async, EncryptionMode, Packet, PacketHeader, PacketType,
     PreLoginRequest, PreLoginVersion, DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_PACKET_SIZE,
     PACKET_HEADER_SIZE, PACKET_TYPE_TRANSACTION_MANAGER_SPEC, PRELOGIN_ENCRYPTION,
@@ -47,7 +48,7 @@ pub use tokens::{
     TYPE_DATETIM4, TYPE_DATETIMN, TYPE_DECIMALN, TYPE_FLT4, TYPE_FLT8, TYPE_FLTN, TYPE_GUID,
     TYPE_INT1, TYPE_INT2, TYPE_INT4, TYPE_INT8, TYPE_INTN, TYPE_MONEY, TYPE_MONEY4, TYPE_MONEYN,
     TYPE_JSON, TYPE_NCHAR, TYPE_NULL, TYPE_NUMERICN, TYPE_NVARCHAR, TYPE_SSVARIANT, TYPE_TIME,
-    TYPE_VECTOR, TYPE_XML,
+    TYPE_UDT, TYPE_VECTOR, TYPE_XML,
 };
 
 #[cfg(test)]
@@ -56,6 +57,26 @@ mod tests {
     use cassql_core::IsolationLevel;
     use cassql_types::{SqlType, SqlValue};
     use tokio::io::duplex;
+
+    #[test]
+    fn test_tvp_com_coluna_udt() {
+        let mut wire = crate::rpc::encode_all_headers([0; 8], 1);
+        wire.extend_from_slice(&[1, 0, b'p', 0, 0, 0]); // procedure "p", sem opções
+        wire.extend_from_slice(&[0, 0, 0xF3, 0, 0, 0, 1, 0]); // parâmetro TVP com uma coluna
+        wire.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0xF0, 0, 0, 1, b'P', 0, 0, 0]); // UDT "P" e fim dos metadados
+        wire.push(1);
+        wire.extend_from_slice(&2u64.to_le_bytes());
+        wire.extend_from_slice(&[2, 0, 0, 0, 0xAB, 0xCD, 0, 0, 0, 0]);
+        wire.push(1);
+        wire.extend_from_slice(&u64::MAX.to_le_bytes());
+        wire.push(0);
+
+        let mut esperado = b"\x01CASTVP\x01\x01\x00\x02\x00\x00\x00\x00\x00\x00\x01\x00P".to_vec();
+        esperado.extend_from_slice(b"\x01\x01\x02\x00\x00\x00\xAB\xCD\x01\x00\x00\x00\x00\x00\x00");
+        assert_eq!(crate::rpc::parse_rpc(&wire).unwrap().params[0].value, SqlValue::Bytes(esperado));
+        // Corta o valor no meio do PLP.
+        assert!(matches!(crate::rpc::parse_rpc(&wire[..wire.len() - 16]), Err(cassql_core::CasError::Protocol(_))));
+    }
 
     /// TYP: tipos anunciados (char/nchar/binary fixos, rowversion, xml PLP, sql_variant com subtipo).
     #[test]
@@ -1283,6 +1304,32 @@ mod tests {
         assert_eq!(&rj[9..13], &[0, 0, 0, 0]);
         assert_eq!(&rj[15..28], &[0xF4, 0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x07, 0, 0, 0]);
     }
+    #[test]
+    fn udt_rpc_e_colmetadata_usam_cabecalhos_diferentes() {
+        use cassql_types::{ClrUdtType, SqlType, SqlValue};
+        let mut wire = encode_all_headers([0; 8], 1);
+        wire.extend_from_slice(&[0xff, 0xff, 10, 0, 0, 0]);
+        wire.extend_from_slice(&[0, 1, 0xf0, 1, b'D', 0, 1, b'S', 0, 1, b'T', 0]);
+        let size = wire.len();
+        wire.extend_from_slice(&2u64.to_le_bytes());
+        wire.extend_from_slice(&[2, 0, 0, 0, 0x80, 0x35, 0, 0, 0, 0]);
+        let req = parse_rpc(&wire).unwrap();
+        assert_eq!(encode_rpc_request(&req), wire);
+        assert_eq!(req.params[0].value, SqlValue::Bytes(vec![0x80, 0x35]));
+        assert!(req.params[0].is_output());
+        wire[size] = 3;
+        assert!(parse_rpc(&wire).is_err());
+
+        let ty = SqlType::ClrUdt(Box::new(ClrUdtType { database: "D".into(), schema: "S".into(), name: "T".into(),
+            assembly_qualified_name: "C, A".into(), maximum: 2, byte_ordered: true }));
+        let mut type_info = Vec::new();
+        encode_type_info(&mut type_info, &ty);
+        assert_eq!(type_info, [0xf0, 2, 0, 1, b'D', 0, 1, b'S', 0, 1, b'T', 0, 4, 0, b'C', 0, b',', 0, b' ', 0, b'A', 0]);
+        let mut null = Vec::new();
+        encode_typed_value(&mut null, &ty, &SqlValue::Null);
+        assert_eq!(null, [0xff; 8]);
+    }
+
     #[tokio::test]
     async fn test_read_packet_rejects_oversized_reassembled_message() {
         // 1. Multi-packet message exceeding limit (no EOM on first chunks)

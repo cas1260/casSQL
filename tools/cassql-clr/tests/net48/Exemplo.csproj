@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- O mesmo Exemplo.cs, contra a System.Data do .NET Framework. Pasta própria para não dividir o obj com o net10.0. -->
+  <PropertyGroup>
+    <TargetFramework>net48</TargetFramework>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <!-- Assemblies de referência instalados na máquina, sem pacote NuGet. -->
+    <AutomaticallyUseReferenceAssemblyPackages>false</AutomaticallyUseReferenceAssemblyPackages>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../Exemplo.cs" />
+    <Reference Include="System.Data" />
+  </ItemGroup>
+</Project>

@@ -627,6 +627,15 @@ fn fn_concat_ws(args: &[SqlValue]) -> CasResult<SqlValue> {
 }
 
 fn fn_replicate(args: &[SqlValue]) -> CasResult<SqlValue> {
+    replicate(args, None)
+}
+
+/// REPLICATE de nvarchar/nchar de tamanho limitado: gera apenas o prefixo que cabe em 8000 bytes UTF-16.
+pub fn replicate_bounded_unicode(args: &[SqlValue]) -> CasResult<SqlValue> {
+    replicate(args, Some(4000))
+}
+
+fn replicate(args: &[SqlValue], utf16_limit: Option<usize>) -> CasResult<SqlValue> {
     expect_args("REPLICATE", args, 2)?;
     if args[0].is_null() || args[1].is_null() {
         return Ok(SqlValue::Null);
@@ -638,6 +647,15 @@ fn fn_replicate(args: &[SqlValue]) -> CasResult<SqlValue> {
     let s = args[0].to_string_repr();
     if s.is_empty() || count == 0 {
         return Ok(SqlValue::String(String::new()));
+    }
+    if let Some(limit) = utf16_limit {
+        let width = cassql_types::convert::utf16_len(&s);
+        let copies = limit / width;
+        if count > copies as i64 {
+            let mut result = s.repeat(copies);
+            result.push_str(cassql_types::convert::utf16_prefix(&s, limit % width));
+            return Ok(SqlValue::String(result));
+        }
     }
     let count_usize = usize::try_from(count).map_err(|_| CasError::Sql {
         number: 8152,

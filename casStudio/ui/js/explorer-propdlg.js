@@ -79,6 +79,7 @@ async function extPage(c, dlg, sel) {
 // ---------------------------------------------------------------------------------------------
 const TYPE_RE = /^(?:[A-Za-z_][\w]*\.)?[A-Za-z_][\w]*(?:\s*\(\s*(?:max|\d+)(?:\s*,\s*\d+)?\s*\))?$/i;
 export const sqlColumnDetail = (schema, table, col) => 'SELECT c.name, ty.name AS type_name, c.max_length, c.precision, c.scale, c.is_nullable, c.is_identity, c.is_computed, c.collation_name, ty.is_user_defined, '
+  + '(SELECT collation_name FROM sys.databases WHERE name = DB_NAME()) AS db_collation, '
   + '(SELECT TOP 1 d.definition FROM sys.default_constraints d WHERE d.parent_object_id = c.object_id AND d.parent_column_id = c.column_id) AS default_definition, '
   + '(SELECT TOP 1 d.name FROM sys.default_constraints d WHERE d.parent_object_id = c.object_id AND d.parent_column_id = c.column_id) AS default_name '
   + `FROM sys.columns c JOIN sys.types ty ON ty.user_type_id = c.user_type_id WHERE c.object_id = ${M.oid(schema, table)} AND c.name = ${qs(col)}`;
@@ -89,7 +90,9 @@ export function columnEditSql(sel, orig, cur) {
   const t = String(cur.type ?? '').trim();
   if (t !== orig.type || cur.nullable !== orig.nullable) {
     if (!TYPE_RE.test(t)) throw new Error('Tipo de dados inválido. Use, por exemplo: int, nvarchar(100), decimal(18,2), varchar(max).');
-    out.push(`ALTER TABLE ${q2(sel.schema, sel.parentName)} ALTER COLUMN ${qn(sel.name)} ${t}${cur.nullable ? ' NULL' : ' NOT NULL'}`);
+    // sem COLLATE a coluna volta à collation do banco
+    const collate = orig.collation && orig.collation !== orig.dbCollation && /^(n?(var)?char|n?text)\b/i.test(t) ? ` COLLATE ${orig.collation}` : '';
+    out.push(`ALTER TABLE ${q2(sel.schema, sel.parentName)} ALTER COLUMN ${qn(sel.name)} ${t}${collate}${cur.nullable ? ' NULL' : ' NOT NULL'}`);
   }
   const nn = String(cur.name ?? '').trim();
   if (nn !== sel.name) out.push(S.renameSql(sel, nn));
@@ -99,7 +102,7 @@ export function columnEditSql(sel, orig, cur) {
 async function columnPage(c, dlg, sel) {
   const r = (await studio.query(sel.server, sqlColumnDetail(sel.schema, sel.parentName, sel.name), { db: sel.db }))[0];
   if (!r) { c.append(h('div', { class: 'oe-hint' }, 'A coluna não existe mais. Atualize o Pesquisador de Objetos.')); return; }
-  const orig = { type: M.columnType(r), nullable: M.isTrue(r.is_nullable) };
+  const orig = { type: M.columnType(r), nullable: M.isTrue(r.is_nullable), collation: r.collation_name, dbCollation: r.db_collation };
   const readOnly = M.isTrue(r.is_identity) || M.isTrue(r.is_computed);
   const name = input(sel.name, { style: 'width:100%' });
   const type = input(orig.type, { style: 'width:100%', disabled: readOnly });

@@ -142,7 +142,7 @@ export function addObjectsDialog(s, db) {
     if (st.mode === 'schema') host.append(field('Nome do esquema:', schemaSel));
     if (st.mode === 'specific') host.append(h('div', { class: 'asec-note' }, 'Clique em OK e escolha os objetos específicos a adicionar.'));
   };
-  listSchemas(s, db).then((l) => { schemaSel.replaceChildren(...l.map((x) => h('option', { value: x.name }, x.name))); });
+  listSchemas(s, db).then((l) => { schemaSel.replaceChildren(...l.map((x) => h('option', { value: x.name }, x.name))); schemaSel.value = 'dbo'; });
   const body = h('div', { class: 'asec-form' },
     h('div', { class: 'asec-note' }, 'Selecione uma das opções a seguir:'),
     radio('asec-add', 'Objetos específicos...', true, () => { st.mode = 'specific'; draw(); }),

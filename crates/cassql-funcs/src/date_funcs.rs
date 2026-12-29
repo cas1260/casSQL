@@ -185,6 +185,14 @@ fn rewrap_like(orig: &SqlValue, dt: NaiveDateTime) -> SqlValue {
     }
 }
 
+/// Deslocamento a preservar no resultado. Entrada Raft antiga mantém o comportamento da 0.2.3.
+fn deslocamento_de(v: &SqlValue) -> Option<i32> {
+    match v {
+        SqlValue::DateTimeOffset(_, off) if !det::is_active() || det::is_raft_sql_v2() => Some(*off),
+        _ => None,
+    }
+}
+
 /// `DATETRUNC(datepart, date)`; week starts on Sunday (DATEFIRST 7, the us_english default).
 fn fn_datetrunc(args: &[SqlValue]) -> CasResult<SqlValue> {
     use chrono::{Datelike, Timelike};
@@ -217,6 +225,10 @@ fn fn_datetrunc(args: &[SqlValue]) -> CasResult<SqlValue> {
             })
         }
     };
+    if let Some(off) = deslocamento_de(&args[1]) {
+        let utc = out - chrono::Duration::seconds(i64::from(off));
+        return Ok(SqlValue::DateTimeOffset(naive_datetime_to_ticks(utc), off));
+    }
     Ok(rewrap_like(&args[1], out))
 }
 
@@ -241,9 +253,19 @@ fn fn_date_bucket(args: &[SqlValue]) -> CasResult<SqlValue> {
             NaiveDate::from_ymd_opt(1900, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap(),
         ))
     };
+    // datetimeoffset conta em UTC: origem e data viram DateTime UTC
+    let off = deslocamento_de(&args[2]);
+    let em_utc = |v: &SqlValue| -> CasResult<SqlValue> {
+        let (dt, o) = sql_value_to_datetime_parts(v)?;
+        Ok(SqlValue::DateTime(naive_datetime_to_ticks(dt - chrono::Duration::seconds(i64::from(o.unwrap_or(0))))))
+    };
+    let (origin, valor) = match off {
+        Some(_) => (em_utc(&origin)?, em_utc(&args[2])?),
+        None => (origin, args[2].clone()),
+    };
     let inicio = sql_value_to_datetime_parts(&origin)?.0;
-    let data = sql_value_to_datetime_parts(&args[2])?.0;
-    let diff = datetime::datediff(part, &rewrap_like(&origin, inicio), &rewrap_like(&args[2], data))?;
+    let data = sql_value_to_datetime_parts(&valor)?.0;
+    let diff = datetime::datediff(part, &rewrap_like(&origin, inicio), &rewrap_like(&valor, data))?;
     // floor division so dates before the origin land in an earlier bucket
     let buckets = diff.div_euclid(n);
     let mut res = datetime::dateadd(part, buckets * n, &origin)?;
@@ -251,11 +273,12 @@ fn fn_date_bucket(args: &[SqlValue]) -> CasResult<SqlValue> {
     if sql_value_to_datetime_parts(&res)?.0 > data {
         res = datetime::dateadd(part, (buckets - 1) * n, &origin)?;
     }
-    match (&args[2], res) {
-        (SqlValue::Date(_), SqlValue::DateTime(us)) => {
+    match (&args[2], res, off) {
+        (SqlValue::Date(_), SqlValue::DateTime(us), _) => {
             Ok(SqlValue::Date(naive_date_to_days(datetime::ticks_to_naive_datetime(us)?.date())))
         }
-        (_, r) => Ok(r),
+        (_, SqlValue::DateTime(us), Some(off)) => Ok(SqlValue::DateTimeOffset(us, off)),
+        (_, r, _) => Ok(r),
     }
 }
 
@@ -394,6 +417,27 @@ fn datediff_preserva_horario_local_do_date_bucket() {
         SqlValue::String("2024-06-15 12:00:00 +02:00".into()),
     ];
     assert_eq!(fn_date_bucket(&args).unwrap().to_string_repr(), "2024-06-15 12:00:00");
+}
+
+#[test]
+fn datetrunc_e_date_bucket_mantem_resultado_antigo_em_entrada_raft_antiga() {
+    let dia = NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
+    let ticks = |h, m, s| naive_datetime_to_ticks(dia.and_hms_opt(h, m, s).unwrap());
+    let dto = SqlValue::DateTimeOffset(ticks(11, 35, 10), 10800);
+    let trunc = [SqlValue::String("day".into()), dto.clone()];
+    let bucket = [SqlValue::String("day".into()), SqlValue::I32(1), dto];
+    let calcula = || [fn_datetrunc(&trunc).unwrap(), fn_date_bucket(&bucket).unwrap()];
+    det::scope(det::DetSeed::fresh(), || {
+        let meia_noite = SqlValue::DateTime(ticks(0, 0, 0));
+        assert_eq!(calcula(), [meia_noite.clone(), meia_noite]);
+        det::raft_sql_v2_scope(1, || {
+            let trunc_utc = (dia.pred_opt().unwrap()).and_hms_opt(21, 0, 0).unwrap();
+            assert_eq!(calcula(), [
+                SqlValue::DateTimeOffset(naive_datetime_to_ticks(trunc_utc), 10800),
+                SqlValue::DateTimeOffset(ticks(0, 0, 0), 10800),
+            ]);
+        });
+    });
 }
 
 fn fn_datepart(args: &[SqlValue]) -> CasResult<SqlValue> {

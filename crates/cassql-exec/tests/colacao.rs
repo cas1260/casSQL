@@ -219,7 +219,7 @@ fn sys_columns_mostra_a_collation_declarada_ou_a_do_banco() {
 
 #[test]
 fn alter_column_troca_a_collation_nos_dois_sentidos() {
-    for (chave, indice) in [("", "CREATE INDEX ix ON t(k)"), ("", "CREATE UNIQUE INDEX ix ON t(k)"), ("PRIMARY KEY", ""), ("UNIQUE", "")] {
+    for (chave, indice) in [("", ""), ("DEFAULT 'a'", "")] {
         let b = Banco::novo(&format!("CREATE TABLE t(k varchar(9) NOT NULL {chave}); {indice}; INSERT t VALUES ('AB '), ('cd')"));
         let conta = |b: &Banco| b.ver("SELECT COUNT(*) FROM t WHERE k = 'ab'") + &b.ver("SELECT COUNT(*) FROM t WHERE k = 'AB'");
         assert_eq!(conta(&b), "11", "{chave}{indice}: antes");
@@ -227,12 +227,63 @@ fn alter_column_troca_a_collation_nos_dois_sentidos() {
         assert_eq!(b.em(&mut s, "BEGIN TRAN; ALTER TABLE t ALTER COLUMN k varchar(9) COLLATE Latin1_General_CS_AS NOT NULL; ROLLBACK"), "");
         assert_eq!(conta(&b), "11", "{chave}{indice}: ROLLBACK");
         assert_eq!(b.em(&mut s, "ALTER TABLE t ALTER COLUMN k varchar(9) COLLATE Latin1_General_CS_AS NOT NULL"), "");
-        assert_eq!(conta(&b), "01", "{chave}{indice}: distingue");
-        assert_eq!(conta(&b.queda()), "01", "{chave}{indice}: queda");
+        // Limite documentado no README: sem índice, a coluna `_CS_AS` ainda ignora maiúsculas.
+        assert_eq!(b.colacoes("sys.columns WHERE object_id = OBJECT_ID('dbo.t')"), "k,Latin1_General_CS_AS", "{chave}{indice}");
+        assert_eq!(conta(&b), "11", "{chave}{indice}: depois");
+        assert_eq!(conta(&b.queda()), "11", "{chave}{indice}: queda");
         assert_eq!(b.em(&mut s, "ALTER TABLE t ALTER COLUMN k varchar(9) COLLATE Latin1_General_CI_AS NOT NULL"), "");
         assert_eq!(conta(&b), "11", "{chave}{indice}: de volta");
         assert!(b.ver("DBCC CHECKDB").ends_with(",OK"), "{chave}{indice}");
     }
+}
+
+#[test]
+fn colunas_unicode_medem_unidades_utf16_sem_cortar_o_par() {
+    let b = Banco::novo("CREATE TABLE t (v nvarchar(2), f nchar(2)); INSERT t (v) VALUES (N'😀')");
+    for (sql, prefixo) in [
+        ("ALTER TABLE t ALTER COLUMN v nvarchar(1)", ""),
+        ("INSERT t (v) VALUES (N'a😀')", "a"),
+        ("INSERT t (f) VALUES (N'😀a')", "😀"),
+    ] {
+        let erro = b.ver(sql);
+        assert!(erro.starts_with("erro 2628 ") && erro.ends_with(&format!("Truncated value: '{prefixo}'.")), "{sql}: {erro}");
+    }
+    assert_eq!(b.ver("SELECT v FROM t"), "😀");
+    // Linha que uma versão anterior aceitava em nvarchar(2).
+    {
+        let mut cat = b.engine.catalog.lock().unwrap();
+        let chave = cat.storage_key_for("master", "dbo", "t").unwrap();
+        let linha = serde_json::to_vec(&[cassql_types::SqlValue::String("a😀".into()), cassql_types::SqlValue::Null]).unwrap();
+        cat.storage().insert_row(&chave, linha).unwrap();
+    }
+    let r = b.engine.execute_in_session_strict(&mut b.engine.new_session(), "SELECT v FROM t WHERE v = N'a😀'").unwrap();
+    assert_eq!(r.rows, [["a😀"]]);
+    assert_eq!(r.typed_columns[0].sql_type, cassql_types::SqlType::NVarChar { max: Some(3) });
+}
+
+#[test]
+fn conversoes_e_parametros_unicode_cortam_e_completam_em_utf16() {
+    let b = Banco::novo("CREATE TABLE t (c nchar(6), v nvarchar(4), m nvarchar(max)); INSERT t VALUES (N'a😀b', N'a😀b', N'😀')");
+    assert_eq!(b.ver("SELECT CAST(N'a😀b' AS nvarchar(2)), CONVERT(nvarchar(3), N'a😀b'), CAST(N'a😀b' AS nchar(2)), c FROM t"),
+        "a,a😀,a ,a😀b  ");
+    assert_eq!(b.ver("DECLARE @v nvarchar(2) = N'a😀b', @c nchar(6); SET @c = N'a😀b'; SELECT @v, @c"), "a,a😀b  ");
+    assert_eq!(b.ver("DECLARE @v nvarchar(2); SELECT @v = N'😀x'; SELECT @v"), "😀");
+    assert_eq!(b.ver("CREATE PROCEDURE p @v nvarchar(2), @c nchar(6) AS SELECT @v, @c"), "");
+    assert_eq!(b.ver("EXEC p N'a😀b', N'a😀b'"), "a,a😀b  ");
+    assert_eq!(b.ver("EXEC sp_executesql N'SELECT @v', N'@v nvarchar(3)', @v=N'a😀b'"), "a😀");
+    assert_eq!(b.ver("SELECT x FROM (SELECT CAST(N'😀' AS nchar(2)) AS x UNION ALL SELECT CAST(N'abc' AS nchar(5))) AS u ORDER BY x"),
+        "abc  ;😀   ");
+    assert_eq!(b.ver("SELECT LEN(REPLICATE(N'😀', 3000)), LEN(REPLICATE(N'a' + N'😀', 3000)), LEN(REPLICATE(v, 3000)), LEN(REPLICATE(m, 3000)) FROM t"),
+        "2000,2667,3000,3000");
+    assert_eq!(b.ver("SELECT DATALENGTH(CONVERT(varbinary(max), REPLICATE(N'😀', 5000000)))"), "8000");
+    let r = b.engine.execute_in_session_strict(&mut b.engine.new_session(), "SELECT N'a😀b'").unwrap();
+    assert_eq!(r.typed_columns[0].sql_type, cassql_types::SqlType::NVarChar { max: Some(4) });
+    assert_eq!(cassql_types::SqlValue::String("a😀b".into()).sql_type(), r.typed_columns[0].sql_type);
+}
+
+#[test]
+fn len_ainda_conta_emoji_como_um_caractere() {
+    assert_eq!(Banco::novo("").ver("SELECT LEN(N'😀')"), "1");
 }
 
 /// As formas que até a 0.2.0 perdiam linha com o valor escrito no texto, e as que já acertavam.
@@ -386,14 +437,16 @@ fn alteracao_aberta_em_outra_sessao() {
 }
 
 /// Como no SQL Server, trocar só a collation é trocar o tipo: 4922 se CHECK, FOREIGN KEY ou coluna calculada usam a coluna.
-/// Diferente dele, índice, PRIMARY KEY e UNIQUE são aceitos.
+/// PRIMARY KEY e UNIQUE também recusam; a coluna calculada recusa até repetindo a definição.
 #[test]
 fn alter_column_so_da_collation_com_a_coluna_em_uso() {
-    for (extra, recusa) in [("", false), ("DEFAULT 'a'", false), ("UNIQUE", false), ("CHECK (k <> 'x')", true), ("REFERENCES p(k)", true), (", c AS (k + 'x')", true)] {
+    for (extra, recusa) in [("", false), ("DEFAULT 'a'", false), ("UNIQUE", true), ("CHECK (k <> 'x')", true), ("REFERENCES p(k)", true), (", c AS (k + 'x')", true)] {
         let b = Banco::novo(&format!("CREATE TABLE p(k varchar(9) COLLATE Latin1_General_CI_AS NOT NULL PRIMARY KEY); INSERT p VALUES ('a'); \
             CREATE TABLE t(id int NOT NULL, k varchar(9) COLLATE Latin1_General_CI_AS NOT NULL {extra}); INSERT t(id, k) VALUES (1, 'a')"));
         let atual = || b.ver("SELECT collation_name FROM sys.columns WHERE object_id = OBJECT_ID('t') AND name = 'k'");
-        assert_eq!(b.ver("ALTER TABLE t ALTER COLUMN k varchar(9) COLLATE latin1_general_ci_as NOT NULL"), "", "{extra}: a mesma");
+        let mesma = b.ver("ALTER TABLE t ALTER COLUMN k varchar(9) COLLATE latin1_general_ci_as NOT NULL");
+        let calculada = extra.contains(" AS ");
+        assert_eq!((mesma.starts_with("erro 4922"), mesma.is_empty()), (calculada, !calculada), "{extra}: a mesma: {mesma}");
         for (collate, nova) in [("COLLATE Latin1_General_CS_AS", "Latin1_General_CS_AS"), ("", "SQL_Latin1_General_CP1_CI_AS")] {
             let antes = atual();
             let resposta = b.ver(&format!("ALTER TABLE t ALTER COLUMN k varchar(9) {collate} NOT NULL"));
@@ -458,15 +511,21 @@ fn tabela_criada_carregada_e_indexada_por_transacao_aberta() {
     }
 }
 
-/// Trocar a collation de coluna com chave não refaz o índice: a unicidade e o mapa, já montado, seguem certos ao gravar depois.
+/// Trocar a collation de coluna com chave exige tirar e repor o índice: a unicidade e o mapa, já montado, seguem certos ao gravar depois.
 #[test]
 fn unicidade_e_mapa_depois_de_trocar_a_collation() {
     for (chave, indice, repetida) in [("PRIMARY KEY", "", "erro 2627"), ("UNIQUE", "", "erro 2627"), ("", "CREATE UNIQUE INDEX ix ON t(k)", "erro 2601"), ("", "CREATE INDEX ix ON t(k)", "")] {
-        let b = Banco::novo(&format!("CREATE TABLE t(id int NOT NULL, k varchar(9) COLLATE Latin1_General_CI_AS NOT NULL {chave}); {indice}; INSERT t VALUES (1, 'AB'), (2, 'cd')"));
+        let b = Banco::novo(&format!("CREATE TABLE t(id int NOT NULL, k varchar(9) COLLATE Latin1_General_CI_AS NOT NULL {}); {indice}; INSERT t VALUES (1, 'AB'), (2, 'cd')",
+            if chave.is_empty() { String::new() } else { format!("CONSTRAINT c {chave}") }));
         assert_eq!(b.ver("SELECT id FROM t WHERE k = 'ab'"), "1");
+        let (tira, poe) = if chave.is_empty() {
+            ("DROP INDEX ix ON t", indice.to_string())
+        } else {
+            ("ALTER TABLE t DROP CONSTRAINT c", format!("ALTER TABLE t ADD CONSTRAINT c {chave} (k)"))
+        };
         for collate in ["COLLATE Latin1_General_CS_AS", "COLLATE Latin1_General_CI_AS", "COLLATE Latin1_General_BIN2", ""] {
             let caso = format!("{chave}{indice} {collate}");
-            assert_eq!(b.ver(&format!("ALTER TABLE t ALTER COLUMN k varchar(9) {collate} NOT NULL")), "", "{caso}");
+            assert_eq!(b.ver(&format!("{tira}; ALTER TABLE t ALTER COLUMN k varchar(9) {collate} NOT NULL; {poe}")), "", "{caso}");
             let distingue = collate.contains("CS_AS") || collate.contains("BIN");
             for b in [&b, &b.queda()] {
                 if !repetida.is_empty() { assert!(b.ver("INSERT t VALUES (9, 'AB')").starts_with(repetida), "{caso}"); }

@@ -40,7 +40,15 @@ fn erro(eng: &mut Engine, sql: &str) -> String {
 /// Número do erro SQL (o estruturado, não um trecho do texto: `contains("245")` casaria com `1245` no meio da mensagem).
 fn num(eng: &mut Engine, sql: &str) -> i32 {
     match eng.execute(sql) {
-        Ok(r) => panic!("{sql}: esperava erro, veio {:?}", r.rows),
+        // erro que não interrompe o lote sai nos eventos, não em `Err`
+        Ok(r) => r
+            .events
+            .iter()
+            .find_map(|e| match e {
+                cassql_exec::ExecEvent::Error(x) => Some(x.number),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{sql}: esperava erro, veio {:?}", r.rows)),
         Err(cassql_core::CasError::Sql { number, .. }) => number,
         Err(e) => panic!("{sql}: erro sem número SQL: {e:?}"),
     }
@@ -732,14 +740,14 @@ fn texto_no_lugar_de_numero_nao_vira_zero() {
     // bytes altos (`ISNULL(t, 300)` = 44, `ISNULL(i, 3000000000)` = -1294967296) e `SELECT INTO` gravava o valor cortado.
     eng.execute("CREATE TABLE inteiros (k INT, t TINYINT, sm SMALLINT, i INT, b BIGINT, bt BIT)").unwrap();
     eng.execute("INSERT inteiros VALUES (1, 7, 7, 7, 7, 1), (2, NULL, NULL, NULL, NULL, NULL)").unwrap();
-    for q in [
-        "SELECT ISNULL(t, 300) FROM inteiros",
-        "SELECT ISNULL(t, -1) FROM inteiros",
-        "SELECT ISNULL(sm, 100000) FROM inteiros",
-        "SELECT ISNULL(i, 3000000000) FROM inteiros",
-        "SELECT ISNULL(sm, 100000) AS a INTO t_int_err FROM inteiros",
+    for (q, n) in [
+        ("SELECT ISNULL(t, 300) FROM inteiros", 220),
+        ("SELECT ISNULL(t, -1) FROM inteiros", 220),
+        ("SELECT ISNULL(sm, 100000) FROM inteiros", 220),
+        ("SELECT ISNULL(i, 3000000000) FROM inteiros", 8115),
+        ("SELECT ISNULL(sm, 100000) AS a INTO t_int_err FROM inteiros", 220),
     ] {
-        assert_eq!(num(&mut eng, q), 8115, "{q}");
+        assert_eq!(num(&mut eng, q), n, "{q}");
     }
     assert_eq!(num(&mut eng, "SELECT * FROM t_int_err"), 208);
     // o que já funcionava segue: cabe, trunca a fração como o SQL Server, bit aceita qualquer inteiro, bigint
@@ -1155,4 +1163,110 @@ fn avg_decimal_com_muitas_linhas_mantem_as_casas_decimais() {
     eng.execute("INSERT g VALUES (99999999999999999999999999999999999999), (99999999999999999999999999999999999999)").unwrap();
     assert_eq!(num(&mut eng, "SELECT AVG(x) FROM g"), 8115);
     drop(eng);
+}
+
+#[test]
+fn atribuicao_a_variavel_converte_para_o_tipo_declarado() {
+    let dir = temp_dir("atribuicao_variavel");
+    let mut eng = Engine::open(dir.to_path_buf()).unwrap();
+    assert_eq!(rows(&mut eng, "DECLARE @i int; SET @i = 3.7; SELECT @i"), vec![v(&["3"])]);
+    assert_eq!(rows(&mut eng, "DECLARE @d decimal(5,2); SET @d = 1.239; SELECT @d"), vec![v(&["1.24"])]);
+    assert_eq!(rows(&mut eng, "DECLARE @v varchar(2); SET @v = 'abc'; SELECT @v"), vec![v(&["ab"])]);
+    assert_eq!(num(&mut eng, "DECLARE @t tinyint; SET @t = 300; SELECT @t"), 220);
+    assert_eq!(num(&mut eng, "DECLARE @i int; SET @i = 'abc'; SELECT @i"), 245);
+    assert_eq!(num(&mut eng, "DECLARE @d decimal(5,2); SET @d = 12345; SELECT @d"), 8115);
+    assert_eq!(rows(&mut eng, "DECLARE @v varchar(5); SELECT @v = 'abcdefgh'; SELECT @v"), vec![v(&["abcde"])]);
+    // 257 encerra o lote; 220 deixa o lote seguir
+    let sql = "DECLARE @i int; SET @i = GETDATE(); SELECT 1";
+    assert_eq!(num(&mut eng, sql), 257);
+    if let Ok(r) = eng.execute(sql) {
+        assert!(r.rows.is_empty(), "{:?}", r.rows);
+    }
+    let sql = "DECLARE @t tinyint; SET @t = 300; SELECT 1";
+    assert_eq!(num(&mut eng, sql), 220);
+    assert_eq!(rows(&mut eng, sql), vec![v(&["1"])]);
+    drop(eng);
+}
+
+#[test]
+fn atribuicao_varchar_usa_colacao_do_banco() {
+    let dir = temp_dir("variavel_utf8");
+    let mut eng = Engine::open(dir.to_path_buf()).unwrap();
+    eng.execute("CREATE DATABASE utf8m; ALTER DATABASE utf8m COLLATE Latin1_General_100_CI_AS_SC_UTF8").unwrap();
+    let sql = "DECLARE @x varchar(3), @y varchar(3); SET @x = N'漢x'; SELECT @y = N'漢x'; SELECT @x, @y";
+    assert_eq!(rows(&mut eng, sql), vec![v(&["?x", "?x"])]);
+    assert_eq!(rows(&mut eng, &format!("USE utf8m; {sql}")), vec![v(&["漢", "漢"])]);
+}
+
+#[test]
+fn criar_banco_aceita_colacoes_sem_comparacao_implementada() {
+    let dir = temp_dir("colacao_banco");
+    let mut eng = Engine::open(dir.to_path_buf()).unwrap();
+    for (i, collation) in ["Latin1_General_CS_AS", "Latin1_General_BIN2"].into_iter().enumerate() {
+        for (method, prefix) in [("create", format!("CREATE DATABASE c{i} COLLATE {collation}; USE c{i}")),
+            ("alter", format!("CREATE DATABASE a{i}; ALTER DATABASE a{i} COLLATE {collation}; USE a{i}"))] {
+            eng.execute(&format!("{prefix}; CREATE TABLE dbo.Mista(v varchar(8)); CREATE INDEX ix ON dbo.Mista(v); INSERT dbo.Mista VALUES ('AB')")).unwrap();
+            assert_eq!(rows(&mut eng, "SELECT CAST(DATABASEPROPERTYEX(DB_NAME(), 'Collation') AS varchar(80))"),
+                vec![v(&[collation])], "{method}");
+            assert_eq!(rows(&mut eng, "SELECT COUNT(*) FROM dbo.mista WHERE v = 'ab'"), vec![v(&["0"])], "{method}");
+            assert_eq!(rows(&mut eng, "SELECT COUNT(*) FROM dbo.mista WHERE v = 'AB'"), vec![v(&["1"])], "{method}");
+            assert_eq!(rows(&mut eng, "SELECT COUNT(*) FROM dbo.mista WHERE v + '' = 'ab'"), vec![v(&["1"])], "{method}");
+            assert_eq!(rows(&mut eng, "SELECT CASE WHEN 'AB' = 'ab' THEN 1 ELSE 0 END"), vec![v(&["1"])], "{method}");
+        }
+    }
+    for (i, collation) in ["Latin1_General_100_CI_AS", "Latin1_General_100_CI_AS_SC", "Modern_Spanish_CI_AS",
+        "Portuguese_CI_AS", "Japanese_CI_AS", "Inexistente"].into_iter().enumerate() {
+        eng.execute(&format!("CREATE DATABASE padrao{i} COLLATE {collation}; USE padrao{i}")).unwrap();
+        assert_eq!(rows(&mut eng, "SELECT CAST(DATABASEPROPERTYEX(DB_NAME(), 'Collation') AS varchar(80)), CAST(N'漢' AS varchar(3))"),
+            vec![v(&["SQL_Latin1_General_CP1_CI_AS", "?"])], "{collation}");
+        assert_eq!(num(&mut eng, &format!("ALTER DATABASE padrao{i} COLLATE {collation}")), 448);
+    }
+    eng.execute("CREATE DATABASE udesconhecido COLLATE Inexistente_UTF8; USE udesconhecido; \
+        CREATE TABLE dbo.t(v varchar(3)); CREATE INDEX ix ON dbo.t(v); INSERT dbo.t VALUES ('AB'), (N'漢')").unwrap();
+    assert_eq!(rows(&mut eng, "SELECT CAST(DATABASEPROPERTYEX(DB_NAME(), 'Collation') AS varchar(80)), CAST(N'漢' AS varchar(3))"),
+        vec![v(&["Inexistente_UTF8", "漢"])]);
+    assert_eq!(rows(&mut eng, "SELECT COUNT(*) FROM dbo.t WHERE v = 'ab'"), vec![v(&["1"])]);
+    assert_eq!(num(&mut eng, "ALTER DATABASE udesconhecido COLLATE Inexistente_UTF8"), 448);
+}
+
+#[test]
+fn atribuicao_e_cast_binarios_alinham_inteiros_a_direita() {
+    let dir = temp_dir("atribuicao_binaria");
+    let mut eng = Engine::open(dir.to_path_buf()).unwrap();
+    assert_eq!(rows(&mut eng, "DECLARE @x binary(2), @y varbinary(2), @z varbinary(8), @w binary(6); \
+        SET @x = 123456; SET @y = 123456; SELECT @z = 123456; SET @w = 258; SELECT @x, CAST(@x AS int), @y, @z, @w"),
+        vec![v(&["e240", "57920", "e240", "0001e240", "000000000102"])]);
+    let casts = "SELECT CAST(123456 AS binary(2)), CAST(258 AS binary(6)), CAST(0x010203 AS binary(2)), CAST(0x01 AS binary(3))";
+    assert_eq!(rows(&mut eng, casts), vec![v(&["e240", "000000000102", "0102", "010000"])]);
+    assert_eq!(num(&mut eng, "DECLARE @x varbinary(8); SET @x = CAST(N'AB' AS nvarchar(5))"), 257);
+    assert_eq!(num(&mut eng, "DECLARE @x varbinary(8), @s nvarchar(5) = N'AB'; SELECT @x = @s"), 257);
+    assert_eq!(rows(&mut eng, "DECLARE @x varbinary(8); SET @x = CONVERT(varbinary(8), N'AB'); SELECT @x"), vec![v(&["41004200"])]);
+
+    use cassql_core::det::{self, DetSeed};
+    det::scope(DetSeed::fresh(), || {
+        assert_eq!(rows(&mut eng, casts), vec![v(&["0001", "000001020000", "0102", "010000"])]);
+        assert_eq!(rows(&mut eng, "DECLARE @x binary(2); SET @x = 123456; SELECT CAST(@x AS int)"), vec![v(&["123456"])]);
+    });
+}
+
+#[test]
+fn atribuicao_e_cast_uniqueidentifier_aceitam_sufixo_apos_guid() {
+    let dir = temp_dir("atribuicao_guid");
+    let mut eng = Engine::open(dir.to_path_buf()).unwrap();
+    let guid = "6F9619FF-8B86-D011-B42D-00C04FC964FF";
+    let sql = format!("DECLARE @x uniqueidentifier, @y uniqueidentifier; SET @x = '{guid}xyz'; \
+        SELECT @y = N'{guid}漢'; SELECT @x, @y, CAST('{guid}xyz' AS uniqueidentifier)");
+    let result = rows(&mut eng, &sql);
+    assert_eq!(result[0].iter().map(|s| s.to_ascii_uppercase()).collect::<Vec<_>>(), v(&[guid, guid, guid]));
+    assert_eq!(num(&mut eng, "SELECT CAST('guid inválido' AS uniqueidentifier)"), 8169);
+}
+
+#[test]
+fn atribuicao_time_para_datetimeoffset_usa_data_base_e_fuso_zero() {
+    let dir = temp_dir("atribuicao_datetimeoffset");
+    let mut eng = Engine::open(dir.to_path_buf()).unwrap();
+    assert_eq!(rows(&mut eng, "DECLARE @h time = '10:20:30', @x datetimeoffset(0), @y datetimeoffset(2); \
+        SET @x = @h; SELECT @y = CAST('10:20:30.125' AS time); \
+        SELECT CONVERT(varchar(40), @x, 121), @y, CAST(CAST('23:59:59.9999999' AS time(7)) AS datetimeoffset(0))"),
+        vec![v(&["1900-01-01 10:20:30 +00:00", "1900-01-01 10:20:30.13 +00:00", "1900-01-02 00:00:00 +00:00"])]);
 }

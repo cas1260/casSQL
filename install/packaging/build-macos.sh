@@ -63,6 +63,13 @@ case "${ARCH}" in
   *) echo "arquitetura nao suportada: ${ARCH}" >&2; exit 2 ;;
 esac
 
+# Auxiliar .NET do CLR: sem o SDK nao ha pacote.
+dotnet --list-sdks 2>/dev/null | grep '^10\.' >/dev/null || {
+  echo "ERRO: SDK do .NET 10 nao encontrado (auxiliar CLR, tools/cassql-clr). Instale em https://dotnet.microsoft.com/download/dotnet/10.0." >&2
+  exit 1
+}
+CLR_FILES=(cassql-clr.dll cassql-clr.runtimeconfig.json shim/System.Data.dll)
+
 if [ "${SKIP_BUILD}" -eq 0 ]; then
   for t in "${RUST_TARGETS[@]}"; do
     echo ">> Compilando release (${t})..."
@@ -94,6 +101,11 @@ for b in "${BINARIES[@]}"; do
              --sign "${SIGN_ID}" "${PAYLOAD}/usr/local/bin/${b}"
   fi
 done
+echo ">> Publicando o auxiliar CLR..."
+dotnet publish "${REPO_ROOT}/tools/cassql-clr/cassql-clr.csproj" -c Release --no-self-contained \
+  -p:UseAppHost=false -p:DebugType=none -p:DebugSymbols=false "-p:PathMap=${REPO_ROOT}=/cassql" \
+  -o "${PAYLOAD}/usr/local/bin/clr"
+chmod -R u=rwX,go=rX "${PAYLOAD}/usr/local/bin/clr"
 
 cp "${REPO_ROOT}/README.md"           "${PAYLOAD}/usr/local/share/doc/cassql/README.md"
 cp "${REPO_ROOT}/install/README.md"   "${PAYLOAD}/usr/local/share/doc/cassql/README-installer.md"
@@ -140,7 +152,7 @@ echo ">> Gerando .dmg..."
 DMG_ROOT="${STAGE}/dmg/casSQL ${VERSION}"
 rm -rf "${STAGE}/dmg"
 mkdir -p "${DMG_ROOT}"
-cp "${PAYLOAD}/usr/local/bin/"* "${DMG_ROOT}/"
+cp -R "${PAYLOAD}/usr/local/bin/"* "${DMG_ROOT}/"
 cp "${PKG}" "${DMG_ROOT}/casSQL-${VERSION}.pkg"
 cp "${REPO_ROOT}/LICENSE" "${DMG_ROOT}/LICENSE"
 cp "${REPO_ROOT}/install/README.md" "${DMG_ROOT}/README-installer.md"
@@ -181,6 +193,7 @@ cp "${PAYLOAD}/usr/local/bin/cassql-installer" \
    "${PAYLOAD}/usr/local/bin/cassql" \
    "${PAYLOAD}/usr/local/bin/cassql-cli" "${APP}/Contents/Resources/"
 chmod 0755 "${APP}/Contents/Resources/"*
+cp -R "${PAYLOAD}/usr/local/bin/clr" "${APP}/Contents/Resources/"
 
 cat > "${APP}/Contents/MacOS/casSQL Setup" <<'EOF'
 #!/bin/bash
@@ -224,7 +237,7 @@ Tres formas de instalar:
        sudo cassql-installer install --generate-password
 
 3. Linha de comando
-   Copie cassql, cassql-cli, cassql-installer e casstudio para uma pasta no seu PATH.
+   Copie cassql, cassql-cli, cassql-installer, casstudio e a pasta clr para uma pasta no seu PATH.
 
 O servico launchd NAO e iniciado automaticamente: a senha do login \`sa\`
 precisa ser definida antes.
@@ -254,6 +267,14 @@ hdiutil verify "${DMG}" >/dev/null
 pkgutil --check-signature "${PKG}" >/dev/null 2>&1 || true
 pkgutil --payload-files "${PKG}" | grep -q 'usr/local/bin/cassql$' \
   || { echo "payload do .pkg sem /usr/local/bin/cassql" >&2; exit 1; }
+
+LISTA="$(pkgutil --payload-files "${PKG}")"
+for f in "${CLR_FILES[@]}"; do
+  grep -F "usr/local/bin/clr/${f}" <<<"${LISTA}" >/dev/null \
+    || { echo "payload do .pkg sem /usr/local/bin/clr/${f}" >&2; exit 1; }
+  [ -f "${DMG_ROOT}/clr/${f}" ] && [ -f "${APP}/Contents/Resources/clr/${f}" ] \
+    || { echo ".dmg sem clr/${f}" >&2; exit 1; }
+done
 
 ( cd "${OUT_DIR}"
   for f in "casSQL-${VERSION}-${ARCH}.dmg" "casSQL-${VERSION}-${ARCH}.pkg"; do

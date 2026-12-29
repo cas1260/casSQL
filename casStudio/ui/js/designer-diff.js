@@ -24,6 +24,11 @@ export function modelFromMeta(meta, referencing = []) {
   const desc = (m.props || []).filter((p) => p.name === 'MS_Description');
   m.description = desc.find((p) => !p.column)?.value || '';
   m.columns = m.columns.map((c) => ({ ...c, id: newId(), origName: c.name, description: desc.find((p) => p.column === c.name)?.value || '' }));
+  // Colunas geradas e removidas do Ledger não são editáveis: saem do modelo (original e atual, logo o diff não as apaga).
+  if (m.ledger) {
+    m.ledgerColumns = m.columns.filter((c) => c.generated || c.dropped).map((c) => c.origName);
+    m.columns = m.columns.filter((c) => !c.generated && !c.dropped);
+  }
   m.referencing = referencing;
   m.isNew = false;
   m.origSchema = m.schema; m.origName = m.name;
@@ -101,6 +106,7 @@ export function validateModel(m) {
       errs.push(`Coluna "${n}": informe o tamanho/precisão do tipo ${p.name}.`);
     }
   }
+  for (const n of m.ledgerColumns || []) seen.add(n.toLowerCase()); // um índice pode usá-las
   for (const ix of m.indexes) {
     if (!ix.name) errs.push('Há um índice/chave sem nome.');
     if (!ix.keys.length) errs.push(`O índice/chave ${ix.name} não tem colunas.`);
@@ -133,6 +139,7 @@ export function normExpr(s) {
 }
 const colSig = (c) => JSON.stringify([normalizeTypeSpec(c.type), !!c.nullable, c.collation || null, c.identity ? [Number(c.identity.seed), Number(c.identity.inc)] : null, c.computed ? [normExpr(c.computed.definition), !!c.computed.persisted] : null]);
 const id = (n) => n;
+const disableSql = (t, ix) => `ALTER INDEX ${qn(ix.name)} ON ${q2(t.schema, t.name)} DISABLE`;
 const keySig = (ix, m = id) => JSON.stringify([ix.name, !!ix.clustered, !!ix.unique, !!ix.isPk, !!ix.isUq, ix.keys.map((k) => [m(k.name).toLowerCase(), !!k.desc]), (ix.includes || []).map((n) => m(n).toLowerCase()), normExpr(ix.filter || ''), Number(ix.fillFactor) || 0, !!ix.disabled]);
 const fkSig = (f, m = id) => JSON.stringify([f.name, f.refSchema, f.refTable, f.columns.map((c) => [m(c.name).toLowerCase(), c.refName.toLowerCase()]), f.onDelete || 0, f.onUpdate || 0, !!f.disabled]);
 const ckSig = (c) => JSON.stringify([c.name, normExpr(c.definition), !!c.disabled]);
@@ -237,7 +244,11 @@ export function diffTable(orig, cur, o = {}) {
   for (const f of dropFk) st.push(`ALTER TABLE ${T} DROP CONSTRAINT ${qn(f.name)}`);
   const dropCk = orig.checks.filter((c) => !cur.checks.some((d) => ckSig(d) === ckSig(c)));
   for (const c of dropCk) st.push(`ALTER TABLE ${T} DROP CONSTRAINT ${qn(c.name)}`);
-  const dropIx = orig.indexes.filter((i) => !cur.indexes.some((j) => sameIx(i, j)) || removed.some((r) => i.keys.some((k) => k.name === r.name) || (i.includes || []).includes(r.name)));
+  // o servidor recusa ALTER COLUMN em coluna de chave ou índice: tira antes e recria depois
+  const altered = kept.map((c) => [origIds.get(c.id), c]).filter(([a, c]) => !c.computed && (normalizeTypeSpec(a.type) !== normalizeTypeSpec(c.type) || (c.collation || null) !== (a.collation || null) || (a.nullable && !c.nullable)));
+  const usesAny = (i, cols) => cols.some((r) => i.keys.some((k) => k.name === r.name) || (i.includes || []).includes(r.name));
+  const recreated = orig.indexes.filter((i) => usesAny(i, altered.map(([a]) => a)));
+  const dropIx = orig.indexes.filter((i) => !cur.indexes.some((j) => sameIx(i, j)) || usesAny(i, removed) || recreated.includes(i));
   for (const i of dropIx) st.push(isPk(i) ? `ALTER TABLE ${T} DROP CONSTRAINT ${qn(i.name)}` : `DROP INDEX ${qn(i.name)} ON ${T}`);
   // defaults: removidos, alterados, ou de colunas que serão excluídas/alteradas (tipo)
   const dfDropped = [];
@@ -281,10 +292,11 @@ export function diffTable(orig, cur, o = {}) {
     if (!hasDf(c)) continue;
     if (!a || !a.default || dfDropped.includes(c.id)) st.push(dfStmt({ schema: orig.origSchema || orig.schema, name: orig.origName || orig.name }, cur.name, c));
   }
-  const addIx = cur.indexes.filter((i) => !orig.indexes.some((j) => sameIx(j, i)));
+  const addIx = cur.indexes.filter((i) => !orig.indexes.some((j) => sameIx(j, i)) || recreated.some((j) => sameIx(j, i)));
   const tm = { schema: orig.origSchema || orig.schema, name: orig.origName || orig.name };
   for (const i of addIx) {
     st.push(isPk(i) ? TB.keySql(tm, i) : TB.indexSql(tm, i));
+    if (i.disabled) st.push(disableSql(tm, i));
   }
   for (const c of cur.checks.filter((c) => !orig.checks.some((d) => ckSig(d) === ckSig(c)))) st.push(TB.checkSql(tm, c));
   for (const f of cur.foreignKeys.filter((f) => !orig.foreignKeys.some((g) => sameFk(g, f)))) st.push(TB.foreignKeySql(tm, f));
@@ -297,11 +309,17 @@ export function diffTable(orig, cur, o = {}) {
     if (orig.schema !== cur.schema && orig.origSchema !== cur.schema) st.push(`ALTER SCHEMA ${qn(cur.schema)} TRANSFER ${T}`);
     if (orig.origName !== cur.name) st.push(`EXECUTE sp_rename ${qs(`${cur.schema}.${orig.origName}`)}, ${qs(cur.name)}, N'OBJECT'`);
   }
+  if (orig.ledger?.type === 1 && st.length) refuseLedger(orig, ['O histórico de uma tabela Ledger não aceita alterações.']);
   return { statements: st, rebuild: false, reasons: [] };
+}
+
+function refuseLedger(orig, reasons) {
+  throw new Error(`A tabela ${origFull(orig)} é uma tabela Ledger e não pode ser recriada pelo Design. Motivo(s): ${reasons.join(' ')} Faça a mudança por T-SQL.`);
 }
 
 /** Recria a tabela (como o SSMS): Tmp_ → copia → remove → renomeia → recria restrições. */
 export function rebuildStatements(orig, cur, o, reasons) {
+  if (orig.ledger) refuseLedger(orig, reasons);
   const st = [];
   const schema = orig.origSchema || orig.schema;
   const oldName = orig.origName || orig.name;
@@ -340,6 +358,7 @@ export function rebuildStatements(orig, cur, o, reasons) {
   for (const c of cols) if (c.default?.definition) st.push(dfStmt(tn, cur.name, c));
   for (const i of cur.indexes.filter(isPk)) st.push(TB.keySql(tn, i));
   for (const i of cur.indexes.filter((x) => !isPk(x))) st.push(TB.indexSql(tn, i));
+  for (const i of cur.indexes.filter((x) => x.disabled)) st.push(disableSql(tn, i));
   for (const c of cur.checks) st.push(TB.checkSql(tn, c));
   for (const f of cur.foreignKeys) st.push(TB.foreignKeySql(tn, f));
   // recria FKs de outras tabelas (se as colunas ainda existem)

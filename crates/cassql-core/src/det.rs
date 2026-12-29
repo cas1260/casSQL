@@ -48,6 +48,34 @@ impl Drop for RestoreContext {
     }
 }
 
+thread_local! {
+    static SQL_V2: std::cell::Cell<Option<(u64, u16)>> = const { std::cell::Cell::new(None) };
+}
+
+pub const RAFT_TXN_ID_BASE: u64 = 1 << 48;
+
+pub fn raft_sql_v2_scope<R>(index: u64, f: impl FnOnce() -> R) -> R {
+    struct RestoreVersion(Option<(u64, u16)>);
+    impl Drop for RestoreVersion {
+        fn drop(&mut self) { SQL_V2.set(self.0); }
+    }
+    let _restore = RestoreVersion(SQL_V2.replace(Some((index, 0))));
+    f()
+}
+
+pub fn is_raft_sql_v2() -> bool {
+    SQL_V2.get().is_some()
+}
+
+pub fn raft_transaction_id() -> Option<u64> {
+    if !is_active() { return None; }
+    let (index, ordinal) = SQL_V2.get()?;
+    SQL_V2.set(Some((index, ordinal.checked_add(1).expect("transações em excesso na entrada Raft"))));
+    let base = (i64::MAX as u64 - RAFT_TXN_ID_BASE) >> 16;
+    assert!(index < base, "espaço de IDs de transação Raft esgotado");
+    Some(RAFT_TXN_ID_BASE + (index << 16) + u64::from(ordinal))
+}
+
 pub fn enter<R>(ctx: Option<DetContext>, f: impl FnOnce() -> R) -> R {
     let _restore = RestoreContext(CONTEXT.replace(ctx));
     f()

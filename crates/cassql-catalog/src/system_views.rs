@@ -1,5 +1,6 @@
 use crate::{
-    format_timestamp_ms, is_character_type, parse_type_attributes, CatalogManager, ConstraintKind,
+    broker_default_contract, broker_system_message_types, format_timestamp_ms, is_character_type, parse_type_attributes,
+    BrokerSender, BrokerValidation, CatalogManager, ConstraintKind,
     TriggerEvent, TriggerTiming, DEFAULT_COLLATION,
 };
 use cassql_types::SqlValue;
@@ -115,6 +116,10 @@ fn cols(names: &[&str]) -> Vec<String> {
 }
 
 const SUPPORTED_VIEWS: &[(&str, &str)] = &[
+    ("sys", "database_ledger_transactions"),
+    ("sys", "database_ledger_blocks"),
+    ("sys", "ledger_table_history"),
+    ("sys", "ledger_column_history"),
     ("sys", "databases"),
     ("sys", "schemas"),
     ("sys", "objects"),
@@ -184,13 +189,25 @@ const SUPPORTED_VIEWS: &[(&str, &str)] = &[
     ("sys", "fulltext_stoplists"),
     ("sys", "registered_search_property_lists"),
     ("sys", "assemblies"),
+    ("sys", "assembly_files"),
+    ("sys", "trusted_assemblies"),
     ("sys", "assembly_modules"),
     ("sys", "service_queues"),
     ("sys", "services"),
     ("sys", "service_contracts"),
     ("sys", "service_message_types"),
+    ("sys", "service_contract_message_usages"),
+    ("sys", "service_contract_usages"),
+    ("sys", "service_queue_usages"),
+    ("sys", "conversation_endpoints"),
+    ("sys", "conversation_groups"),
+    ("sys", "transmission_queue"),
+    ("sys", "dm_broker_activated_tasks"),
+    ("sys", "dm_broker_queue_monitors"),
     ("sys", "routes"),
     ("sys", "remote_service_bindings"),
+    ("sys", "service_broker_endpoints"),
+    ("sys", "dm_broker_connections"),
     ("sys", "plan_guides"),
     ("sys", "resource_governor_configuration"),
     ("sys", "resource_governor_resource_pools"),
@@ -365,6 +382,99 @@ fn parse_ts_micros(t: &str) -> Option<i64> {
 
 type ViewData = (Vec<String>, Vec<Vec<SqlValue>>);
 
+pub fn ledger_catalog_columns(view: &str) -> Option<&'static [(&'static str, &'static str)]> {
+    Some(match view.to_ascii_lowercase().as_str() {
+        "database_ledger_transactions" => &[
+            ("transaction_id", "bigint"), ("block_id", "bigint"), ("transactional_ordinal", "int"),
+            ("commit_time", "datetime2(7)"), ("principal_name", "nvarchar(128)"), ("table_hashes", "varbinary(max)"),
+        ],
+        "database_ledger_blocks" => &[
+            ("block_id", "bigint"), ("transactions_root_hash", "binary(32)"), ("block_size", "bigint"),
+            ("previous_block_hash", "binary(32)"),
+        ],
+        "ledger_table_history" => &[
+            ("object_id", "int"), ("schema_name", "nvarchar(128)"), ("table_name", "nvarchar(128)"),
+            ("ledger_view_schema_name", "nvarchar(128)"), ("ledger_view_name", "nvarchar(128)"),
+            ("operation_type", "tinyint"), ("operation_type_desc", "nvarchar(60)"),
+            ("transaction_id", "bigint"), ("sequence_number", "bigint"),
+        ],
+        "ledger_column_history" => &[
+            ("object_id", "int"), ("column_id", "int"), ("column_name", "nvarchar(128)"),
+            ("operation_type", "tinyint"), ("operation_type_desc", "nvarchar(60)"),
+            ("transaction_id", "bigint"), ("sequence_number", "bigint"),
+        ],
+        _ => return None,
+    })
+}
+
+fn ledger_metadata(catalog: &CatalogManager, db: &str, view: &str, (columns, mut rows): ViewData) -> ViewData {
+    use crate::{LedgerGeneratedKind as Generated, LedgerType};
+    if !catalog.storage_ref().is_new_format() { return (columns, rows); }
+    let tables: std::collections::HashMap<_, _> = catalog.tables_in_db(db)
+        .filter(|table| table.ledger.is_some()).map(|table| (table.object_id, table)).collect();
+    if tables.is_empty() { return (columns, rows); }
+    let views: std::collections::HashMap<_, _> = tables.values().filter_map(|table| {
+        let ledger = table.ledger.as_ref()?;
+        Some((ledger.ledger_view_id?, ledger))
+    }).collect();
+    let view_columns: std::collections::HashMap<_, _> = catalog.list_views_in_db(db, None).into_iter()
+        .filter(|view| views.contains_key(&view.object_id)).map(|view| (view.object_id, view.columns.len())).collect();
+    let indices: std::collections::HashMap<_, _> = columns.iter().enumerate().map(|(i, name)| (name.as_str(), i)).collect();
+    for row in &mut rows {
+        let SqlValue::I32(id) = row[indices["object_id"]] else { continue };
+        let table = tables.get(&id);
+        let mut set = |column: &str, value| row[indices[column]] = value;
+        match view {
+            "tables" => {
+                let Some(ledger) = table.and_then(|table| table.ledger.as_ref()) else { continue };
+                let (kind, desc) = match ledger.kind {
+                    LedgerType::History => (1, "HISTORY_TABLE"),
+                    LedgerType::Updatable => (2, "UPDATABLE_LEDGER_TABLE"),
+                    LedgerType::AppendOnly => (3, "APPEND_ONLY_LEDGER_TABLE"),
+                };
+                set("ledger_type", i8v(kind));
+                set("ledger_type_desc", s(desc));
+                set("ledger_view_id", ledger.ledger_view_id.map_or_else(nul, i32v));
+                set("history_table_id", ledger.history_table_id.map_or_else(nul, i32v));
+                set("is_dropped_ledger_table", SqlValue::Bool(ledger.dropped));
+            }
+            "views" => {
+                let Some(ledger) = views.get(&id) else { continue };
+                set("ledger_view_type", i8v(1));
+                set("ledger_view_type_desc", s("LEDGER_VIEW"));
+                set("is_dropped_ledger_view", SqlValue::Bool(ledger.dropped));
+            }
+            "columns" => {
+                let SqlValue::I32(column_id) = row[indices["column_id"]] else { continue };
+                let index = column_id as usize - 1;
+                if let Some(table) = table {
+                    let Some(col) = table.columns.get(index) else { continue };
+                    let dropped = table.ledger_column_dropped(&col.name);
+                    row[indices["is_hidden"]] = SqlValue::Bool(table.column_hidden(&col.name));
+                    row[indices["is_dropped_ledger_column"]] = SqlValue::Bool(dropped);
+                    if let Some(generated) = table.ledger_generated(&col.name) {
+                        let (code, desc) = match generated.kind {
+                            Generated::TransactionIdStart => (5, "AS_TRANSACTION_ID_START"),
+                            Generated::TransactionIdEnd => (6, "AS_TRANSACTION_ID_END"),
+                            Generated::SequenceNumberStart => (7, "AS_SEQUENCE_NUMBER_START"),
+                            Generated::SequenceNumberEnd => (8, "AS_SEQUENCE_NUMBER_END"),
+                        };
+                        row[indices["generated_always_type"]] = i8v(code);
+                        row[indices["generated_always_type_desc"]] = s(desc);
+                    }
+                } else if let Some(total) = view_columns.get(&id) {
+                    if let Some(offset) = index.checked_sub(total - 4).filter(|offset| *offset < 4) {
+                        row[indices["ledger_view_column_type"]] = i32v(offset as i32 + 1);
+                        row[indices["ledger_view_column_type_desc"]] = s(["TRANSACTION_ID", "SEQUENCE_NUMBER", "OPERATION_TYPE", "OPERATION_TYPE_DESC"][offset]);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (columns, rows)
+}
+
 /// Appends constant columns (skipping names that already exist) to every row of `view`.
 fn with_extra(view: ViewData, extras: Vec<(&'static str, SqlValue)>) -> ViewData {
     let (mut columns, mut rows) = view;
@@ -457,7 +567,7 @@ fn extra_columns() -> Vec<(&'static str, SqlValue)> {
         ("column_encryption_key_database_name", nul()),
         ("graph_type", i32v(0)),
         ("graph_type_desc", nul()),
-        ("ledger_view_column_type", i32v(0)),
+        ("ledger_view_column_type", nul()),
         ("ledger_view_column_type_desc", nul()),
         ("is_data_deletion_filter_column", nul()),
         ("is_dropped_ledger_column", b0()),
@@ -551,7 +661,6 @@ fn empty_sys_view(catalog: &CatalogManager, db: &str, vw: &str) -> Option<ViewDa
         "remote_data_archive_tables" => empty_view(&["object_id", "remote_database_id", "remote_table_name", "filter_predicate"]),
         "spatial_index_tessellations" => empty_view(&["object_id", "index_id", "tessellation_scheme", "bounding_box_xmin", "bounding_box_ymin", "bounding_box_xmax", "bounding_box_ymax", "level_1_grid", "level_1_grid_desc", "level_2_grid", "level_2_grid_desc", "level_3_grid", "level_3_grid_desc", "level_4_grid", "level_4_grid_desc", "cells_per_object"]),
         "filetable_system_defined_objects" => empty_view(&["object_id", "parent_object_id"]),
-        "assembly_types" => empty_view(&["name", "system_type_id", "user_type_id", "schema_id", "principal_id", "max_length", "precision", "scale", "collation_name", "is_nullable", "is_user_defined", "is_assembly_type", "default_object_id", "rule_object_id", "assembly_id", "assembly_class", "is_binary_ordered", "is_fixed_length", "prog_id", "assembly_qualified_name", "is_table_type"]),
         "dm_database_encryption_keys" => empty_view(&["database_id", "encryption_state", "create_date", "regenerate_date", "modify_date", "set_date", "opened_date", "key_algorithm", "key_length", "encryptor_thumbprint", "encryptor_type", "percent_complete", "encryption_state_desc", "encryption_scan_state", "encryption_scan_state_desc", "encryption_scan_modify_date"]),
         "change_tracking_tables" => empty_view(&["object_id", "is_track_columns_updated_on", "begin_version", "cleanup_version", "min_valid_version"]),
         "dm_db_index_usage_stats" => empty_view(&["database_id", "object_id", "index_id", "user_seeks", "user_scans", "user_lookups", "user_updates", "last_user_seek", "last_user_scan", "last_user_lookup", "last_user_update", "system_seeks", "system_scans", "system_lookups", "system_updates", "last_system_seek", "last_system_scan", "last_system_lookup", "last_system_update"]),
@@ -661,9 +770,25 @@ fn fn_helpcollations() -> ViewData {
     (columns, rows)
 }
 
+/// Hierarquia publicada por `sys.fn_builtin_permissions` no SQL Server 2025.
+fn fn_builtin_permissions() -> ViewData {
+    let columns = cols(&[
+        "class_desc", "permission_name", "type", "covering_permission_name",
+        "parent_class_desc", "parent_covering_permission_name",
+    ]);
+    let rows = include_str!("builtin_permissions.txt")
+        .lines()
+        .map(|line| line.split('|').map(|value| {
+            if value.is_empty() { SqlValue::Null } else { s(value) }
+        }).collect())
+        .collect();
+    (columns, rows)
+}
+
 /// Table-valued system functions with fixed (empty or static) results; `None` if `name` is not one.
 pub fn query_system_tvf(name: &str) -> Option<ViewData> {
     match name.to_ascii_lowercase().as_str() {
+        "fn_builtin_permissions" => Some(fn_builtin_permissions()),
         "fn_helpcollations" => Some(fn_helpcollations()),
         "fn_listextendedproperty" => Some(empty_view(&["objtype", "objname", "name", "value"])),
         // CAT2 ponytail: sem rastreio de dependências (texto de views/procs não é analisado): sempre vazio.
@@ -730,8 +855,8 @@ fn query_system_view_raw(
         ("sys", "databases") => Some(sys_databases(catalog)),
         ("sys", "schemas") => Some(sys_schemas(catalog, db)),
         ("sys", "objects") | ("sys", "all_objects") => Some(sys_objects(catalog, db)),
-        ("sys", "tables") => Some(with_extra(sys_tables(catalog, db), extra_tables())),
-        ("sys", "columns") | ("sys", "all_columns") => Some(with_extra(sys_columns(catalog, db), extra_columns())),
+        ("sys", "tables") => Some(ledger_metadata(catalog, db, "tables", with_extra(sys_tables(catalog, db), extra_tables()))),
+        ("sys", "columns") | ("sys", "all_columns") => Some(ledger_metadata(catalog, db, "columns", with_extra(sys_columns(catalog, db), extra_columns()))),
         ("sys", "types") => Some(sys_types(catalog, db)),
         ("sys", "indexes") => Some(with_extra(sys_indexes(catalog, db), extra_indexes())),
         ("sys", "index_columns") => Some(with_extra(sys_index_columns(catalog, db), vec![("column_store_order_ordinal", i8v(0))])),
@@ -751,14 +876,15 @@ fn query_system_view_raw(
             sys_procedures(catalog, db),
             vec![("is_published", b0()), ("is_schema_published", b0()), ("is_repl_serializable_only", b0()), ("skips_repl_constraints", b0())],
         )),
-        ("sys", "views") | ("sys", "all_views") => Some(with_extra(
+        ("sys", "views") | ("sys", "all_views") => Some(ledger_metadata(catalog, db, "views", with_extra(
             sys_views(catalog, db),
             vec![("is_published", b0()), ("is_schema_published", b0()), ("has_opaque_metadata", b0()), ("has_unchecked_assembly_data", b0()), ("is_date_correlation_view", b0()), ("is_tracked_by_cdc", b0()), ("ledger_view_type", i8v(0)), ("ledger_view_type_desc", s("NON_LEDGER_VIEW")), ("is_dropped_ledger_view", b0())],
-        )),
+        ))),
         ("sys", "triggers") => Some(sys_triggers(catalog, db)),
         ("sys", "trigger_events") => Some(sys_trigger_events(catalog, db)),
         ("sys", "sequences") => Some(sys_sequences(catalog, db)),
         ("sys", "synonyms") => Some(sys_synonyms(catalog, db)),
+        ("sys", "assembly_types") => Some(sys_assembly_types(catalog, db)),
         // CAT2: table types (`CREATE TYPE x AS TABLE`) with their internal table object id.
         ("sys", "table_types") => Some((
             cols(&[
@@ -799,8 +925,9 @@ fn query_system_view_raw(
             e.push(("data_space_id", i32v(1)));
             e
         })),
-        ("sys", "endpoints") => Some(sys_endpoints()),
-        ("sys", "tcp_endpoints") => Some(sys_tcp_endpoints()),
+        ("sys", "endpoints") => Some(sys_endpoints(catalog)),
+        ("sys", "tcp_endpoints") => Some(sys_tcp_endpoints(catalog)),
+        ("sys", "service_broker_endpoints") => Some(sys_broker_endpoint(catalog)),
         ("sys", "database_mirroring_endpoints") => Some(sys_database_mirroring_endpoints()),
         ("sys", "database_mirroring") => Some(sys_database_mirroring(catalog)),
         ("sys", "database_recovery_status") => Some(sys_database_recovery_status(catalog)),
@@ -865,13 +992,15 @@ fn query_system_view_raw(
         ("sys", "fulltext_stoplists") => Some(empty_view(&["stoplist_id", "name", "create_date", "modify_date", "principal_id"])),
         ("sys", "registered_search_property_lists") => Some(empty_view(&["property_list_id", "name", "create_date", "modify_date", "principal_id"])),
         ("sys", "assemblies") => Some(empty_view(&["name", "principal_id", "assembly_id", "clr_name", "permission_set", "permission_set_desc", "is_visible", "create_date", "modify_date", "is_user_defined"])),
-        ("sys", "assembly_modules") => Some(empty_view(&["object_id", "assembly_id", "assembly_class", "assembly_method", "execute_as_principal_id"])),
-        ("sys", "service_queues") => Some(empty_view(&["name", "object_id", "principal_id", "schema_id", "parent_object_id", "type", "type_desc", "create_date", "modify_date", "is_ms_shipped", "max_readers", "activation_procedure", "execute_as_principal_id", "is_activation_enabled", "is_receive_enabled", "is_enqueue_enabled", "is_retention_enabled", "is_poison_message_handling_enabled"])),
-        ("sys", "services") => Some(empty_view(&["name", "service_id", "principal_id", "service_queue_id"])),
-        ("sys", "service_contracts") => Some(empty_view(&["name", "service_contract_id", "principal_id"])),
-        ("sys", "service_message_types") => Some(empty_view(&["name", "message_type_id", "principal_id", "validation", "validation_desc", "xml_collection_id"])),
-        ("sys", "routes") => Some(empty_view(&["name", "route_id", "principal_id", "remote_service_name", "broker_instance", "lifetime", "address", "mirror_address"])),
-        ("sys", "remote_service_bindings") => Some(empty_view(&["name", "remote_service_binding_id", "principal_id", "remote_service_name", "service_contract_id", "remote_principal_id", "is_anonymous_on"])),
+        ("sys", "assembly_files") => Some(empty_view(&["assembly_id", "name", "file_id", "content"])),
+        ("sys", "trusted_assemblies") => Some(empty_view(&["hash", "description", "create_date", "created_by"])),
+        ("sys", "assembly_modules") => Some(empty_view(&["object_id", "assembly_id", "assembly_class", "assembly_method", "null_on_null_input", "execute_as_principal_id"])),
+        ("sys", "service_queues" | "services" | "service_contracts" | "service_message_types" | "routes" | "remote_service_bindings"
+            | "service_contract_message_usages" | "service_contract_usages" | "service_queue_usages") => Some(broker_objects(catalog, db, &vw)),
+        ("sys", "conversation_endpoints" | "conversation_groups" | "transmission_queue") => Some(broker_conversation_view(&vw, Vec::new())),
+        ("sys", "dm_broker_activated_tasks") => Some(empty_view(&["spid", "database_id", "queue_id", "procedure_name", "execute_as"])),
+        ("sys", "dm_broker_queue_monitors") => Some(empty_view(&["database_id", "queue_id", "state", "last_empty_rowset_time", "last_activated_time", "tasks_waiting"])),
+        ("sys", "dm_broker_connections") => Some(empty_view(&["connection_id", "state", "state_desc", "connect_time", "authentication_method", "is_accept"])),
         ("sys", "plan_guides") => Some(empty_view(&["plan_guide_id", "name", "create_date", "modify_date", "is_disabled", "query_text", "scope_type", "scope_type_desc", "scope_object_id", "scope_batch", "parameters", "hints"])),
         ("sys", "resource_governor_configuration") => Some(empty_view(&["classifier_function_id", "is_enabled"])),
         ("sys", "resource_governor_resource_pools") => Some(empty_view(&["pool_id", "name", "min_cpu_percent", "max_cpu_percent", "min_memory_percent", "max_memory_percent", "cap_cpu_percent"])),
@@ -887,7 +1016,7 @@ fn query_system_view_raw(
         ("sys", "systypes") => Some(sys_types(catalog, db)),
         ("sys", "system_views") => Some(sys_system_views()),
         ("sys", "parameters") | ("sys", "all_parameters") => Some(with_extra(sys_parameters(catalog, db), vec![("xml_collection_id", i32v(0))])), // CAT2
-        ("sys", "computed_columns") => Some(empty_view(&["object_id", "name", "column_id", "definition", "uses_database_collation", "is_persisted"])),
+        ("sys", "computed_columns") => Some(sys_computed_columns(catalog, db)),
         ("sys", "identity_columns") => Some(sys_identity_columns(catalog, db)),
         ("sys", "foreign_key_columns") => Some(sys_foreign_key_columns(catalog, db)),
         ("sys", "filegroups") => Some(sys_filegroups()),
@@ -1128,8 +1257,8 @@ fn sys_databases(catalog: &CatalogManager) -> (Vec<String>, Vec<Vec<SqlValue>>) 
                 SqlValue::Bool(false), // is_merge_published
                 SqlValue::Bool(false), // is_distributor
                 SqlValue::Bool(false), // is_sync_with_backup
-                SqlValue::Guid([0u8; 16]), // service_broker_guid
-                SqlValue::Bool(false), // is_broker_enabled
+                SqlValue::Guid(d.broker.as_ref().map_or([0; 16], |broker| *broker.guid.as_bytes())),
+                SqlValue::Bool(d.broker.as_ref().is_some_and(|broker| broker.enabled)),
                 SqlValue::I8(0),       // log_reuse_wait
                 s("NOTHING"),          // log_reuse_wait_desc
                 SqlValue::Bool(false), // is_date_correlation_on
@@ -1156,7 +1285,7 @@ fn sys_databases(catalog: &CatalogManager) -> (Vec<String>, Vec<Vec<SqlValue>>) 
                 SqlValue::Bool(false), // is_remote_data_archive_enabled
                 SqlValue::Bool(false), // is_mixed_page_allocation_on
                 SqlValue::Bool(true),  // is_temporal_history_retention_enabled
-                SqlValue::Bool(false), // is_ledger_on
+                SqlValue::Bool(d.ledger.as_ref().is_some_and(|ledger| ledger.enabled)), // is_ledger_on
                 SqlValue::Bool(false), // is_accelerated_database_recovery_on
                 SqlValue::I32(0),      // catalog_collation_type
                 s("DATABASE_DEFAULT"), // catalog_collation_type_desc
@@ -1186,6 +1315,125 @@ fn sys_schemas(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec<SqlV
     (columns, rows)
 }
 
+pub fn broker_conversation_view(view: &str, rows: Vec<Vec<SqlValue>>) -> (Vec<String>, Vec<Vec<SqlValue>>) {
+    match view {
+        "transmission_queue" => (cols(&[
+            "conversation_handle", "to_service_name", "to_broker_instance", "from_service_name", "service_contract_name", "enqueue_time",
+            "message_sequence_number", "message_type_name", "is_conversation_error", "is_end_of_dialog", "message_body", "transmission_status", "priority",
+        ]), rows),
+        "conversation_groups" => {
+            let mut groups = std::collections::BTreeMap::new();
+            for row in rows {
+                if let [_, _, SqlValue::Guid(group), _, SqlValue::I32(service), ..] = row.as_slice() {
+                    groups.entry(*group).or_insert(*service);
+                }
+            }
+            (cols(&["conversation_group_id", "service_id", "is_system"]), groups.into_iter().map(|(group, service)|
+                vec![SqlValue::Guid(group), SqlValue::I32(service), SqlValue::Bool(false)]).collect())
+        }
+        _ => {
+            let by_handle: std::collections::HashMap<_, _> = rows.iter().filter_map(|row| match row.first() {
+                Some(SqlValue::Guid(handle)) => Some((*handle, row)), _ => None,
+            }).collect();
+            let state_of = |row: &[SqlValue]| row.get(10).map(SqlValue::to_string_repr).unwrap_or_default();
+            let result = rows.iter().filter_map(|row| {
+                let [SqlValue::Guid(handle), SqlValue::Guid(peer), group, SqlValue::Bool(initiator), service, remote_service,
+                    remote_broker, contract, lifetime, sequence, _, timer, id, principal, _, ..] = row.as_slice() else { return None };
+                let peer = by_handle.get(peer);
+                let state = state_of(row);
+                let peer_state = peer.map_or_else(String::new, |row| state_of(row));
+                let (code, description) = match (state.as_str(), peer_state.as_str()) {
+                    ("DO" | "EO", _) => ("DO", "DISCONNECTED_OUTBOUND"),
+                    ("DI", _) => ("DI", "DISCONNECTED_INBOUND"),
+                    ("ER", _) | (_, "EO") => ("ER", "ERROR"),
+                    (_, "DO") => ("DI", "DISCONNECTED_INBOUND"),
+                    ("SO", _) => ("SO", "STARTED_OUTBOUND"),
+                    _ => ("CO", "CONVERSING"),
+                };
+                let far_broker = match remote_broker {
+                    SqlValue::Guid(guid) => s(uuid::Uuid::from_bytes(*guid).to_string()), _ => SqlValue::Null,
+                };
+                Some(vec![
+                    SqlValue::Guid(*handle), id.clone(), SqlValue::I8(i8::from(*initiator)), contract.clone(), group.clone(), service.clone(),
+                    lifetime.clone(), s(code), s(description), remote_service.clone(), far_broker, principal.clone(),
+                    peer.map_or(SqlValue::I32(0), |row| row[13].clone()), SqlValue::Guid([0; 16]), SqlValue::Guid([0; 16]),
+                    SqlValue::Null, timer.clone(), sequence.clone(), SqlValue::Bytes(vec![0; 6]),
+                    if matches!(state.as_str(), "DO" | "EO") { sequence.clone() } else { SqlValue::I64(0) },
+                    peer.map_or(SqlValue::I64(1), |row| row[9].clone()), SqlValue::I32(0), SqlValue::I64(0),
+                    SqlValue::I64(0), SqlValue::I64(0), SqlValue::I32(0), SqlValue::Bool(false), SqlValue::I8(5),
+                ])
+            }).collect();
+            (cols(&[
+                "conversation_handle", "conversation_id", "is_initiator", "service_contract_id", "conversation_group_id", "service_id", "lifetime",
+                "state", "state_desc", "far_service", "far_broker_instance", "principal_id", "far_principal_id", "outbound_session_key_identifier",
+                "inbound_session_key_identifier", "security_timestamp", "dialog_timer", "send_sequence", "last_send_tran_id", "end_dialog_sequence",
+                "receive_sequence", "receive_sequence_frag", "system_sequence", "first_out_of_order_sequence", "last_out_of_order_sequence",
+                "last_out_of_order_frag", "is_system", "priority",
+            ]), result)
+        }
+    }
+}
+
+fn broker_objects(catalog: &CatalogManager, db: &str, view: &str) -> (Vec<String>, Vec<Vec<SqlValue>>) {
+    let broker = catalog.get_database(db).and_then(|database| database.broker.as_deref());
+    let services = broker.into_iter().flat_map(|broker| &broker.services);
+    let contracts = std::iter::once(broker_default_contract()).chain(broker.into_iter().flat_map(|broker| broker.contracts.iter().cloned()));
+    let i = SqlValue::I32;
+    let b = SqlValue::Bool;
+    let (names, rows): (&[&str], Vec<Vec<SqlValue>>) = match view {
+        "routes" => (&["name", "route_id", "principal_id", "remote_service_name", "broker_instance", "lifetime", "address", "mirror_address"],
+            broker.into_iter().flat_map(|broker| broker.routes()).map(|route| vec![s(route.name), i(route.id), i(route.principal_id),
+                route.service_name.map_or(SqlValue::Null, s), route.broker_instance.map_or(SqlValue::Null, |guid| s(guid.to_string())),
+                route.expires.map_or(SqlValue::Null, SqlValue::DateTime), s(route.address), route.mirror_address.map_or(SqlValue::Null, s)]).collect()),
+        "remote_service_bindings" => (&["name", "remote_service_binding_id", "principal_id", "remote_service_name", "service_contract_id", "remote_principal_id", "is_anonymous_on"],
+            broker.into_iter().flat_map(|broker| &broker.remote_bindings).map(|binding| vec![s(&binding.name), i(binding.id), i(binding.principal_id),
+                s(&binding.service_name), i(0), if binding.remote_principal_id == 0 { SqlValue::Null } else { i(binding.remote_principal_id) }, b(binding.anonymous)]).collect()),
+        "service_queues" => (&[
+            "name", "object_id", "principal_id", "schema_id", "parent_object_id", "type", "type_desc", "create_date", "modify_date",
+            "is_ms_shipped", "is_published", "is_schema_published", "max_readers", "activation_procedure", "execute_as_principal_id",
+            "is_activation_enabled", "is_receive_enabled", "is_enqueue_enabled", "is_retention_enabled", "is_poison_message_handling_enabled",
+        ], catalog.all_tables_in_db(db).filter_map(|table| {
+            let queue = table.queue.as_ref()?;
+            let activation = queue.activation.as_ref();
+            let procedure = activation.map_or(SqlValue::Null, |a| {
+                let quote = |part: &str| format!("[{}]", part.replace(']', "]]"));
+                s([
+                    quote(a.procedure_database.as_deref().unwrap_or(&table.database)),
+                    quote(&a.procedure_schema),
+                    quote(&a.procedure_name),
+                ].join("."))
+            });
+            Some(vec![
+                s(&table.name), i(table.object_id), SqlValue::Null, i(schema_id_of(catalog, db, &table.schema)), i(0), s("SQ"), s("SERVICE_QUEUE"),
+                s(format_timestamp_ms(table.created_at_ms)), s(format_timestamp_ms(table.modified_at_ms)), b(false), b(false), b(false),
+                SqlValue::I16(activation.map_or(0, |a| a.max_queue_readers as i16)), procedure,
+                activation.map_or(SqlValue::Null, |a| i(if a.execute_as_owner == Some(true) { -2 } else { a.principal_id })),
+                b(activation.is_some_and(|a| a.enabled)),
+                b(queue.enabled), b(queue.enabled), b(queue.retention), b(queue.poison_message_handling),
+            ])
+        }).collect()),
+        "services" => (&["name", "service_id", "principal_id", "service_queue_id"], services.map(|service|
+            vec![s(&service.name), i(service.id), i(service.principal_id), i(service.queue_id)]).collect()),
+        "service_contracts" => (&["name", "service_contract_id", "principal_id"], contracts.map(|contract|
+            vec![s(contract.name), i(contract.id), i(contract.principal_id)]).collect()),
+        "service_message_types" => (&["name", "message_type_id", "principal_id", "validation", "validation_desc", "xml_collection_id"],
+            broker_system_message_types().chain(broker.into_iter().flat_map(|broker| broker.message_types.iter().cloned())).map(|message| {
+                let description = match message.validation { BrokerValidation::None => "NONE", BrokerValidation::Empty => "EMPTY",
+                    BrokerValidation::WellFormedXml => "WELL_FORMED_XML" };
+                vec![s(message.name), i(message.id), i(message.principal_id), s(message.validation.catalog_code()), s(description), i(0)]
+            }).collect()),
+        "service_contract_message_usages" => (&["service_contract_id", "message_type_id", "is_sent_by_initiator", "is_sent_by_target"],
+            contracts.flat_map(|contract| contract.messages.into_iter().map(move |message| vec![
+                i(contract.id), i(message.message_type_id), b(message.sender != BrokerSender::Target), b(message.sender != BrokerSender::Initiator),
+            ])).collect()),
+        "service_contract_usages" => (&["service_id", "service_contract_id"], services.flat_map(|service|
+            service.contract_ids.iter().map(move |contract| vec![i(service.id), i(*contract)])).collect()),
+        "service_queue_usages" => (&["service_id", "service_queue_id"], services.map(|service| vec![i(service.id), i(service.queue_id)]).collect()),
+        _ => unreachable!(),
+    };
+    (cols(names), rows)
+}
+
 fn sys_objects(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec<SqlValue>>) {
     let columns = cols(&[
         "name",
@@ -1203,8 +1451,9 @@ fn sys_objects(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec<SqlV
     ]);
     let mut rows: Vec<(i32, Vec<SqlValue>)> = Vec::new();
 
-    for t in catalog.list_tables_in_db(db, None) {
+    for t in catalog.all_tables_in_db(db).filter(|table| !table.internal) {
         let sid = schema_id_of(catalog, db, &t.schema);
+        let (kind, description) = if t.queue.is_some() { ("SQ", "SERVICE_QUEUE") } else { ("U", "USER_TABLE") };
         rows.push((
             t.object_id,
             vec![
@@ -1213,8 +1462,8 @@ fn sys_objects(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec<SqlV
                 SqlValue::Null,
                 SqlValue::I32(sid),
                 SqlValue::I32(0),
-                s("U"),
-                s("USER_TABLE"),
+                s(kind),
+                s(description),
                 s(format_timestamp_ms(t.created_at_ms)),
                 s(format_timestamp_ms(t.modified_at_ms)),
                 SqlValue::Bool(false),
@@ -1281,8 +1530,8 @@ fn sys_objects(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec<SqlV
                 SqlValue::Null,
                 SqlValue::I32(sid),
                 SqlValue::I32(0),
-                s("P"),
-                s("SQL_STORED_PROCEDURE"),
+                s(if p.external.is_some() { "PC" } else { "P" }),
+                s(if p.external.is_some() { "CLR_STORED_PROCEDURE" } else { "SQL_STORED_PROCEDURE" }),
                 s(format_timestamp_ms(p.created_at_ms)),
                 s(format_timestamp_ms(p.modified_at_ms)),
                 SqlValue::Bool(false),
@@ -1294,6 +1543,11 @@ fn sys_objects(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec<SqlV
 
     for f in catalog.list_functions_in_db(db, None) {
         let sid = schema_id_of(catalog, db, &f.schema);
+        let (kind, description) = match (f.external.is_some(), f.kind) {
+            (true, crate::FunctionKind::Scalar) => ("FS", "CLR_SCALAR_FUNCTION"),
+            (true, _) => ("FT", "CLR_TABLE_VALUED_FUNCTION"),
+            (false, kind) => (kind.sql_type_code(), kind.sql_type_desc()),
+        };
         rows.push((
             f.object_id,
             vec![
@@ -1302,8 +1556,8 @@ fn sys_objects(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec<SqlV
                 SqlValue::Null,
                 SqlValue::I32(sid),
                 SqlValue::I32(0),
-                s(f.kind.sql_type_code()),
-                s(f.kind.sql_type_desc()),
+                s(kind),
+                s(description),
                 s(format_timestamp_ms(f.created_at_ms)),
                 s(format_timestamp_ms(f.modified_at_ms)),
                 SqlValue::Bool(false),
@@ -1326,8 +1580,8 @@ fn sys_objects(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec<SqlV
                 SqlValue::Null,
                 SqlValue::I32(sid),
                 SqlValue::I32(parent_id),
-                s("TR"),
-                s("SQL_TRIGGER"),
+                s(if tr.external.is_some() { "TA" } else { "TR" }),
+                s(if tr.external.is_some() { "CLR_TRIGGER" } else { "SQL_TRIGGER" }),
                 s(format_timestamp_ms(tr.created_at_ms)),
                 s(format_timestamp_ms(tr.modified_at_ms)),
                 SqlValue::Bool(false),
@@ -1337,6 +1591,12 @@ fn sys_objects(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec<SqlV
         ));
     }
 
+    if let Some(database) = catalog.get_database(db) {
+        rows.extend(database.clr_aggregates.iter().map(|aggregate| (aggregate.object_id, vec![s(aggregate.name.clone()), SqlValue::I32(aggregate.object_id),
+            SqlValue::Null, SqlValue::I32(schema_id_of(catalog, db, &aggregate.schema)), SqlValue::I32(0), s("AF"), s("AGGREGATE_FUNCTION"),
+            s(format_timestamp_ms(aggregate.created_at_ms)), s(format_timestamp_ms(aggregate.modified_at_ms)),
+            SqlValue::Bool(false), SqlValue::Bool(false), SqlValue::Bool(false)])));
+    }
     for seq in catalog.list_sequences_in_db(db, None) {
         let sid = schema_id_of(catalog, db, &seq.schema);
         rows.push((
@@ -1509,17 +1769,21 @@ fn sys_columns(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec<SqlV
                 .unwrap_or(0);
             // CAT2: column declared with an alias type keeps its user_type_id
             let utid = col
-                .user_type
+                .clr_type
+                .as_ref()
+                .and_then(|clr| catalog.get_user_type_in_db(&clr.database, &clr.schema, &clr.name))
+                .map(|ut| ut.object_id)
+                .or_else(|| col.user_type
                 .as_deref()
                 .and_then(|u| catalog.list_user_types_in_db(db).into_iter().find(|x| x.name.eq_ignore_ascii_case(u)))
-                .map(|x| x.object_id)
+                .map(|x| x.object_id))
                 .unwrap_or_else(|| user_type_id_for_name(&col.type_name));
             let [vd, vbt, vbtd] = vector_cols(&col.type_name);
             rows.push(vec![
                 SqlValue::I32(t.object_id),
                 s(col.name.clone()),
                 SqlValue::I32((idx + 1) as i32),
-                SqlValue::I32(type_id),
+                SqlValue::I32(if col.clr_type.is_some() { 240 } else { type_id }),
                 SqlValue::I32(utid),
                 SqlValue::I16(max_len),
                 SqlValue::I16(prec as i16),
@@ -1588,10 +1852,25 @@ fn sys_columns(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec<SqlV
         }
     }
 
+    for function in catalog.list_functions_in_db(db, None).into_iter().filter(|f| f.external.is_some()) {
+        for (index, col) in function.return_columns.iter().enumerate() {
+            let type_id = system_type_id_for_name(&col.type_name) as i32;
+            let (length, precision, scale) = parse_type_attributes(&col.type_name);
+            let collate = is_character_type(&col.type_name);
+            rows.push(vec![SqlValue::I32(function.object_id), s(col.name.clone()), SqlValue::I32((index + 1) as i32),
+                SqlValue::I32(type_id), SqlValue::I32(user_type_id_for_name(&col.type_name)), SqlValue::I16(length),
+                SqlValue::I16(precision as i16), SqlValue::I16(scale as i16), if collate { s(col.collation.clone()) } else { SqlValue::Null },
+                SqlValue::Bool(col.nullable), SqlValue::Bool(collate), SqlValue::Bool(false), SqlValue::Bool(false), SqlValue::Bool(false),
+                SqlValue::Bool(false), SqlValue::I32(0), SqlValue::Null, SqlValue::Null, SqlValue::Null]);
+        }
+    }
+
     // CAT2: columns of table types hang off their internal table object (type_table_object_id)
     for ut in catalog.list_user_types_in_db(db).into_iter().filter(|t| t.is_table_type) {
         for (idx, col) in ut.columns.iter().enumerate() {
-            let type_id = system_type_id_for_name(&col.type_name) as i32;
+            let type_id = if col.clr_type.is_some() { 240 } else { i32::from(system_type_id_for_name(&col.type_name)) };
+            let user_id = col.clr_type.as_ref().and_then(|ty| catalog.get_user_type_in_db(&ty.database, &ty.schema, &ty.name))
+                .map_or(type_id, |ty| ty.object_id);
             let (pl, pp, ps) = parse_type_attributes(&col.type_name);
             let [vd, vbt, vbtd] = vector_cols(&col.type_name);
             rows.push(vec![
@@ -1599,7 +1878,7 @@ fn sys_columns(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec<SqlV
                 s(col.name.clone()),
                 SqlValue::I32((idx + 1) as i32),
                 SqlValue::I32(type_id),
-                SqlValue::I32(type_id),
+                SqlValue::I32(user_id),
                 SqlValue::I16(if col.max_length != 0 { col.max_length } else { pl }),
                 SqlValue::I16(if col.precision != 0 { col.precision } else { pp } as i16),
                 SqlValue::I16(if col.scale != 0 { col.scale } else { ps } as i16),
@@ -1619,6 +1898,64 @@ fn sys_columns(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec<SqlV
     }
 
     (columns, rows)
+}
+
+fn sys_computed_columns(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec<SqlValue>>) {
+    let (mut columns, rows) = sys_columns(catalog, db);
+    let is_computed = columns.iter().position(|c| c == "is_computed").expect("is_computed");
+    columns.extend(cols(&["definition", "uses_database_collation", "is_persisted"]));
+    let tables = catalog.list_tables_in_db(db, None);
+    let rows = rows
+        .into_iter()
+        .filter(|row| matches!(row[is_computed], SqlValue::Bool(true)))
+        .filter_map(|mut row| {
+            // object_id e column_id são as colunas 0 e 2 de sys.columns
+            let (SqlValue::I32(object_id), SqlValue::I32(column_id)) = (&row[0], &row[2]) else {
+                return None;
+            };
+            let table = tables.iter().find(|t| t.object_id == *object_id)?;
+            let col = table.columns.get(usize::try_from(*column_id - 1).ok()?)?;
+            let expr = col.computed_expr.as_deref()?;
+            row.extend([
+                s(parenthesized(expr)),
+                SqlValue::Bool(true),
+                SqlValue::Bool(col.is_persisted),
+            ]);
+            Some(row)
+        })
+        .collect();
+    (columns, rows)
+}
+
+/// Põe a expressão entre parênteses, salvo se um par externo já a envolve inteira.
+fn parenthesized(expr: &str) -> String {
+    let expr = expr.trim();
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut chars = expr.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        match (quote, c) {
+            // `]]` é um colchete literal dentro do identificador
+            (Some(']'), ']') if chars.next_if(|&(_, n)| n == ']').is_some() => {}
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '[') => quote = Some(']'),
+            (None, '(') => depth += 1,
+            (None, ')') => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && i + 1 == expr.len() && expr.starts_with('(') {
+                    return expr.to_string();
+                }
+            }
+            _ => {}
+        }
+        // o primeiro par fechou antes do fim: não envolve a expressão inteira
+        if depth == 0 && expr.starts_with('(') {
+            break;
+        }
+    }
+    format!("({expr})")
 }
 
 fn sys_types(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec<SqlValue>>) {
@@ -1693,8 +2030,9 @@ fn sys_types(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec<SqlVal
     for ut in catalog.list_user_types_in_db(db) {
         let sid = schema_id_of(catalog, db, &ut.schema);
         let base = if ut.is_table_type { "table".to_string() } else { base_type_name(&ut.base_type) };
-        let tid = if ut.is_table_type { 243 } else { system_type_id_for_name(&base) as i32 };
-        let (ml, prec, sc) = if ut.is_table_type { (-1i16, 0u8, 0u8) } else { parse_type_attributes(&ut.base_type) };
+        let tid = if ut.clr.is_some() { 240 } else if ut.is_table_type { 243 } else { system_type_id_for_name(&base) as i32 };
+        let (ml, prec, sc) = if let Some(clr) = &ut.clr { (clr.maximum as i16, 0, 0) }
+            else if ut.is_table_type { (-1i16, 0u8, 0u8) } else { parse_type_attributes(&ut.base_type) };
         let coll = if !ut.is_table_type && is_character_type(&ut.base_type) { s(db_collation.clone()) } else { SqlValue::Null };
         rows.push(vec![
             s(ut.name.clone()),
@@ -1708,12 +2046,26 @@ fn sys_types(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec<SqlVal
             coll,
             SqlValue::Bool(!ut.not_null),
             SqlValue::Bool(true),
-            SqlValue::Bool(false),
+            SqlValue::Bool(ut.clr.is_some()),
             SqlValue::I32(0),
             SqlValue::I32(0),
             SqlValue::Bool(ut.is_table_type),
         ]);
     }
+    (columns, rows)
+}
+
+fn sys_assembly_types(catalog: &CatalogManager, db: &str) -> ViewData {
+    let columns = cols(&["name", "system_type_id", "user_type_id", "schema_id", "principal_id", "max_length", "precision", "scale",
+        "collation_name", "is_nullable", "is_user_defined", "is_assembly_type", "default_object_id", "rule_object_id", "assembly_id",
+        "assembly_class", "is_binary_ordered", "is_fixed_length", "prog_id", "assembly_qualified_name", "is_table_type"]);
+    let rows = catalog.list_user_types_in_db(db).into_iter().filter_map(|ut| {
+        let clr = ut.clr?;
+        Some(vec![s(ut.name), i32v(240), i32v(ut.object_id), i32v(schema_id_of(catalog, db, &ut.schema)), SqlValue::Null,
+            SqlValue::I16(clr.maximum as i16), SqlValue::I16(0), SqlValue::I16(0), SqlValue::Null,
+            SqlValue::Bool(true), SqlValue::Bool(true), SqlValue::Bool(true), i32v(0), i32v(0), i32v(clr.assembly_id), s(clr.class),
+            SqlValue::Bool(clr.byte_ordered), SqlValue::Bool(clr.fixed_length), SqlValue::Null, s(clr.assembly_qualified_name), SqlValue::Bool(false)])
+    }).collect();
     (columns, rows)
 }
 
@@ -1881,6 +2233,7 @@ fn sys_foreign_keys(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec
             if let ConstraintKind::ForeignKey {
                 ref_schema,
                 ref_table,
+                ref_columns,
                 on_delete,
                 on_update,
                 ..
@@ -1892,7 +2245,7 @@ fn sys_foreign_keys(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec
                     .unwrap_or(0);
                 let ref_key_idx = catalog
                     .get_table_in_db(db, ref_schema, ref_table)
-                    .and_then(|rt| rt.indexes.iter().find(|i| i.is_primary_key || i.is_unique))
+                    .and_then(|rt| rt.referenced_index(ref_columns))
                     .map(|i| i.index_id)
                     .unwrap_or(1);
                 rows.push(vec![
@@ -3278,7 +3631,7 @@ fn empty_view(col_names: &[&str]) -> (Vec<String>, Vec<Vec<SqlValue>>) {
     (cols(col_names), Vec::new())
 }
 
-fn sys_endpoints() -> (Vec<String>, Vec<Vec<SqlValue>>) {
+fn sys_endpoints(catalog: &CatalogManager) -> (Vec<String>, Vec<Vec<SqlValue>>) {
     let columns = cols(&[
         "name",
         "endpoint_id",
@@ -3291,7 +3644,7 @@ fn sys_endpoints() -> (Vec<String>, Vec<Vec<SqlValue>>) {
         "state_desc",
         "is_admin_endpoint",
     ]);
-    let rows = vec![vec![
+    let mut rows = vec![vec![
         s("TSQL Default TCP"),
         SqlValue::I32(4),
         SqlValue::I32(1),
@@ -3303,10 +3656,11 @@ fn sys_endpoints() -> (Vec<String>, Vec<Vec<SqlValue>>) {
         s("STARTED"),
         SqlValue::Bool(false),
     ]];
+    if let Some(endpoint) = broker_endpoint(catalog) { rows.push(broker_endpoint_row(endpoint)); }
     (columns, rows)
 }
 
-fn sys_tcp_endpoints() -> (Vec<String>, Vec<Vec<SqlValue>>) {
+fn sys_tcp_endpoints(catalog: &CatalogManager) -> (Vec<String>, Vec<Vec<SqlValue>>) {
     let columns = cols(&[
         "name",
         "endpoint_id",
@@ -3322,7 +3676,7 @@ fn sys_tcp_endpoints() -> (Vec<String>, Vec<Vec<SqlValue>>) {
         "is_dynamic_port",
         "ip_address",
     ]);
-    let rows = vec![vec![
+    let mut rows = vec![vec![
         s("TSQL Default TCP"),
         SqlValue::I32(4),
         SqlValue::I32(1),
@@ -3337,7 +3691,33 @@ fn sys_tcp_endpoints() -> (Vec<String>, Vec<Vec<SqlValue>>) {
         SqlValue::Bool(false),
         SqlValue::Null,
     ]];
+    if let Some(endpoint) = broker_endpoint(catalog) {
+        let mut row = broker_endpoint_row(endpoint);
+        row.extend([SqlValue::I32(i32::from(endpoint.listen.port())), SqlValue::Bool(false), s(endpoint.listen.ip().to_string())]);
+        rows.push(row);
+    }
     (columns, rows)
+}
+
+fn broker_endpoint(catalog: &CatalogManager) -> Option<&crate::BrokerEndpointMeta> {
+    catalog.get_database("master")?.broker.as_ref()?.endpoint.as_ref()
+}
+
+fn broker_endpoint_row(endpoint: &crate::BrokerEndpointMeta) -> Vec<SqlValue> {
+    let (state, desc) = endpoint.state.catalog();
+    vec![s(&endpoint.name), SqlValue::I32(endpoint.id), SqlValue::I32(endpoint.principal_id), SqlValue::I8(2), s("TCP"),
+        SqlValue::I8(3), s("SERVICE_BROKER"), SqlValue::I8(state), s(desc), SqlValue::Bool(false)]
+}
+
+fn sys_broker_endpoint(catalog: &CatalogManager) -> (Vec<String>, Vec<Vec<SqlValue>>) {
+    let rows = broker_endpoint(catalog).into_iter().map(|endpoint| {
+        let mut row = broker_endpoint_row(endpoint);
+        row.extend([SqlValue::Bool(false), SqlValue::I32(10), SqlValue::I8(4), s("CERTIFICATE"), SqlValue::Null, SqlValue::I8(2), s("AES")]);
+        row
+    }).collect();
+    (cols(&["name", "endpoint_id", "principal_id", "protocol", "protocol_desc", "type", "type_desc", "state", "state_desc",
+        "is_admin_endpoint", "is_message_forwarding_enabled", "message_forwarding_size", "connection_auth", "connection_auth_desc",
+        "certificate_id", "encryption_algorithm", "encryption_algorithm_desc"]), rows)
 }
 
 fn sys_database_mirroring_endpoints() -> (Vec<String>, Vec<Vec<SqlValue>>) {
@@ -3565,6 +3945,13 @@ fn sys_parameters(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec<S
     // CAT: funções também têm parâmetros (SMO UserDefinedFunction.Parameters).
     // ponytail: sem a linha parameter_id=0 do retorno de função escalar.
     for f in catalog.list_functions_in_db(db, None) {
+        if f.external.is_some() && f.kind == crate::FunctionKind::Scalar {
+            let tid = system_type_id_for_name(&f.return_type) as i32;
+            let (ml, prec, sc) = parse_type_attributes(&f.return_type);
+            rows.push(vec![SqlValue::I32(f.object_id), s(""), SqlValue::I32(0), SqlValue::I8(tid as i8), SqlValue::I32(tid),
+                SqlValue::I16(ml), SqlValue::I8(prec as i8), SqlValue::I8(sc as i8), SqlValue::Bool(true), SqlValue::Bool(false),
+                SqlValue::Bool(false), SqlValue::Bool(false), SqlValue::Null, SqlValue::Bool(false), SqlValue::Bool(true)]);
+        }
         for (idx, param) in f.params.iter().enumerate() {
             let tid = system_type_id_for_name(&param.type_name) as i32;
             let (ml, prec, sc) = parse_type_attributes(&param.type_name);
@@ -4043,6 +4430,7 @@ mod driver_compat_tests {
         .unwrap();
         let trig = cat
             .create_trigger(TriggerMeta {
+                external: None,
                 object_id: 0,
                 database: "master".into(),
                 schema: "dbo".into(),
@@ -4193,6 +4581,9 @@ mod driver_compat_tests {
         let dir = tmp_dir("cat_params");
         let mut cat = CatalogManager::open(dir.clone()).unwrap();
         cat.create_function(crate::FunctionMeta {
+            external: None,
+            return_columns: Vec::new(),
+            null_on_null_input: None,
             object_id: 0,
             database: "master".into(),
             schema: "dbo".into(),
@@ -4232,6 +4623,7 @@ mod driver_compat_tests {
             columns: if table { vec![ColumnMeta::new("Id", "int", false, false)] } else { vec![] },
             constraints: vec![],
             created_at_ms: 0,
+            clr: None,
         };
         let alias = cat.create_user_type_in_db("master", mk("tipo1", "varchar(20)", false)).unwrap();
         let tt = cat.create_user_type_in_db("master", mk("tt1", "", true)).unwrap();
@@ -4259,6 +4651,29 @@ mod driver_compat_tests {
         let (_, ttypes) = query_system_view(&cat, "master", "sys", "table_types").unwrap();
         assert_eq!(ttypes.len(), 1);
         assert_eq!(ttypes[0][15], SqlValue::I32(tt.table_object_id));
+
+        let mut ponto = mk("Ponto", "", false);
+        ponto.not_null = false;
+        ponto.clr = Some(crate::ClrUserTypeMeta { assembly_id: 1024, class: "Ponto".into(),
+            assembly_qualified_name: "Ponto, Exemplo".into(), maximum: 9, fixed_length: true, byte_ordered: true, native: true });
+        let ponto = cat.create_user_type_in_db("master", ponto).unwrap();
+        assert!(crate::has_clr_types());
+        let mut posicao = ColumnMeta::new("posicao", "Ponto", true, false);
+        posicao.apply_user_type(&ponto, false);
+        cat.create_table("dbo", "Pontos", vec![posicao]).unwrap();
+        let (_, assembly_types) = query_system_view(&cat, "master", "sys", "assembly_types").unwrap();
+        assert_eq!(&assembly_types[0][..3], &[s("Ponto"), SqlValue::I32(240), SqlValue::I32(ponto.object_id)]);
+        let (_, columns) = query_system_view(&cat, "master", "sys", "columns").unwrap();
+        assert!(columns.iter().any(|row| row[1] == s("posicao") && row[3..6] == [SqlValue::I32(240), SqlValue::I32(ponto.object_id), SqlValue::I16(9)]));
+        assert!(cat.drop_user_type_in_db("master", "dbo", "Ponto").is_err());
+        cat.drop_table("dbo", "Pontos").unwrap();
+        cat.create_function(crate::FunctionMeta { object_id: 0, database: "master".into(), schema: "dbo".into(), name: "usa_ponto".into(),
+            kind: crate::FunctionKind::Scalar, params: vec![crate::ParamMeta { name: "@p".into(), type_name: "[dbo].[Ponto]".into(),
+            default_sql: None, is_output: false }], return_type: "int".into(), body_sql: String::new(), definition_sql: String::new(),
+            created_at_ms: 0, modified_at_ms: 0, external: None, return_columns: Vec::new(), null_on_null_input: None }).unwrap();
+        assert!(matches!(cat.drop_user_type_in_db("master", "dbo", "Ponto"), Err(cassql_core::CasError::Sql { number: 3732, .. })));
+        cat.drop_function("dbo", "usa_ponto").unwrap();
+        cat.drop_user_type_in_db("master", "dbo", "Ponto").unwrap();
 
         // DROP do alias em uso falha; do table type passa
         assert!(cat.drop_user_type_in_db("master", "dbo", "tipo1").is_err()); // 3732

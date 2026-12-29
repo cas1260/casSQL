@@ -40,6 +40,41 @@ fn sql_err(r: cassql_core::CasResult<cassql_exec::ExecResult>) -> (i32, String) 
 }
 
 #[test]
+fn decimais_no_limite_da_precisao() {
+    let tmp = TempDir::new("decimal38");
+    let mut eng = Engine::open(tmp.0.clone()).unwrap();
+    eng.execute("CREATE TABLE dbo.rs12(a decimal(37,0), b decimal(8,7), c AS (a+b) PERSISTED, d AS (a-b), e AS (a*b))").unwrap();
+    eng.execute("INSERT dbo.rs12(a,b) VALUES(100000000000000000000000000000000,0.1234567)").unwrap();
+    let r = eng.execute("SELECT CAST(c AS varchar(60)), CAST(d AS varchar(60)), CAST(e AS varchar(60)) FROM dbo.rs12").unwrap();
+    assert_eq!(r.rows, [["100000000000000000000000000000000.1", "99999999999999999999999999999999.9",
+        "12345670000000000000000000000000.000000"]]);
+    let r = eng.execute("SELECT name, precision, scale FROM sys.columns WHERE object_id=OBJECT_ID('dbo.rs12') ORDER BY column_id").unwrap();
+    assert_eq!(r.rows, [["a", "37", "0"], ["b", "8", "7"], ["c", "38", "1"], ["d", "38", "1"], ["e", "38", "6"]]);
+
+    eng.execute("CREATE TABLE dbo.rs13(a decimal(38,10), b decimal(38,2), c decimal(30,20), d decimal(20,18), \
+                 s1 AS a+b, s2 AS a+c, s3 AS b-d, s4 AS c+d, m1 AS a*b, m2 AS c*d, m3 AS b*b, \
+                 q1 AS a/b, q2 AS c/d, q3 AS b/d, r1 AS a%c, r2 AS b%d, \
+                 u1 AS CASE WHEN a>0 THEN a ELSE c END, u2 AS COALESCE(b,d))").unwrap();
+    let r = eng.execute("SELECT name, precision, scale FROM sys.columns WHERE object_id=OBJECT_ID('dbo.rs13') AND is_computed=1 ORDER BY column_id").unwrap();
+    assert_eq!(r.rows, [
+        ["s1", "38", "2"], ["s2", "38", "10"], ["s3", "38", "2"], ["s4", "31", "20"],
+        ["m1", "38", "6"], ["m2", "38", "25"], ["m3", "38", "4"],
+        ["q1", "38", "8"], ["q2", "38", "10"], ["q3", "38", "6"],
+        ["r1", "30", "20"], ["r2", "20", "18"], ["u1", "38", "10"], ["u2", "38", "2"],
+    ]);
+
+    let soma = "SELECT 999999999999999999999999999999999999.99 + 0.001";
+    let seed = cassql_core::det::DetSeed::fresh();
+    assert_eq!(eng.execute(soma).unwrap().rows, [["999999999999999999999999999999999999.99"]]);
+    assert_eq!(cassql_core::det::scope(seed, || eng.execute(soma)).unwrap().rows,
+        [["1000000000000000000000000000000000000.0"]]);
+
+    let resto = "SELECT 100000000000000000000000000000000 % 0.1234567";
+    assert_eq!(eng.execute(resto).unwrap().rows, [["0.0023360"]]);
+    assert_eq!(sql_err(cassql_core::det::scope(seed, || eng.execute(resto))).0, 8115);
+}
+
+#[test]
 fn base64_unistr_substring_dateadd() {
     let tmp = TempDir::new("str");
     let mut eng = Engine::open(tmp.0.clone()).unwrap();
@@ -263,5 +298,227 @@ fn float_gravado_volta_igual_no_ultimo_bit() {
         eng.execute(&format!("INSERT dbo.fr VALUES ({k}, {expr})")).unwrap();
         let r = eng.execute(&format!("SELECT COUNT(*) FROM dbo.fr WHERE k = {k} AND c = {expr}")).unwrap();
         assert_eq!(r.rows[0][0], "1", "{expr}");
+    }
+}
+
+#[test]
+fn coluna_calculada_com_soundex_com_e_sem_persisted() {
+    for (tag, persisted) in [("sdx", ""), ("sdxp", " PERSISTED")] {
+        let tmp = TempDir::new(tag);
+        let mut eng = Engine::open(tmp.0.clone()).unwrap();
+        eng.execute(&format!("CREATE TABLE dbo.n (nome varchar(30), som AS SOUNDEX(nome){persisted})")).unwrap();
+        eng.execute("INSERT dbo.n (nome) VALUES ('Robert')").unwrap();
+        assert_eq!(eng.execute("SELECT som FROM dbo.n").unwrap().rows, [["R163"]], "{persisted}");
+        eng.execute("UPDATE dbo.n SET nome = 'Smith'").unwrap();
+        assert_eq!(eng.execute("SELECT som FROM dbo.n").unwrap().rows, [["S530"]], "{persisted}");
+    }
+}
+
+#[test]
+fn coluna_calculada_com_datetrunc_e_date_bucket() {
+    let tmp = TempDir::new("dtc");
+    let mut eng = Engine::open(tmp.0.clone()).unwrap();
+    eng.execute("CREATE TABLE dbo.t (d datetime2, dia AS DATETRUNC(day, d), quinzena AS DATE_BUCKET(week, 2, d))").unwrap();
+    for (sql, esperado) in [
+        ("INSERT dbo.t (d) VALUES ('2026-03-15T13:45:10')", ["2026-03-15 00:00:00", "2026-03-09 00:00:00"]),
+        ("UPDATE dbo.t SET d = '2026-04-02T08:00:00'", ["2026-04-02 00:00:00", "2026-03-23 00:00:00"]),
+    ] {
+        eng.execute(sql).unwrap();
+        assert_eq!(eng.execute("SELECT dia, quinzena FROM dbo.t").unwrap().rows, [esperado], "{sql}");
+    }
+}
+
+#[test]
+fn colunas_varchar_usam_a_colacao_utf8() {
+    let tmp = TempDir::new("calculada_utf8");
+    let mut eng = Engine::open(tmp.0.clone()).unwrap();
+    eng.execute("CREATE DATABASE utf8m COLLATE Latin1_General_100_CI_AS_SC_UTF8; USE utf8m; \
+        CREATE TABLE dbo.t (v varchar(20), c AS ('漢') PERSISTED, d AS (v + '漢')); \
+        INSERT dbo.t (v) VALUES (N'é漢')").unwrap();
+    assert_eq!(eng.execute("SELECT v, c, d FROM dbo.t").unwrap().rows, [["é漢", "漢", "é漢漢"]]);
+    eng.execute("UPDATE dbo.t SET v = N'漢'").unwrap();
+    assert_eq!(eng.execute("SELECT v, c, d FROM dbo.t").unwrap().rows, [["漢", "漢", "漢漢"]]);
+}
+
+#[test]
+fn sufixo_utf8_preserva_texto_em_banco_e_coluna() {
+    let tmp = TempDir::new("sufixo_utf8");
+    let mut eng = Engine::open(tmp.0.clone()).unwrap();
+    for (i, collation) in ["Latin1_General_100_CI_AI_SC_UTF8", "Latin1_General_100_CS_AS_SC_UTF8",
+        "Latin1_General_100_BIN2_UTF8", "Portuguese_100_CI_AS_SC_UTF8"].into_iter().enumerate() {
+        eng.execute(&format!("USE master; CREATE TABLE dbo.t{i}(v varchar(3) COLLATE {collation}); \
+            INSERT dbo.t{i} VALUES (N'漢')")).unwrap();
+        assert_eq!(eng.execute(&format!("SELECT v FROM dbo.t{i}")).unwrap().rows, [["漢"]], "{collation}");
+        eng.execute(&format!("CREATE DATABASE u{i} COLLATE {collation}; USE u{i}; \
+            CREATE TABLE dbo.t (i int, v AS ('漢') PERSISTED); INSERT dbo.t (i) VALUES (1)")).unwrap();
+        assert_eq!(eng.execute("DECLARE @v varchar(3); SET @v = N'漢'; SELECT v, @v, CAST(N'漢' AS varchar(3)) FROM dbo.t").unwrap().rows,
+            [["漢", "漢", "漢"]], "{collation}");
+    }
+}
+
+#[test]
+fn conversao_para_varchar_em_expressoes_de_catalogo_e_raft() {
+    let tmp = TempDir::new("conversao_catalogo");
+    let mut eng = Engine::open(tmp.0.clone()).unwrap();
+    eng.execute("CREATE DATABASE u COLLATE Latin1_General_100_CI_AS_SC_UTF8; USE u; \
+        CREATE TABLE dbo.t(i int, v varchar(3) DEFAULT CAST(N'漢' AS varchar(3)), \
+        c AS CONVERT(varchar(3), N'漢') PERSISTED, CHECK (CAST(i AS varchar(3)) = '1')); \
+        CREATE INDEX ix ON dbo.t(i) WHERE v IS NOT NULL; \
+        INSERT dbo.t(i) VALUES (1); ALTER TABLE dbo.t ADD d AS CAST(N'漢' AS varchar(3)) PERSISTED").unwrap();
+    assert_eq!(eng.execute("SELECT v, c, d FROM dbo.t WHERE CAST(i AS varchar(3)) = '1'").unwrap().rows, [["漢", "漢", "漢"]]);
+    assert_eq!(eng.execute("SELECT CAST(name AS varchar(8)) FROM sys.columns WHERE object_id = OBJECT_ID('dbo.t') ORDER BY column_id").unwrap().rows,
+        [["i"], ["v"], ["c"], ["d"]]);
+
+    use cassql_core::det::{self, DetSeed};
+    let mut session = eng.new_session();
+    session.current_db = "u".into();
+    let sql = "INSERT dbo.t(i, v) VALUES (1, CAST(N'漢' AS varchar(3)))";
+    let stmt = cassql_sql_parser::parse_sql(sql).unwrap().remove(0);
+    for (esperado, count, version) in [("?", "1", None), ("漢", "2", Some(24))] {
+        let mut apply = || cassql_exec::procedural::execute_raft_statement(&eng, &mut session, &stmt, Some(sql));
+        det::scope(DetSeed::fresh(), || match version {
+            Some(index) => det::raft_sql_v2_scope(index, apply),
+            None => apply(),
+        }).unwrap();
+        assert_eq!(eng.execute(&format!("SELECT COUNT(*) FROM dbo.t WHERE v = N'{esperado}'")).unwrap().rows, [[count]]);
+    }
+}
+
+#[test]
+fn funcoes_de_tamanho_e_busca_em_colunas_calculadas_max_retornam_bigint() {
+    let tmp = TempDir::new("calculada_max");
+    let mut eng = Engine::open(tmp.0.clone()).unwrap();
+    eng.execute("CREATE TABLE dbo.t (v varchar(max), n nvarchar(max), \
+        a AS LEN(v) + 2147483647 PERSISTED, b AS LEN(n) + 2147483647, \
+        c AS DATALENGTH(v), d AS DATALENGTH(n) PERSISTED, e AS CHARINDEX('x', v), f AS PATINDEX(N'%x%', n), \
+        g AS CHARINDEX(v, 'x'), h AS PATINDEX(v, 'x')); INSERT dbo.t (v, n) VALUES ('x', N'xx ')").unwrap();
+    assert_eq!(eng.execute("SELECT a, b, c, d, e, f, g, h FROM dbo.t").unwrap().rows,
+        [["2147483648", "2147483649", "1", "6", "1", "1", "1", "1"]]);
+    assert_eq!(eng.execute("SELECT TYPE_NAME(user_type_id) FROM sys.columns WHERE object_id = OBJECT_ID('dbo.t') AND is_computed = 1 ORDER BY name").unwrap().rows,
+        [["bigint"], ["bigint"], ["bigint"], ["bigint"], ["bigint"], ["bigint"], ["int"], ["int"]]);
+}
+
+#[test]
+fn datetrunc_e_date_bucket_com_datetimeoffset() {
+    let tmp = TempDir::new("dto");
+    let mut eng = Engine::open(tmp.0.clone()).unwrap();
+    let entrada = "DECLARE @d datetimeoffset(2) = '2026-01-02T14:35:10.25+03:00', @e datetimeoffset(7) = '2026-01-02T01:10:00-05:30';";
+    for (expr, esperado) in [
+        ("DATETRUNC(year, @d)", "2026-01-01 00:00:00.0000000 +03:00"),
+        ("DATETRUNC(month, @d)", "2026-01-01 00:00:00.0000000 +03:00"),
+        ("DATETRUNC(week, @d)", "2025-12-28 00:00:00.0000000 +03:00"),
+        ("DATETRUNC(day, @d)", "2026-01-02 00:00:00.0000000 +03:00"),
+        ("DATETRUNC(hour, @d)", "2026-01-02 14:00:00.0000000 +03:00"),
+        ("DATETRUNC(second, @d)", "2026-01-02 14:35:10.0000000 +03:00"),
+        ("DATETRUNC(day, @e)", "2026-01-02 00:00:00.0000000 -05:30"),
+        ("DATETRUNC(hour, @e)", "2026-01-02 01:00:00.0000000 -05:30"),
+        ("DATE_BUCKET(day, 1, @d)", "2026-01-02 03:00:00.0000000 +03:00"),
+        ("DATE_BUCKET(day, 2, @d)", "2026-01-02 03:00:00.0000000 +03:00"),
+        ("DATE_BUCKET(week, 1, @d)", "2025-12-29 03:00:00.0000000 +03:00"),
+        ("DATE_BUCKET(month, 1, @d)", "2026-01-01 03:00:00.0000000 +03:00"),
+        ("DATE_BUCKET(year, 1, @d)", "2026-01-01 03:00:00.0000000 +03:00"),
+        ("DATE_BUCKET(hour, 6, @d)", "2026-01-02 09:00:00.0000000 +03:00"),
+        ("DATE_BUCKET(minute, 15, @d)", "2026-01-02 14:30:00.0000000 +03:00"),
+        ("DATE_BUCKET(day, 1, @e)", "2026-01-01 18:30:00.0000000 -05:30"),
+        ("DATE_BUCKET(hour, 6, @e)", "2026-01-02 00:30:00.0000000 -05:30"),
+        ("DATE_BUCKET(day, 2, @d, CAST('2026-01-01T00:00:00+03:00' AS datetimeoffset(2)))", "2026-01-01 00:00:00.0000000 +03:00"),
+    ] {
+        let r = eng.execute(&format!("{entrada} SELECT {expr}")).unwrap();
+        let SqlValue::DateTimeOffset(utc, off) = r.typed_rows[0][0] else {
+            panic!("{expr}: esperava datetimeoffset, veio {:?}", r.typed_rows[0][0]);
+        };
+        assert_eq!(cassql_types::datetime::format_datetimeoffset(utc, off, Some(7)), esperado, "{expr}");
+    }
+}
+
+#[test]
+fn coluna_calculada_com_date_bucket_datetimeoffset_persisted() {
+    let tmp = TempDir::new("dtop");
+    let mut eng = Engine::open(tmp.0.clone()).unwrap();
+    eng.execute("CREATE TABLE dbo.t (d datetimeoffset(2), dia AS DATE_BUCKET(day, 1, d) PERSISTED)").unwrap();
+    for (sql, esperado) in [
+        ("INSERT dbo.t (d) VALUES ('2026-01-02T14:35:10.25+03:00')", "2026-01-02 03:00:00 +03:00"),
+        ("UPDATE dbo.t SET d = '2026-01-02T01:10:00-05:30'", "2026-01-01 18:30:00 -05:30"),
+    ] {
+        eng.execute(sql).unwrap();
+        let r = eng.execute("SELECT dia FROM dbo.t").unwrap();
+        assert_eq!(r.typed_columns[0].sql_type, SqlType::DateTimeOffset { scale: 2 });
+        assert_eq!(r.typed_rows[0][0].to_string_repr(), esperado, "{sql}");
+    }
+}
+
+#[test]
+fn sys_computed_columns_devolve_definicao_reutilizavel() {
+    let tmp = TempDir::new("cmpcols");
+    let mut eng = Engine::open(tmp.0.clone()).unwrap();
+    eng.execute("CREATE TABLE dbo.cv (id int, v varchar(9), a AS id * 2, b AS UPPER(v) PERSISTED)").unwrap();
+    let r = eng.execute("SELECT name, column_id, is_persisted FROM sys.computed_columns ORDER BY column_id").unwrap();
+    assert_eq!(r.rows, [["a", "3", "0"], ["b", "4", "1"]]);
+
+    let definition = eng.execute("SELECT definition FROM sys.computed_columns WHERE name = 'a'").unwrap().rows[0][0].clone();
+    eng.execute(&format!("CREATE TABLE dbo.cv2 (id int, v varchar(9), a AS {definition})")).unwrap();
+    eng.execute("INSERT dbo.cv2 (id) VALUES (5)").unwrap();
+    assert_eq!(eng.execute("SELECT a FROM dbo.cv2").unwrap().rows, [["10"]], "{definition}");
+}
+
+/// Tipos medidos no SQL Server 2025. O valor lido da coluna é o mesmo da expressão escrita direto no SELECT.
+#[test]
+fn coluna_calculada_tem_o_tipo_e_o_valor_da_expressao() {
+    let casos = [
+        ("preco * 2", "decimal"), ("id * 2", "int"), ("UPPER(v5)", "varchar"), ("CAST(id AS bigint)", "bigint"), ("-ti", "smallint"), ("~ti", "tinyint"),
+        ("CASE WHEN id = 1 THEN 'Sim' ELSE 'Talvez' END", "varchar"), ("COALESCE(v2, v20)", "varchar"), ("IIF(id = 1, v2, n9)", "nvarchar"),
+        ("CAST(id * 1000 AS char)", "char"), ("CAST(id * 1000 AS varchar)", "varchar"), ("0x01 + 0x0203", "varbinary"), ("SUBSTRING(b4, 1, 2)", "varbinary"),
+        ("1 + LEAST(id, 2.5)", "decimal"), ("CEILING(preco)", "decimal"), ("ROUND(preco, 1)", "decimal"), ("ABS(ti)", "int"), ("STUFF(v5, 1, 1, n9)", "nvarchar"),
+        ("DATEADD(day, 1, d3)", "datetime2"), ("DATETRUNC(day, d3)", "datetime2"), ("DATE_BUCKET(week, 2, d3)", "datetime2"), ("EOMONTH(d3)", "date"),
+        ("dbo.metade(id)", "decimal"), ("id + NULL", "int"), ("LEN(v5)", "int"),
+    ];
+    let tmp = TempDir::new("calc_tipo");
+    let mut eng = Engine::open(tmp.0.clone()).unwrap();
+    eng.execute("CREATE TYPE dbo.valor FROM decimal(7,2)").unwrap();
+    eng.execute("CREATE FUNCTION dbo.metade(@i int) RETURNS dbo.valor AS BEGIN RETURN @i / 2.0 END").unwrap();
+    let base = "id int, preco decimal(9,3), ti tinyint, v2 varchar(2), v5 varchar(5), v20 varchar(20), n9 nvarchar(9), b4 binary(4), d3 datetime2(3)";
+    for persisted in ["", " PERSISTED"] {
+        for (i, (expr, tipo)) in casos.iter().enumerate() {
+            if !persisted.is_empty() && expr.contains("dbo.") { continue; }
+            let t = format!("dbo.c{i}_{}", persisted.len());
+            eng.execute(&format!("CREATE TABLE {t} ({base}, c AS {expr}{persisted})")).unwrap();
+            eng.execute(&format!("INSERT {t} (id, preco, ti, v5, v20, n9, b4, d3) VALUES (3, 9.876, 200, 'abcde', 'comprido', N'xyz', 0x01020304, '2026-01-02T03:04:05.678')")).unwrap();
+            let lido = eng.execute(&format!("SELECT TYPE_NAME(user_type_id) FROM sys.columns WHERE object_id = OBJECT_ID('{t}') AND name = 'c'")).unwrap();
+            assert_eq!(lido.rows, [[*tipo]], "{expr}{persisted}");
+            for id in [3, 1] {
+                eng.execute(&format!("UPDATE {t} SET id = {id}")).unwrap();
+                let r = eng.execute(&format!("SELECT c, {expr} FROM {t}")).unwrap();
+                // A expressão direta pode sair sem os zeros da escala: `2` no lugar de `2.0`.
+                let [coluna, direto] = [0, 1].map(|i| {
+                    let texto = r.rows[0][i].trim_end();
+                    if *tipo == "decimal" && texto.contains('.') { texto.trim_end_matches('0').trim_end_matches('.') } else { texto }
+                });
+                assert_eq!(coluna, direto, "{expr}{persisted} id {id}");
+            }
+        }
+    }
+    // ALTER TABLE ADD, SELECT INTO e #temp usam o mesmo tipo.
+    eng.execute("CREATE TABLE dbo.t (id int, v varchar(20)); INSERT dbo.t VALUES (1, 'Ana'); ALTER TABLE dbo.t ADD c AS id * 2.5, u AS UPPER(v) PERSISTED").unwrap();
+    eng.execute("SELECT c, u INTO dbo.copia FROM dbo.t; CREATE INDEX ix ON dbo.t(u)").unwrap();
+    for t in ["t", "copia"] {
+        let r = eng.execute(&format!("SELECT TYPE_NAME(user_type_id) FROM sys.columns WHERE object_id = OBJECT_ID('dbo.{t}') AND name IN ('c', 'u') ORDER BY name")).unwrap();
+        assert_eq!(r.rows, [["decimal"], ["varchar"]], "{t}");
+    }
+    assert_eq!(eng.execute("SELECT c FROM dbo.t WHERE u = 'ANA'").unwrap().rows, [["2.5"]]);
+    let r = eng.execute("CREATE TABLE #t (id int, c AS id * 2); INSERT #t (id) VALUES (4); SELECT c FROM #t").unwrap();
+    assert_eq!(r.rows, [["8"]]);
+}
+
+/// A dedução antiga cortava o valor guardado pela tabela Ledger ('Tal' no lugar de 'Talvez').
+#[test]
+fn coluna_calculada_em_ledger_nao_corta_o_valor() {
+    let tmp = TempDir::new("calc_ledger");
+    let mut eng = Engine::open(tmp.0.clone()).unwrap();
+    eng.execute("CREATE DATABASE loja; USE loja").unwrap();
+    for (i, (expr, valor)) in [("CASE WHEN id = 1 THEN 'Sim' ELSE 'Talvez' END", "Talvez"), ("COALESCE(a, b)", "comprido"), ("CAST(id * 1000 AS char)", "3000"),
+        ("1 + LEAST(id, 2.5)", "3.5"), ("-t", "-200")].into_iter().enumerate() {
+        eng.execute(&format!("CREATE TABLE loja.dbo.l{i} (id int NOT NULL, a varchar(2), b varchar(20), t tinyint, c AS {expr}) WITH (LEDGER = ON)")).unwrap();
+        eng.execute(&format!("INSERT loja.dbo.l{i} (id, b, t) VALUES (3, 'comprido', 200)")).unwrap();
+        assert_eq!(eng.execute(&format!("SELECT c FROM loja.dbo.l{i}")).unwrap().rows[0][0].trim_end(), valor, "{expr}");
     }
 }

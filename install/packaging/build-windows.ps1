@@ -53,6 +53,13 @@ $PkgName = "casSQL-$Version-x86_64"
 $Stage = Join-Path $OutputDir "stage\$PkgName"
 $ReleaseDir = Join-Path $RepoRoot "target\$Target\release"
 
+# Auxiliar .NET do CLR: sem o SDK nao ha pacote.
+$Dotnet = Find-Tool "dotnet"
+if (-not $Dotnet -or -not (& $Dotnet --list-sdks | Select-String -Pattern '^10\.')) {
+    throw "SDK do .NET 10 nao encontrado (auxiliar CLR, tools\cassql-clr). Instale em https://dotnet.microsoft.com/download/dotnet/10.0."
+}
+$ClrFiles = @("cassql-clr.dll", "cassql-clr.runtimeconfig.json", "shim/System.Data.dll")
+
 if (-not $SkipBuild) {
     Write-Host "Compilando binarios release ($Target)..."
     & (Get-CargoPath) build --release --locked --target $Target `
@@ -71,6 +78,11 @@ Write-Host "Montando staging em $Stage..."
 if (Test-Path $Stage) { Remove-Item $Stage -Recurse -Force }
 New-Item -ItemType Directory -Force -Path (Join-Path $Stage "bin") | Out-Null
 foreach ($b in $Binaries) { Copy-Item (Join-Path $ReleaseDir $b) (Join-Path $Stage "bin\$b") }
+Write-Host "Publicando o auxiliar CLR..."
+& $Dotnet publish (Join-Path $RepoRoot "tools\cassql-clr\cassql-clr.csproj") -c Release --no-self-contained `
+    -p:UseAppHost=false -p:DebugType=none -p:DebugSymbols=false "-p:PathMap=$RepoRoot=/cassql" `
+    -o (Join-Path $Stage "bin\clr")
+if ($LASTEXITCODE -ne 0) { throw "Falha ao publicar o auxiliar CLR (codigo $LASTEXITCODE)." }
 Copy-Item (Join-Path $RepoRoot "LICENSE") (Join-Path $Stage "LICENSE")
 Copy-Item (Join-Path $RepoRoot "config.example.json") (Join-Path $Stage "config.example.json")
 # Os dois README tem o mesmo nome de arquivo; copiar com destino explicito evita
@@ -168,6 +180,14 @@ if ($Iscc) {
     Write-Host "Inno Setup ausente; gerando self-extractor .exe..."
     & (Join-Path $ScriptDir "windows\New-SelfExtractor.ps1") `
         -PayloadZip $ZipPath -OutputExe $SetupPath -Version $Version
+}
+
+# O instalador .exe sai do mesmo staging (Inno Setup) ou deste .zip (self-extractor).
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $ZipPath).Path)
+try { $entries = @($zip.Entries | ForEach-Object { $_.FullName.Replace('\', '/') }) } finally { $zip.Dispose() }
+foreach ($f in $ClrFiles) {
+    if ($entries -notcontains "bin/clr/$f") { throw "Pacote sem o auxiliar CLR: falta bin/clr/$f em $ZipPath." }
 }
 
 foreach ($f in @($ZipPath, $SetupPath)) {

@@ -90,6 +90,16 @@ pub enum UndoEntry {
     },
     /// Permissões de um objeto ou schema antes da mudança, no formato do cassql-auth.
     Permissions(String),
+    Ledger(LedgerChange),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LedgerChange {
+    pub database_id: i32,
+    pub table_id: i32,
+    pub sequence: i64,
+    pub hash: Option<[u8; 32]>,
+    pub schema_event: bool,
 }
 
 /// Represents an individual transaction managed by `TxnManager`.
@@ -102,6 +112,7 @@ pub struct Transaction {
     pub savepoint_offsets: Vec<(String, usize)>,
     /// Chronological list of undo operations recorded during this transaction.
     pub undo_log: Vec<UndoEntry>,
+    touched_ledger: bool,
     /// SQL Server `@@TRANCOUNT` nesting depth (1 on initial `begin()`, 0 after final commit/rollback).
     pub nesting_level: u32,
     /// Active isolation level for this transaction (default: `IsolationLevel::ReadCommitted`).
@@ -122,6 +133,8 @@ pub struct Transaction {
 pub struct TxnManager {
     next: AtomicU64,
     txns: Arc<Mutex<HashMap<TxnId, Transaction>>>,
+    // Alterado sob `txns`: a leitura de undo não percorre o histórico encerrado.
+    active: Mutex<HashSet<TxnId>>,
     lock_manager: Arc<LockManager>,
     version_store: Arc<VersionStore>,
 }
@@ -131,6 +144,26 @@ impl TxnManager {
         Self::with_components(Arc::new(LockManager::new()), Arc::new(VersionStore::new()))
     }
 
+    pub fn advance_next_id(&self, next: u64) {
+        self.next.fetch_max(next, Ordering::Relaxed);
+    }
+
+    pub fn ledger_changes_for_commit(&self, id: TxnId) -> Vec<LedgerChange> {
+        let txns = self.txns.lock().unwrap();
+        let Some(txn) = txns.get(&id).filter(|txn| {
+            txn.touched_ledger && txn.nesting_level == 1 && txn.xact_state == XactState::ActiveCommitable
+        }) else { return Vec::new(); };
+        txn.undo_log.iter().filter_map(|entry| match entry {
+            UndoEntry::Ledger(change) => Some(*change),
+            _ => None,
+        }).collect()
+    }
+
+    pub fn active_ledger_in_db(&self, database_id: i32) -> bool {
+        self.txns.lock().unwrap().values().any(|txn| txn.state == TxnState::Active && txn.touched_ledger &&
+            txn.undo_log.iter().any(|entry| matches!(entry, UndoEntry::Ledger(change) if change.database_id == database_id)))
+    }
+
     pub fn with_components(
         lock_manager: Arc<LockManager>,
         version_store: Arc<VersionStore>,
@@ -138,6 +171,7 @@ impl TxnManager {
         Self {
             next: AtomicU64::new(1),
             txns: Arc::new(Mutex::new(HashMap::new())),
+            active: Mutex::default(),
             lock_manager,
             version_store,
         }
@@ -176,7 +210,7 @@ impl TxnManager {
         let clamped_priority = deadlock_priority.clamp(-10, 10);
         let id = {
             let mut g = self.txns.lock().unwrap();
-            let raw = self.next.fetch_add(1, Ordering::SeqCst);
+            let raw = cassql_core::det::raft_transaction_id().unwrap_or_else(|| self.next.fetch_add(1, Ordering::SeqCst));
             let id = TxnId(raw);
 
             let snapshot = if isolation_level == IsolationLevel::Snapshot {
@@ -198,6 +232,7 @@ impl TxnManager {
                     savepoints: Vec::new(),
                     savepoint_offsets: Vec::new(),
                     undo_log: Vec::new(),
+                    touched_ledger: false,
                     nesting_level: 1,
                     isolation_level,
                     xact_state: XactState::ActiveCommitable,
@@ -206,6 +241,7 @@ impl TxnManager {
                     snapshot,
                 },
             );
+            self.active.lock().unwrap().insert(id);
             id
         };
 
@@ -273,6 +309,7 @@ impl TxnManager {
                 t.undo_log.clear();
                 t.savepoints.clear();
                 t.savepoint_offsets.clear();
+                self.active.lock().unwrap().remove(&id);
                 true
             }
         };
@@ -302,6 +339,7 @@ impl TxnManager {
             t.snapshot = None;
             t.savepoints.clear();
             t.savepoint_offsets.clear();
+            self.active.lock().unwrap().remove(&id);
             std::mem::take(&mut t.undo_log)
         };
 
@@ -389,6 +427,7 @@ impl TxnManager {
                 UndoEntry::CreateTable { .. }
                 | UndoEntry::DropTable { .. }
                 | UndoEntry::Permissions(_)
+                | UndoEntry::Ledger(_)
                 | UndoEntry::Ddl { .. } => {}
             }
         }
@@ -489,6 +528,22 @@ impl TxnManager {
         out
     }
 
+    /// Undo físico das outras transações, em ordem inversa dentro de cada transação.
+    /// O leitor mantém o catálogo preso para que as imagens e o heap correspondam.
+    pub fn visit_other_table_undo(&self, except: Option<TxnId>, tables: &[&str], mut visit: impl FnMut(&str, &UndoEntry)) {
+        let txns = self.txns.lock().unwrap();
+        for id in self.active.lock().unwrap().iter().filter(|&&id| Some(id) != except) {
+            for entry in txns[id].undo_log.iter().rev() {
+                let table = match entry {
+                    UndoEntry::Insert { table, .. } | UndoEntry::Update { table, .. } | UndoEntry::Delete { table, .. }
+                        | UndoEntry::DropTable { schema: table, .. } => table.as_str(),
+                    _ => continue,
+                };
+                if tables.contains(&table) { visit(table, entry); }
+            }
+        }
+    }
+
     /// Outra transação ativa mudou linhas de `table`, ou fez o ALTER TABLE que as regravou ali?
     pub fn others_changed(&self, except: Option<TxnId>, table: &str) -> bool {
         self.txns.lock().unwrap().values().filter(|t| t.state == TxnState::Active && Some(t.id) != except).flat_map(|t| &t.undo_log).any(|e| match e {
@@ -511,6 +566,7 @@ impl TxnManager {
             if t.xact_state == XactState::Uncommittable {
                 return Err(uncommittable_txn_error());
             }
+            t.touched_ledger |= matches!(entry, UndoEntry::Ledger(_));
             t.undo_log.push(entry);
         }
         self.lock_manager.record_log_work(id, 1);
@@ -631,12 +687,7 @@ impl TxnManager {
 
     /// Returns all currently active transaction IDs.
     pub fn active_txns(&self) -> Vec<TxnId> {
-        let g = self.txns.lock().unwrap();
-        let mut ids: Vec<TxnId> = g
-            .values()
-            .filter(|t| t.state == TxnState::Active)
-            .map(|t| t.id)
-            .collect();
+        let mut ids: Vec<TxnId> = self.active.lock().unwrap().iter().copied().collect();
         ids.sort_by_key(|t| t.0);
         ids
     }

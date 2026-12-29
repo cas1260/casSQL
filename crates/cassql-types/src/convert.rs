@@ -15,6 +15,7 @@ use crate::{SqlType, SqlValue};
 /// Returns the SQL Server data type precedence rank (higher value = higher precedence).
 pub fn type_precedence(ty: &SqlType) -> u8 {
     match ty {
+        SqlType::ClrUdt(_) => 120,
         SqlType::Json => 110,
         SqlType::SqlVariant => 100,
         SqlType::Xml => 95,
@@ -72,11 +73,18 @@ pub fn try_convert(val: &SqlValue, target: &SqlType, style: Option<i32>) -> SqlV
 
 /// SQL Server `CONVERT(target, expr [, style])`.
 pub fn convert(val: &SqlValue, target: &SqlType, style: Option<i32>) -> CasResult<SqlValue> {
+    convert_collated(val, target, style, false)
+}
+
+pub fn convert_collated(val: &SqlValue, target: &SqlType, style: Option<i32>, utf8: bool) -> CasResult<SqlValue> {
     if val.is_null() {
         return Ok(SqlValue::Null);
     }
+    let legacy = cassql_core::det::is_active() && !cassql_core::det::is_raft_sql_v2();
+    let utf8 = utf8 && !legacy;
 
     match target {
+        SqlType::ClrUdt(_) => Err(CasError::Sql { number: 206, message: "A conversão para tipo definido em C# exige o auxiliar CLR.".into() }),
         SqlType::SqlVariant => Ok(val.clone()),
         SqlType::Bit => convert_to_bit(val),
         SqlType::TinyInt => convert_to_tinyint(val),
@@ -101,21 +109,35 @@ pub fn convert(val: &SqlValue, target: &SqlType, style: Option<i32>) -> CasResul
             Ok(sm.to_sql_value())
         }
         SqlType::Char { len } | SqlType::NChar { len } => {
-            let mut s = convert_to_string(val, style)?;
-            if matches!(target, SqlType::Char { .. }) {
+            let unicode = matches!(target, SqlType::NChar { .. });
+            let mut s = match val {
+                SqlValue::Bytes(b) if unicode && style.unwrap_or(0) == 0 => utf16_text(b),
+                _ => convert_to_string(val, style)?,
+            };
+            if !unicode && !utf8 {
                 s = to_cp1252_repr(s);
             }
-            Ok(SqlValue::String(fit_fixed_char(&s, *len)))
+            Ok(SqlValue::String(fit_fixed_char(s, *len, unicode, !unicode && utf8)))
         }
         SqlType::VarChar { max } | SqlType::NVarChar { max } => {
-            let mut s = convert_to_string(val, style)?;
-            if matches!(target, SqlType::VarChar { .. }) {
+            let unicode = matches!(target, SqlType::NVarChar { .. });
+            let mut s = match val {
+                SqlValue::Bytes(b) if unicode && style.unwrap_or(0) == 0 => utf16_text(b),
+                _ => convert_to_string(val, style)?,
+            };
+            if !unicode && !utf8 {
                 s = to_cp1252_repr(s);
             }
-            Ok(SqlValue::String(fit_varchar_to(&s, *max, matches!(val, SqlValue::I8(_) | SqlValue::I16(_) | SqlValue::I32(_) | SqlValue::I64(_) | SqlValue::Decimal { .. } | SqlValue::F32(_) | SqlValue::F64(_)))))
+            Ok(SqlValue::String(fit_varchar_to(s, *max, unicode, !unicode && utf8, matches!(val, SqlValue::I8(_) | SqlValue::I16(_) | SqlValue::I32(_) | SqlValue::I64(_) | SqlValue::Decimal { .. } | SqlValue::F32(_) | SqlValue::F64(_)))))
         }
         SqlType::Binary { len } => {
             let mut b = convert_to_bytes(val, style)?;
+            if !legacy && is_binary_integer(val) {
+                let mut result = vec![0; *len];
+                let n = b.len().min(*len);
+                result[*len - n..].copy_from_slice(&b[b.len() - n..]);
+                return Ok(SqlValue::Bytes(result));
+            }
             b.resize(*len, 0);
             Ok(SqlValue::Bytes(b))
         }
@@ -123,6 +145,9 @@ pub fn convert(val: &SqlValue, target: &SqlType, style: Option<i32>) -> CasResul
             let mut b = convert_to_bytes(val, style)?;
             if let Some(m) = max {
                 if b.len() > *m {
+                    if !legacy && is_binary_integer(val) {
+                        return Ok(SqlValue::Bytes(b.split_off(b.len() - *m)));
+                    }
                     b.truncate(*m);
                 }
             }
@@ -565,32 +590,44 @@ fn normalize_culture_number(s: &str, comma_decimal: bool) -> Option<String> {
     }
 }
 
-fn fit_fixed_char(s: &str, len: usize) -> String {
-    let char_count = s.chars().count();
-    if char_count >= len {
-        s.chars().take(len).collect()
-    } else {
-        let mut out = String::with_capacity(s.len() + (len - char_count));
-        out.push_str(s);
-        for _ in 0..(len - char_count) {
-            out.push(' ');
-        }
-        out
+/// Comprimento de texto Unicode no SQL Server, sem decodificar ASCII.
+pub fn utf16_len(s: &str) -> usize {
+    if s.is_ascii() { s.len() } else { s.encode_utf16().count() }
+}
+
+/// Prefixo que cabe no limite UTF-16, sempre em uma fronteira válida de UTF-8.
+pub fn utf16_prefix(s: &str, limit: usize) -> &str {
+    if s.len() <= limit { return s; }
+    &s[..text_prefix(s, limit, true, false).0]
+}
+
+/// Posição do corte em bytes e unidades ainda livres no tamanho declarado.
+fn text_prefix(s: &str, limit: usize, unicode: bool, utf8: bool) -> (usize, usize) {
+    let end = s.len().min(limit);
+    if s.as_bytes()[..end].is_ascii() { return (end, limit - end); }
+    let mut remaining = limit;
+    for (index, ch) in s.char_indices() {
+        let width = if unicode { ch.len_utf16() } else if utf8 { ch.len_utf8() } else { 1 };
+        if width > remaining { return (index, remaining); }
+        remaining -= width;
     }
+    (s.len(), remaining)
+}
+
+fn fit_fixed_char(mut s: String, len: usize, unicode: bool, utf8: bool) -> String {
+    let (end, padding) = text_prefix(&s, len, unicode, utf8);
+    s.truncate(end);
+    s.extend(std::iter::repeat_n(' ', padding));
+    s
 }
 
 /// Truncates to `max`; a number that does not fit becomes `*` (SQL Server behaviour).
-fn fit_varchar_to(s: &str, max: Option<usize>, numeric: bool) -> String {
-    match max {
-        Some(limit) if s.chars().count() > limit => {
-            if numeric {
-                "*".to_string()
-            } else {
-                s.chars().take(limit).collect()
-            }
-        }
-        _ => s.to_string(),
-    }
+fn fit_varchar_to(mut s: String, max: Option<usize>, unicode: bool, utf8: bool, numeric: bool) -> String {
+    let Some(limit) = max.filter(|&limit| s.len() > limit) else { return s };
+    let (end, _) = text_prefix(&s, limit, unicode, utf8);
+    if numeric && end < s.len() { return "*".into(); }
+    s.truncate(end);
+    s
 }
 
 /// Maps characters outside Windows-1252 to `?` (what a varchar column of the default collation stores).
@@ -619,20 +656,45 @@ fn convert_to_bit(val: &SqlValue) -> CasResult<SqlValue> {
 fn convert_to_tinyint(val: &SqlValue) -> CasResult<SqlValue> {
     let n = val.to_i64()?;
     // ponytail: tinyint 0..=255 guardado em I8 como o mesmo byte (reinterpretado via `as u8`).
-    let b = u8::try_from(n).map_err(|_| overflow_error("tinyint"))?;
+    let b = u8::try_from(n).map_err(|_| integer_overflow(val, "tinyint"))?;
     Ok(SqlValue::I8(b as i8))
 }
 
 fn convert_to_smallint(val: &SqlValue) -> CasResult<SqlValue> {
     let n = val.to_i64()?;
-    let s = i16::try_from(n).map_err(|_| overflow_error("smallint"))?;
+    let s = i16::try_from(n).map_err(|_| integer_overflow(val, "smallint"))?;
     Ok(SqlValue::I16(s))
 }
 
 fn convert_to_int(val: &SqlValue) -> CasResult<SqlValue> {
     let n = val.to_i64()?;
-    let i = i32::try_from(n).map_err(|_| overflow_error("int"))?;
+    let i = i32::try_from(n).map_err(|_| integer_overflow(val, "int"))?;
     Ok(SqlValue::I32(i))
+}
+
+/// O número do erro de estouro no SQL Server depende do tipo de origem.
+// ponytail: `money` chega como `Decimal` (8115) e `nvarchar` como `varchar`; distinguir exige o tipo declarado da origem.
+fn integer_overflow(val: &SqlValue, target: &str) -> CasError {
+    let (number, message) = match val {
+        SqlValue::I8(_) | SqlValue::I16(_) | SqlValue::I32(_) => (
+            220,
+            format!("Arithmetic overflow error for data type {target}, value = {}.", val.to_i64().unwrap_or_default()),
+        ),
+        SqlValue::F32(_) | SqlValue::F64(_) => (
+            232,
+            format!("Arithmetic overflow error for type {target}, value = {:.6}.", val.to_f64().unwrap_or_default()),
+        ),
+        SqlValue::String(s) if target == "int" => (
+            248,
+            format!("The conversion of the varchar value '{s}' overflowed an int column."),
+        ),
+        SqlValue::String(s) => {
+            let column = if target == "tinyint" { "INT1" } else { "INT2" };
+            (244, format!("The conversion of the varchar value '{s}' overflowed an {column} column. Use a larger integer column."))
+        }
+        _ => return overflow_error(target),
+    };
+    CasError::Sql { number, message }
 }
 
 fn convert_to_bigint(val: &SqlValue) -> CasResult<SqlValue> {
@@ -656,6 +718,38 @@ fn convert_to_float(val: &SqlValue) -> CasResult<SqlValue> {
     Ok(SqlValue::F64(f))
 }
 
+/// Windows-1252 0x80..=0x9F; the five undefined positions keep their own code point.
+const CP1252_80_9F: [char; 32] = [
+    '\u{20AC}', '\u{81}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
+    '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{8D}', '\u{017D}', '\u{8F}',
+    '\u{90}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
+    '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{9D}', '\u{017E}', '\u{0178}',
+];
+
+/// Windows-1252 bytes of `text`, or `None` when some character has no byte there.
+fn cp1252_bytes(text: &str) -> Option<Vec<u8>> {
+    text.chars()
+        .map(|c| match u32::from(c) {
+            n @ (0..=0x7F | 0xA0..=0xFF) => Some(n as u8),
+            _ => CP1252_80_9F.iter().position(|&h| h == c).map(|i| 0x80 + i as u8),
+        })
+        .collect()
+}
+
+/// UTF-16LE bytes, the storage form of `nchar`/`nvarchar`.
+pub fn utf16_bytes(text: &str) -> Vec<u8> {
+    text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
+
+/// UTF-16LE text; a trailing odd byte is padded with zero.
+fn utf16_text(bytes: &[u8]) -> String {
+    let units: Vec<u16> = bytes
+        .chunks(2)
+        .map(|c| u16::from_le_bytes([c[0], c.get(1).copied().unwrap_or(0)]))
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
 fn convert_to_string(val: &SqlValue, style: Option<i32>) -> CasResult<String> {
     match val {
         SqlValue::Null => Ok("NULL".to_string()),
@@ -672,7 +766,13 @@ fn convert_to_string(val: &SqlValue, style: Option<i32>) -> CasResult<String> {
             1 => Ok(format!("0x{}", hex::encode_upper(b))),
             2 => Ok(hex::encode_upper(b)),
             // TYP: binary -> varchar sem estilo reinterpreta os bytes como caracteres (cp1252), nao UTF-8.
-            _ => Ok(b.iter().map(|&x| x as char).collect()),
+            _ => Ok(b
+                .iter()
+                .map(|&x| match x {
+                    0x80..=0x9F => CP1252_80_9F[usize::from(x - 0x80)],
+                    _ => x as char,
+                })
+                .collect()),
         },
         SqlValue::Date(days) => {
             if let Some(st) = style {
@@ -805,6 +905,10 @@ fn insert_thousands_commas(s: &str) -> String {
     }
 }
 
+fn is_binary_integer(val: &SqlValue) -> bool {
+    matches!(val, SqlValue::I8(_) | SqlValue::I16(_) | SqlValue::I32(_) | SqlValue::I64(_))
+}
+
 fn convert_to_bytes(val: &SqlValue, style: Option<i32>) -> CasResult<Vec<u8>> {
     match val {
         SqlValue::Bytes(b) => Ok(b.clone()),
@@ -818,7 +922,8 @@ fn convert_to_bytes(val: &SqlValue, style: Option<i32>) -> CasResult<Vec<u8>> {
                 hex::decode(hex_str).map_err(|_| conversion_error("Invalid hex string"))
             }
             2 => hex::decode(s.trim()).map_err(|_| conversion_error("Invalid hex string")),
-            _ => Ok(s.as_bytes().to_vec()),
+            _ if cassql_core::det::is_active() && !cassql_core::det::is_raft_sql_v2() => Ok(s.as_bytes().to_vec()),
+            _ => Ok(cp1252_bytes(s).unwrap_or_else(|| utf16_bytes(s))),
         },
         SqlValue::Bool(b) => Ok(vec![if *b { 1 } else { 0 }]),
         SqlValue::I8(v) => Ok(vec![*v as u8]),
@@ -995,6 +1100,10 @@ fn convert_to_datetimeoffset(val: &SqlValue, scale: u8, style: Option<i32>) -> C
     let (utc_us, off) = match val {
         SqlValue::DateTimeOffset(us, off) => (*us, *off),
         SqlValue::DateTime(us) => (*us, 0),
+        SqlValue::Time(t) if !(cassql_core::det::is_active() && !cassql_core::det::is_raft_sql_v2()) => {
+            let base = chrono::NaiveDate::from_ymd_opt(1900, 1, 1).unwrap();
+            (naive_datetime_to_ticks(base.and_time(crate::datetime::ticks_to_naive_time(*t)?)), 0)
+        }
         SqlValue::Date(d) => {
             let dt = days_to_naive_date(*d)?.and_hms_opt(0, 0, 0).unwrap();
             (naive_datetime_to_ticks(dt), 0)
@@ -1018,7 +1127,12 @@ fn convert_to_guid(val: &SqlValue) -> CasResult<SqlValue> {
     match val {
         SqlValue::Guid(g) => Ok(SqlValue::Guid(*g)),
         SqlValue::String(s) => {
-            let u = Uuid::parse_str(s.trim()).map_err(|_| CasError::Sql {
+            let prefix = if s.len() > 36 && !(cassql_core::det::is_active() && !cassql_core::det::is_raft_sql_v2()) {
+                s.get(..36)
+            } else {
+                None
+            };
+            let u = prefix.and_then(|p| Uuid::parse_str(p).ok()).map_or_else(|| Uuid::parse_str(s.trim()), Ok).map_err(|_| CasError::Sql {
                 number: 8169,
                 message: format!("Conversion failed when converting from a character string '{}' to uniqueidentifier.", s),
             })?;
@@ -1033,8 +1147,32 @@ fn convert_to_guid(val: &SqlValue) -> CasResult<SqlValue> {
     }
 }
 
+pub fn decode_xml_bytes(bytes: &[u8]) -> CasResult<String> {
+    let bad = || CasError::Sql { number: 9400, message: "XML parsing failed: invalid binary encoding".into() };
+    let utf16 = |data: &[u8], big_endian| {
+        let (units, rest) = data.as_chunks::<2>();
+        if !rest.is_empty() { return Err(bad()); }
+        let units: Vec<_> = units.iter().map(|&unit| {
+            if big_endian { u16::from_be_bytes(unit) } else { u16::from_le_bytes(unit) }
+        }).collect();
+        String::from_utf16(&units).map_err(|_| bad())
+    };
+    if let Some(data) = bytes.strip_prefix(&[0xff, 0xfe]) { return utf16(data, false); }
+    if let Some(data) = bytes.strip_prefix(&[0xfe, 0xff]) { return utf16(data, true); }
+    if bytes.get(1) == Some(&0) { return utf16(bytes, false); }
+    if bytes.first() == Some(&0) { return utf16(bytes, true); }
+    std::str::from_utf8(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes))
+        .map(str::to_owned).map_err(|_| bad())
+}
+
 fn convert_to_xml(val: &SqlValue) -> CasResult<SqlValue> {
-    let s = convert_to_string(val, None)?;
+    let s = match val {
+        SqlValue::Bytes(bytes) if cassql_core::det::is_active() && !cassql_core::det::is_raft_sql_v2() => {
+            bytes.iter().map(|&byte| byte as char).collect()
+        }
+        SqlValue::Bytes(bytes) => decode_xml_bytes(bytes)?,
+        _ => convert_to_string(val, None)?,
+    };
     // Basic well-formedness check for XML content
     let trimmed = s.trim();
     if !trimmed.is_empty() && !is_basic_xml_well_formed(trimmed) {
@@ -1048,6 +1186,7 @@ fn convert_to_xml(val: &SqlValue) -> CasResult<SqlValue> {
 
 /// Validates basic XML tag nesting well-formedness.
 pub fn is_basic_xml_well_formed(xml: &str) -> bool {
+    let antigo = cassql_core::det::is_active() && !cassql_core::det::is_raft_sql_v2();
     let bytes = xml.as_bytes();
     let mut i = 0;
     let mut stack: Vec<String> = Vec::new();
@@ -1080,7 +1219,16 @@ pub fn is_basic_xml_well_formed(xml: &str) -> bool {
                     return false;
                 }
             }
-            let Some(close_rel) = xml[i + 1..].find('>') else {
+            let mut quote = None;
+            let Some(close_rel) = bytes[i + 1..].iter().position(|&byte| {
+                match (quote, byte) {
+                    (None, b'>') => return true,
+                    (None, b'\'' | b'"') if !antigo => quote = Some(byte),
+                    (Some(open), _) if open == byte => quote = None,
+                    _ => {}
+                }
+                false
+            }) else {
                 return false;
             };
             let inside = xml[i + 1..i + 1 + close_rel].trim();
@@ -1122,5 +1270,57 @@ fn conversion_error(msg: &str) -> CasError {
     CasError::Sql {
         number: 245,
         message: msg.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xml_ignora_maior_entre_aspas_de_atributo() {
+        for xml in [r#"<a v=">"/>"#, r#"<a v='" >' w="' >">t</a>"#] {
+            let val = SqlValue::String(xml.into());
+            assert_eq!(convert(&val, &SqlType::Xml, None).unwrap(), val);
+        }
+        assert!(!is_basic_xml_well_formed(r#"<a v=">/>"#));
+        let val = SqlValue::String(r#"<a v=">"/>"#.into());
+        let bin = SqlValue::Bytes(b"<a v='\xe9'/>".to_vec());
+        let run = || convert(&val, &SqlType::Xml, None);
+        cassql_core::det::scope(cassql_core::det::DetSeed::fresh(), || {
+            assert!(matches!(run(), Err(CasError::Sql { number: 9400, .. })));
+            assert_eq!(convert(&bin, &SqlType::Xml, None).unwrap(), SqlValue::String("<a v='é'/>".into()));
+            assert_eq!(cassql_core::det::raft_sql_v2_scope(1, run).unwrap(), val);
+        });
+    }
+
+    #[test]
+    fn binario_e_texto_usam_utf16_e_cp1252() {
+        let nv = SqlType::NVarChar { max: None };
+        let v = SqlType::VarChar { max: None };
+        let vb = SqlType::VarBinary { max: None };
+        let bin = |b: &[u8]| SqlValue::Bytes(b.to_vec());
+        let text = |s: &str| SqlValue::String(s.to_string());
+        let conv = |val: &SqlValue, ty: &SqlType, st: Option<i32>| convert(val, ty, st).unwrap();
+
+        assert_eq!(conv(&bin(&[0x6F, 0, 0x6C, 0, 0xE1, 0]), &nv, None), text("olá"));
+        assert_eq!(conv(&bin(&[0x6F, 0x6C, 0xE1]), &v, None), text("olá"));
+        let euro = [0x6F, 0x6C, 0xE1, 0x20, 0x80];
+        assert_eq!(conv(&text("olá €"), &vb, None), bin(&euro));
+        assert_eq!(conv(&bin(&euro), &v, Some(0)), text("olá €"));
+
+        let all: Vec<u8> = (0..=255).collect();
+        assert_eq!(conv(&conv(&bin(&all), &v, None), &vb, None), bin(&all));
+
+        assert_eq!(conv(&text("a日"), &vb, None), bin(&[0x61, 0, 0xE5, 0x65]));
+        assert_eq!(utf16_bytes("a日"), [0x61, 0, 0xE5, 0x65]);
+
+        assert_eq!(conv(&bin(&[0x6F, 0, 0x6C]), &nv, None), text("ol"));
+        assert_eq!(conv(&bin(&[0x6F, 0, 0x6C]), &SqlType::NChar { len: 3 }, Some(0)), text("ol "));
+
+        assert_eq!(conv(&bin(&[0x6F, 0x80]), &nv, Some(1)), text("0x6F80"));
+        assert_eq!(conv(&bin(&[0x6F, 0x80]), &nv, Some(2)), text("6F80"));
+        assert_eq!(conv(&text("0x6F80"), &vb, Some(1)), bin(&[0x6F, 0x80]));
+        assert_eq!(conv(&text("6F80"), &vb, Some(2)), bin(&[0x6F, 0x80]));
     }
 }

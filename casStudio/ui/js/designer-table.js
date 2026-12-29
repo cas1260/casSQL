@@ -20,7 +20,7 @@ export async function tableDesigner(server, db, obj) {
       const meta = await loadTable(server, db, obj.schema || 'dbo', obj.name);
       const ref = await loadReferencing(server, db, meta.schema, meta.name);
       orig = modelFromMeta(meta, ref);
-      model = modelFromMeta(meta, ref);
+      model = clone(orig); // mesmos ids de coluna: o diff casa as colunas por id
     } else {
       const names = new Set((await studio.query(server, `SELECT name FROM sys.tables WHERE SCHEMA_NAME(schema_id) = N'dbo'`, { db })).map((r) => r.name.toLowerCase()));
       let i = 1; while (names.has(`tabela_${i}`)) i++;
@@ -169,9 +169,15 @@ export async function tableDesigner(server, db, obj) {
   const plan = () => diffTable(orig, model);
   function updateWarn() {
     if (!orig) { warn.hidden = true; return; }
-    const r = plan();
+    let r;
+    try { r = plan(); } catch (e) { warn.hidden = false; warn.textContent = e.message; return; }
     warn.hidden = !r.rebuild;
     warn.textContent = r.rebuild ? 'Salvar alterações requer recriar a tabela: ' + r.reasons.join(' ') : '';
+  }
+
+  /** Plano para Salvar/Gerar Script: a recusa do diff vira aviso, como os erros de validação. */
+  async function checkedPlan() {
+    try { return plan(); } catch (e) { await alertBox(e.message, 'Designer de Tabela', 'warning'); return null; }
   }
 
   async function chooseName() {
@@ -194,7 +200,8 @@ export async function tableDesigner(server, db, obj) {
     if (!orig && !(await chooseName())) return false;
     const errs = validateModel(model);
     if (errs.length) { await alertBox(errs.join('\n'), 'Designer de Tabela', 'warning'); return false; }
-    const r = plan();
+    const r = await checkedPlan();
+    if (!r) return false;
     if (!r.statements.length) { setDirty(false); toast('Não há alterações a salvar.', 'info'); return true; }
     if (r.rebuild) {
       const a = await confirmBox('Salvar alterações requer recriar a tabela. Os dados serão copiados para uma tabela nova e a tabela original será excluída. Isso pode causar perda de dados se a alteração não for compatível.\n\nMotivo(s): ' + r.reasons.join(' ') + '\n\nDeseja continuar?', 'Avisos do Designer de Tabela', ['Sim', 'Cancelar']);
@@ -210,7 +217,7 @@ export async function tableDesigner(server, db, obj) {
     try {
       const meta = await loadTable(server, db, model.schema, model.name);
       const ref = await loadReferencing(server, db, meta.schema, meta.name);
-      orig = modelFromMeta(meta, ref); model = modelFromMeta(meta, ref); selRow = Math.min(selRow, model.columns.length);
+      orig = modelFromMeta(meta, ref); model = clone(orig); selRow = Math.min(selRow, model.columns.length);
     } catch (e) { showError(e); }
     setDirty(false); doc?.setTitle?.(title()); renderGrid(); updateWarn();
     toast(wasNew ? `Tabela ${model.schema}.${model.name} criada.` : 'Alterações salvas.', 'ok');
@@ -220,7 +227,8 @@ export async function tableDesigner(server, db, obj) {
   async function scriptChanges() {
     const errs = validateModel(model);
     if (errs.length) { await alertBox(errs.join('\n'), 'Designer de Tabela', 'warning'); return; }
-    const r = plan();
+    const r = await checkedPlan();
+    if (!r) return;
     const text = changeScript(r.statements, r);
     const dlg = showDialog({
       title: 'Gerar Script de Alteração', icon: 'script', width: 760, height: 480,
@@ -240,7 +248,7 @@ export async function tableDesigner(server, db, obj) {
     if (!dirty) return;
     const r = await confirmBox('Descartar as alterações e recarregar a tabela do servidor?', 'cas Management Studio', ['Sim', 'Não']);
     if (r !== 'Sim') return;
-    if (orig) { const meta = await loadTable(server, db, orig.origSchema, orig.origName); const ref = await loadReferencing(server, db, meta.schema, meta.name); model = modelFromMeta(meta, ref); }
+    if (orig) { const meta = await loadTable(server, db, orig.origSchema, orig.origName); const ref = await loadReferencing(server, db, meta.schema, meta.name); orig = modelFromMeta(meta, ref); model = clone(orig); }
     else { model = newModel(model.schema, model.name, model.dbCollation); }
     selRow = 0; setDirty(false); renderGrid(); updateWarn();
   }

@@ -20,6 +20,10 @@ pub struct ServerConfig {
     pub cluster: ClusterConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entra: Option<EntraConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clr: Option<ClrConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broker_transport: Option<BrokerTransportConfig>,
 }
 
 impl Default for ServerConfig {
@@ -35,7 +39,56 @@ impl Default for ServerConfig {
             page_size: 8192,
             cluster: ClusterConfig::default(),
             entra: None,
+            clr: None,
+            broker_transport: None,
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrokerTransportConfig {
+    pub identity: String,
+    pub ca_file: PathBuf,
+    pub cert_file: PathBuf,
+    pub key_file: PathBuf,
+    pub peers: BTreeMap<uuid::Uuid, BrokerTransportPeer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrokerTransportPeer {
+    pub address: SocketAddr,
+    pub server_name: String,
+    pub cert_file: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClrConfig {
+    pub dotnet: Option<PathBuf>,
+    pub heap_mib: u32,
+    pub memory_mib: u32,
+    pub timeout_seconds: u64,
+}
+
+impl Default for ClrConfig {
+    fn default() -> Self {
+        Self { dotnet: None, heap_mib: 256, memory_mib: 768, timeout_seconds: 300 }
+    }
+}
+
+impl ClrConfig {
+    pub fn validate(&self) -> CasResult<()> {
+        if self.dotnet.as_ref().is_some_and(|path| !path.is_absolute())
+            || !(32..=4096).contains(&self.heap_mib)
+            || !(128..=8192).contains(&self.memory_mib)
+            || self.memory_mib.saturating_sub(self.heap_mib) < 96
+            || !(1..=3600).contains(&self.timeout_seconds)
+        {
+            return Err(CasError::Invalid("CLR exige dotnet absoluto, heap de 32–4096 MiB, memória de 128–8192 MiB (96 MiB acima do heap) e prazo de 1–3600 s.".into()));
+        }
+        Ok(())
     }
 }
 
@@ -368,6 +421,8 @@ mod tests {
             page_size: 8192,
             cluster: ClusterConfig::default(),
             entra: None,
+            clr: None,
+            broker_transport: None,
         };
 
         cfg.save(&path).unwrap();

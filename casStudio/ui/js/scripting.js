@@ -16,7 +16,7 @@ export async function generateScriptsWizard(server, db, preselect = null) {
   return (await import('./scripting-wizard.js')).generateScriptsWizard(server, db, preselect);
 }
 
-const TYPE_LABEL = { table: 'Tabela', view: 'Exibição', procedure: 'Procedimento', function: 'Função', trigger: 'Gatilho', sequence: 'Sequência', synonym: 'Sinônimo', type: 'Tipo', schema: 'Esquema', user: 'Usuário', role: 'Função', login: 'Logon', database: 'Banco de Dados', job: 'Trabalho', index: 'Índice', key: 'Chave', constraint: 'Restrição', statistic: 'Estatística' };
+const TYPE_LABEL = { table: 'Tabela', view: 'Exibição', procedure: 'Procedimento', function: 'Função', trigger: 'Gatilho', sequence: 'Sequência', synonym: 'Sinônimo', type: 'Tipo', schema: 'Esquema', user: 'Usuário', role: 'Função', login: 'Logon', database: 'Banco de Dados', job: 'Trabalho', index: 'Índice', key: 'Chave', constraint: 'Restrição', statistic: 'Estatística', 'message-type': 'Tipo de Mensagem', contract: 'Contrato', queue: 'Fila', service: 'Serviço', assembly: 'Assembly' };
 
 /** target: window (nova consulta) | file | clipboard | agent (não suportado). */
 export async function scriptAs(server, db, obj, action, target = 'window') {

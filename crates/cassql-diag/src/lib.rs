@@ -331,9 +331,7 @@ impl DiagnosticsRegistry {
             if let Some(r) = guard.requests.get_mut(&(session_id, request_id)) {
                 r.wait_type = wait_type;
                 r.blocking_session_id = blocking_session_id;
-                if r.wait_type.is_some() {
-                    r.status = "suspended".to_string();
-                }
+                r.status = if r.wait_type.is_some() { "suspended" } else { "running" }.to_string();
             }
         }
     }

@@ -2371,6 +2371,24 @@ fn rollback_de_ddl_com_catalogo_preso_nao_perde_linhas() {
     }
 }
 
+#[test]
+#[cfg(windows)]
+fn rollback_de_create_queue_com_catalogo_preso_segue() {
+    const FILA: &str = "SELECT COUNT(*) FROM sys.service_queues WHERE name = 'q'";
+    let mut b = Banco::novo("fila_volta", 256, "CREATE TABLE t(id int NOT NULL PRIMARY KEY); INSERT t VALUES (1); CHECKPOINT");
+    let mut a = b.engine.new_session();
+    b.run(&mut a, "BEGIN TRAN; CREATE QUEUE q");
+    assert_eq!(Banco::abrir(b.copia(), 256).ver(FILA), "0", "queda antes do ROLLBACK");
+    let preso = prender(&b, "catalog.json");
+    b.run(&mut a, "ROLLBACK");
+    drop(preso);
+    assert_eq!(b.ver(FILA), "0");
+    b.run(&mut a, "INSERT t VALUES (2)");
+    b.engine.close_session(&mut a);
+    confere_queda_e_parada(&mut b, FILA, "0");
+    confere_queda_e_parada(&mut b, "SELECT id FROM t ORDER BY id", "1;2");
+}
+
 /// COR-67: ROLLBACK que parou no meio não é confirmado na segunda tentativa nem no fim da sessão.
 #[test]
 #[cfg(windows)]

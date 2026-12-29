@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AllowMissingPrunePackageData>true</AllowMissingPrunePackageData>
+    <!-- Só o Exemplo.cs: a subpasta net48 tem projeto e obj próprios. -->
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Exemplo.cs" />
+    <!-- Atributos e SqlContext vêm da mesma System.Data que o auxiliar carrega. -->
+    <ProjectReference Include="../System.Data/System.Data.csproj" ReferenceOutputAssembly="false" OutputItemType="SystemDataDoAuxiliar" />
+  </ItemGroup>
+  <!-- A fachada System.Data do .NET tem o mesmo nome e venceria o conflito. -->
+  <Target Name="UsarSystemDataDoAuxiliar" BeforeTargets="CoreCompile" DependsOnTargets="ResolveProjectReferences;FindReferenceAssembliesForReferences">
+    <ItemGroup>
+      <ReferencePathWithRefAssemblies Remove="@(ReferencePathWithRefAssemblies)" Condition="'%(Filename)' == 'System.Data'" />
+      <ReferencePathWithRefAssemblies Include="@(SystemDataDoAuxiliar)" />
+    </ItemGroup>
+  </Target>
+</Project>

@@ -53,6 +53,7 @@ pub const TYPE_BIGCHAR: u8 = 0xAF;
 pub const TYPE_NVARCHAR: u8 = 0xE7;
 pub const TYPE_NCHAR: u8 = 0xEF;
 pub const TYPE_XML: u8 = 0xF1;
+pub const TYPE_UDT: u8 = 0xF0;
 /// SQL Server 2025 native types (need FeatureExt JSONSUPPORT / VECTORSUPPORT acknowledged).
 pub const TYPE_JSON: u8 = 0xF4;
 pub const TYPE_VECTOR: u8 = 0xF5;
@@ -134,7 +135,7 @@ pub fn decode_cp1252(bytes: &[u8]) -> String {
         .collect()
 }
 
-fn push_b_varchar(buf: &mut Vec<u8>, s: &str) {
+pub(crate) fn push_b_varchar(buf: &mut Vec<u8>, s: &str) {
     let chars: Vec<u16> = s.encode_utf16().take(255).collect();
     buf.push(chars.len() as u8);
     for ch in chars {
@@ -359,6 +360,14 @@ fn is_plp_type(sql_type: &SqlType) -> bool {
 /// Encode MS-TDS `TYPE_INFO` bytes for a given `SqlType`.
 pub fn encode_type_info(buf: &mut Vec<u8>, sql_type: &SqlType) {
     match sql_type {
+        SqlType::ClrUdt(ty) => {
+            buf.push(TYPE_UDT);
+            buf.extend_from_slice(&u16::try_from(ty.maximum).unwrap_or(u16::MAX).to_le_bytes());
+            push_b_varchar(buf, &ty.database);
+            push_b_varchar(buf, &ty.schema);
+            push_b_varchar(buf, &ty.name);
+            push_us_varchar(buf, &ty.assembly_qualified_name);
+        }
         SqlType::Bit => {
             buf.push(TYPE_BITN);
             buf.push(1);
@@ -677,7 +686,7 @@ pub fn encode_typed_value(buf: &mut Vec<u8>, sql_type: &SqlType, value: &SqlValu
             | SqlType::RowVersion => {
                 buf.extend_from_slice(&0xFFFFu16.to_le_bytes());
             }
-            SqlType::Xml | SqlType::Json => encode_plp_null(buf),
+            SqlType::Xml | SqlType::Json | SqlType::ClrUdt(_) => encode_plp_null(buf),
             SqlType::Vector { .. } => buf.extend_from_slice(&0xFFFFu16.to_le_bytes()),
             SqlType::SqlVariant => buf.extend_from_slice(&0u32.to_le_bytes()),
             SqlType::VarChar { .. } | SqlType::NVarChar { .. } | SqlType::VarBinary { .. } => {
@@ -696,6 +705,10 @@ pub fn encode_typed_value(buf: &mut Vec<u8>, sql_type: &SqlType, value: &SqlValu
     }
 
     match sql_type {
+        SqlType::ClrUdt(_) => {
+            if let SqlValue::Bytes(bytes) = value { encode_plp_bytes(buf, bytes); }
+            else { encode_plp_null(buf); }
+        }
         SqlType::Bit => {
             let b = match value {
                 SqlValue::Bool(v) => *v,

@@ -57,6 +57,20 @@ pub(crate) fn exec_attach(
         return Err(sql_err(1801, format!("Database '{}' already exists. Choose a different database name.", name)));
     }
 
+    if Path::new(primary).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("bak")) {
+        crate::ledger::local_only()?;
+        if data_files.len() != 1 || !containers.is_empty() {
+            return Err(sql_err(40517, "ATTACH de cópia nativa requer um único arquivo .bak.".into()));
+        }
+        let headers = cassql_backup::restore_headeronly(Path::new(primary))?;
+        if !headers.first().is_some_and(|header| header.source_format == cassql_backup::engine::BackupSourceFormat::CasSqlMtf
+            && header.backup_kind == "D")
+        {
+            return Err(sql_err(40517, "ATTACH de cópia nativa requer um backup completo do casSQL.".into()));
+        }
+        return crate::exec_restore(engine, session, cassql_sql_parser::RestoreKind::Database, Some(name), primary, &[], out);
+    }
+
     let mut reader = MdfReader::open(&data_files)?;
     tracing::info!(
         db = name,
@@ -67,6 +81,10 @@ pub(crate) fn exec_attach(
         "attach: opened data file"
     );
     let summary = import_new_database(engine, session, &mut reader, name)?;
+    {
+        let mut cat = engine.catalog.lock().unwrap();
+        cassql_catalog::restore_broker(&mut cat, name, cassql_catalog::BrokerDatabaseOption::Disable)?;
+    }
     out.rows_affected = summary.rows as usize;
     let skipped: String = containers.iter().map(|c| format!(" Folder '{c}' (FILESTREAM or memory-optimized data) was not imported.")).collect();
     // sent as an informational message: what was not imported must reach the person attaching
@@ -78,6 +96,7 @@ pub(crate) fn exec_attach(
         summary.details(),
         skipped
     ));
+    out.push_info("O ATTACH de .mdf não importa filas, serviços nem conversas do Service Broker.".into());
     Ok(())
 }
 
@@ -135,10 +154,17 @@ pub(crate) fn exec_restore_ms(
         None => name.clone(),
     };
     let summary = import_new_database(engine, session, &mut reader, &work)?;
+    {
+        let mut cat = engine.catalog.lock().unwrap();
+        cassql_catalog::restore_broker(&mut cat, &work, opts.broker.unwrap_or_default())?;
+    }
     if let Some(old) = existing {
         let mut cat = engine.catalog.lock().unwrap();
         let in_use = || sql_err(3101, format!("Exclusive access could not be obtained because the database '{}' is in use.", old.name));
-        let free = if crate::has_open_ddl(engine, &old.name) { Err(in_use()) } else { Ok(()) };
+        let free = if crate::database_feature_ddl_in_progress(engine, &old.name) || crate::has_open_ddl(engine, &old.name)
+            || crate::ledger::has_open_changes(&cat, &engine.txn.lock().unwrap(), &old.name) {
+            Err(in_use())
+        } else { Ok(()) };
         if let Err(e) = free.and_then(|()| crate::settle_aborts(engine, &mut cat)).and_then(|()| cat.drop_database(&old.name)) {
             let _ = cat.drop_database(&work);
             return Err(e);
@@ -147,6 +173,7 @@ pub(crate) fn exec_restore_ms(
         let renamed = cat.rename_database(&work, &name).map_err(|e| {
             sql_err(3013, format!("The backup was restored as database '{work}', but renaming it to '{name}' failed: {e}"))
         })?;
+        crate::ledger::after_drop(engine, old.database_id);
         drop(cat);
         let owner = engine.auth.database_owner(&old.name);
         let _ = engine.auth.drop_database_security(&old.name);

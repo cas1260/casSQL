@@ -97,6 +97,12 @@ export async function doTriggerState(sel, enable) {
   await refreshAround(sel);
 }
 
+export async function doQueueState(sel, enable) {
+  await runDdl(sel, S.queueStateSql(sel, enable));
+  toast(`Fila ${sel.name} ${enable ? 'habilitada' : 'desabilitada'}.`, 'ok');
+  await refreshAround(sel);
+}
+
 export async function confirmRun(message, fn, title = 'cas Management Studio') {
   const r = await confirmBox(message, title, ['Sim', 'Não']);
   if (r !== 'Sim') return;
