@@ -55,7 +55,9 @@ fn decimal_calculado_ida_e_volta_no_fio() {
     for q in casos {
         let r = eng.execute(q).unwrap();
         let t = &r.typed_columns[1].sql_type;
-        assert!(matches!(t, SqlType::Decimal { precision: 38, .. }), "{q}: {t:?}");
+        // `d * 1000` e a união têm o tipo da expressão, como no SQL Server 2025; os agregados têm precisão 38.
+        let esperada = if q.contains("* 1000") { 23 } else if q.contains("UNION") { 18 } else { 38 };
+        assert!(matches!(t, SqlType::Decimal { precision, .. } if *precision == esperada), "{q}: {t:?}");
         // como era antes: precisão mínima da 1ª linha não nula
         let antigo = r.typed_rows.iter().find(|row| !row[1].is_null()).map(|row| row[1].sql_type()).unwrap();
         for row in &r.typed_rows {

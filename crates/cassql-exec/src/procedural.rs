@@ -331,7 +331,8 @@ fn exec_statement_with_collation(
                 .get(&key)
                 .cloned()
                 .unwrap_or(SqlValue::Null);
-            let next = apply_assign_op(&cur, *op, &rhs)?;
+            let next = apply_assign_op(&cur, *op, &rhs, || (operand_var_type(&session.variables, &key),
+                crate::eval::operand_type(engine, session, &empty_row, &empty_ctes, value)))?;
             let next = coerce_var_assignment(engine, session, &key, next)?;
             session.variables.insert(key, next);
             Ok(FlowControl::Normal)
@@ -631,7 +632,7 @@ fn exec_statement_with_collation(
             }
             Ok(FlowControl::Normal)
         }
-        Statement::AlterDatabase { name, action } => {
+        Statement::AlterDatabase { name, action, query_store } => {
             // o caminho procedural não passava por `check_stmt`: qualquer login alterava (e deixava OFFLINE) banco alheio,
             // e o 5011 de `sec.rs` nunca saía (R15-C2)
             crate::sec::check_stmt(engine, session, stmt)?;
@@ -641,7 +642,10 @@ fn exec_statement_with_collation(
                     message: "ALTER DATABASE statement not allowed within multi-statement transaction.".into(),
                 });
             }
-            exec_alter_database_w3(engine, session, name, action, out)?;
+            match query_store {
+                Some(change) => crate::query_store::alter(engine, session, name, action, change, out)?,
+                None => exec_alter_database_w3(engine, session, name, action, out)?,
+            }
             Ok(FlowControl::Normal)
         }
         Statement::DropDatabase { names, .. } => {
@@ -2122,6 +2126,9 @@ fn call_procedure(
     if let Some(result) = crate::ledger::system_proc(engine, session, &cleaned, &short_lower, params) {
         return result;
     }
+    if let Some(result) = crate::query_store::system_proc(engine, session, &cleaned, &short_lower, params) {
+        return result;
+    }
 
     // SEC: procedures de sistema de seguranca (sp_addsrvrolemember, sp_password, sp_helpuser...)
     if let Some(r) = crate::sec::system_proc(engine, session, &short_lower, params) {
@@ -2253,27 +2260,8 @@ fn call_procedure(
         )),
         "sp_special_columns" => return exec_sp_special_columns(engine, session, params),
         "sp_table_privileges" => return exec_sp_table_privileges(engine, session, params),
-        "sp_enumerrorlogs" => {
-            return Ok(w3_result(
-                vec![int_col("Archive #"), varchar_col("Date", 24), int_col("Log File Size (Byte)")],
-                vec![vec![SqlValue::I32(0), SqlValue::String(cassql_core::det::now_local().format("%m/%d/%Y %H:%M:%S").to_string()), SqlValue::I32(0)]],
-            ))
-        }
-        "sp_readerrorlog" | "xp_readerrorlog" => {
-            // securityadmin, VIEW ANY ERROR LOG ou VIEW SERVER STATE (Learn, sp_readerrorlog, Permissions); antes qualquer login lia o log
-            crate::sec::check_read_error_log(engine, session)?;
-            return Ok(w3_result(
-                vec![
-                    TypedColumn { name: "LogDate".into(), sql_type: SqlType::DateTime, nullable: true },
-                    varchar_col("ProcessInfo", 64),
-                    varchar_col("Text", 4000),
-                ],
-                vec![vec![
-                    SqlValue::datetime_micros(cassql_core::det::now_utc().timestamp_micros()),
-                    SqlValue::String("Server".into()),
-                    SqlValue::String("casSQL is ready for client connections.".into()),
-                ]],
-            ))
+        "sp_enumerrorlogs" | "sp_readerrorlog" | "xp_readerrorlog" | "sp_cycle_errorlog" | "sp_cycle_agent_errorlog" => {
+            return exec_error_log(engine, session, &short_lower, params)
         }
         // ponytail: mensagens do usuário não são guardadas (RAISERROR com msg_id ainda não consulta sys.messages).
         // RT2: mensagens de usuario (50001+) guardadas em memoria para RAISERROR(<numero>, ...).
@@ -2994,6 +2982,21 @@ pub(crate) fn note_var_type(vars: &mut HashMap<String, SqlValue>, name: &str, ty
     }
 }
 
+/// `param:@nome`: tipo numérico do parâmetro de função, só para a divisão. O `decl:` mudaria também o `SET` do parâmetro.
+fn note_param_type(vars: &mut HashMap<String, SqlValue>, name: &str, ty: &SqlType) {
+    if !cassql_core::det::is_active() && crate::eval::exact_sql_type(ty).is_some() {
+        vars.insert(format!("param:{}", name.to_ascii_lowercase()), SqlValue::String(crate::eval::sql_type_to_string(ty)));
+    }
+}
+
+/// Tipo da variável ou do parâmetro num lado de divisão.
+pub(crate) fn operand_var_type(vars: &HashMap<String, SqlValue>, name: &str) -> Option<SqlType> {
+    exact_var_type(vars, name).or_else(|| match vars.get(&format!("param:{}", name.to_ascii_lowercase())) {
+        Some(SqlValue::String(t)) => Some(parse_sql_type_str(t)),
+        _ => None,
+    })
+}
+
 pub(crate) fn note_clr_type(vars: &mut HashMap<String, SqlValue>, name: &str, ty: &cassql_types::ClrUdtType) -> CasResult<()> {
     let name = name.to_ascii_lowercase();
     vars.remove(&format!("decl:{name}"));
@@ -3032,6 +3035,13 @@ fn coerce_unicode_assignment(vars: &HashMap<String, SqlValue>, key: &str, value:
 
 pub(crate) fn coerce_var_assignment(engine: &Engine, session: &SessionState, key: &str, value: SqlValue) -> CasResult<SqlValue> {
     if value.is_null() || cassql_core::det::is_active() && !cassql_core::det::is_raft_sql_v2() { return Ok(value); }
+    // O inteiro que já é do tipo declarado não muda na conversão.
+    if let (SqlValue::I8(_) | SqlValue::I16(_) | SqlValue::I32(_) | SqlValue::I64(_), Some(SqlValue::String(ty))) =
+        (&value, session.variables.get(&format!("decl:{key}"))) {
+        if matches!((&value, ty.as_str()), (SqlValue::I8(_), "tinyint") | (SqlValue::I16(_), "smallint") | (SqlValue::I32(_), "int") | (SqlValue::I64(_), "bigint")) {
+            return Ok(value);
+        }
+    }
     if let Some(ty) = clr_var_type(&session.variables, key) {
         crate::clr::coerce_udt(engine, session, &ty, value)
     } else if let Some(ty @ (SqlType::Char { .. } | SqlType::VarChar { .. })) = exact_var_type(&session.variables, key) {
@@ -3043,6 +3053,9 @@ pub(crate) fn coerce_var_assignment(engine: &Engine, session: &SessionState, key
 
 pub(super) fn check_binary_var_assignment(session: &SessionState, key: &str, source: impl FnOnce() -> crate::eval::UnicodeText) -> CasResult<()> {
     if cassql_core::det::is_active() && !cassql_core::det::is_raft_sql_v2() { return Ok(()); }
+    if let Some(SqlValue::String(ty)) = session.variables.get(&format!("decl:{key}")) {
+        if !["binary", "varbinary", "image"].iter().any(|binary| ty.starts_with(binary)) { return Ok(()); }
+    }
     let target = match exact_var_type(&session.variables, key) {
         Some(SqlType::Binary { .. }) => "binary",
         Some(SqlType::VarBinary { .. }) => "varbinary",
@@ -4046,6 +4059,88 @@ fn w3_result(columns: Vec<TypedColumn>, rows: Vec<Vec<SqlValue>>) -> ExecResult 
     out
 }
 
+/// Logs de erros do servidor (tipo 1) e do Agent (tipo 2). Colunas, filtros e erros medidos no SQL Server 2025.
+fn exec_error_log(engine: &Engine, session: &SessionState, name: &str, params: &[(Option<String>, SqlValue, bool)]) -> CasResult<ExecResult> {
+    use cassql_core::error_log::{Level, AGENT, SERVER};
+    if cassql_core::det::is_active() {
+        return Err(CasError::Sql { number: 40510, message: format!("{name} não é suportado em comando replicado do Raft.") });
+    }
+    match name {
+        "sp_cycle_errorlog" => crate::sec::check_cycle_error_log(engine, session)?,
+        "sp_cycle_agent_errorlog" => crate::sec::check_agent(engine, session, "EXECUTE", name)?,
+        _ => crate::sec::check_read_error_log(engine, session, name)?,
+    }
+    let limit = match name { "sp_enumerrorlogs" => 1, "sp_readerrorlog" => 4, "xp_readerrorlog" => usize::MAX, _ => 0 };
+    if params.len() > limit {
+        return Err(CasError::Sql { number: 8144, message: format!("Procedure or function {name} has too many arguments specified.") });
+    }
+    let failure = |message: String| CasError::Sql { number: 22004, message };
+    let invalid = |what: &str| failure(format!("Error executing extended stored procedure: {what}"));
+    if name.starts_with("sp_cycle") {
+        let (log, level, first) = if name == "sp_cycle_errorlog" {
+            (&SERVER, Level::Info, "The error log has been reinitialized. See the previous log for older entries.")
+        } else { (&AGENT, Level::Warning, "Errorlog has been reinitialized. See previous log for older entries.") };
+        log.cycle(level, first)?;
+        let mut out = ExecResult { return_status: Some(0), ..Default::default() };
+        if name == "sp_cycle_errorlog" {
+            out.info_messages.push("DBCC execution completed. If DBCC printed error messages, contact your system administrator.".into());
+        }
+        return Ok(out);
+    }
+
+    // Procedure estendida recebe por posição, qualquer que seja o nome dado.
+    let extended = name.starts_with("xp_");
+    if let Some(unknown) = params.iter().filter(|_| !extended).filter_map(|(n, ..)| n.as_deref())
+        .find(|n| !(1..=limit).any(|i| n.trim_start_matches('@').eq_ignore_ascii_case(&format!("p{i}")))) {
+        return Err(CasError::Sql { number: 8145, message: format!("{unknown} is not a parameter for procedure {name}.") });
+    }
+    let arg = |pos: usize| {
+        let named = params.iter().find(|(n, ..)| !extended && n.as_deref().is_some_and(|n| n.trim_start_matches('@').eq_ignore_ascii_case(&format!("p{}", pos + 1))));
+        named.or_else(|| params.get(pos).filter(|(n, ..)| extended || n.is_none())).map(|(_, value, _)| value)
+    };
+    let int = |pos: usize, default: i64| match arg(pos) {
+        None => Ok(default),
+        Some(SqlValue::Null) if !extended => Ok(default),
+        Some(value @ (SqlValue::I8(_) | SqlValue::I16(_) | SqlValue::I32(_) | SqlValue::I64(_))) => value.to_i64(),
+        Some(_) => Err(invalid("Invalid Parameter Type")),
+    };
+    let nvarchar = |name: &str, max| TypedColumn { name: name.into(), sql_type: SqlType::NVarChar { max: Some(max) }, nullable: true };
+    if name == "sp_enumerrorlogs" {
+        let log = match int(0, 1)? { 1 => &SERVER, 2 => &AGENT, _ => return Err(invalid("Invalid Parameter Type")) };
+        let rows = log.files().into_iter().map(|(number, date, size)| vec![SqlValue::I32(number as i32),
+            SqlValue::String(date.format("%m/%d/%Y  %H:%M").to_string()), SqlValue::I32(size.min(i32::MAX as u64) as i32)]).collect();
+        return Ok(w3_result(vec![int_col("Archive #"), nvarchar("Date", 259), int_col("Log File Size (Byte)")], rows));
+    }
+
+    let number = int(0, 0)?.max(0);
+    let (log, agent) = match int(1, 1)? { 1 => (&SERVER, false), 2 => (&AGENT, true), _ => return Err(invalid("Invalid Parameter")) };
+    let text = |pos: usize| arg(pos).filter(|value| !value.is_null()).map(|value| value.to_string_repr().to_lowercase()).unwrap_or_default();
+    let filters = [text(2), text(3)];
+    let date = |pos: usize| match arg(pos) {
+        None | Some(SqlValue::Null) => Ok(None),
+        Some(value) => cassql_types::implicit_convert(value, &SqlType::DateTime).map(|value| match value { SqlValue::DateTime(ticks) => Some(ticks), _ => None }),
+    };
+    let (from, to) = (date(4)?, date(5)?);
+    let newest_first = match text(6).as_str() { "" | "asc" => false, "desc" => true, _ => return Err(failure("Invalid parameter value.".into())) };
+    let mut rows = Vec::new();
+    log.read(u32::try_from(number).unwrap_or(u32::MAX), |entry| {
+        let date = SqlValue::datetime_micros(entry.date.and_utc().timestamp_micros());
+        // Na precisão do `datetime` devolvido, para o período incluir a hora que a tela mostra.
+        let date = cassql_types::implicit_convert(&date, &SqlType::DateTime).unwrap_or(date);
+        let outside = matches!(date, SqlValue::DateTime(ticks) if from.is_some_and(|from| ticks < from) || to.is_some_and(|to| ticks > to));
+        let message = match entry.level { Level::Error if !agent => format!("ERROR: {}", entry.text), Level::Warning if !agent => format!("WARN: {}", entry.text), _ => entry.text };
+        let lower = message.to_lowercase();
+        if outside || !filters.iter().all(|filter| lower.contains(filter.as_str())) { return; }
+        let origin = if agent { SqlValue::I32(entry.level as i32) } else { SqlValue::String(entry.source) };
+        rows.push(vec![date, origin, SqlValue::String(message.chars().scan(0, |units, c| { *units += c.len_utf16(); (*units <= 3999).then_some(c) }).collect())]);
+    }).map_err(|error| if error.kind() == std::io::ErrorKind::NotFound {
+        failure("xp_readerrorlog() returned error 2, 'The system cannot find the file specified.'".into())
+    } else { error.into() })?;
+    if newest_first { rows.reverse(); }
+    let origin = if agent { int_col("ErrorLevel") } else { nvarchar("ProcessInfo", 12) };
+    Ok(w3_result(vec![TypedColumn { name: "LogDate".into(), sql_type: SqlType::DateTime, nullable: true }, origin, nvarchar("Text", 3999)], rows))
+}
+
 fn exec_xp_dirtree(params: &[(Option<String>, SqlValue, bool)]) -> CasResult<ExecResult> {
     let root = params.first().map(|(_, v, _)| v.to_string_repr()).unwrap_or_default();
     let max_depth = params.get(1).and_then(|(_, v, _)| v.to_i64().ok()).unwrap_or(0);
@@ -5026,6 +5121,7 @@ pub fn exec_scalar_udf(
         {
             note_var_type(&mut local_vars, &pdef.name, &ptype);
         }
+        note_param_type(&mut local_vars, &pdef.name, &ptype);
         local_vars.insert(pdef.name.to_ascii_lowercase(), coerced);
     }
 
@@ -5042,7 +5138,9 @@ pub fn exec_scalar_udf(
     let set_scope = session.set_scope_save(); // RT2
     let results = session.results;
     session.function_depth += 1;
+    let outer_scope = session.enter_function_temp_scope();
     let flow_res = exec_statements(engine, session, &body_stmts, Some(&udf.body_sql), &mut out);
+    session.leave_function_temp_scope(outer_scope);
     session.function_depth -= 1;
     session.results = results; // a saída da função é descartada
     session.set_scope_end(engine, set_scope, flow_res.is_err()); // RT2
@@ -5099,6 +5197,7 @@ pub fn exec_table_udf(
         if matches!(ptype, SqlType::NChar { .. } | SqlType::NVarChar { .. }) {
             note_var_type(&mut local_vars, &pdef.name, &ptype);
         }
+        note_param_type(&mut local_vars, &pdef.name, &ptype);
         local_vars.insert(pdef.name.to_ascii_lowercase(), coerced);
     }
 
@@ -5108,6 +5207,7 @@ pub fn exec_table_udf(
     session.strict_depth += 1;
 
     session.function_depth += 1;
+    let outer_scope = session.enter_function_temp_scope();
     let result = (|| match udf.kind {
         FunctionKind::InlineTable => {
             // Expect `RETURN (SELECT ...)` or `SELECT ...`
@@ -5184,6 +5284,7 @@ pub fn exec_table_udf(
         }),
     })();
 
+    session.leave_function_temp_scope(outer_scope);
     session.function_depth -= 1;
     session.strict_depth -= 1;
     session.proc_depth -= 1;
@@ -5997,6 +6098,58 @@ mod w3_tests {
     }
 
     #[test]
+    fn log_de_erros_real_do_servidor_e_do_agent() {
+        use cassql_core::error_log::{AGENT, SERVER};
+        let dir = std::env::temp_dir().join(format!("cassql_exec_log_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // O único teste deste executável que abre os logs, que são do processo inteiro.
+        std::fs::write(dir.join("cassql.log"), "2026-12-29T04:17:31.370000Z  INFO cassql: Pronto para conexões 100%\n\
+            2026-12-29T05:17:31.370000Z  WARN cassql_net::server: TDS login authentication failed login=ana\n").unwrap();
+        SERVER.open(&dir).unwrap();
+        AGENT.open(&dir).unwrap();
+        let mut e = Engine::open(dir.join("dados")).unwrap();
+        let rows = |e: &mut Engine, sql: &str| e.execute(sql).unwrap_or_else(|x| panic!("{sql}: {x}")).rows;
+        let erro = |e: &mut Engine, sql: &str| crate::classify_error(&e.execute(sql).unwrap_err()).0;
+
+        let todos = rows(&mut e, "EXEC xp_readerrorlog");
+        assert_eq!(todos.iter().map(|r| (r[1].as_str(), r[2].as_str())).collect::<Vec<_>>(),
+            [("Server", "Pronto para conexões 100%"), ("Logon", "WARN: TDS login authentication failed login=ana")]);
+        for (sql, quantas) in [("EXEC xp_readerrorlog 0, 1, N'pronto'", 1), ("EXEC xp_readerrorlog 0, 1, N'LOGIN', N'ana'", 1), ("EXEC xp_readerrorlog 0, 1, N'login', N'pronto'", 0),
+            ("EXEC xp_readerrorlog 0, 1, N'Pron%'", 0), ("EXEC xp_readerrorlog 0, 1, N'0%'", 1), ("EXEC xp_readerrorlog -1", 2), ("EXEC sp_readerrorlog @p3 = N'pronto'", 1),
+            ("EXEC xp_readerrorlog 0, 1, NULL, NULL, '20200101', '20300101'", 2), ("EXEC xp_readerrorlog 0, 1, NULL, NULL, '20300101', '20310101', N'asc'", 0)] {
+            assert_eq!(rows(&mut e, sql).len(), quantas, "{sql}");
+        }
+        assert_eq!(rows(&mut e, "EXEC xp_readerrorlog 0, 1, NULL, NULL, NULL, NULL, N'desc'")[0][1], "Logon");
+        for sql in ["EXEC xp_readerrorlog 9", "EXEC xp_readerrorlog 0, 3", "EXEC xp_readerrorlog NULL", "EXEC xp_readerrorlog N'abc'", "EXEC xp_readerrorlog 0, 1, NULL, NULL, NULL, NULL, N'xx'", "EXEC sp_enumerrorlogs 3"] {
+            assert_eq!(erro(&mut e, sql), 22004, "{sql}");
+        }
+        assert_eq!(erro(&mut e, "EXEC sp_readerrorlog 0, 1, NULL, NULL, NULL"), 8144);
+        assert_eq!(erro(&mut e, "EXEC sp_readerrorlog @outro = 1"), 8145);
+        for (sql, nivel) in [("EXEC xp_readerrorlog NULL", 12), ("EXEC xp_readerrorlog 0, 3", 15), ("EXEC xp_readerrorlog 9", 16)] {
+            assert_eq!(crate::classify_error(&e.execute(sql).unwrap_err()).2, nivel, "{sql}");
+        }
+        assert_eq!(rows(&mut e, "SELECT SERVERPROPERTY('ErrorLogFileName')")[0][0], SERVER.path().unwrap().display().to_string());
+
+        // Trabalho com êxito e com falha: início e fim no log do Agent, sem o texto do comando nem do erro.
+        for (nome, comando) in [("bom", "SELECT 1"), ("ruim", "RAISERROR(''Segredo123'', 16, 1)")] {
+            e.execute(&format!("EXEC msdb.dbo.sp_add_job @job_name = N'{nome}'; EXEC msdb.dbo.sp_add_jobstep @job_name = N'{nome}', @step_name = N'p', @command = N'{comando}'; \
+                EXEC msdb.dbo.sp_start_job N'{nome}'")).unwrap();
+        }
+        let agent = rows(&mut e, "EXEC xp_readerrorlog 0, 2");
+        let achou = |nivel: &str, texto: &str| agent.iter().any(|r| r[1] == nivel && r[2].contains(texto));
+        assert!(achou("3", "'bom' iniciado") && achou("3", "'bom' terminou") && achou("3", "'ruim' iniciado") && achou("1", "'ruim': o passo 1 falhou") && achou("1", "'ruim' falhou"), "{agent:?}");
+        assert!(!format!("{agent:?}").contains("Segredo123"));
+
+        e.execute("EXEC sp_cycle_errorlog; EXEC msdb.dbo.sp_cycle_agent_errorlog").unwrap();
+        for (tipo, arquivado) in [(1, 2), (2, agent.len())] {
+            assert_eq!(rows(&mut e, &format!("EXEC sp_enumerrorlogs {tipo}")).iter().map(|r| r[0].as_str()).collect::<Vec<_>>(), ["0", "1"]);
+            assert_eq!(rows(&mut e, &format!("EXEC xp_readerrorlog 1, {tipo}")).len(), arquivado);
+            assert!(rows(&mut e, &format!("EXEC xp_readerrorlog 0, {tipo}"))[0][2].contains("reinitialized"));
+        }
+        assert_eq!(rows(&mut e, "CREATE TABLE #l(d datetime, p nvarchar(64), t nvarchar(4000)); INSERT #l EXEC xp_readerrorlog 1, 1; SELECT COUNT(*) FROM #l"), [["2"]]);
+    }
+
+    #[test]
     fn sp_databases_and_spaceused_and_configure() {
         let mut e = eng("sp");
         assert!(e.execute("EXEC sp_databases").unwrap().rows.iter().any(|r| r[0] == "master"));
@@ -6300,6 +6453,7 @@ fn agt_run_job(engine: &Engine, job_id: uuid::Uuid, caller: &SessionState) -> Ca
         let a = engine.agent.lock().map_err(|_| CasError::Storage("agent lock poisoned".into()))?;
         a.get_job(job_id).cloned().ok_or_else(|| CasError::NotFound(format!("job {}", job_id)))?
     };
+    cassql_agent::log_job_start(&job.name, &caller.login_name);
     let entries = cassql_agent::execute_job(&job, &format!("User {}", caller.login_name), |db, cmd| {
         crate::sec::check_agent_owner(engine, &job.owner)?;
         let mut sess = engine.new_session();
@@ -6332,6 +6486,7 @@ fn agt_run_job(engine: &Engine, job_id: uuid::Uuid, caller: &SessionState) -> Ca
         engine.close_session(&mut sess);
         res
     }, || crate::ensure_not_killed(engine, caller).is_err());
+    cassql_agent::log_job_end(&job.name, &entries);
     let mut a = engine.agent.lock().map_err(|_| CasError::Storage("agent lock poisoned".into()))?;
     a.record_run(job_id, entries)
 }

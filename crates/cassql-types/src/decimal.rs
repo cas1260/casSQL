@@ -641,8 +641,23 @@ impl SqlDecimal {
             }
         }
         let target_p = (res_p as u8).clamp(1, MAX_PRECISION);
-        let target_s = res_s as u8;
+        self.div_to(rhs, target_p, res_s as u8, U256::div_round_half_up_u128)
+    }
 
+    /// Divisão com a precisão e a escala declaradas dos operandos; como o SQL Server, corta as casas que sobram.
+    pub fn checked_div_as(&self, rhs: &Self, (p1, s1): (u8, u8), (p2, s2): (u8, u8)) -> CasResult<Self> {
+        if rhs.value == 0 {
+            return Err(divide_by_zero_error());
+        }
+        let [p1, s1, p2, s2] = [p1, s1, p2, s2].map(u16::from);
+        let integral = p1 - s1 + s2;
+        let scale = (s1 + p2 + 1).max(6).min(38_u16.saturating_sub(integral).max(6));
+        self.div_to(rhs, (integral + scale).min(38) as u8, scale as u8, |num, den| Some(num.div_rem_u128(den).0))
+    }
+
+    fn div_to(&self, rhs: &Self, target_p: u8, target_s: u8, div: impl Fn(U256, u128) -> Option<U256>) -> CasResult<Self> {
+        let s1 = self.scale;
+        let s2 = rhs.scale;
         let neg = (self.value < 0) ^ (rhs.value < 0);
         let num_abs = self.value.unsigned_abs();
         let den_abs = rhs.value.unsigned_abs();
@@ -653,15 +668,13 @@ impl SqlDecimal {
 
         let quotient = if scale_exp >= 0 {
             let scaled_num = mul_u128_by_pow10_u256(num_abs, scale_exp as u32)?;
-            scaled_num
-                .div_round_half_up_u128(den_abs)
+            div(scaled_num, den_abs)
                 .ok_or_else(|| overflow_error("numeric"))?
         } else {
             let neg_exp = (-scale_exp) as u32;
             let scaled_den = mul_u128_by_pow10_u256(den_abs, neg_exp)?;
             if let Some(d_u128) = scaled_den.to_u128() {
-                U256::from_u128(num_abs)
-                    .div_round_half_up_u128(d_u128)
+                div(U256::from_u128(num_abs), d_u128)
                     .ok_or_else(|| overflow_error("numeric"))?
             } else {
                 // Denominator exceeds u128 while numerator fits in u128 => quotient is 0

@@ -2956,7 +2956,7 @@ fn queue_columns_for_result(queue: &TableMeta) -> (Vec<TypedColumn>, Vec<ColumnB
         name: column.name.clone(), sql_type: parse_sql_type_str(&column.type_name), nullable: column.nullable,
     }).collect();
     let bindings = queue.columns.iter().map(|column| ColumnBinding {
-        table_alias: Some(queue.name.clone()), column_name: column.name.clone(), unicode: crate::eval::unicode_type(&column.type_name), clr_type: None,
+        table_alias: Some(queue.name.clone()), column_name: column.name.clone(), unicode: crate::eval::unicode_type(&column.type_name), exact: crate::eval::exact_type(&column.type_name), clr_type: None,
     }).collect();
     (typed, bindings)
 }
@@ -3060,7 +3060,7 @@ fn receive(engine: &Engine, session: &mut SessionState, command: &BrokerStmt, wa
                         let SelectItem::VarAssign { variable, op, .. } = &columns[index] else { unreachable!() };
                         let ty = variable_type(session, variable)?;
                         let key = variable.to_ascii_lowercase();
-                        let next = apply_assign_op(&session.variables[&key], *op, &value)?;
+                        let next = apply_assign_op(&session.variables[&key], *op, &value, || (Some(ty.clone()), None))?;
                         session.variables.insert(key, implicit_convert(&next, &ty)?);
                     } else {
                         projected.push(value);

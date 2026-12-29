@@ -2,9 +2,10 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
+use cassql_core::error_log::{self, ErrorLog};
 use cassql_core::{CasError, CasResult, ServerConfig};
 use cassql_exec::Engine;
 use cassql_net::{TdsServer, TdsServerConfig};
@@ -159,61 +160,46 @@ fn parse_rust_log_level(raw: Option<&str>) -> LevelFilter {
     chosen.unwrap_or(LevelFilter::INFO)
 }
 
-#[derive(Clone)]
-struct TeeMakeWriter {
-    log_file: Arc<Mutex<std::fs::File>>,
-}
-
-struct TeeWriter {
-    log_file: Arc<Mutex<std::fs::File>>,
-}
+/// Grava no `stderr` e no log de erros, que o `sp_cycle_errorlog` pode trocar durante a execução.
+#[derive(Clone, Copy)]
+struct TeeWriter(&'static ErrorLog);
 
 impl Write for TeeWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let _ = std::io::stderr().write_all(buf);
-        if let Ok(mut f) = self.log_file.lock() {
-            let _ = f.write_all(buf);
-        }
+        self.0.append(buf);
         Ok(buf.len())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
         let _ = std::io::stderr().flush();
-        if let Ok(mut f) = self.log_file.lock() {
-            let _ = f.flush();
-        }
+        self.0.flush();
         Ok(())
     }
 }
 
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for TeeMakeWriter {
-    type Writer = TeeWriter;
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for TeeWriter {
+    type Writer = Self;
 
-    fn make_writer(&'a self) -> Self::Writer {
-        TeeWriter {
-            log_file: Arc::clone(&self.log_file),
-        }
-    }
+    fn make_writer(&'a self) -> Self::Writer { *self }
 }
 
 fn init_logging(log_dir: &Path) -> CasResult<PathBuf> {
     cassql_core::private_fs::create_private_dir(log_dir)?;
-    let log_path = log_dir.join("cassql.log");
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)?;
+    let log_path = error_log::SERVER.open(log_dir)?;
+    let agent = error_log::AGENT.open(log_dir);
     let max_level = parse_rust_log_level(std::env::var("RUST_LOG").ok().as_deref());
-    let writer = TeeMakeWriter {
-        log_file: Arc::new(Mutex::new(file)),
-    };
     let _ = tracing_subscriber::fmt()
         .with_max_level(max_level)
         .with_target(true)
         .with_ansi(false)
-        .with_writer(writer)
+        .with_writer(TeeWriter(&error_log::SERVER))
         .compact()
         .try_init();
+    match agent {
+        Ok(path) => error_log::AGENT.write(error_log::Level::Info, &format!("Mensagens do SQL Server Agent gravadas em '{}'.", path.display())),
+        Err(error) => warn!(%error, "O log do SQL Server Agent não abriu; os trabalhos rodam sem ele"),
+    }
     Ok(log_path)
 }
 
@@ -335,6 +321,7 @@ async fn run_agent_scheduler(engine: Arc<Engine>, mut shutdown_rx: watch::Receiv
                             .get_job(job.job_id) != Some(&job) {
                             continue;
                         }
+                        cassql_agent::log_job_start(&job.name, "agendamento");
                         // Na parada, o passo seguinte não começa e a pausa entre tentativas acaba.
                         let steps = cassql_agent::AgentManager::execute_steps(&job, |db, cmd| {
                             // Em variável: dentro da expressão, o empréstimo duraria o passo inteiro e prenderia o aviso de parada.
@@ -356,6 +343,7 @@ async fn run_agent_scheduler(engine: Arc<Engine>, mut shutdown_rx: watch::Receiv
                             }
                         });
                         count += entries.len();
+                        cassql_agent::log_job_end(&job.name, &entries);
                         eng.agent.lock().map_err(|_| CasError::Storage("agent lock poisoned".into()))?
                             .finish_scheduled_job(&job, now, entries)?;
                     }
@@ -1183,15 +1171,9 @@ mod tests {
     fn test_tee_writer_writes_to_log_file() {
         let dir = std::env::temp_dir().join(format!("cassql_srv_log_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let log_path = dir.join("cassql.log");
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)
-            .unwrap();
-        let maker = TeeMakeWriter {
-            log_file: Arc::new(Mutex::new(file)),
-        };
+        static LOG: ErrorLog = ErrorLog::new("cassql.log");
+        let log_path = LOG.open(&dir).unwrap();
+        let maker = TeeWriter(&LOG);
         {
             use tracing_subscriber::fmt::MakeWriter;
             let mut w = maker.make_writer();

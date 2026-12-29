@@ -522,3 +522,159 @@ fn coluna_calculada_em_ledger_nao_corta_o_valor() {
         assert_eq!(eng.execute(&format!("SELECT c FROM loja.dbo.l{i}")).unwrap().rows[0][0].trim_end(), valor, "{expr}");
     }
 }
+
+/// Valores medidos no SQL Server 2025 (17.0.4025.3).
+#[test]
+fn divisao_de_decimal_com_inteiro_usa_a_precisao_do_tipo() {
+    let tmp = TempDir::new("divisao_inteiro");
+    let mut eng = Engine::open(tmp.0.clone()).unwrap();
+    eng.execute("CREATE TABLE dbo.t(d decimal(12,2), g decimal(38,10), h decimal(38,0), e decimal(5,4), ti tinyint, si smallint, i int, bi bigint); \
+        INSERT dbo.t VALUES(1,1,1,1,3,3,3,3)").unwrap();
+    let casos = [
+        ("d/ti", "0.333333"), ("d/si", "0.33333333"), ("d/i", "0.3333333333333"), ("d/bi", "0.3333333333333333333333"),
+        ("ti/d", "3.0000000000000"), ("si/d", "3.0000000000000"), ("i/d", "3.0000000000000"), ("bi/d", "3.0000000000000"),
+        ("g/i", "0.3333333333"), ("g/bi", "0.3333333333"), ("i/g", "3.000000000000000000"), ("bi/g", "3.000000000"),
+        ("h/i", "0.333333"), ("bi/h", "3.0000000000000000000"), ("e/i", "0.333333333333333"), ("i/e", "3.000000"),
+        ("d/3", "0.333333"), ("d/300", "0.003333"), ("d/3000000000", "0.0000000003333"), ("d/-3", "-0.333333"), ("3/d", "3.0000000000000"),
+        ("d/(1+2)", "0.3333333333333"), ("i/3.0", "1.000000"), ("3.0/i", "1.000000000000"), ("3.0/bi", "1.000000000000000000000"),
+        ("2/3.0", "0.666666"), ("-2/3.0", "-0.666666"), ("2.0/3", "0.666666"), ("2/0.1234567", "16.20001182"), ("0.0/3", "0.000000"),
+        ("CAST(2 AS decimal(12,2))/CAST(3 AS int)", "0.6666666666666"), ("CAST(2 AS int)/CAST(3 AS decimal(12,2))", "0.6666666666666"),
+        ("CAST(2 AS bigint)/CAST(3 AS decimal(38,30))", "0.666666"), ("CAST(200 AS tinyint)/CAST(3 AS decimal(5,2))", "66.666666"),
+        ("d/-i", "-0.3333333333333"), ("-d/i", "-0.3333333333333"), ("d/-ti", "-0.33333333"), ("d/ABS(ti)", "0.3333333333333"),
+        ("d/~i", "-0.2500000000000"), ("d/i/i", "0.111111111111100000000000"), ("(d*2)/i", "0.6666666666666"), ("(d+1)/3", "0.666666"),
+        ("i/(d*2)", "1.500000000000000"), ("2/(3.0*100)", "0.0066666"), ("i*1.0/i", "1.000000000000"), ("1.0*i/bi", "1.000000000000000000000"),
+        ("d/NULLIF(i,0)", "0.3333333333333"), ("d/CASE WHEN i=3 THEN 3 ELSE 1 END", "0.3333333333333"), ("d/(SELECT i)", "0.3333333333333"),
+        ("i/COALESCE(e,0)", "3.000000"), ("i/CASE WHEN i=3 THEN e ELSE 0 END", "3.000000"), ("i/IIF(i=3,e,i)", "3.000000000000000"),
+        ("SUM(d)/COUNT(*)", "1.000000"), ("SUM(d)/3", "0.333333"), ("AVG(d)/MAX(i)", "0.333333"), ("MAX(d)/MAX(i)", "0.3333333333333"),
+        ("COUNT(*)/SUM(d)", "1.00000000000000000000000000"), ("d/d", "1.000000000000000"), ("d/e", "1.00000000"), ("2.0/3.0", "0.666666"),
+    ];
+    for (expr, esperado) in casos {
+        assert_eq!(eng.execute(&format!("SELECT {expr} FROM dbo.t")).unwrap().rows, [[esperado]], "{expr}");
+    }
+    let vars = "DECLARE @d decimal(12,2)=1, @g decimal(38,10)=1, @ti tinyint=3, @si smallint=3, @i int=3, @bi bigint=3;";
+    for (expr, esperado) in [("@d/@ti", "0.333333"), ("@d/@si", "0.33333333"), ("@d/@i", "0.3333333333333"), ("@d/@bi", "0.3333333333333333333333"),
+        ("@i/@d", "3.0000000000000"), ("@d/3", "0.333333"), ("3.0/@i", "1.000000000000"), ("@g/@i", "0.3333333333"), ("@i/@g", "3.000000000000000000")] {
+        assert_eq!(eng.execute(&format!("{vars} SELECT {expr}")).unwrap().rows, [[esperado]], "{expr}");
+    }
+    let r = eng.execute("DECLARE @a decimal(38,20)=2, @b decimal(38,20)=2, @i int=3; SET @a/=@i; SELECT @b/=i FROM dbo.t; \
+        UPDATE dbo.t SET g/=i; SELECT @a, @b, g FROM dbo.t").unwrap();
+    assert_eq!(r.rows, [["0.66666666666666666666", "0.66666666666666666666", "0.3333333333"]]);
+    eng.execute("CREATE FUNCTION dbo.f(@x decimal(12,2), @n int) RETURNS decimal(38,20) AS BEGIN RETURN @x/@n END").unwrap();
+    eng.execute("CREATE PROCEDURE dbo.p @x decimal(12,2), @n int AS SELECT @x/@n").unwrap();
+    assert_eq!(eng.execute("SELECT dbo.f(1, 3)").unwrap().rows, [["0.33333333333330000000"]]);
+    assert_eq!(eng.execute("EXEC dbo.p 1, 3").unwrap().rows, [["0.3333333333333"]]);
+    for (sql, numero) in [("SELECT CAST(2 AS decimal(5,2))/0", 8134), ("SELECT CAST(9999999999999999999999999999999999 AS decimal(38,0))/3", 8115)] {
+        assert_eq!(sql_err(eng.execute(sql)).0, numero, "{sql}");
+    }
+    eng.execute("CREATE TABLE dbo.c(d decimal(12,2), i int, q AS d/i PERSISTED, r AS i/d, l AS d/3); INSERT dbo.c VALUES(2,3)").unwrap();
+    assert_eq!(eng.execute("SELECT q, r, l FROM dbo.c").unwrap().rows, [["0.6666666666666", "1.5000000000000", "0.666666"]]);
+    assert_eq!(eng.execute("SELECT precision, scale FROM sys.columns WHERE object_id = OBJECT_ID('dbo.c') AND is_computed = 1 ORDER BY column_id").unwrap().rows,
+        [["23", "13"], ["25", "13"], ["16", "6"]]);
+}
+
+#[test]
+fn divisao_replicada_mantem_o_valor_gravado_ate_a_024() {
+    use cassql_core::det::{self, DetSeed};
+    // Valores e tipos obtidos do código da 0.2.4, no formato antigo e no V2.
+    let esperado = [
+        ("0.22222233000000000000", "0.666667 0.666667", "sql_variant 0 0 sql_variant 0 0 sql_variant 0 0"),
+        ("0.22222233333333300000", "0.6666670000000 0.6666670000000", "decimal 23 13 decimal 23 13 decimal 26 15"),
+    ];
+    let tmp = TempDir::new("divisao_raft");
+    let mut eng = Engine::open(tmp.0.clone()).unwrap();
+    let mut session = eng.new_session();
+    let aplica = |eng: &Engine, session: &mut cassql_exec::SessionState, version: Option<u64>, sql: &str| {
+        let stmt = cassql_sql_parser::parse_sql(sql).unwrap().remove(0);
+        let mut apply = || cassql_exec::procedural::execute_raft_statement(eng, session, &stmt, Some(sql));
+        det::scope(DetSeed::fresh(), || match version {
+            Some(index) => det::raft_sql_v2_scope(index, apply),
+            None => apply(),
+        }).unwrap();
+    };
+    for (n, version) in [None, Some(24)].into_iter().enumerate() {
+        aplica(&eng, &mut session, version, &format!("CREATE TABLE dbo.o{n}(id int, d decimal(12,2), i int, e decimal(9,2), l AS d/3 PERSISTED, q AS d/i PERSISTED, z AS d/(0.5+i))"));
+        aplica(&eng, &mut session, version, &format!("INSERT dbo.o{n}(id, d, i, e) VALUES (1, 2, 3, 7.12)"));
+        aplica(&eng, &mut session, version, &format!("CREATE TABLE dbo.r{n}(k int, v decimal(38,20))"));
+        for (k, expr) in ["d/i", "i/d", "d/3", "d/e", "(d*2+1)/i", "CAST(2 AS decimal(12,2))/CAST(3 AS int)", "2/3.0", "d/(SELECT MAX(i) FROM dbo.o#)",
+            "d/COALESCE(i, 1)", "l/i"].into_iter().enumerate() {
+            aplica(&eng, &mut session, version, &format!("INSERT dbo.r{n} SELECT {k}, {} FROM dbo.o{n}", expr.replace('#', &n.to_string())));
+        }
+        aplica(&eng, &mut session, version, &format!("INSERT dbo.r{n} SELECT 90, x/i FROM (SELECT d*2 x, i FROM dbo.o{n}) q"));
+        aplica(&eng, &mut session, version, &format!("INSERT dbo.r{n} VALUES (91, 2)"));
+        aplica(&eng, &mut session, version, &format!("UPDATE dbo.r{n} SET v /= 3 WHERE k = 91"));
+        let valores: Vec<String> = eng.execute(&format!("SELECT v FROM dbo.r{n} ORDER BY k")).unwrap().rows.concat();
+        assert_eq!(valores, ["0.66666700000000000000", "1.50000000000000000000", "0.66666700000000000000", "0.28089900000000000000",
+            "1.66666700000000000000", "0.66666700000000000000", "0.66666700000000000000", "0.66666700000000000000", "0.66666700000000000000",
+            esperado[n].0, "1.33333300000000000000", "0.66666666666666666667"], "{version:?}");
+        let gravados = eng.execute(&format!("SELECT l, q FROM dbo.o{n}")).unwrap().rows.concat();
+        let tipos = eng.execute(&format!("SELECT TYPE_NAME(user_type_id), precision, scale FROM sys.columns WHERE object_id = OBJECT_ID('dbo.o{n}') AND is_computed = 1 ORDER BY column_id")).unwrap().rows.concat();
+        assert_eq!((gravados.join(" "), tipos.join(" ")), (esperado[n].1.to_string(), esperado[n].2.to_string()), "{version:?}");
+    }
+}
+
+#[test]
+fn atribuicao_de_variavel_segue_o_tipo_declarado() {
+    let tmp = TempDir::new("atribuicao_tipo");
+    let mut eng = Engine::open(tmp.0.clone()).unwrap();
+    for (sql, esperado) in [
+        ("DECLARE @i int; SET @i = 7; SELECT @i", "7"),
+        ("DECLARE @i int; SET @i = 7.9; SELECT @i", "7"),
+        ("DECLARE @t tinyint; SET @t = 200; SET @t += 55; SELECT @t", "255"),
+        ("DECLARE @b bigint; SET @b = 7; SET @b *= 3000000000; SELECT @b", "21000000000"),
+        ("DECLARE @d decimal(5,2); SET @d = 7; SELECT @d", "7.00"),
+        ("DECLARE @v varchar(2); SET @v = 'abc'; SELECT @v", "ab"),
+        ("DECLARE @b varbinary(4); SET @b = 7; SELECT CONVERT(varchar(20), @b, 1)", "0x00000007"),
+    ] {
+        assert_eq!(eng.execute(sql).unwrap().rows, [[esperado]], "{sql}");
+    }
+    for (sql, numero) in [
+        ("DECLARE @t tinyint; SET @t = 256", 220),
+        ("DECLARE @i int; SET @i = GETDATE()", 257),
+        ("DECLARE @b varbinary(4); SET @b = N'a'", 257),
+        ("DECLARE @b binary(4); SELECT @b = N'a'", 257),
+    ] {
+        assert_eq!(sql_err(eng.execute(sql)).0, numero, "{sql}");
+    }
+    // O mesmo nome com outro tipo dentro da procedure não vale fora dela.
+    eng.execute("CREATE PROCEDURE dbo.escopo @x tinyint AS BEGIN SET @x = 7; SELECT @x END").unwrap();
+    let r = eng.execute("DECLARE @x int = 1; EXEC dbo.escopo 2; SET @x = 3000; SELECT @x").unwrap();
+    assert_eq!(r.rows, [["3000"]]);
+}
+
+/// O SQL Server dá 240; aqui a consulta roda, e a coluna tem de comportar todos os níveis.
+#[test]
+fn cte_recursiva_comporta_o_valor_maior_que_a_ancora() {
+    let tmp = TempDir::new("cte_tipo");
+    let mut eng = Engine::open(tmp.0.clone()).unwrap();
+    for (ancora, passo, esperado) in [("CAST(9 AS decimal(1,0))+0", "x*999999999", "8999999991"), ("CAST(9 AS decimal(1,0))", "x*999999999", "8999999991"),
+        ("CAST(9 AS decimal(20,0))", "CAST(x*2 AS decimal(20,0))", "18")] {
+        let r = eng.execute(&format!("WITH c AS (SELECT {ancora} AS x, 1 AS n UNION ALL SELECT {passo}, n+1 FROM c WHERE n<2) SELECT x FROM c")).unwrap();
+        assert_eq!(r.rows[1][0], esperado, "{ancora}");
+        let SqlType::Decimal { precision, scale } = r.typed_columns[0].sql_type else { panic!("{:?}", r.typed_columns) };
+        assert!(usize::from(precision - scale) >= esperado.len(), "{ancora}: decimal({precision},{scale})");
+    }
+}
+
+/// Tipos e valores medidos no SQL Server 2025 (17.0.4025.3).
+#[test]
+fn coluna_calculada_de_consulta_leva_o_tipo_da_expressao() {
+    let tmp = TempDir::new("tipo_coluna");
+    let mut eng = Engine::open(tmp.0.clone()).unwrap();
+    // Coluna calculada de tabela derivada, CTE, visão, VALUES e união leva o tipo da expressão.
+    eng.execute("CREATE TABLE dbo.m(d decimal(12,2), i int, e decimal(9,2)); INSERT dbo.m VALUES(1234.56,7,7890.12)").unwrap();
+    eng.execute("CREATE VIEW dbo.v AS SELECT d*2 AS x, i, e+1 AS y FROM dbo.m").unwrap();
+    for (sql, esperado) in [
+        ("SELECT x/i, i/x, x/y FROM (SELECT d*2 x, i, e+1 y FROM dbo.m) q", vec!["352.7314285714285", "0.002835018144116", "0.3128985492553"]),
+        ("WITH c AS (SELECT d*2 x, i, e+1 y FROM dbo.m) SELECT x/i, x/y FROM c", vec!["352.7314285714285", "0.3128985492553"]),
+        ("SELECT g/i FROM (SELECT CAST(d AS decimal(38,10)) g, i FROM dbo.m) q", vec!["176.3657142857"]),
+        ("SELECT x/i, x/y FROM dbo.v", vec!["352.7314285714285", "0.3128985492553"]),
+        ("SELECT t/n, m/n FROM (SELECT SUM(d) t, MAX(d) m, COUNT(*) n FROM dbo.m) q", vec!["1234.560000", "1234.5600000000000"]),
+        ("SELECT x/i FROM (SELECT d*2 x, i FROM dbo.m UNION ALL SELECT 1, 1 WHERE 1=0) q", vec!["352.7314285714285"]),
+        ("SELECT x/i FROM (VALUES(CAST(5 AS decimal(5,2)), CAST(3 AS int))) q(x, i)", vec!["1.6666666666666"]),
+    ] {
+        assert_eq!(eng.execute(sql).unwrap().rows, [esperado], "{sql}");
+    }
+    let r = eng.execute("SELECT d/i, i/d, d/3 FROM dbo.m").unwrap();
+    let tipos: Vec<_> = r.typed_columns.iter().map(|c| c.sql_type.clone()).collect();
+    assert_eq!(tipos, [(23, 13), (25, 13), (16, 6)].map(|(precision, scale)| SqlType::Decimal { precision, scale }));
+}

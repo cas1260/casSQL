@@ -223,7 +223,8 @@ fn decimal_calculado_tipo_comporta_todas_as_linhas() {
         let r = eng.execute(q).unwrap();
         for (ci, c) in r.typed_columns.iter().enumerate().skip(1) {
             let SqlType::Decimal { precision, scale } = c.sql_type else { panic!("{q}: {:?}", c.sql_type) };
-            assert_eq!(precision, 38, "{q}");
+            // `d * 1000` e a união têm o tipo da expressão, como no SQL Server; os agregados têm precisão 38.
+            assert_eq!(precision, if q == casos[2] { 23 } else if q == casos[5] { 18 } else { 38 }, "{q}");
             for row in &r.typed_rows {
                 if let SqlValue::Decimal { value, scale: s } = row[ci] {
                     // a mesma condição do encoder: o valor reescalado cabe na precisão anunciada
@@ -237,10 +238,10 @@ fn decimal_calculado_tipo_comporta_todas_as_linhas() {
         v(&["0.010000", "12345.678900", "12345678.900000", "1234567889876543.211000"])
     );
     assert_eq!(rows(&mut eng, casos[2])[4][1], "99999999990000.00");
-    // SELECT ... INTO #t herda o tipo largo e o valor íntegro
+    // SELECT ... INTO #t herda o tipo da expressão e o valor íntegro
     eng.execute("SELECT g, d * 1000 AS x INTO #t FROM pw").unwrap();
     let r = eng.execute("SELECT x FROM #t ORDER BY g").unwrap();
-    assert!(matches!(r.typed_columns[0].sql_type, SqlType::Decimal { precision: 38, scale: 2 }), "{:?}", r.typed_columns);
+    assert!(matches!(r.typed_columns[0].sql_type, SqlType::Decimal { precision: 23, scale: 2 }), "{:?}", r.typed_columns);
     assert_eq!(r.rows[4][0], "99999999990000.00");
     // sem linhas: continua o tipo de fallback, sem erro
     let r = eng.execute("SELECT SUM(d) FROM pw WHERE 1 = 0").unwrap();
@@ -650,7 +651,7 @@ fn isnull_de_agregado_com_zero_nao_trunca() {
     assert_eq!(rows(&mut eng, "SELECT ISNULL((SELECT SUM(d) FROM t), 0)"), vec![v(&["17.75"])]);
     // `VALUES (1), (2.5)`: o tipo vinha da 1ª linha (int) e o 2,5 chegava como 2
     assert_eq!(rows(&mut eng, "SELECT x FROM (VALUES (1), (2.5)) AS v(x)")[1], v(&["2.5"]));
-    assert!(matches!(tipo(&mut eng, "SELECT x FROM (VALUES (1), (2.5)) AS v(x)"), SqlType::Decimal { precision: 38, scale: 1 }));
+    assert!(matches!(tipo(&mut eng, "SELECT x FROM (VALUES (1), (2.5)) AS v(x)"), SqlType::Decimal { precision: 2, scale: 1 }));
     assert_eq!(rows(&mut eng, "SELECT x FROM (VALUES (1), (3000000000)) AS v(x)"), vec![v(&["1"]), v(&["3000000000"])]);
     assert!(matches!(tipo(&mut eng, "SELECT x FROM (VALUES (1), (3000000000)) AS v(x)"), SqlType::BigInt));
     // sem nenhum decimal nas linhas o tipo segue int (como antes): só inteiros, nada a promover

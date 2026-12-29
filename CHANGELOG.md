@@ -6,6 +6,48 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o 
 
 ---
 
+## [0.2.5] - 2026-12-29
+
+### Adicionado
+
+- Instalador só do casStudio, sem servidor nem serviço, para Windows (`.exe`), macOS (`.dmg`) e Linux (`.deb` e `.rpm`). O instalador completo continua com o casStudio opcional.
+- Logs de erros reais do servidor e do Agent: `sp_readerrorlog` e `xp_readerrorlog` leem o arquivo, com dois filtros de texto, período e ordem; `sp_enumerrorlogs` lista os arquivos com data e tamanho; `sp_cycle_errorlog` e `sp_cycle_agent_errorlog` arquivam o log atual e começam outro. São guardados seis arquivos.
+- O Agent grava o início, a falha e o fim de cada trabalho em `cassql-agent.log`. O texto do erro fica só no histórico do trabalho.
+- casStudio: logs arquivados do servidor e do Agent, com data e tamanho, e a ação de reciclar.
+- Repositório de Consultas (Query Store): `ALTER DATABASE ... SET QUERY_STORE`, `sys.database_query_store_options`, as cinco views `sys.query_store_*` de texto, consulta, plano, estatística e intervalo, e seis procedures `sp_query_store_*`. Guarda texto, plano, duração, linhas e execuções por intervalo, e o histórico continua depois de reiniciar.
+- `sp_query_store_force_plan` força a varredura ou a busca por índice e registra a falha quando o plano não pode ser usado.
+- casStudio: Repositório de Consultas nas propriedades do banco, e relatórios de maior consumo e de consultas em regressão, com opção de forçar plano.
+
+### Alterado
+
+- Divisão de `decimal` com inteiro usa a precisão do tipo declarado, como no SQL Server: `decimal(12,2)` por `int` dá 13 casas, e antes dava 6. As casas que sobram são cortadas: `2/3.0` dá `0.666666`, e antes dava `0.666667`.
+- Coluna calculada em visão, CTE, subconsulta, união e `VALUES` recebe o tipo da expressão, e não mais `decimal(38, n)`.
+- `SERVERPROPERTY('ErrorLogFileName')` devolve o caminho real do log.
+
+### Corrigido
+
+- Função T-SQL não acessa mais tabela temporária: `CREATE` e `ALTER FUNCTION` com `#temp` dão erro 2772, como no SQL Server. Antes, a função podia alterar ou apagar a `#temp` de quem a chamava.
+- Subconsulta na cláusula `OUTPUT` dá erro 10705, e nada é gravado.
+- `CREATE` e `ALTER FUNCTION` recusam corpo que grava em tabela, muda estrutura ou segurança, controla transação ou usa `EXEC('...')` (443), como no SQL Server. `NEXT VALUE FOR` em função dá 11719.
+- Instalador do Windows: a instalação silenciosa aceita `/GENERATEPASSWORD` sozinho, como no README. Antes, só funcionava `/GENERATEPASSWORD=1`.
+
+### Atenção ao atualizar
+
+- Função já criada que usa `#temp` continua abrindo e lendo, mas gravar na `#temp` de quem chama dá 2772. Use variável de tabela.
+- Procedure, gatilho ou função já criados com subconsulta em `OUTPUT` dão 10705 ao executar. Calcule o valor antes, numa variável.
+- Script que recria função que grava em tabela passa a dar 443. A função já criada continua rodando como antes; leve a gravação para uma procedure.
+- Divisão com `decimal` pode devolver mais casas do que antes, e a última pode mudar. Confira relatórios e comparações por igualdade.
+- A pasta de dados continua abrindo na `0.2.4`, mesmo depois de usar o Repositório de Consultas. A `0.2.4` ignora o histórico.
+- `sp_readerrorlog` e `sp_enumerrorlogs` sem permissão dão 27219, e não mais 229.
+
+### Limites
+
+- No cluster Raft, a divisão mantém a conta da `0.2.4`, o Repositório de Consultas e as procedures de log dão erro 40510, e os trabalhos do Agent não entram em `cassql-agent.log`.
+- O Repositório de Consultas vem desligado; no SQL Server 2025 ele vem ligado. Não mede CPU, leituras nem esperas, troca textos e binários da consulta por `'?'` e não guarda lote com senha ou chave.
+- O Repositório de Consultas usa até 32 MB para todos os bancos, mesmo com `MAX_STORAGE_SIZE_MB` maior. Não vai no backup.
+- Com o Repositório de Consultas ligado, consultas muito curtas ficam mais lentas: 2 mil buscas por chave passaram de 120 para 165 ms na nossa medição, com `QUERY_CAPTURE_MODE = ALL`.
+- Função ainda pode gravar ao chamar uma procedure ou `sp_executesql`, ou ao citar uma tabela criada depois dela. O SQL Server recusa isso ao executar (557 ou 443).
+
 ## [0.2.4] - 2026-12-28
 
 ### Adicionado

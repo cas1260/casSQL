@@ -7,6 +7,7 @@ import { server, serverDefaults, ensureLocalDir, emitDatabases, runSteps, script
 import { pagedDialog, editGrid } from './db-ui.js';
 import { filesPage, filegroupsPage, optionsPage, newFile } from './db-files.js';
 import * as ST from './db-state.js';
+import * as QS from './query-store.js';
 
 const collations = async (s) => (await studio.query(s, 'SELECT name FROM sys.fn_helpcollations() ORDER BY name', { db: 'master' })).map((r) => r.name);
 
@@ -110,6 +111,7 @@ export async function databaseProperties(s, db, page = 0) {
   const sys = SYSTEM_DBS.includes(db);
   const perm = { users: [], before: new Map(), after: new Map(), selected: null, loaded: false };
   const ext = { before: [], after: [], loaded: false };
+  const store = { before: null, after: null };
 
   const build = async () => {
     const steps = [];
@@ -143,6 +145,8 @@ export async function databaseProperties(s, db, page = 0) {
     if (perm.loaded) for (const u of perm.users) for (const q of S.permissionStatements(u.name, Object.fromEntries(perm.before.get(u.principal_id) || []), Object.fromEntries(perm.after.get(u.principal_id) || []))) use(q, db);
     // propriedades estendidas
     if (ext.loaded) for (const q of S.extPropStatements(ext.before, ext.after)) use(q, db);
+    // repositório de consultas
+    if (store.before) for (const q of QS.alterStatements(db, store.before, store.after)) use(q);
     return steps;
   };
 
@@ -201,7 +205,7 @@ export async function databaseProperties(s, db, page = 0) {
       } },
       { title: 'Espelhamento', icon: 'linked', render: (c) => unsupportedPage(c, 'Espelhamento do Banco de Dados', 'O casSQL não suporta espelhamento de banco de dados.') },
       { title: 'Envio de Logs de Transações', icon: 'log', render: (c) => unsupportedPage(c, 'Envio de Logs de Transações', 'O casSQL não suporta envio de logs de transações (log shipping).') },
-      { title: 'Repositório de Consultas', icon: 'query', render: (c) => unsupportedPage(c, 'Repositório de Consultas', 'O casSQL não suporta o Repositório de Consultas (Query Store).') },
+      { title: 'Repositório de Consultas', icon: 'query', render: (c, d) => QS.queryStorePage(c, { s, db, online, model: store, dlg: d }) },
     ],
     script: async () => { const steps = await build(); if (!steps.length) throw new Error('Nenhuma alteração para gerar o script.'); return scriptOf(steps); },
     buttons: [{
@@ -227,7 +231,7 @@ export async function databaseProperties(s, db, page = 0) {
       },
     }, { text: 'Cancelar', cancel: true }],
   });
-  if (page) dlg.showPage(typeof page === 'number' ? page : ['geral', 'arquivos', 'grupos', 'opcoes', 'alterar', 'permissoes', 'propriedades'].indexOf(String(page).toLowerCase()));
+  if (page) dlg.showPage(typeof page === 'number' ? page : ['geral', 'arquivos', 'grupos', 'opcoes', 'alterar', 'permissoes', 'propriedades', 'espelhamento', 'envio', 'repositorio'].indexOf(String(page).toLowerCase()));
   return dlg.result;
 }
 

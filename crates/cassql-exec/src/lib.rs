@@ -8,12 +8,13 @@ pub use broker::raft as broker_raft;
 pub use clr::raft as clr_raft;
 pub use ledger::verify as ledger_verify;
 pub mod query;
+mod query_store;
 pub mod sec; // SEC
 
 use crate::eval::{
     apply_assign_op, data_type_to_string, eval_bool, eval_expr, eval_predicate, expr_to_sql,
     parse_sql_type_str, preprocess_sql, preprocess_sql_with_catalog, resolve_object_with_synonym,
-    sql_value_eq_for_grouping, sql_value_group_key, ColumnBinding, RowContext, unicode_type,
+    sql_value_eq_for_grouping, sql_value_group_key, ColumnBinding, RowContext, exact_type, unicode_type,
 };
 use crate::query::{eval_from_and_where, execute_query_top, execute_query_with_outer, QueryExecOutcome};
 use cassql_admin::AdminManager;
@@ -544,6 +545,14 @@ pub enum ExecEvent {
 /// RT: erro -> (numero, estado, severidade, mensagem) como o SQL Server reporta ao cliente.
 pub fn classify_error(err: &CasError) -> (i32, u8, u8, String) {
     match err {
+        CasError::Sql { number: 262, message } if message.starts_with("VIEW DATABASE PERFORMANCE STATE") => (262, 1, 14, message.clone()),
+        CasError::Sql { number: number @ (12402 | 12403), message } => {
+            let detail = message.strip_prefix('\u{1}');
+            (*number, if detail.is_some() { 2 } else { 1 }, 11, detail.unwrap_or(message).to_owned())
+        }
+        CasError::Sql { number: number @ (5004 | 5011), message } if message.starts_with('\u{1}') => {
+            (*number, 5, if *number == 5004 { 16 } else { 14 }, message[1..].to_owned())
+        }
         // SEC: erros de seguranca (229/230/262/916/15xxx...) com estado/severidade do SQL Server.
         CasError::Sql { number, message } if cassql_auth::sec_error_class(*number).is_some() => {
             let (st, sv) = cassql_auth::sec_error_class(*number).unwrap_or((1, 16));
@@ -553,6 +562,17 @@ pub fn classify_error(err: &CasError) -> (i32, u8, u8, String) {
             let state = match *number {
                 515 => 2,
                 8197 => 4,
+                443 => function_effect_state(message),
+                153 if message.contains("flush_interval_seconds") => 5,
+                153 if message.contains("interval_length_minutes") => 6,
+                12401 if message.starts_with("The QUERY_STORE option") => 2,
+                12452 if message.contains("total_execution_cpu_time_ms") => 2,
+                226 => 6,
+                5011 => 9,
+                5004 => 6,
+                214 | 313 => 51,
+                12405 => 4,
+                12421 => 2,
                 547 => 0,
                 2714 => 6,
                 220 | 8115 => 2,
@@ -567,8 +587,12 @@ pub fn classify_error(err: &CasError) -> (i32, u8, u8, String) {
                 _ => 1,
             };
             let sev = match *number {
-                102 | 103 | 105 | 111 | 113 | 128 | 134 | 153 | 156 | 170 | 174 | 191 | 195 | 319 | 10759 | 11719 | 4103 | 1074 | 1046 | 2110 => 15, // PAR: +113, +191
-                18456 | 6102 | 2557 | 2571 => 14,
+                153 if message.contains("interval_length_minutes") => 16,
+                22004 if message.ends_with("Invalid Parameter") => 15,
+                22004 if message.contains("nvalid ") => 12,
+                102 | 103 | 105 | 111 | 113 | 128 | 134 | 153 | 156 | 170 | 174 | 178 | 191 | 195 | 319 | 10705 | 12401 | 12452 | 10759 | 11719 | 4103 | 1074 | 1046 | 2110 => 15, // PAR: +113, +191
+                18456 | 6102 | 2557 | 2571 | 5011 | 12421 => 14,
+                12406 => 11,
                 8631 => 17, // PAR
                 596 => 21,
                 18059 => 20,
@@ -1001,12 +1025,16 @@ pub struct TempSessionState {
     output_depth: usize,
     autocommit_txn: Option<TxnId>,
     scopes: Vec<HashMap<String, Option<TempTable>>>,
+    /// Escopo da função em execução; 0 = fora de função.
+    function_scope: usize,
     next_id: i32,
 }
 
 /// Per-connection / per-session execution state enabling concurrent multi-session TDS execution.
 #[derive(Debug, Clone)]
 pub struct SessionState {
+    #[doc(hidden)]
+    pub query_store_observation: Option<query_store::Observation>,
     pub session_id: u16,
     /// Identidade SQL autenticada no LOGIN7 de uma conexão Raft.
     pub cluster_principal_id: Option<i32>,
@@ -1117,6 +1145,7 @@ impl SessionState {
             nocount: false,
             implicit_transactions: false,
             clr_context_depth: 0,
+            query_store_observation: None,
             clr_deadline: None,
             identity_insert_table: None,
             variables: HashMap::new(),
@@ -1211,6 +1240,17 @@ impl SessionState {
         self.remember_temp_table_before(&key, created_in_scope);
         meta.object_id = self.temp_id();
         self.temp_tables.insert(key, (meta, rows));
+    }
+
+    /// Devolve o escopo da função de fora, para `leave_function_temp_scope`.
+    fn enter_function_temp_scope(&mut self) -> usize {
+        self.temp_state.scopes.push(HashMap::new());
+        std::mem::replace(&mut self.temp_state.function_scope, self.temp_state.scopes.len())
+    }
+
+    fn leave_function_temp_scope(&mut self, outer: usize) {
+        self.leave_temp_scope();
+        self.temp_state.function_scope = outer;
     }
 
     fn leave_temp_scope(&mut self) {
@@ -1437,6 +1477,7 @@ impl SessionState {
 /// ACID transactions/locking, auth, admin, SQL Agent, and live diagnostics.
 pub struct Engine {
     ledger: Mutex<ledger::LedgerState>,
+    query_store: query_store::QueryStore,
     pub data_dir: PathBuf,
     pub catalog: Arc<Mutex<CatalogManager>>,
     pub txn: Arc<Mutex<TxnManager>>,
@@ -1557,6 +1598,7 @@ impl Engine {
 
         let txn = TxnManager::new();
         let ledger = ledger::LedgerState::open(&catalog.lock().unwrap(), &txn)?;
+        let query_store = query_store::QueryStore::open(&data_dir, &catalog.lock().unwrap(), reuse_pages);
         let auth = if reuse_pages { AuthManager::open(&data_dir)? } else { AuthManager::open_for_raft(&data_dir)? };
         for (database, _) in auth.encrypted_databases() {
             tracing::warn!(%database, "SECURITY WARNING: uma versão anterior marcou o banco como criptografado (TDE), mas os dados nunca foram cifrados em disco. \
@@ -1590,6 +1632,7 @@ impl Engine {
         Ok(Self {
             clr: clr::ClrRuntime::new(data_dir.join("logs")),
             ledger: Mutex::new(ledger),
+            query_store,
             data_dir,
             catalog,
             txn: Arc::new(Mutex::new(txn)),
@@ -2400,6 +2443,23 @@ pub fn exec_non_procedural_statement(
     raw_sql: Option<&str>,
     out: &mut ExecResult,
 ) -> CasResult<()> {
+    let Some(mut sample) = engine.query_store.begin(engine, session, stmt, raw_sql) else {
+        return exec_non_procedural_retriable(engine, session, stmt, raw_sql, out);
+    };
+    let previous = std::mem::replace(&mut session.query_store_observation, sample.observation.take());
+    let result = exec_non_procedural_retriable(engine, session, stmt, raw_sql, out);
+    let observation = std::mem::replace(&mut session.query_store_observation, previous);
+    engine.query_store.finish(sample, observation, &result, session.last_rowcount);
+    result
+}
+
+fn exec_non_procedural_retriable(
+    engine: &Engine,
+    session: &mut SessionState,
+    stmt: &Statement,
+    raw_sql: Option<&str>,
+    out: &mut ExecResult,
+) -> CasResult<()> {
     engine.wal.lock().unwrap().ensure_ready()?;
     // Quem esperou um ALTER TABLE conhecia a definição anterior: o comando, já desfeito, recomeça com a nova.
     let mut rounds = 0;
@@ -2846,8 +2906,45 @@ fn lock_target_triggers(engine: &Engine, tid: Option<TxnId>, cat: &CatalogManage
     Ok(())
 }
 
+fn function_temp_error() -> CasError {
+    CasError::Sql { number: 2772, message: "Cannot access temporary tables from within a function.".into() }
+}
+
+fn function_sequence_error() -> CasError {
+    CasError::Sql { number: 11719, message: "NEXT VALUE FOR function is not allowed in check constraints, default objects, computed columns, views, \
+        user-defined functions, user-defined aggregates, user-defined table types, sub-queries, common table expressions, derived tables or return statements.".into() }
+}
+
+/// A função gravada antes da recusa no `CREATE` só muda a `#temp` criada dentro dela.
+fn check_function_temp_write(engine: &Engine, session: &SessionState, stmt: &Statement) -> CasResult<()> {
+    let scope = session.temp_state.function_scope;
+    if scope == 0 { return Ok(()); }
+    let global = |name: &&ObjectName| name.name().starts_with("##");
+    let (names, output): (Vec<ObjectName>, _) = match stmt {
+        Statement::Insert { table, output, .. } | Statement::Merge { target: table, output, .. } => (vec![table.clone()], output.as_ref()),
+        Statement::Update { ctes, target, from, output, .. } | Statement::Delete { ctes, target, from, output, .. } => {
+            (vec![dml_target(engine, session, ctes, target, from)?.0], output.as_ref())
+        }
+        Statement::TruncateTable { table } | Statement::AlterTable { name: table, .. } | Statement::CreateIndex { table, .. }
+        | Statement::AlterIndex { table, .. } | Statement::DropIndex { table: Some(table), .. } => (vec![table.clone()], None),
+        Statement::DropTable { names, .. } => (names.clone(), None),
+        // A `##temp` não tem escopo: ficaria na sessão de quem chama.
+        Statement::CreateTable { name, .. } => (Some(name).filter(global).into_iter().cloned().collect(), None),
+        Statement::Query(q) => (query::leftmost_select_into(&q.body).filter(global).into_iter().cloned().collect(), None),
+        _ => return Ok(()),
+    };
+    for name in names.iter().chain(output.and_then(|out| out.into_table.as_ref())) {
+        let key = name.name().to_ascii_lowercase();
+        if key.starts_with("##") || key.starts_with('#') && session.temp_tables.contains_key(&key) && session.temp_owner(&key) < scope {
+            return Err(function_temp_error());
+        }
+    }
+    Ok(())
+}
+
 /// A transação condenada não grava nem em `#temp`; a variável de tabela não vai ao log, e pode.
 fn ensure_can_write(engine: &Engine, session: &SessionState, stmt: &Statement) -> CasResult<()> {
+    check_function_temp_write(engine, session, stmt)?;
     if !session.readonly_function_tables.is_empty() {
         let (target, output) = match stmt {
             Statement::Insert { table, output, .. } | Statement::Merge { target: table, output, .. } => (Some(table.clone()), output.as_ref()),
@@ -3189,6 +3286,7 @@ fn exec_statement(
                 } else {
                     cat.create_database_with_options(name, collation, None, None)?;
                 }
+                engine.query_store.after_create(&cat, name);
             }
             claim_database_name(engine, session, name)?;
             out.message = format!("Database '{}' created.", name);
@@ -3197,7 +3295,8 @@ fn exec_statement(
         Statement::AttachDatabase { name, files, rebuild_log } => {
             attach::exec_attach(engine, session, name, files, *rebuild_log, out)
         }
-        Statement::AlterDatabase { name, action } => {
+        Statement::AlterDatabase { name, action, query_store: Some(change) } => query_store::alter(engine, session, name, action, change, out),
+        Statement::AlterDatabase { name, action, .. } => {
             let upper = action.to_ascii_uppercase();
             let words = upper.split_whitespace().collect::<Vec<_>>();
             if words.first() == Some(&"SET") && words.get(1).is_some_and(|word|
@@ -3234,6 +3333,7 @@ fn exec_statement(
                 if let Some(id) = dropped_id {
                     clr::invalidate(engine, id);
                     ledger::after_drop(engine, id);
+                    engine.query_store.after_drop(id);
                 }
                 engine.admin.lock().unwrap().drop_db_access(name);
                 let _ = engine.auth.drop_database_security(name); // SEC
@@ -3459,10 +3559,16 @@ fn exec_statement(
             external,
             null_on_null_input,
             body,
+            uses_temp,
+            uses_sequence,
             ..
         } => {
+            if *uses_sequence { return Err(function_sequence_error()); }
+            if *uses_temp { return Err(function_temp_error()); }
             broker::check_function_body(body)?;
             check_table_params(engine, session, params, returns, body)?;
+            let db = name.database().unwrap_or(&session.current_db).to_string();
+            check_function_effects(engine, session, &db, body)?;
             exec_create_or_alter_func(engine, session, *or_alter, false, name, params, returns, external.as_ref(), *null_on_null_input, body, raw_sql, out)
         }
         Statement::AlterFunction {
@@ -3472,10 +3578,16 @@ fn exec_statement(
             external,
             null_on_null_input,
             body,
+            uses_temp,
+            uses_sequence,
             ..
         } => {
+            if *uses_sequence { return Err(function_sequence_error()); }
+            if *uses_temp { return Err(function_temp_error()); }
             broker::check_function_body(body)?;
             check_table_params(engine, session, params, returns, body)?;
+            let db = name.database().unwrap_or(&session.current_db).to_string();
+            check_function_effects(engine, session, &db, body)?;
             exec_create_or_alter_func(engine, session, false, true, name, params, returns, external.as_ref(), *null_on_null_input, body, raw_sql, out)
         }
         Statement::DropFunction { if_exists, names } => {
@@ -5199,7 +5311,7 @@ fn build_row_for_insert(
         .map(|c| ColumnBinding {
             table_alias: Some(meta.name.clone()),
             column_name: c.name.clone(),
-            unicode: unicode_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new),
+            unicode: unicode_type(&c.type_name), exact: exact_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new),
         })
         .collect();
     for (idx, col) in meta.columns.iter().enumerate() {
@@ -5321,7 +5433,7 @@ fn validate_temp_row(
     let bindings: Vec<ColumnBinding> = meta
         .columns
         .iter()
-        .map(|c| ColumnBinding { table_alias: Some(meta.name.clone()), column_name: c.name.clone(), unicode: unicode_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new), })
+        .map(|c| ColumnBinding { table_alias: Some(meta.name.clone()), column_name: c.name.clone(), unicode: unicode_type(&c.type_name), exact: exact_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new), })
         .collect();
     for c in &meta.constraints {
         if c.is_disabled {
@@ -5505,7 +5617,7 @@ fn check_row_constraint(
             if let Some(expr) = parse_scalar_cached(engine, expr_sql)? {
                 let rctx = RowContext {
                     columns: meta.columns.iter().map(|c| ColumnBinding {
-                        table_alias: Some(meta.name.clone()), column_name: c.name.clone(), unicode: unicode_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new),
+                        table_alias: Some(meta.name.clone()), column_name: c.name.clone(), unicode: unicode_type(&c.type_name), exact: exact_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new),
                     }).collect(),
                     values: row.to_vec(), outer: None,
                 };
@@ -6100,7 +6212,7 @@ fn exec_update(
 
 fn update_clr_bindings(meta: &TableMeta, alias: &str) -> Vec<ColumnBinding> {
     meta.columns.iter().map(|c| ColumnBinding { table_alias: Some(alias.to_owned()), column_name: c.name.clone(),
-        unicode: unicode_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new) }).collect()
+        unicode: unicode_type(&c.type_name), exact: exact_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new) }).collect()
 }
 
 fn check_update_clr_assignments(engine: &Engine, session: &SessionState, meta: &TableMeta,
@@ -6146,7 +6258,8 @@ fn apply_update_assignments_inner(engine: &Engine, session: &mut SessionState, m
             let key = col_name.to_ascii_lowercase();
             procedural::check_binary_var_assignment(session, &key, || eval::unicode_expr(engine, session, rctx, ctes, &assign.value))?;
             let cur = session.variables.get(&key).cloned().unwrap_or(SqlValue::Null);
-            let next = apply_assign_op(&cur, assign.op, &rhs)?;
+            let next = apply_assign_op(&cur, assign.op, &rhs, || (procedural::operand_var_type(&session.variables, &key),
+                eval::operand_type(engine, session, rctx, ctes, &assign.value)))?;
             let next = procedural::coerce_var_assignment(engine, session, &key, next)?;
             session.variables.insert(key, next);
             continue;
@@ -6184,7 +6297,8 @@ fn apply_update_assignments_inner(engine: &Engine, session: &mut SessionState, m
         } else {
             eval_expr(engine, session, &assign.value, rctx, ctes, None)?
         };
-        let computed = apply_assign_op(&new_vals[idx], assign.op, &rhs)?;
+        let computed = apply_assign_op(&new_vals[idx], assign.op, &rhs, || (Some(target_ty.clone()),
+            eval::operand_type(engine, session, rctx, ctes, &assign.value)))?;
         new_vals[idx] = if let Some(ty) = &meta.columns[idx].clr_type {
             clr::coerce_udt(engine, session, ty, computed)?
         } else if computed.is_null() {
@@ -6203,7 +6317,7 @@ fn apply_update_assignments_inner(engine: &Engine, session: &mut SessionState, m
         .map(|c| ColumnBinding {
             table_alias: Some(meta.name.clone()),
             column_name: c.name.clone(),
-            unicode: unicode_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new),
+            unicode: unicode_type(&c.type_name), exact: exact_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new),
         })
         .collect();
     for (idx, col) in meta.columns.iter().enumerate() {
@@ -6775,7 +6889,7 @@ fn match_temp_row(
     ctes: &CteMap,
 ) -> CasResult<Option<RowContext<'static>>> {
     let columns = meta.columns.iter()
-        .map(|c| ColumnBinding { table_alias: Some(meta.name.clone()), column_name: c.name.clone(), unicode: unicode_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new), })
+        .map(|c| ColumnBinding { table_alias: Some(meta.name.clone()), column_name: c.name.clone(), unicode: unicode_type(&c.type_name), exact: exact_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new), })
         .collect();
     let mut rctx = RowContext { columns, values: row.to_vec(), outer: None };
     if from.is_empty() {
@@ -7020,7 +7134,7 @@ fn collect_dml_matches(
     if from.is_empty() || outside {
         let shown = view.map(|v| (v, v.shown(meta)));
         let own = || shown.as_ref().map(|(_, shown)| {
-                shown.iter().map(|(name, i)| ColumnBinding { table_alias: Some(target_alias.to_string()), column_name: name.clone(), unicode: unicode_type(&meta.columns[*i].type_name), clr_type: meta.columns[*i].clr_type.clone().map(Arc::new), }).collect()
+                shown.iter().map(|(name, i)| ColumnBinding { table_alias: Some(target_alias.to_string()), column_name: name.clone(), unicode: unicode_type(&meta.columns[*i].type_name), exact: exact_type(&meta.columns[*i].type_name), clr_type: meta.columns[*i].clr_type.clone().map(Arc::new), }).collect()
             });
         let pairs = if outside {
             let own = own().unwrap_or_else(|| bindings.clone());
@@ -7052,7 +7166,7 @@ fn collect_dml_matches(
                 Some((view, shown)) => {
                     if let Some((alias, filter)) = &view.filter {
                         let columns = meta.columns.iter()
-                            .map(|c| ColumnBinding { table_alias: Some(alias.clone()), column_name: c.name.clone(), unicode: unicode_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new), })
+                            .map(|c| ColumnBinding { table_alias: Some(alias.clone()), column_name: c.name.clone(), unicode: unicode_type(&c.type_name), exact: exact_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new), })
                             .collect();
                         let base = RowContext { columns, values: vals.clone(), outer: None };
                         if !eval_bool(engine, session, filter, &base, &CteMap::new(), None)? {
@@ -7062,7 +7176,7 @@ fn collect_dml_matches(
                     // O comando só enxerga as colunas da view, com os nomes dela.
                     RowContext {
                         columns: shown.iter()
-                            .map(|(name, i)| ColumnBinding { table_alias: Some(target_alias.to_string()), column_name: name.clone(), unicode: unicode_type(&meta.columns[*i].type_name), clr_type: meta.columns[*i].clr_type.clone().map(Arc::new), })
+                            .map(|(name, i)| ColumnBinding { table_alias: Some(target_alias.to_string()), column_name: name.clone(), unicode: unicode_type(&meta.columns[*i].type_name), exact: exact_type(&meta.columns[*i].type_name), clr_type: meta.columns[*i].clr_type.clone().map(Arc::new), })
                             .collect(),
                         values: shown.iter().map(|(_, i)| vals[*i].clone()).collect(),
                         outer: None,
@@ -7233,7 +7347,7 @@ fn exec_merge(
         .map(|c| ColumnBinding {
             table_alias: Some(t_alias.clone()),
             column_name: c.name.clone(),
-            unicode: unicode_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new),
+            unicode: unicode_type(&c.type_name), exact: exact_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new),
         })
         .collect();
 
@@ -7794,7 +7908,7 @@ fn emit_output_clause_ex(
         bindings.push(ColumnBinding {
             table_alias: Some("inserted".into()),
             column_name: c.name.clone(),
-            unicode: unicode_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new),
+            unicode: unicode_type(&c.type_name), exact: exact_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new),
         });
         col_types.push(TypedColumn {
             name: c.name.clone(),
@@ -7806,7 +7920,7 @@ fn emit_output_clause_ex(
         bindings.push(ColumnBinding {
             table_alias: Some("deleted".into()),
             column_name: c.name.clone(),
-            unicode: unicode_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new),
+            unicode: unicode_type(&c.type_name), exact: exact_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new),
         });
         col_types.push(TypedColumn {
             name: c.name.clone(),
@@ -8422,7 +8536,7 @@ fn exec_view_dml(
                 let bindings: Vec<ColumnBinding> = view_meta
                     .columns
                     .iter()
-                    .map(|c| ColumnBinding { table_alias: alias.clone().or(Some(vname.clone())), column_name: c.name.clone(), unicode: unicode_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new), })
+                    .map(|c| ColumnBinding { table_alias: alias.clone().or(Some(vname.clone())), column_name: c.name.clone(), unicode: unicode_type(&c.type_name), exact: exact_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new), })
                     .collect();
                 let mut news = Vec::new();
                 for old in &rs.rows {
@@ -8737,7 +8851,7 @@ fn check_view_option(
     let bindings: Vec<ColumnBinding> = meta
         .columns
         .iter()
-        .map(|c| ColumnBinding { table_alias: Some(meta.name.clone()), column_name: c.name.clone(), unicode: unicode_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new), })
+        .map(|c| ColumnBinding { table_alias: Some(meta.name.clone()), column_name: c.name.clone(), unicode: unicode_type(&c.type_name), exact: exact_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new), })
         .collect();
     for e in written {
         let (UndoEntry::Insert { table, page_id, slot_id }
@@ -10476,7 +10590,7 @@ fn apply_alter_steps(
         let col = &after.columns[index];
         let ty = parse_sql_type_str(&col.type_name);
         let bindings: Vec<ColumnBinding> = after.columns.iter()
-            .map(|c| ColumnBinding { table_alias: Some(after.name.clone()), column_name: c.name.clone(), unicode: unicode_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new), })
+            .map(|c| ColumnBinding { table_alias: Some(after.name.clone()), column_name: c.name.clone(), unicode: unicode_type(&c.type_name), exact: exact_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new), })
             .collect();
         let mut next_id = Some(col.identity_seed);
         for row in rows.iter_mut() {
@@ -11157,6 +11271,164 @@ fn exec_create_or_alter_func(
         out.message = format!("Function '{}' created.", name.full_name());
     }
     Ok(())
+}
+
+/// Comando com efeito colateral no corpo é recusado já no `CREATE`/`ALTER FUNCTION`; a função gravada antes disso continua rodando.
+/// Como no SQL Server, `EXEC` de procedure e gravação em objeto que ainda não existe passam aqui.
+/// ponytail: lá quem recusa esses dois é a execução (557 e 443), que aqui ainda não confere.
+fn check_function_effects(engine: &Engine, session: &mut SessionState, db: &str, body: &[Statement]) -> CasResult<()> {
+    use cassql_sql_parser::{AlterRoleAction, ClrStmt, ExecTarget};
+    let syntax = |word: &str| Err(CasError::Sql { number: 156, message: format!("Incorrect syntax near the keyword '{word}'.") });
+    let line = session.cur_line;
+    for statement in body {
+        let operator = match statement {
+            Statement::Label(label) => {
+                if let Some(line) = label.strip_prefix(cassql_sql_parser::LINE_MARKER_PREFIX).and_then(|line| line.parse().ok()) {
+                    session.cur_line = line;
+                }
+                continue;
+            }
+            Statement::Block(body) => { check_function_effects(engine, session, db, body)?; continue; }
+            Statement::TryCatch { try_body, catch_body } => {
+                check_function_effects(engine, session, db, try_body)?;
+                check_function_effects(engine, session, db, catch_body)?;
+                continue;
+            }
+            Statement::If { then_branch, else_branch, .. } => {
+                check_function_effects(engine, session, db, std::slice::from_ref(then_branch))?;
+                if let Some(branch) = else_branch { check_function_effects(engine, session, db, std::slice::from_ref(branch))?; }
+                continue;
+            }
+            Statement::While { body, .. } => { check_function_effects(engine, session, db, std::slice::from_ref(body))?; continue; }
+            Statement::Insert { source: InsertSource::Exec(_), .. } => "INSERT EXEC".into(),
+            Statement::Insert { ctes, table, output, .. } if function_dml_writes(engine, db, ctes, table, &[], output) => "INSERT".into(),
+            Statement::Merge { ctes, target, output, .. } if function_dml_writes(engine, db, ctes, target, &[], output) => "MERGE".into(),
+            Statement::Update { ctes, target, from, output, where_clause, .. } | Statement::Delete { ctes, target, from, output, where_clause, .. }
+                if function_dml_writes(engine, db, ctes, target, from, output) => {
+                let verb = if matches!(statement, Statement::Update { .. }) { "UPDATE" } else { "DELETE" };
+                let cursor = matches!(where_clause, Some(Expr::Function { name, .. }) if name.name() == "CURRENT_OF");
+                format!("{verb}{}", if cursor { " CURSOR" } else { "" })
+            }
+            Statement::Query(q) if query::leftmost_select_into(&q.body).is_some() => "SELECT INTO".into(),
+            Statement::Exec(call) if matches!(call.target, ExecTarget::DynamicSql(_)) => "EXECUTE STRING".into(),
+            Statement::TruncateTable { .. } => "TRUNCATE TABLE".into(),
+            Statement::CreateTable { .. } => "CREATE TABLE".into(),
+            Statement::AlterTable { .. } => "ALTER TABLE".into(),
+            Statement::CreateIndex { .. } => "CREATE INDEX".into(),
+            Statement::DropIndex { .. } => "DROP INDEX".into(),
+            // `STATISTICS` não faz nada no casSQL.
+            Statement::AlterIndex { action, .. } if action != "STATISTICS" => "ALTER INDEX".into(),
+            Statement::DropTable { .. } | Statement::DropView { .. } | Statement::DropProcedure { .. } | Statement::DropFunction { .. }
+            | Statement::DropTrigger { .. } | Statement::DropSequence { .. } | Statement::DropSynonym { .. }
+            | Statement::Clr(ClrStmt::DropAggregate { .. }) => "DROP OBJECT".into(),
+            Statement::CreateType { .. } | Statement::Clr(ClrStmt::CreateExternalType { .. }) => "CREATE TYPE".into(),
+            Statement::DropType { .. } => "DROP TYPE".into(),
+            Statement::CreateSequence { .. } | Statement::AlterSequence { .. } => "CREATE SEQUENCE".into(),
+            Statement::CreateSynonym { .. } => "CREATE SYNONYM".into(),
+            Statement::AlterSchema { .. } => "ALTER SCHEMA".into(),
+            Statement::DropSchema { .. } => "DROP SCHEMA".into(),
+            Statement::CreateDatabase { .. } | Statement::AttachDatabase { .. } => "CREATE DATABASE".into(),
+            Statement::AlterDatabase { .. } => "ALTER DATABASE".into(),
+            Statement::DropDatabase { .. } => "DROP DATABASE".into(),
+            Statement::AlterServerAffinity { .. } => "ALTER SERVER CONFIGURATION".into(),
+            Statement::EnableDisableTrigger { .. } => "ENABLE DISABLE TRIGGER".into(),
+            Statement::CreateLogin { .. } => "CREATE LOGIN".into(),
+            Statement::AlterLogin { .. } => "ALTER LOGIN".into(),
+            Statement::DropLogin { .. } => "DROP LOGIN".into(),
+            Statement::CreateUser { .. } => "CREATE USER".into(),
+            Statement::AlterUser { .. } => "ALTER USER".into(),
+            Statement::DropUser { .. } => "DROP USER".into(),
+            Statement::CreateRole { .. } => "CREATE ROLE".into(),
+            Statement::AlterRole { action: AlterRoleAction::NewName(_), .. } => "ALTER ROLE".into(),
+            Statement::AlterRole { .. } => "ADD/DROP ROLE MEMBER".into(),
+            Statement::DropRole { .. } => "DROP ROLE".into(),
+            Statement::CreateServerRole { .. } => "CREATE SERVER ROLE".into(),
+            Statement::AlterServerRole { action: AlterRoleAction::NewName(_), .. } => "ALTER SERVER ROLE".into(),
+            Statement::AlterServerRole { .. } => "ADD/DROP SERVER ROLE MEMBER".into(),
+            Statement::DropServerRole { .. } => "DROP SERVER ROLE".into(),
+            Statement::Permission { .. } => "GRANT".into(),
+            Statement::AlterAuthorization { .. } => "ALTER AUTHORIZATION".into(),
+            Statement::CryptoDdl { verb, kind, .. } => format!("{verb} {kind}"),
+            Statement::Clr(ClrStmt::CreateAssembly { .. }) => "CREATE ASSEMBLY".into(),
+            Statement::Clr(ClrStmt::AlterAssembly { .. }) => "ALTER ASSEMBLY".into(),
+            Statement::Clr(ClrStmt::DropAssembly { .. }) => "DROP ASSEMBLY".into(),
+            Statement::Clr(ClrStmt::CreateAggregate { .. }) => {
+                return Err(CasError::Sql { number: 178, message: "A RETURN statement with a return value cannot be used in this context.".into() });
+            }
+            Statement::Backup { kind: BackupKind::Database, .. } => "BACKUP DATABASE".into(),
+            Statement::Backup { kind: BackupKind::Log, .. } => "BACKUP LOG".into(),
+            Statement::Restore { kind: RestoreKind::Database, .. } => "RESTORE DATABASE".into(),
+            Statement::Restore { kind: RestoreKind::Log, .. } => "RESTORE LOG".into(),
+            Statement::Restore { .. } => "RESTORE HEADERONLY".into(),
+            Statement::Reconfigure { .. } => "CONFIGURE".into(),
+            Statement::Dbcc { .. } => "DBCC".into(),
+            Statement::BeginTran { .. } => "BEGIN TRANSACTION".into(),
+            Statement::Commit { .. } => "COMMIT TRANSACTION".into(),
+            Statement::Rollback { .. } => "ROLLBACK TRANSACTION".into(),
+            Statement::SaveTran { .. } => "SAVEPOINT".into(),
+            Statement::CreateView { or_alter: true, .. } | Statement::CreateProcedure { or_alter: true, .. }
+            | Statement::CreateFunction { or_alter: true, .. } | Statement::CreateTrigger { or_alter: true, .. } => return syntax("OR"),
+            Statement::CreateView { .. } | Statement::AlterView { .. } => return syntax("VIEW"),
+            Statement::CreateProcedure { .. } | Statement::AlterProcedure { .. } => return syntax("PROCEDURE"),
+            Statement::CreateFunction { .. } | Statement::AlterFunction { .. } => return syntax("FUNCTION"),
+            Statement::CreateTrigger { .. } | Statement::AlterTrigger { .. } => return syntax("TRIGGER"),
+            Statement::CreateSchema { .. } => return syntax("SCHEMA"),
+            _ => continue,
+        };
+        return Err(CasError::Sql { number: 443, message: format!("Invalid use of a side-effecting operator '{operator}' within a function.") });
+    }
+    session.cur_line = line; // o que falhar depois é do `CREATE`
+    Ok(())
+}
+
+/// Estado do 443 conforme o operador citado na mensagem.
+fn function_effect_state(message: &str) -> u8 {
+    let Some(operator) = message.strip_prefix("Invalid use of a side-effecting operator '").and_then(|rest| rest.split('\'').next()) else { return 1 };
+    match operator {
+        "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "TRUNCATE TABLE" | "SELECT INTO" | "CREATE TABLE" | "ALTER TABLE" | "CREATE TYPE" | "DROP TYPE"
+        | "CREATE DATABASE" | "ALTER DATABASE" | "DROP DATABASE" | "BACKUP DATABASE" | "BACKUP LOG" | "RESTORE DATABASE" | "RESTORE LOG"
+        | "RESTORE HEADERONLY" | "CONFIGURE" | "DBCC" | "BEGIN TRANSACTION" | "COMMIT TRANSACTION" | "ROLLBACK TRANSACTION" | "SAVEPOINT" => 15,
+        _ => 14,
+    }
+}
+
+/// O comando grava fora das variáveis de tabela, ou devolve linhas pelo `OUTPUT` sem `INTO`?
+fn function_dml_writes(engine: &Engine, db: &str, ctes: &[Cte], target: &ObjectName, from: &[TableWithJoins], output: &Option<OutputClause>) -> bool {
+    let cat = engine.catalog.lock().unwrap();
+    output.as_ref().is_some_and(|output| output.into_table.as_ref().is_none_or(|into| function_target_exists(&cat, db, &[], into, &[])))
+        || function_target_exists(&cat, db, ctes, target, from)
+}
+
+/// O alvo chega a uma tabela ou view do catálogo? O nome de uma parte é primeiro o de um item do FROM, depois o de uma CTE.
+fn function_target_exists(cat: &CatalogManager, db: &str, ctes: &[Cte], target: &ObjectName, from: &[TableWithJoins]) -> bool {
+    if target.parts.len() == 1 {
+        let mut items = Vec::new();
+        from_items(from, &mut items);
+        if let Some(item) = items.into_iter().find(|item| exposed_name(item).is_some_and(|(name, _)| name.eq_ignore_ascii_case(target.name()))) {
+            return function_item_exists(cat, db, ctes, item);
+        }
+        if let Some(i) = ctes.iter().rposition(|cte| cte.name.eq_ignore_ascii_case(target.name())) { return function_query_exists(cat, db, &ctes[..i], &ctes[i].query); }
+        if target.name().starts_with('@') { return false; }
+    }
+    let (db, schema, name) = resolve_object_with_synonym(cat, db, target);
+    cat.get_object_id(&db, &schema, &name).is_some()
+}
+
+fn function_item_exists(cat: &CatalogManager, db: &str, ctes: &[Cte], item: &TableFactor) -> bool {
+    match item {
+        TableFactor::Table { name, .. } | TableFactor::TableFunction { name, .. } => function_target_exists(cat, db, ctes, name, &[]),
+        TableFactor::Derived { subquery, .. } => function_query_exists(cat, db, ctes, subquery),
+        TableFactor::NestedJoin(_) => false, // `from_items` já o abriu
+    }
+}
+
+/// Com mais de uma origem, basta uma ser variável de tabela para passar: ao rodar, o comando dá 4405.
+fn function_query_exists(cat: &CatalogManager, db: &str, ctes: &[Cte], q: &cassql_sql_parser::Query) -> bool {
+    let SetExpr::Select(select) = &q.body else { return false };
+    let ctes: Vec<Cte> = ctes.iter().chain(&q.ctes).cloned().collect();
+    let mut items = Vec::new();
+    from_items(&select.from, &mut items);
+    !items.is_empty() && items.into_iter().all(|item| function_item_exists(cat, db, &ctes, item))
 }
 
 /// 134 e 10700 já no `CREATE`/`ALTER FUNCTION`; a função gravada antes disso é recusada só na chamada.
@@ -12127,6 +12399,7 @@ fn exec_restore(
             let (report, hist) = {
                 let mut cat_guard = engine.catalog.lock().unwrap();
                 let before: Vec<String> = cat_guard.list_databases().into_iter().map(|d| d.name.to_lowercase()).collect();
+                let previous_id = database.and_then(|name| cat_guard.get_database(name)).map(|db| db.database_id);
                 if let Some(name) = database { sec::check_new_name(engine, &cat_guard, name)?; }
                 let capacity = prepare(&mut cat_guard)?;
                 let owners = permission_owners(engine, &cat_guard, database.unwrap_or_default());
@@ -12139,6 +12412,10 @@ fn exec_restore(
                 }
                 let (rep, model_catalog) = restored?;
                 install(&mut cat_guard, model_catalog)?;
+                if kind == RestoreKind::Database {
+                    if let Some(id) = previous_id { engine.query_store.after_drop(id); }
+                    engine.query_store.after_create(&cat_guard, &rep.db_name);
+                }
                 // O acesso passa a ser o do banco restaurado (STANDBY é READ_ONLY), não o do que estava no lugar dele.
                 if let Some(d) = cat_guard.get_database(&rep.db_name) {
                     let access = cassql_admin::DbAccess { read_only: d.is_read_only, user_access: d.user_access.clone(), collation: None };

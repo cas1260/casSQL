@@ -1,6 +1,6 @@
 # Guia de Operação, Segurança, Monitoramento e Backup/Restore — casSQL
 
-Este manual reúne os procedimentos operacionais reais do **casSQL** (`0.2.4`), cobrindo compilação multiplataforma (**Windows x64 MSVC**, **macOS** e **Linux**), execução via **Docker / Docker Compose**, configuração segura do servidor `cassql`, uso completo do `cassql-cli` (incluindo TLS 8.0, `--file` e `CASSQL_PASSWORD`), instalação como serviço nativo (**macOS `launchd`**, **Linux `systemd`** e **Windows via WinSW/NSSM**), operações de Backup e Restore (`.bak` / MTF 1.0), segurança, monitoramento via DMVs/`DBCC CHECKDB` e resolução de problemas.
+Este manual reúne os procedimentos operacionais reais do **casSQL** (`0.2.5`), cobrindo compilação multiplataforma (**Windows x64 MSVC**, **macOS** e **Linux**), execução via **Docker / Docker Compose**, configuração segura do servidor `cassql`, uso completo do `cassql-cli` (incluindo TLS 8.0, `--file` e `CASSQL_PASSWORD`), instalação como serviço nativo (**macOS `launchd`**, **Linux `systemd`** e **Windows via WinSW/NSSM**), operações de Backup e Restore (`.bak` / MTF 1.0), segurança, monitoramento via DMVs/`DBCC CHECKDB` e resolução de problemas.
 
 A última verificação completa dos comandos, flags, arquivos e comportamentos deste manual, no código-fonte e em testes ao vivo, foi em **2026-11-30**, na `v0.1.0`.
 
@@ -104,7 +104,7 @@ cassql [OPÇÕES]
 | :--- | :--- | :--- |
 | `--config <PATH>` | Caminho | Arquivo JSON no formato `ServerConfig` (validado estritamente). |
 | `--data-dir <PATH>` | Caminho | Diretório de dados (`casdata.db`, `caswal.log`, `catalog_meta.json`, `security.json`, etc.). |
-| `--log-dir <PATH>` | Caminho | Diretório de logs onde o servidor grava `<log_dir>/cassql.log`. |
+| `--log-dir <PATH>` | Caminho | Diretório de logs onde o servidor grava `<log_dir>/cassql.log` e o Agent, `<log_dir>/cassql-agent.log`. `sp_cycle_errorlog` e `sp_cycle_agent_errorlog` arquivam o atual em `.1`; ficam até `.6`. |
 | `--listen <ADDR>` | String | Endereço de interface TCP (padrão seguro: **`127.0.0.1`**). |
 | `--listen-local-ips` | Booleano | Abre a porta também nos IPv4 privados da máquina, para `localhost` nos drivers do Windows, e recusa os outros computadores (padrão: desligado; no JSON de `--config`: `listen_local_ips`). |
 | `--port <U16>` | Inteiro | Porta TCP MS-TDS (padrão: `1433`). |
@@ -426,6 +426,12 @@ RESTORE DATABASE Vendas FROM DISK = 'C:\bak\Vendas.bak' WITH FILE = 2, REPLACE;
 - **Manutenção:** `DBCC CHECKDB` (online e via `cassql-cli checkdb`), `CHECKPOINT`, `sp_configure` + `RECONFIGURE`, `sp_who`/`sp_who2`, `sp_help*`, `sp_spaceused`, `sp_rename`.
 
 ---
+
+### 7.1. Repositório de Consultas (Query Store)
+
+Vem desligado. Para ligar num banco: `ALTER DATABASE [banco] SET QUERY_STORE = ON;`. O modo `AUTO` só guarda a consulta depois de 30 execuções em 24 horas; use `QUERY_CAPTURE_MODE = ALL` para guardar todas.
+
+Os dados ficam em `<data_dir>/query_store`, um arquivo por banco, fora do catálogo, do WAL e do backup. Com o servidor parado, a pasta pode ser apagada: perde-se só o histórico e as opções. Arquivo ilegível deixa o recurso em `ERROR`, com aviso no log, e o banco abre normalmente.
 
 ## 8. Troubleshooting
 

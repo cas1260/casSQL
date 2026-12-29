@@ -123,7 +123,7 @@ async fn fresh_via_snapshot(group: &Group, nodes: &mut [Option<Backend>], old: u
 fn lista_raft_recusa_comandos_que_exigiriam_execucao_local() {
     let validate = |sql: &str| validate_batch_inner(sql, None, false, &mut SessionState::default(), false, true);
     for sql in ["CREATE ASSEMBLY A FROM 'C:\\a.dll'", "CREATE ASSEMBLY A FROM 0xAA WITH PERMISSION_SET = UNSAFE",
-        "INSERT Outro.dbo.valores VALUES (1)", "WAITFOR DELAY '00:00:01'",
+        "INSERT Outro.dbo.valores VALUES (1)", "WAITFOR DELAY '00:00:01'", "ALTER DATABASE Cofre SET QUERY_STORE = ON", "ALTER DATABASE Cofre SET ENABLE_BROKER, QUERY_STORE = ON",
         "DECLARE @h uniqueidentifier; BEGIN DIALOG @h FROM SERVICE Origem TO SERVICE 'Destino', '6f9619ff-8b86-d011-b42d-00c04fc964ff';"] {
         assert!(matches!(validate(sql), Err(CasError::Sql { number: 40510, .. })), "{sql}");
     }

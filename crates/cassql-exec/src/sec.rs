@@ -745,7 +745,7 @@ fn db_owner_or_sysadmin(engine: &Engine, c: &Caller, db: &str) -> bool {
 
 /// Quem precisa ser conferido; `None` = passa direto: autenticação desligada, ou sysadmin sem EXECUTE AS USER. Dentro de módulo
 /// também se confere: a cadeia de propriedade é decidida por objeto, em `authorize`.
-fn caller_to_check(engine: &Engine, session: &SessionState) -> Option<Caller> {
+pub(crate) fn caller_to_check(engine: &Engine, session: &SessionState) -> Option<Caller> {
     let c = caller(engine, session);
     (!unchecked(engine, session, &c)).then_some(c)
 }
@@ -1430,8 +1430,8 @@ fn view_server_state(engine: &Engine, c: &Caller) -> bool {
 }
 
 /// `sp_readerrorlog`/`xp_readerrorlog`: securityadmin, VIEW ANY ERROR LOG ou VIEW SERVER STATE (Learn, sp_readerrorlog, Permissions;
-/// o `securityadmin` e as duas permissões valem no SQL Server 2022 em diante). O erro é o do `xp_readerrorlog` do SQL Server.
-pub(crate) fn check_read_error_log(engine: &Engine, session: &SessionState) -> CasResult<()> {
+/// o `securityadmin` e as duas permissões valem no SQL Server 2022 em diante). As `sp_` dão 27219 e a `xp_`, 229 (medido).
+pub(crate) fn check_read_error_log(engine: &Engine, session: &SessionState, proc: &str) -> CasResult<()> {
     let c = caller(engine, session);
     if unchecked(engine, session, &c) {
         return Ok(());
@@ -1440,10 +1440,16 @@ pub(crate) fn check_read_error_log(engine: &Engine, session: &SessionState) -> C
     if secadmin || engine.auth.has_server_permission(&c, Permission::ViewAnyErrorLog) || view_server_state(engine, &c) {
         return Ok(());
     }
-    Err(sql_err(
-        229,
-        "The EXECUTE permission was denied on the object 'xp_readerrorlog', database 'mssqlsystemresource', schema 'sys'.",
-    ))
+    Err(if proc.starts_with("sp_") { sql_err(27219, "Caller does not have permissions to execute the stored procedure.") } else { denied_proc(proc) })
+}
+
+/// `sp_cycle_errorlog`: só sysadmin.
+pub(crate) fn check_cycle_error_log(engine: &Engine, session: &SessionState) -> CasResult<()> {
+    if unchecked(engine, session, &caller(engine, session)) { Ok(()) } else { Err(denied_proc("sp_cycle_errorlog")) }
+}
+
+fn denied_proc(proc: &str) -> CasError {
+    sql_err(229, format!("The EXECUTE permission was denied on the object '{proc}', database 'mssqlsystemresource', schema 'sys'."))
 }
 
 /// Permissão dos DBCC conferidos fora do próprio braço (Learn, "Permissions" de cada comando), sem cadeia de propriedade (como
@@ -1907,6 +1913,13 @@ pub(crate) fn check_stmt(engine: &Engine, session: &SessionState, stmt: &Stateme
         }
         Statement::CreateDatabase { .. } => engine.auth.authorize_create_database(&c),
         Statement::AttachDatabase { .. } => engine.auth.authorize_create_database(&c),
+        Statement::AlterDatabase { name, action, query_store: Some(_) } if crate::query_store::only_query_store(action) => {
+            if engine.auth.authorize_database(&c, name, Permission::Alter).is_ok() {
+                Ok(())
+            } else {
+                Err(crate::query_store::cannot_alter(name, !engine.catalog.lock().unwrap().database_exists(name)))
+            }
+        }
         Statement::AlterDatabase { name, .. } => check_alter_database(engine, &c, name),
 
         Statement::DropDatabase { names, .. } => {
@@ -4514,7 +4527,7 @@ mod tests {
             ("UPDATE x SET valor = 1 FROM dbo.vis x JOIN dbo.b ON x.[$base$id] = b.id", &[207, 4104]), ("UPDATE x SET valor = (SELECT x.[$base$salario]) FROM dbo.vis x", &[207, 4104]),
             ("UPDATE x SET valor = 1 FROM dbo.vis x WHERE EXISTS (SELECT 1 FROM dbo.b WHERE x.[$base$salario] = 7001)", &[207, 4104]), ("UPDATE x SET valor = (SELECT x.*) FROM dbo.vis x", &[4104]),
             ("DELETE x FROM dbo.vis x WHERE x.salario = 7001", &[207, 4104]), ("UPDATE x SET valor = salario FROM dbo.vis x", &[207]),
-            ("UPDATE x SET salario = 1 FROM dbo.vis x", &[207]), ("UPDATE x SET valor = 1 OUTPUT deleted.salario FROM dbo.vis x", &[207, 4104]), ("DELETE x OUTPUT (SELECT deleted.salario) FROM dbo.vis x", &[207, 4104]),
+            ("UPDATE x SET salario = 1 FROM dbo.vis x", &[207]), ("UPDATE x SET valor = 1 OUTPUT deleted.salario FROM dbo.vis x", &[207, 4104]), ("DELETE x OUTPUT (SELECT deleted.salario) FROM dbo.vis x", &[10705]),
             ("UPDATE dbo.t SET v = x.segredo FROM dbo.t x", &[230]), ("UPDATE t SET v = x.segredo FROM dbo.t x", &[230]), ("UPDATE dbo.t SET v = 1 FROM dbo.t x WHERE x.segredo = 8001", &[230]),
             ("UPDATE dbo.t SET v = (SELECT x.segredo) FROM dbo.t x", &[230]), ("DELETE dbo.t FROM dbo.t x WHERE x.segredo = 8001", &[230]),
         ] {
@@ -5216,11 +5229,8 @@ mod tests {
             "EXEC ('SELECT ''' + (SELECT TOP 1 seg FROM dbo.seg) + '''')",
             "EXEC sp_executesql N'SELECT @p AS p', N'@p varchar(10)', @p = (SELECT TOP 1 seg FROM dbo.seg)",
             "INSERT dbo.dst2 EXEC dbo.p_echo (SELECT TOP 1 seg FROM dbo.seg)",
-            // OUTPUT: subconsulta, e INSERT na tabela do INTO
-            "INSERT dbo.dst2 (s) OUTPUT (SELECT TOP 1 seg FROM dbo.seg) VALUES ('x')",
-            "UPDATE dbo.seg3 SET id = id OUTPUT (SELECT TOP 1 seg FROM dbo.seg)",
+            // OUTPUT: INSERT na tabela do INTO
             "INSERT dbo.dst2 (s) OUTPUT inserted.s INTO dbo.sink (s) VALUES ('w')",
-            "MERGE dbo.dst2 AS t USING (SELECT 1 AS x) AS s ON 1 = 0 WHEN NOT MATCHED THEN INSERT (s) VALUES ('m') OUTPUT (SELECT TOP 1 seg FROM dbo.seg);",
             // função de usuário: EXECUTE na escalar, SELECT na de tabela
             "SELECT dbo.f_scalar() AS v",
             "SELECT * FROM dbo.f_tvf()",
@@ -5240,6 +5250,14 @@ mod tests {
             assert_eq!(run(&e, &mut a, q).map_err(|x| x.0), Err(229), "{q}");
         }
         let _ = run(&e, &mut a, "DEALLOCATE c4");
+        // subconsulta no OUTPUT: recusada para qualquer login
+        for q in [
+            "INSERT dbo.dst2 (s) OUTPUT (SELECT TOP 1 seg FROM dbo.seg) VALUES ('x')",
+            "UPDATE dbo.seg3 SET id = id OUTPUT (SELECT TOP 1 seg FROM dbo.seg)",
+            "MERGE dbo.dst2 AS t USING (SELECT 1 AS x) AS s ON 1 = 0 WHEN NOT MATCHED THEN INSERT (s) VALUES ('m') OUTPUT (SELECT TOP 1 seg FROM dbo.seg);",
+        ] {
+            assert_eq!(run(&e, &mut a, q).map_err(|x| x.0), Err(10705), "{q}");
+        }
         // OUTPUT de coluna da tabela sem SELECT: 229 (tabela inteira) ou 230 (coluna)
         for q in [
             "DELETE dbo.seg3 OUTPUT deleted.seg",
@@ -6301,6 +6319,9 @@ mod tests {
 
         // 6. o log de erros: securityadmin, VIEW ANY ERROR LOG ou VIEW SERVER STATE
         assert_eq!(run(&e, &mut a, "EXEC xp_readerrorlog 0, 1").map_err(|x| x.0), Err(229));
+        for (sql, number) in [("EXEC sp_readerrorlog 0", 27219), ("EXEC sp_enumerrorlogs", 27219), ("EXEC sp_cycle_errorlog", 229), ("EXEC msdb.dbo.sp_cycle_agent_errorlog", 229)] {
+            assert_eq!(run(&e, &mut a, sql).map_err(|x| x.0), Err(number), "{sql}");
+        }
         assert!(run(&e, &mut sa, "EXEC xp_readerrorlog 0, 1").is_ok());
         // ALTER SERVER STATE implica VIEW SERVER STATE: direto ou pelo processadmin, o log e o INPUTBUFFER de outra sessão passam
         // (229 e 2571 falsos no v31, NEO5B r19)

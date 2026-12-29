@@ -117,7 +117,7 @@ fn ledger_type(ty: &DataType) -> bool {
 
 pub(super) fn broker_write(stmt: &Statement) -> bool {
     matches!(stmt, Statement::Broker(_) | Statement::Block(_) | Statement::CreateProcedure { external: None, .. })
-        || matches!(stmt, Statement::AlterDatabase { action, .. } if broker_db_option(action))
+        || matches!(stmt, Statement::AlterDatabase { action, query_store: None, .. } if broker_db_option(action))
 }
 
 pub(super) fn broker_ddl(stmt: &Statement) -> bool {
@@ -135,7 +135,7 @@ fn broker_db_option(action: &str) -> bool {
 
 pub(super) fn broker_statement(stmt: &Statement) -> bool {
     match stmt {
-        Statement::AlterDatabase { name, action } => identifier(name) && broker_db_option(action),
+        Statement::AlterDatabase { name, action, query_store: None } => identifier(name) && broker_db_option(action),
         Statement::CreateProcedure { name, params, body, external: None, .. } => table(name) && params.is_empty() && activation_body(body),
         Statement::Broker(command) => broker_data(command, &HashSet::new()) || broker_command_ddl(command),
         _ => false,

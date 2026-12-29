@@ -1383,7 +1383,7 @@ impl AgentManager {
             "sp_get_sqlagent_properties" => {
                 dirty = false;
                 o.tables.push(tbl("auto_start:i,msx_server_name:s,sqlagent_type:i,startup_account:q,sqlserver_restart:i,jobhistory_max_rows:i,jobhistory_max_rows_per_job:i,errorlog_file:q,errorlogging_level:i,error_recipient:q,monitor_autostart:i,local_host_server:s,job_shutdown_timeout:i,cmdexec_account:v,regular_connections:i,host_login_name:s,host_login_password:v,login_timeout:i,idle_cpu_percent:i,idle_cpu_duration:i,oem_errorlog:i,sysadmin_only:i,email_profile:s,email_save_in_sent_folder:i,cpu_poller_enabled:i,replace_alert_tokens_enabled:i", vec![vec![
-                    vi(1), SqlValue::Null, vi(1), vs("casSQL"), vi(1), vi(1000), vi(100), vs("SQLAGENT.OUT"), vi(3), vs(""), vi(1), vs(""), vi(15), SqlValue::Null, vi(0), vs(""), SqlValue::Null, vi(30), vi(10), vi(600), vi(0), vi(1), vs(""), vi(0), vi(0), vi(0),
+                    vi(1), SqlValue::Null, vi(1), vs("casSQL"), vi(1), vi(1000), vi(100), cassql_core::error_log::AGENT.path().map_or_else(|| vs("SQLAGENT.OUT"), |path| SqlValue::String(path.display().to_string())), vi(3), vs(""), vi(1), vs(""), vi(15), SqlValue::Null, vi(0), vs(""), SqlValue::Null, vi(30), vi(10), vi(600), vi(0), vi(1), vs(""), vi(0), vi(0), vi(0),
                 ]]));
             }
             "xp_sqlagent_enum_jobs" => {

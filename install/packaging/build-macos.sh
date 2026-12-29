@@ -10,6 +10,7 @@
 # Saida em dist/:
 #   casSQL-<versao>-<arch>.dmg
 #   casSQL-<versao>-<arch>.pkg
+#   casStudio-<versao>-<arch>.dmg  (so o casStudio)
 #   *.sha256
 
 set -euo pipefail
@@ -28,7 +29,7 @@ while [ $# -gt 0 ]; do
     --output-dir) OUT_DIR="$2"; shift 2 ;;
     --sign)       SIGN_ID="$2"; shift 2 ;;
     --skip-build) SKIP_BUILD=1; shift ;;
-    -h|--help)    sed -n '2,14p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    -h|--help)    sed -n '2,15p' "${BASH_SOURCE[0]}"; exit 0 ;;
     *) echo "opcao desconhecida: $1" >&2; exit 2 ;;
   esac
 done
@@ -258,12 +259,31 @@ if [ -n "${SIGN_ID}" ]; then
   codesign --force --sign "${SIGN_ID}" "${DMG}"
 fi
 
+# So o casStudio: o mesmo app, ja assinado, para arrastar para Applications.
+echo ">> Gerando o .dmg do casStudio..."
+STUDIO_ROOT="${STAGE}/studio"
+rm -rf "${STUDIO_ROOT}"
+mkdir -p "${STUDIO_ROOT}"
+cp -R "${DMG_ROOT}/cas Management Studio.app" "${STUDIO_ROOT}/"
+cp "${REPO_ROOT}/LICENSE" "${STUDIO_ROOT}/LICENSE"
+ln -s /Applications "${STUDIO_ROOT}/Applications"
+STUDIO_DMG="${OUT_DIR}/casStudio-${VERSION}-${ARCH}.dmg"
+rm -f "${STUDIO_DMG}"
+hdiutil create -volname "casStudio ${VERSION}" \
+               -srcfolder "${STUDIO_ROOT}" \
+               -fs HFS+ -format UDZO -imagekey zlib-level=9 \
+               -quiet "${STUDIO_DMG}"
+if [ -n "${SIGN_ID}" ]; then
+  codesign --force --sign "${SIGN_ID}" "${STUDIO_DMG}"
+fi
+
 echo
 echo "Dica: para gerar o .dmg fora do macOS use install/packaging/build-dmg.sh,"
 echo "que monta a imagem com xorriso (HFS+) a partir dos binarios Darwin."
 
 echo ">> Verificando artefatos..."
 hdiutil verify "${DMG}" >/dev/null
+hdiutil verify "${STUDIO_DMG}" >/dev/null
 pkgutil --check-signature "${PKG}" >/dev/null 2>&1 || true
 pkgutil --payload-files "${PKG}" | grep -q 'usr/local/bin/cassql$' \
   || { echo "payload do .pkg sem /usr/local/bin/cassql" >&2; exit 1; }
@@ -277,13 +297,13 @@ for f in "${CLR_FILES[@]}"; do
 done
 
 ( cd "${OUT_DIR}"
-  for f in "casSQL-${VERSION}-${ARCH}.dmg" "casSQL-${VERSION}-${ARCH}.pkg"; do
+  for f in "casSQL-${VERSION}-${ARCH}.dmg" "casSQL-${VERSION}-${ARCH}.pkg" "casStudio-${VERSION}-${ARCH}.dmg"; do
     shasum -a 256 "${f}" > "${f}.sha256"
   done )
 
 echo
 echo "Artefatos em ${OUT_DIR}:"
-ls -lh "${OUT_DIR}" | grep -E "casSQL-${VERSION}-${ARCH}\.(dmg|pkg)" || true
+ls -lh "${OUT_DIR}" | grep -E "cas(SQL|Studio)-${VERSION}-${ARCH}\.(dmg|pkg)" || true
 if [ -z "${SIGN_ID}" ]; then
   cat <<'EOF'
 

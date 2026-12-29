@@ -8,6 +8,7 @@
 #   cassql_<versao>_<arch>.deb
 #   cassql-<versao>-1.<rpmarch>.rpm        (quando rpmbuild esta disponivel)
 #   cassql-<versao>-<arch>-linux.tar.gz
+#   casstudio_<versao>_<arch>.deb e casstudio-<versao>-1.<rpmarch>.rpm  (so o casStudio)
 #   *.sha256
 
 set -euo pipefail
@@ -24,7 +25,7 @@ while [ $# -gt 0 ]; do
     --arch)       ARCH="$2"; shift 2 ;;
     --output-dir) OUT_DIR="$2"; shift 2 ;;
     --skip-build) SKIP_BUILD=1; shift ;;
-    -h|--help)    sed -n '2,12p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    -h|--help)    sed -n '2,13p' "${BASH_SOURCE[0]}"; exit 0 ;;
     *) echo "opcao desconhecida: $1" >&2; exit 2 ;;
   esac
 done
@@ -173,6 +174,7 @@ Maintainer: casSQL Team <cassql@example.invalid>
 Installed-Size: ${INSTALLED_KB}
 Depends: libc6 (>= 2.39), adduser
 Suggests: dotnet-runtime-10.0
+Replaces: casstudio
 Recommends: chromium | chromium-browser | google-chrome-stable | microsoft-edge-stable, xdg-utils
 Homepage: https://github.com/cassql/casSQL
 Description: Motor de banco de dados relacional compativel com SQL Server
@@ -280,6 +282,7 @@ URL:            https://github.com/cassql/casSQL
 BuildArch:      ${RPM_ARCH}
 Requires:       glibc, shadow-utils, systemd
 Suggests:       dotnet-runtime-10.0
+Obsoletes:      casstudio <= ${VERSION}
 %global __strip /bin/true
 %global debug_package %{nil}
 
@@ -364,21 +367,28 @@ if command -v dpkg-deb >/dev/null 2>&1; then
   conferir_clr "${DEB}" "${LISTA}"
 fi
 if command -v rpmbuild >/dev/null 2>&1; then
-  for f in "${OUT_DIR}"/cassql-"${VERSION}"-1*."${RPM_ARCH}".rpm; do
+  for f in "${OUT_DIR}/cassql-${VERSION}-1.${RPM_ARCH}.rpm"; do
     LISTA="$(rpm -qlp "${f}")"
     conferir_clr "${f}" "${LISTA}"
   done
 fi
 
 # --------------------------------------------------------------------------
+# So o casStudio
+# --------------------------------------------------------------------------
+echo ">> Gerando os pacotes do casStudio..."
+bash "${REPO_ROOT}/install/packaging/linux-studio-pkg.sh" "${STAGE}" "${VERSION}" "${ARCH}" "${RPM_ARCH}" "${OUT_DIR}"
+
+# --------------------------------------------------------------------------
 # Somas de verificacao
 # --------------------------------------------------------------------------
 ( cd "${OUT_DIR}"
-  for f in cassql-${VERSION}-${ARCH}-linux.tar.gz cassql_${VERSION}_${ARCH}.deb cassql-${VERSION}-1.*.rpm; do
+  for f in cassql-${VERSION}-${ARCH}-linux.tar.gz cassql_${VERSION}_${ARCH}.deb cassql-${VERSION}-1.*.rpm \
+           casstudio_${VERSION}_${ARCH}.deb casstudio-${VERSION}-1.*.rpm; do
     [ -f "${f}" ] || continue
     sha256sum "${f}" > "${f}.sha256"
   done )
 
 echo
 echo "Artefatos em ${OUT_DIR}:"
-find "${OUT_DIR}" -maxdepth 1 -type f \( -name "cassql*${VERSION}*" \) -printf '  %-46f %10s bytes\n' | sort
+find "${OUT_DIR}" -maxdepth 1 -type f \( -name "cassql*${VERSION}*" -o -name "casstudio*${VERSION}*" \) -printf '  %-46f %10s bytes\n' | sort

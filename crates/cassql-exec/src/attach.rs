@@ -166,9 +166,13 @@ pub(crate) fn exec_restore_ms(
             Err(in_use())
         } else { Ok(()) };
         if let Err(e) = free.and_then(|()| crate::settle_aborts(engine, &mut cat)).and_then(|()| cat.drop_database(&old.name)) {
-            let _ = cat.drop_database(&work);
+            let work_id = cat.get_database(&work).map(|db| db.database_id);
+            if cat.drop_database(&work).is_ok() {
+                if let Some(id) = work_id { engine.query_store.after_drop(id); }
+            }
             return Err(e);
         }
+        engine.query_store.after_drop(old.database_id);
         // the old database is gone: never throw away the restored one, even if it keeps the work name
         let renamed = cat.rename_database(&work, &name).map_err(|e| {
             sql_err(3013, format!("The backup was restored as database '{work}', but renaming it to '{name}' failed: {e}"))
@@ -242,10 +246,12 @@ fn import_new_database(
         cat.create_database(name)?;
     }
     crate::claim_database_name(engine, session, name)?;
-    import(engine, reader, name, session.session_id).inspect_err(|_| {
+    let summary = import(engine, reader, name, session.session_id).inspect_err(|_| {
         let _ = engine.catalog.lock().unwrap().drop_database(name);
         let _ = engine.auth.drop_database_security(name);
-    })
+    })?;
+    engine.query_store.after_create(&engine.catalog.lock().unwrap(), name);
+    Ok(summary)
 }
 
 struct Summary {

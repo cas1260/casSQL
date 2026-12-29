@@ -1,3 +1,4 @@
+use cassql_core::error_log::{Level, AGENT};
 use cassql_core::{CasError, CasResult, det};
 use chrono::{
     DateTime, Datelike, Duration as ChronoDuration, NaiveDate, NaiveDateTime, NaiveTime,
@@ -442,6 +443,24 @@ pub struct JobHistoryEntry {
     pub message: String,
     pub started_at: DateTime<Utc>,
     pub duration_ms: u64,
+}
+
+pub fn log_job_start(name: &str, invoker: &str) {
+    AGENT.write(Level::Info, &format!("Trabalho '{name}' iniciado por {invoker}."));
+}
+
+/// Fim do trabalho no log do Agent. O texto do erro fica só no histórico: pode citar o comando, com senha.
+pub fn log_job_end(name: &str, entries: &[JobHistoryEntry]) {
+    for step in entries.iter().filter(|entry| entry.step_id != 0 && entry.status == JobRunStatus::Failed) {
+        AGENT.write(Level::Error, &format!("Trabalho '{name}': o passo {} falhou. Veja o histórico do trabalho.", step.step_id));
+    }
+    let Some(end) = entries.iter().rfind(|entry| entry.step_id == 0) else { return };
+    let (level, outcome) = match end.status {
+        JobRunStatus::Succeeded => (Level::Info, "terminou com êxito"),
+        JobRunStatus::Canceled => (Level::Warning, "foi cancelado"),
+        _ => (Level::Error, "falhou"),
+    };
+    AGENT.write(level, &format!("Trabalho '{name}' {outcome}, em {} ms.", end.duration_ms));
 }
 
 /// SQL Agent job definition (`msdb.dbo.sysjobs`).

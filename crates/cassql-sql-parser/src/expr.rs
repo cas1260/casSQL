@@ -451,7 +451,7 @@ impl Parser {
         self.advance();
         self.advance();
         self.advance();
-        let seq = self.parse_object_name()?;
+        let seq = self.parse_name_parts()?;
         // ponytail: `OVER (ORDER BY ..)` é lido e descartado (a sequência é consumida na ordem de avaliação
         // das linhas); implementar a ordenação quando o executor tiver função de janela com efeito colateral.
         if matches!(self.peek(), Token::Over) {
@@ -467,7 +467,8 @@ impl Parser {
         })
     }
 
-    fn check_next_value_for_subquery(&self) -> CasResult<()> {
+    fn check_next_value_for_subquery(&mut self) -> CasResult<()> {
+        self.sequence_seen = true;
         if self.in_subquery {
             return Err(cassql_core::CasError::Sql { number: 11719, message:
                 "NEXT VALUE FOR não é permitido em subconsultas, CTEs ou tabelas derivadas.".into() });

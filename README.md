@@ -15,6 +15,8 @@
 ## Sumário
 
 - [Situação atual](#situação-atual)
+- [O que mudou da 0.2.4 para a 0.2.5](#o-que-mudou-da-024-para-a-025)
+- [O que mudou da 0.2.3 para a 0.2.4](#o-que-mudou-da-023-para-a-024)
 - [O que mudou da 0.2.2 para a 0.2.3](#o-que-mudou-da-022-para-a-023)
 - [O que mudou da 0.2.1 para a 0.2.2](#o-que-mudou-da-021-para-a-022)
 - [O que mudou da 0.2.0 para a 0.2.1](#o-que-mudou-da-020-para-a-021)
@@ -44,7 +46,9 @@
 
 | | |
 | :--- | :--- |
-| **Versão publicada** | [`v0.2.4`](https://github.com/cas1260/casSQL/releases/tag/v0.2.4), de 2026-12-28. Anterior: [`v0.2.3`](https://github.com/cas1260/casSQL/releases/tag/v0.2.3), de 2026-12-27 |
+| **Versão publicada** | [`v0.2.5`](https://github.com/cas1260/casSQL/releases/tag/v0.2.5), de 2026-12-29. Anterior: [`v0.2.4`](https://github.com/cas1260/casSQL/releases/tag/v0.2.4), de 2026-12-28 |
+| **Novo na `0.2.5`** | Instalador só do casStudio, para Windows, macOS e Linux; Repositório de Consultas (Query Store); logs de erros reais do servidor e do Agent; divisão de `decimal` com a precisão do SQL Server; e correções em funções T-SQL e na cláusula `OUTPUT`. Veja o que mudou e o que conferir antes de atualizar no [resumo da 0.2.5](#o-que-mudou-da-024-para-a-025) e no [`CHANGELOG.md`](CHANGELOG.md#025---2026-12-29). |
+| **Testes da `0.2.5`** | Rust: 1.345 testes aprovados no Windows, 1.293 no Ubuntu e 1.293 no macOS, 0 falhas. Interface do casStudio: 334, 0 falhas. Clippy sem avisos nos três. SqlClient 8.0.0, ODBC 17 e 18, JDBC 13.6.3, SMO 181.48.0 e `sqlcmd` sem falhas. Atualização a partir da `0.2.0` até a `0.2.4`: 138 conferências, 0 falhas. Pacotes Linux: 95 conferências, 0 falhas. Medido em 2026-12-29. |
 | **Novo na `0.2.4`** | Service Broker, CLR (C#) e Ledger (blockchain), e correções em tabelas temporárias, colunas calculadas, conversões e permissões. Veja o que mudou, o que conferir antes de atualizar e os limites no [`CHANGELOG.md`](CHANGELOG.md#024---2026-12-28). |
 | **Novo na `0.2.3`** | Versão de correções: `MERGE` e restrições, travas e índices únicos, TDS e reset do pool, DDL interrompido, permissões e pacote RPM. Veja [o que mudou e os limites](#o-que-mudou-da-022-para-a-023). |
 | **Testes da `0.2.3`** | Windows: 1.091 testes Rust aprovados, 0 falhas e 16 ignorados. Ubuntu 24.04: 1.041 aprovados, 0 falhas e 14 ignorados. macOS 27.3.1 (M1 Pro): 1.041 aprovados, 0 falhas e 14 ignorados, em 2026-12-27. 313 da interface; os três testes de cluster que exigem OpenSSL passaram à parte; Clippy sem erros nos dois; 400 cenários de queda sorteados no Ubuntu; SqlClient 8.0.0, ODBC 17 e 18, JDBC 13.6.3 e SMO 181.48.0 no Windows; pastas e backups da `0.2.0`, `0.2.1` e `0.2.2` conferidos com `DBCC CHECKDB`. Medido em 2026-12-27. |
@@ -66,6 +70,41 @@
 > **Não volte da `v0.1.1` para a `v0.1.0` com os mesmos dados.** O formato em disco de datas e de `vector` mudou, e a `v0.1.0` não recusa o formato novo: ela abre a pasta de dados sem erro e devolve `NULL` no lugar das linhas, e restaura um `.bak` novo sem avisar. No sentido contrário funciona: a `v0.1.1` lê pastas de dados e `.bak` da `v0.1.0` (os valores que ela gravou continuam com 6 casas decimais). Faça backup antes de atualizar.
 
 ---
+
+## O que mudou da 0.2.4 para a 0.2.5
+
+**Novidades:**
+
+- **Repositório de Consultas (Query Store):** guarda o texto, o plano, a duração, as linhas e as execuções de cada consulta, e o histórico continua depois de reiniciar. Vem desligado: ligue por banco com `ALTER DATABASE [banco] SET QUERY_STORE = ON`. `sp_query_store_force_plan` força a varredura ou a busca por índice.
+- **Logs de erros reais:** `sp_readerrorlog` e `xp_readerrorlog` leem o log do servidor e o do Agent, com filtro de texto, período e ordem. `sp_enumerrorlogs` lista os arquivos, e `sp_cycle_errorlog` e `sp_cycle_agent_errorlog` começam outro.
+- **Instalador só do casStudio:** para Windows, macOS e Linux, sem servidor nem serviço. Veja [Só o casStudio](#só-o-casstudio).
+- **casStudio:** relatórios de maior consumo e de consultas em regressão, Repositório de Consultas nas propriedades do banco e logs arquivados.
+
+**Correções:**
+
+- Divisão de `decimal` com a precisão do tipo declarado, como no SQL Server.
+- Coluna calculada em visão, CTE, subconsulta, união e `VALUES` recebe o tipo da expressão.
+- `CREATE` e `ALTER FUNCTION` recusam tabela `#temp` (2772) e comandos com efeito colateral (443). Subconsulta em `OUTPUT` dá 10705.
+- A instalação silenciosa no Windows aceita `/GENERATEPASSWORD` sozinho.
+
+**Atenção ao atualizar:**
+
+- Pare o servidor e copie a pasta de dados antes de instalar.
+- Divisões com `decimal` podem ter mais casas, e a última pode mudar: `2/3.0` dá `0.666666`. Confira relatórios e comparações por igualdade.
+- Script que recria uma função que grava em tabela passa a dar 443. Leve a gravação para uma procedure.
+
+**Limites:** o Repositório de Consultas não mede CPU, leituras nem esperas, usa até 32 MB para todos os bancos, não vai no backup e, ligado, deixa consultas muito curtas mais lentas. No cluster Raft, ele e as procedures de log dão erro 40510.
+
+A lista completa está no [`CHANGELOG.md`](CHANGELOG.md#025---2026-12-29).
+
+## O que mudou da 0.2.3 para a 0.2.4
+
+- **Service Broker:** filas, serviços e conversas no mesmo banco, entre bancos e entre servidores casSQL ([guia](docs/SERVICE_BROKER.md)).
+- **CLR (C#):** funções, procedures, agregados, gatilhos e tipos em processo isolado, com .NET 10 ([guia](docs/CLR.md)).
+- **Ledger, o Livro-Razão:** tabelas com histórico, digest e verificação ([guia](docs/LEDGER.md)).
+- **Correções:** tipo das colunas calculadas, conversão ao atribuir variáveis, subconsultas em `UPDATE` e `MERGE`, e permissões.
+
+Os avisos para atualizar e os limites estão no [`CHANGELOG.md`](CHANGELOG.md#024---2026-12-28).
 
 ## O que mudou da 0.2.2 para a 0.2.3
 
@@ -306,14 +345,14 @@ Mudanças de 13/12/2026 no código da `0.2.0`, mais as de autenticação e login
 **1. Suba o servidor** com o Docker:
 
 ```bash
-docker run -d --name cassql --restart unless-stopped -p 127.0.0.1:1433:1433 -e CASSQL_SA_PASSWORD='MinhaSenhaForte!2026' -v cassql_data:/var/lib/cassql webfinan/cassql:0.2.4
+docker run -d --name cassql --restart unless-stopped -p 127.0.0.1:1433:1433 -e CASSQL_SA_PASSWORD='MinhaSenhaForte!2026' -v cassql_data:/var/lib/cassql webfinan/cassql:0.2.5
 ```
 
 Ou com o [pacote portável](#downloads):
 
 ```bash
 # Linux
-tar -xzf cassql-0.2.4-amd64-linux.tar.gz && cd cassql-0.2.4-amd64
+tar -xzf cassql-0.2.5-amd64-linux.tar.gz && cd cassql-0.2.5-amd64
 export CASSQL_SA_PASSWORD='MinhaSenhaForte!2026'
 ./cassql --data-dir ./data --log-dir ./logs
 ```
@@ -376,35 +415,39 @@ Os outros 21 crates em `crates/` são as bibliotecas do motor. Veja a [Estrutura
 
 ## Downloads
 
-Pacotes da **`0.2.4`** (página do release: [`v0.2.4`](https://github.com/cas1260/casSQL/releases/tag/v0.2.4)):
+Pacotes da **`0.2.5`** (página do release: [`v0.2.5`](https://github.com/cas1260/casSQL/releases/tag/v0.2.5)):
 
 | Sistema | Arquivo | Conteúdo |
 | :--- | :--- | :--- |
-| Windows x64 | [`casSQL-0.2.4-x86_64-setup.exe`](https://github.com/cas1260/casSQL/releases/download/v0.2.4/casSQL-0.2.4-x86_64-setup.exe) | Instalador gráfico (servidor, serviço, casStudio e ferramentas) |
-| Windows x64 | [`casSQL-0.2.4-x86_64.zip`](https://github.com/cas1260/casSQL/releases/download/v0.2.4/casSQL-0.2.4-x86_64.zip) | Pacote portátil, sem instalação (executáveis em `bin\`) |
-| macOS (Intel + Apple Silicon) | [`casSQL-0.2.4-universal.dmg`](https://github.com/cas1260/casSQL/releases/download/v0.2.4/casSQL-0.2.4-universal.dmg) | `casSQL Setup.app`, `cas Management Studio.app` e os binários |
-| macOS (Intel + Apple Silicon) | [`casSQL-0.2.4-universal.pkg`](https://github.com/cas1260/casSQL/releases/download/v0.2.4/casSQL-0.2.4-universal.pkg) | Instalador nativo da Apple (instala em `/usr/local/bin`) |
-| Debian / Ubuntu | [`cassql_0.2.4_amd64.deb`](https://github.com/cas1260/casSQL/releases/download/v0.2.4/cassql_0.2.4_amd64.deb) | Pacote `.deb` com unit systemd e usuário `cassql` |
-| Fedora / RHEL / openSUSE | [`cassql-0.2.4-1.x86_64.rpm`](https://github.com/cas1260/casSQL/releases/download/v0.2.4/cassql-0.2.4-1.x86_64.rpm) | Pacote `.rpm` com unit systemd e usuário `cassql` |
-| Linux x86-64 (glibc 2.39 ou mais nova) | [`cassql-0.2.4-amd64-linux.tar.gz`](https://github.com/cas1260/casSQL/releases/download/v0.2.4/cassql-0.2.4-amd64-linux.tar.gz) | Pacote portátil (pasta `cassql-0.2.4-amd64`) |
+| Windows x64 | [`casSQL-0.2.5-x86_64-setup.exe`](https://github.com/cas1260/casSQL/releases/download/v0.2.5/casSQL-0.2.5-x86_64-setup.exe) | Instalador gráfico: servidor, serviço e ferramentas, com o casStudio opcional |
+| Windows x64 | [`casSQL-0.2.5-x86_64.zip`](https://github.com/cas1260/casSQL/releases/download/v0.2.5/casSQL-0.2.5-x86_64.zip) | Pacote portátil, sem instalação (executáveis em `bin\`) |
+| macOS (Intel + Apple Silicon) | [`casSQL-0.2.5-universal.dmg`](https://github.com/cas1260/casSQL/releases/download/v0.2.5/casSQL-0.2.5-universal.dmg) | `casSQL Setup.app`, `cas Management Studio.app` e os binários |
+| macOS (Intel + Apple Silicon) | [`casSQL-0.2.5-universal.pkg`](https://github.com/cas1260/casSQL/releases/download/v0.2.5/casSQL-0.2.5-universal.pkg) | Instalador nativo da Apple (instala em `/usr/local/bin`) |
+| Debian / Ubuntu | [`cassql_0.2.5_amd64.deb`](https://github.com/cas1260/casSQL/releases/download/v0.2.5/cassql_0.2.5_amd64.deb) | Pacote `.deb` com unit systemd e usuário `cassql` |
+| Fedora / RHEL / openSUSE | [`cassql-0.2.5-1.x86_64.rpm`](https://github.com/cas1260/casSQL/releases/download/v0.2.5/cassql-0.2.5-1.x86_64.rpm) | Pacote `.rpm` com unit systemd e usuário `cassql` |
+| Linux x86-64 (glibc 2.39 ou mais nova) | [`cassql-0.2.5-amd64-linux.tar.gz`](https://github.com/cas1260/casSQL/releases/download/v0.2.5/cassql-0.2.5-amd64-linux.tar.gz) | Pacote portátil (pasta `cassql-0.2.5-amd64`) |
+| Windows x64 | [`casStudio-0.2.5-x86_64-setup.exe`](https://github.com/cas1260/casSQL/releases/download/v0.2.5/casStudio-0.2.5-x86_64-setup.exe) | Só o casStudio |
+| macOS (Intel + Apple Silicon) | [`casStudio-0.2.5-universal.dmg`](https://github.com/cas1260/casSQL/releases/download/v0.2.5/casStudio-0.2.5-universal.dmg) | Só o casStudio |
+| Debian / Ubuntu | [`casstudio_0.2.5_amd64.deb`](https://github.com/cas1260/casSQL/releases/download/v0.2.5/casstudio_0.2.5_amd64.deb) | Só o casStudio |
+| Fedora / RHEL / openSUSE | [`casstudio-0.2.5-1.x86_64.rpm`](https://github.com/cas1260/casSQL/releases/download/v0.2.5/casstudio-0.2.5-1.x86_64.rpm) | Só o casStudio |
 
-Os binários Linux da `0.2.4` (`.deb`, `.rpm` e `.tar.gz`) exigem glibc 2.39 ou mais nova, como no Ubuntu 24.04. Os pacotes macOS não são assinados nem notarizados (veja [macOS](#macos)). O auxiliar do Microsoft Entra não vem nos pacotes (veja [Microsoft Entra (experimental)](#microsoft-entra-experimental)).
+Os binários Linux da `0.2.5` (`.deb`, `.rpm` e `.tar.gz`) exigem glibc 2.39 ou mais nova, como no Ubuntu 24.04. Os pacotes macOS não são assinados nem notarizados (veja [macOS](#macos)). O auxiliar do Microsoft Entra não vem nos pacotes (veja [Microsoft Entra (experimental)](#microsoft-entra-experimental)).
 
 Pacotes das versões anteriores: [Releases](https://github.com/cas1260/casSQL/releases).
 
 Os pacotes portáveis trazem `cassql`, `cassql-cli`, `cassql-installer`, `casstudio`, `LICENSE`, `config.example.json` e este README (como `README-casSQL.md`).
 
-**Verificar a integridade.** Toda release traz um `.sha256` por arquivo e o consolidado [`SHA256SUMS.txt`](https://github.com/cas1260/casSQL/releases/download/v0.2.4/SHA256SUMS.txt):
+**Verificar a integridade.** Toda release traz um `.sha256` por arquivo e o consolidado [`SHA256SUMS.txt`](https://github.com/cas1260/casSQL/releases/download/v0.2.5/SHA256SUMS.txt):
 
 ```bash
 sha256sum -c SHA256SUMS.txt --ignore-missing                # Linux
-shasum -a 256 -c casSQL-0.2.4-universal.dmg.sha256          # macOS
+shasum -a 256 -c casSQL-0.2.5-universal.dmg.sha256          # macOS
 ```
 
 ```powershell
 # Windows: compare com o conteúdo do .sha256
-(Get-FileHash .\casSQL-0.2.4-x86_64-setup.exe -Algorithm SHA256).Hash
-Get-Content .\casSQL-0.2.4-x86_64-setup.exe.sha256
+(Get-FileHash .\casSQL-0.2.5-x86_64-setup.exe -Algorithm SHA256).Hash
+Get-Content .\casSQL-0.2.5-x86_64-setup.exe.sha256
 ```
 
 ---
@@ -428,16 +471,16 @@ Pasta padrão: `C:\Program Files\casSQL`. A desinstalação para e remove o serv
 Instalação silenciosa:
 
 ```bat
-casSQL-0.2.4-x86_64-setup.exe /VERYSILENT /SAPASSWORD="SuaSenhaForte!2026"
-casSQL-0.2.4-x86_64-setup.exe /VERYSILENT /GENERATEPASSWORD
-casSQL-0.2.4-x86_64-setup.exe /VERYSILENT /SAPASSWORD="..." /PORT=1433 /LISTEN=127.0.0.1 ^
+casSQL-0.2.5-x86_64-setup.exe /VERYSILENT /SAPASSWORD="SuaSenhaForte!2026"
+casSQL-0.2.5-x86_64-setup.exe /VERYSILENT /GENERATEPASSWORD
+casSQL-0.2.5-x86_64-setup.exe /VERYSILENT /SAPASSWORD="..." /PORT=1433 /LISTEN=127.0.0.1 ^
     /DATADIR="D:\casSQL\data" /LOGDIR="D:\casSQL\logs"
 
 rem Aceitar também "localhost" nos drivers do Windows (só a partir da 0.2.2; veja "localhost no Windows"):
-casSQL-0.2.4-x86_64-setup.exe /VERYSILENT /SAPASSWORD="..." /MERGETASKS="localips"
+casSQL-0.2.5-x86_64-setup.exe /VERYSILENT /SAPASSWORD="..." /MERGETASKS="localips"
 
 rem Somente casStudio e ferramentas, sem serviço:
-casSQL-0.2.4-x86_64-setup.exe /VERYSILENT /TYPE=tools
+casSQL-0.2.5-x86_64-setup.exe /VERYSILENT /TYPE=tools
 ```
 
 Com `/GENERATEPASSWORD` em modo silencioso, a senha gerada fica em `<destino>\sa-password.txt`. **Guarde-a e apague o arquivo.**
@@ -451,7 +494,7 @@ Com `/GENERATEPASSWORD` em modo silencioso, a senha gerada fica em `<destino>\sa
 **Opção B, `.pkg`:**
 
 ```bash
-sudo installer -pkg casSQL-0.2.4-universal.pkg -target /
+sudo installer -pkg casSQL-0.2.5-universal.pkg -target /
 sudo cassql-installer install --generate-password --system-wide
 ```
 
@@ -463,9 +506,9 @@ O instalador grava o `plist` do launchd e imprime os comandos `launchctl` para v
 
 ```bash
 # Debian / Ubuntu
-sudo apt install ./cassql_0.2.4_amd64.deb
+sudo apt install ./cassql_0.2.5_amd64.deb
 # Fedora / RHEL / openSUSE
-sudo dnf install ./cassql-0.2.4-1.x86_64.rpm
+sudo dnf install ./cassql-0.2.5-1.x86_64.rpm
 # Quem tem o RPM da 0.2.2: o comando acima falha; use o comando de atualização que está no CHANGELOG.md.
 
 sudo cassql-installer install --generate-password   # ou --sa-password '<senha>'
@@ -475,6 +518,19 @@ sudo systemctl enable --now cassql.service
 O pacote instala os binários em `/usr/bin`, a unit em `/lib/systemd/system/cassql.service`, cria o usuário `cassql` e as pastas `/var/lib/cassql` e `/var/log/cassql` (permissão `0750`). O serviço **não** inicia sozinho: a senha do `sa` precisa ser definida antes.
 
 Interface gráfica do instalador: `cassql-installer gui`.
+
+### Só o casStudio
+
+Desde a `0.2.5`, toda versão tem também um instalador só do cas Management Studio, para conectar a um servidor em outra máquina. Não instala servidor nem serviço e não pede senha.
+
+| Sistema | Arquivo |
+| :--- | :--- |
+| Windows x64 | `casStudio-<versão>-x86_64-setup.exe` (pode ser instalado só para o usuário atual, sem administrador) |
+| macOS | `casStudio-<versão>-universal.dmg` (arraste para `/Applications`) |
+| Debian / Ubuntu | `casstudio_<versão>_amd64.deb` |
+| Fedora / RHEL / openSUSE | `casstudio-<versão>-1.x86_64.rpm` |
+
+O instalador completo já traz o casStudio como opção: não é preciso instalar os dois.
 
 ### Pacote portável
 
@@ -501,7 +557,7 @@ docker compose logs -f cassql
 ```bash
 docker run -d --name cassql --restart unless-stopped \
   -p 127.0.0.1:1433:1433 -e CASSQL_SA_PASSWORD='UmaSenhaForteSua' \
-  -v cassql_data:/var/lib/cassql webfinan/cassql:0.2.4
+  -v cassql_data:/var/lib/cassql webfinan/cassql:0.2.5
 ```
 
 Conecte em `127.0.0.1,1433` com o login `sa`. Sem a senha, o contêiner recusa iniciar. A variável só vale na primeira vez; depois, troque com `ALTER LOGIN sa WITH PASSWORD = '...'`.
@@ -510,7 +566,7 @@ Conecte em `127.0.0.1,1433` com o login `sa`. Sem a senha, o contêiner recusa i
 
 | Para | Comando |
 | :--- | :--- |
-| Baixar a imagem | `docker pull webfinan/cassql:0.2.4` |
+| Baixar a imagem | `docker pull webfinan/cassql:0.2.5` |
 | Ver se está no ar e saudável | `docker ps --filter name=cassql` |
 | Ver o log | `docker logs --tail 50 cassql` |
 | Parar | `docker stop cassql` |
@@ -533,7 +589,7 @@ services:
 
 Depois ponha `CASSQL_BIND=0.0.0.0` no `.env` e rode `docker compose up -d`. Libere a porta no firewall só para os endereços que precisam dela: o Docker publica portas sem passar pelas regras do `ufw`.
 
-**Gerar a imagem a partir do código:** `docker build -t webfinan/cassql:0.2.4 .`
+**Gerar a imagem a partir do código:** `docker build -t webfinan/cassql:0.2.5 .`
 
 Detalhes do instalador: [`install/README.md`](install/README.md). Operação completa: [`docs/OPERACAO_E_RESTORE.md`](docs/OPERACAO_E_RESTORE.md).
 
@@ -779,6 +835,9 @@ Guia completo: [`docs/OPERACAO_E_RESTORE.md`](docs/OPERACAO_E_RESTORE.md), seç�
   - Service Broker no mesmo banco, entre bancos e entre servidores casSQL, com filas, `SEND`, `RECEIVE` e ativação interna ([guia](docs/SERVICE_BROKER.md)).
   - CLR: funções, procedures, agregados, gatilhos e tipos em C#, em processo isolado com .NET 10 ([guia](docs/CLR.md)).
   - Ledger (blockchain): tabelas com histórico, digest e verificação, que mostram adulteração, mas não a impedem ([guia](docs/LEDGER.md)).
+- **Desde a `0.2.5`:**
+  - Repositório de Consultas (Query Store) por banco, com histórico, relatórios no casStudio e plano forçado.
+  - Leitura, lista e reciclagem dos logs do servidor e do Agent por `sp_readerrorlog`, `sp_enumerrorlogs` e `sp_cycle_errorlog`.
 - **Código auditável:** workspace Cargo com 25 membros e dependências travadas em `Cargo.lock`. As chamadas nativas para autenticação do Windows ficam em `cassql-tds` (SSPI e certificado) e `cassql-auth` (resolução do SID), condicionadas à plataforma.
 
 ---
@@ -789,6 +848,7 @@ Guia completo: [`docs/OPERACAO_E_RESTORE.md`](docs/OPERACAO_E_RESTORE.md), seç�
 | :--- | :--- | :--- | :--- |
 | **SSMS 19 / 20 + Microsoft SMO (`172.64.0`)** | `Microsoft.Data.SqlClient 6.0.1` | Conexão, Object Explorer, `Table.Create()`/`Script()`, `View.Create()`, `BACKUP`/`RESTORE` | Auditoria de 2026-11 |
 | **Biblioteca SMO do SSMS 21 / 22 (`181.48.0`)**, servidor se anunciando 2025 (desde a `0.2.0`) | .NET / MS-TDS 7.4 | 43 de 43 cenários: conexão, `Database.Create`, `Table.Create` (inclusive com `vector`), `Script()` com `LEDGER`, `OPTIMIZED_LOCKING` e `ADR`, alteração do nível de compatibilidade e `KillDatabase` com sessão aberta. Só a biblioteca: a interface gráfica do SSMS não foi testada | 2026-12-21, `0.2.0` |
+| **SqlClient 8.0.0, ODBC 17 e 18, JDBC 13.6.3, SMO 181.48.0 e `sqlcmd`** | MS-TDS | Testes de drivers do projeto (`tools/driver-tests`), 0 falhas | 2026-12-29, `0.2.5` |
 | **SqlClient 6.1.8, ODBC 17 e 18, JDBC 12.10, bibliotecas SMO dos SSMS 19 e 20** | MS-TDS 7.4 / 8.0, TLS | `LOGIN7` SQL, banco padrão e explícito, recusa de senha errada (18456) e enumeração de `master`, contra o servidor do ZIP Windows candidato (revisão `cfa2e41`) | 2026-12-21, `0.2.0` |
 | **Bibliotecas SMO do SSMS 19.2 e 20.2 (`16.200` e `17.100`)**, servidor se anunciando 2025 (desde a `0.2.0`) | .NET / MS-TDS 7.4 | 15 de 15 cenários por combinação. São anteriores ao SQL Server 2025 (a Microsoft as declara até o 2022): tratam o servidor 17.x como `Version140`, o `Script()` do banco sai sem `LEDGER`, `COMPATIBILITY_LEVEL` e `ACCELERATED_DATABASE_RECOVERY`, e `Database.Alter()` do nível de compatibilidade não envia nada (por T-SQL funciona). `Encrypt=true` falha porque o servidor não sobe com TLS por padrão. A interface gráfica não foi testada | 2026-12 |
 | **DBeaver** | `mssql-jdbc` 13.2.1 | 42/42 nas consultas do plugin `org.jkiss.dbeaver.ext.mssql` | Auditoria de 2026-11 |
@@ -864,7 +924,7 @@ Antes de cadastrar o primeiro login Windows, preserve uma cópia da pasta de dad
 
 ### Problemas conhecidos
 
-Os limites da `0.2.1` e da `0.2.2` estão no [`CHANGELOG.md`](CHANGELOG.md), em "Limites conhecidos"; os da `0.2.3`, na entrada dela, em "Limites".
+Os limites da `0.2.1` e da `0.2.2` estão no [`CHANGELOG.md`](CHANGELOG.md), em "Limites conhecidos"; os da `0.2.3`, da `0.2.4` e da `0.2.5`, na entrada de cada uma.
 
 Os dois itens de `SET NOCOUNT` e metadados foram reproduzidos na `v0.1.0` e na `v0.1.1`.
 
@@ -979,9 +1039,9 @@ Cada script compila os quatro binários, monta a árvore de instalação e grava
 
 | Sistema | Comando | Requisitos | Saída |
 | :--- | :--- | :--- | :--- |
-| Windows | `.\install\packaging\build-windows.ps1 -Version 0.2.4` | [Inno Setup 6](https://jrsoftware.org/isdl.php) (`winget install -e JRSoftware.InnoSetup`). Sem ele, gera um self-extractor simples. | `.exe`, `.zip` |
-| Linux | `install/packaging/build-linux.sh --version 0.2.4 --arch amd64` | `dpkg-deb`; `rpmbuild` opcional | `.deb`, `.rpm`, `.tar.gz` |
-| macOS | `install/packaging/build-macos.sh --version 0.2.4 --arch universal` | Xcode Command Line Tools (`hdiutil`, `pkgbuild`, `lipo`) | `.dmg`, `.pkg` |
+| Windows | `.\install\packaging\build-windows.ps1 -Version 0.2.5` | [Inno Setup 6](https://jrsoftware.org/isdl.php) (`winget install -e JRSoftware.InnoSetup`). Sem ele, gera um self-extractor simples. | `.exe`, `.zip` |
+| Linux | `install/packaging/build-linux.sh --version 0.2.5 --arch amd64` | `dpkg-deb`; `rpmbuild` opcional | `.deb`, `.rpm`, `.tar.gz` |
+| macOS | `install/packaging/build-macos.sh --version 0.2.5 --arch universal` | Xcode Command Line Tools (`hdiutil`, `pkgbuild`, `lipo`) | `.dmg`, `.pkg` |
 | `.dmg` fora do macOS | `install/packaging/build-dmg.sh --payload <pasta-com-binários-darwin>` | `xorriso` | `.dmg` (sem assinatura) |
 
 Detalhes, assinatura e notarização no macOS: [`install/packaging/README.md`](install/packaging/README.md).
@@ -1104,7 +1164,7 @@ A release sai de uma tag:
 
 1. Atualize a versão em `Cargo.toml` (`[workspace.package] version = "X.Y.Z"`) e rode `cargo build` para atualizar o `Cargo.lock`.
 2. No [`CHANGELOG.md`](CHANGELOG.md), renomeie `## [Não lançado]` para `## [X.Y.Z] - AAAA-MM-DD` e abra um `## [Não lançado]` vazio acima.
-3. Neste README, atualize a [Situação atual](#situação-atual), os links de [Downloads](#downloads) e tire as marcas de "não lançado".
+3. Neste README, atualize a [Situação atual](#situação-atual), os links de [Downloads](#downloads), com os dois instaladores de cada sistema (o completo e o só do casStudio), e tire as marcas de "não lançado".
 4. Faça o commit e envie para `main`. Espere o CI ficar verde.
 5. Crie e envie a tag:
 
@@ -1116,7 +1176,7 @@ A release sai de uma tag:
 O workflow [`release.yml`](.github/workflows/release.yml) então:
 
 - compila os binários para Windows x64, Linux x64, macOS Intel e macOS Apple Silicon;
-- gera os instaladores `.exe`, `.dmg`/`.pkg` (universal), `.deb`, `.rpm` e `.tar.gz` em runners nativos;
+- gera os instaladores `.exe`, `.dmg`/`.pkg` (universal), `.deb`, `.rpm` e `.tar.gz` em runners nativos, do casSQL completo e só do casStudio;
 - consolida o `SHA256SUMS.txt` e confere todos os hashes;
 - publica tudo nas Releases do repositório onde o workflow rodou, com notas geradas a partir dos commits.
 

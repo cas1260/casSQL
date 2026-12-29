@@ -746,6 +746,8 @@ pub struct Binder<'a> {
     view_depth: u8,
     /// A última dedução passou por algo de tipo desconhecido; `NULL` literal não conta.
     unknown: std::cell::Cell<bool>,
+    /// Dentro de uma divisão, o literal ao lado de um `decimal` vale pelos próprios dígitos.
+    literal_digits: std::cell::Cell<bool>,
 }
 
 impl<'a> Binder<'a> {
@@ -755,6 +757,7 @@ impl<'a> Binder<'a> {
             current_db: current_db.into(),
             view_depth: 0,
             unknown: Default::default(),
+            literal_digits: Default::default(),
         }
     }
 
@@ -1469,7 +1472,8 @@ impl<'a> Binder<'a> {
                 return Err(sql_error_208(&obj.full_name()));
             } else if let Ok(stmts) = parse_sql(&view.definition_sql) {
                 if let Some(Statement::Query(q)) = stmts.first() {
-                    let binder = Self { catalog: self.catalog, current_db: view.database.clone(), view_depth: self.view_depth + 1, unknown: Default::default() };
+                    let binder = Self { catalog: self.catalog, current_db: view.database.clone(), view_depth: self.view_depth + 1, unknown: Default::default(),
+                        literal_digits: self.literal_digits.clone() };
                     let bq = binder.bind_query(q)?;
                     bq.output_columns
                         .into_iter()
@@ -1789,6 +1793,12 @@ impl<'a> Binder<'a> {
         if self.unknown.get() { SqlType::SqlVariant } else { ty }
     }
 
+    /// Tipos para um lado de divisão. No Raft vale o que a 0.2.4 dava: as entradas V2 dela não têm versão.
+    pub fn for_division(self) -> Self {
+        self.literal_digits.set(!det::is_active());
+        self
+    }
+
     fn note_unknown(&self, ty: SqlType) -> SqlType {
         if ty == SqlType::SqlVariant { self.unknown.set(true); }
         ty
@@ -1796,7 +1806,7 @@ impl<'a> Binder<'a> {
 
     pub fn infer_expr_type(&self, expr: &Expr, ctx: &BindContext) -> CasResult<SqlType> {
         match expr {
-            Expr::Literal(lit) => Ok(infer_literal_type(lit)),
+            Expr::Literal(lit) => Ok(infer_literal_type(lit, self.literal_digits.get())),
             Expr::Identifier(name) => {
                 let (col, _) = ctx.resolve_column(None, name)?;
                 Ok(self.note_unknown(col.data_type))
@@ -1830,9 +1840,12 @@ impl<'a> Binder<'a> {
                 }
             }
             Expr::Binary { left, op, right } => {
-                let lt = self.infer_expr_type(left, ctx)?;
-                let rt = self.infer_expr_type(right, ctx)?;
-                Ok(infer_binary_op_type(&lt, *op, &rt))
+                let outer = self.literal_digits.get();
+                if *op == BinOp::Div && !det::is_active() { self.literal_digits.set(true); }
+                let types = self.infer_expr_type(left, ctx).and_then(|lt| Ok((lt, self.infer_expr_type(right, ctx)?)));
+                let digits = self.literal_digits.replace(outer);
+                let (lt, rt) = types?;
+                Ok(if digits { infer_binary_type((left, lt), *op, (right, rt)) } else { infer_binary_op_type(&lt, *op, &rt) })
             }
             Expr::QuantifiedCompare { left, subquery, .. } => {
                 self.infer_expr_type(left, ctx)?;
@@ -1899,23 +1912,18 @@ impl<'a> Binder<'a> {
                 if let Some(op_expr) = operand {
                     self.infer_expr_type(op_expr, ctx)?;
                 }
-                let mut result_ty: Option<SqlType> = None;
+                let mut types = Vec::with_capacity(when_clauses.len() + 1);
                 for (cond, then_expr) in when_clauses {
                     self.infer_expr_type(cond, ctx)?;
-                    let t = self.infer_expr_type(then_expr, ctx)?;
-                    result_ty = Some(match result_ty {
-                        Some(prev) => merge_result_types(&prev, &t),
-                        None => t,
-                    });
+                    types.push(self.infer_expr_type(then_expr, ctx)?);
                 }
                 if let Some(else_expr) = else_result {
-                    let t = self.infer_expr_type(else_expr, ctx)?;
-                    result_ty = Some(match result_ty {
-                        Some(prev) => merge_result_types(&prev, &t),
-                        None => t,
-                    });
+                    types.push(self.infer_expr_type(else_expr, ctx)?);
                 }
-                Ok(result_ty.unwrap_or(SqlType::SqlVariant))
+                if self.literal_digits.get() {
+                    literals_beside_decimal(when_clauses.iter().map(|(_, e)| e).chain(else_result.as_deref()), &mut types);
+                }
+                Ok(types.into_iter().reduce(|a, b| merge_result_types(&a, &b)).unwrap_or(SqlType::SqlVariant))
             }
             Expr::Cast {
                 expr, data_type, ..
@@ -1974,6 +1982,7 @@ impl<'a> Binder<'a> {
                         self.infer_expr_type(&ob.expr, ctx)?;
                     }
                 }
+                if self.literal_digits.get() { function_literals(name, args, &mut arg_types); }
                 Ok(self.note_unknown(self.infer_function_return_type(name, &arg_types)))
             }
             Expr::Subquery(q) => {
@@ -2010,7 +2019,7 @@ impl<'a> Binder<'a> {
         }
     }
 
-    fn infer_function_return_type(&self, name: &ObjectName, arg_types: &[SqlType]) -> SqlType {
+    pub fn infer_function_return_type(&self, name: &ObjectName, arg_types: &[SqlType]) -> SqlType {
         if name.parts.len() > 1 {
             let db = name.database().unwrap_or(&self.current_db);
             let schema = name.schema().unwrap_or("dbo");
@@ -2273,7 +2282,46 @@ impl<'a> Binder<'a> {
 // Pure Type Inference & Grouping Helpers
 // ============================================================================
 
-fn infer_literal_type(lit: &Literal) -> SqlType {
+fn is_decimal(ty: &SqlType) -> bool {
+    matches!(ty, SqlType::Decimal { .. } | SqlType::Numeric { .. })
+}
+
+/// Tipo do literal inteiro, com ou sem sinal, ao lado de um `decimal`: `3` é `decimal(1,0)`.
+pub fn integer_literal_type(expr: &Expr) -> Option<SqlType> {
+    match expr {
+        Expr::Literal(Literal::Int(v)) => Some(SqlType::Decimal { precision: v.unsigned_abs().checked_ilog10().unwrap_or(0) as u8 + 1, scale: 0 }),
+        Expr::Unary { op: UnaryOp::Plus | UnaryOp::Minus, expr } => integer_literal_type(expr),
+        _ => None,
+    }
+}
+
+fn literals_beside_decimal<'e>(exprs: impl IntoIterator<Item = &'e Expr>, types: &mut [SqlType]) {
+    if !types.iter().any(is_decimal) { return; }
+    for (expr, ty) in exprs.into_iter().zip(types) {
+        if let Some(literal) = integer_literal_type(expr) { *ty = literal; }
+    }
+}
+
+/// O mesmo nos argumentos das funções cujo tipo junta o de todos.
+pub fn function_literals(name: &ObjectName, args: &[FunctionArg], types: &mut [SqlType]) {
+    if name.parts.len() == 1 && ["COALESCE", "IIF", "CHOOSE"].iter().any(|f| name.name().eq_ignore_ascii_case(f)) {
+        literals_beside_decimal(args.iter().filter_map(|arg| match arg { FunctionArg::Expr(e) => Some(e), FunctionArg::Star => None }), types);
+    }
+}
+
+pub fn infer_binary_type((left, lt): (&Expr, SqlType), op: BinOp, (right, rt): (&Expr, SqlType)) -> SqlType {
+    let mut types = [lt, rt];
+    literals_beside_decimal([left, right], &mut types);
+    infer_binary_op_type(&types[0], op, &types[1])
+}
+
+pub fn merge_branch_types<'e>(exprs: impl IntoIterator<Item = &'e Expr>, mut types: Vec<SqlType>) -> SqlType {
+    literals_beside_decimal(exprs, &mut types);
+    types.into_iter().reduce(|a, b| merge_result_types(&a, &b)).unwrap_or(SqlType::SqlVariant)
+}
+
+/// `digits`: o zero à esquerda não conta, e `0.5` é `decimal(1,1)`.
+pub fn infer_literal_type(lit: &Literal, digits: bool) -> SqlType {
     match lit {
         Literal::Null => SqlType::SqlVariant,
         Literal::Bool(_) => SqlType::Bit,
@@ -2287,6 +2335,7 @@ fn infer_literal_type(lit: &Literal) -> SqlType {
         Literal::Float(_) => SqlType::Float { n: 53 },
         Literal::Decimal(s) => {
             let clean = s.trim_start_matches(['+', '-']);
+            let clean = if digits { clean.trim_start_matches('0') } else { clean };
             if let Some((int_p, frac_p)) = clean.split_once('.') {
                 let scale = frac_p.len().min(38) as u8;
                 let precision = (int_p.len() + frac_p.len()).clamp(1, 38) as u8;

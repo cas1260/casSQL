@@ -10,6 +10,9 @@ e no Linux) e, na falta dele, no navegador padrão. Funciona em Windows, macOS e
 casstudio [ARQUIVOS.sql...] [-S host[,porta]] [-U login] [-d banco] [--port N] [--no-window]
 ```
 
+Instalação: vem no instalador completo do casSQL e, desde a `0.2.5`, num instalador só dele (veja
+[`install/packaging/README.md`](../install/packaging/README.md)).
+
 Desenvolvimento: `CASSTUDIO_UI_DIR=casStudio/ui cargo run -p casstudio` serve a UI direto do disco.
 
 ---

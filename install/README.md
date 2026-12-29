@@ -18,6 +18,10 @@ instalador do Windows (atalho no menu Iniciar, opcional na área de trabalho e a
 `.sql`), `cas Management Studio.app` no `.dmg`, e `casstudio` + `casstudio.desktop` no
 `.deb`/`.rpm`/`.tar.gz`.
 
+Quem só quer a ferramenta, para conectar a um servidor em outra máquina, tem um instalador próprio, sem servidor nem
+serviço: `casStudio-<versão>-x86_64-setup.exe`, `casStudio-<versão>-universal.dmg`, `casstudio_<versão>_amd64.deb` e
+`casstudio-<versão>-1.x86_64.rpm` (desde a `0.2.5`).
+
 ---
 
 ## Interface gráfica

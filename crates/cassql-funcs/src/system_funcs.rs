@@ -434,7 +434,9 @@ fn fn_serverproperty(args: &[SqlValue], ctx: &FuncContext) -> CasResult<SqlValue
             std::path::MAIN_SEPARATOR,
             std::path::MAIN_SEPARATOR
         )),
-        "errorlogfilename" => SqlValue::String("./logs/cassql.log".to_string()),
+        // O caminho muda de nó para nó: no Raft fica o valor fixo de antes.
+        "errorlogfilename" => SqlValue::String(cassql_core::error_log::SERVER.path().filter(|_| !cassql_core::det::is_active())
+            .map_or_else(|| "./logs/cassql.log".to_string(), |path| path.display().to_string())),
         "processid" => SqlValue::I32(std::process::id() as i32),
         _ => SqlValue::Null,
     };

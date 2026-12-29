@@ -2,6 +2,7 @@ pub mod ast;
 mod broker;
 mod clr;
 mod ledger;
+mod query_store;
 pub mod expr;
 
 pub use ast::*;
@@ -26,6 +27,9 @@ pub struct Parser {
     max_depth: usize,
     max_chain: usize,
     in_subquery: bool,
+    in_output: bool,
+    temp_object_seen: bool,
+    sequence_seen: bool,
     // PAR: texto-fonte (chars) para citar o token no erro 102/156; vazio = usa o texto do token.
     src: Vec<char>,
     // RT: `Some(base)` => emite `Statement::Label("\u{1}line:N")` antes de cada instrucao (N = linha 1-based + base);
@@ -38,6 +42,7 @@ pub struct Parser {
     // (tabela temporal): o CREATE TABLE vira um THROW 40000 claro na execução.
     pub(crate) temporal_seen: bool,
     ledger: Option<LedgerOptions>,
+    query_store_spans: Option<Vec<(Statement, std::ops::Range<usize>)>>,
 }
 
 /// RT: prefixo dos marcadores de linha (`Statement::Label`) emitidos por `parse_sql_lined`.
@@ -69,11 +74,15 @@ impl Parser {
             max_depth: INLINE_MAX_DEPTH,
             max_chain: INLINE_MAX_CHAIN,
             in_subquery: false,
+            in_output: false,
+            temp_object_seen: false,
+            sequence_seen: false,
             src: Vec::new(),
             emit_lines: None,
             inline_indexes: Vec::new(),
             temporal_seen: false,
             ledger: None,
+            query_store_spans: None,
         }
     }
 
@@ -418,6 +427,13 @@ impl Parser {
     }
 
     fn parse_object_name(&mut self) -> CasResult<ObjectName> {
+        let name = self.parse_name_parts()?;
+        self.temp_object_seen |= name.name().starts_with('#');
+        Ok(name)
+    }
+
+    /// Nome que não é de tabela nem de procedure (coluna, tipo, sequência): nele o `#` não indica objeto temporário.
+    fn parse_name_parts(&mut self) -> CasResult<ObjectName> {
         let mut parts = vec![self.expect_ident()?];
         while matches!(self.peek(), Token::Dot) {
             self.advance();
@@ -593,8 +609,15 @@ impl Parser {
     pub fn parse_one(&mut self) -> CasResult<Statement> {
         // PAR: guarda de profundidade (BEGIN/IF/WHILE/TRY aninhados)
         self.enter()?;
+        let start = self.current_span().offset;
         let r = self.parse_one_inner();
         self.leave();
+        if let (Some(spans), Ok(stmt)) = (&mut self.query_store_spans, &r) {
+            if matches!(stmt, Statement::Query(_) | Statement::Insert { .. } | Statement::Update { .. } | Statement::Delete { .. } | Statement::Merge { .. }) {
+                let last = self.toks[self.pos - 1].span;
+                spans.push((stmt.clone(), start..last.offset + last.len));
+            }
+        }
         r
     }
 
@@ -1059,7 +1082,7 @@ impl Parser {
                 Ok(DataType::Custom(ObjectName::single(format!("vector({})", n))))
             }
             Token::Ident(_) | Token::QuotedIdent(_) => {
-                let name = self.parse_object_name()?;
+                let name = self.parse_name_parts()?;
                 Ok(DataType::Custom(name))
             }
             other => Err(self.error(format!("expected SQL data type, got {:?}", other))),
@@ -1185,6 +1208,10 @@ impl Parser {
     }
 
     fn parse_subquery(&mut self) -> CasResult<Query> {
+        if self.in_output {
+            cassql_sql_lexer::set_error_line(self.toks.get(self.pos).map_or(1, |tok| tok.span.line.max(1)));
+            return Err(CasError::Sql { number: 10705, message: "Subqueries are not allowed in the OUTPUT clause.".into() });
+        }
         let previous = std::mem::replace(&mut self.in_subquery, true);
         let result = self.parse_query();
         self.in_subquery = previous;
@@ -2171,6 +2198,7 @@ impl Parser {
     fn parse_output_clause(&mut self) -> CasResult<OutputClause> {
         self.expect(&Token::Output)?;
         let mut items = Vec::new();
+        self.in_output = true;
         loop {
             items.push(self.parse_select_item()?);
             if matches!(self.peek(), Token::Comma) {
@@ -2179,6 +2207,7 @@ impl Parser {
                 break;
             }
         }
+        self.in_output = false;
         let mut into_table = None;
         let mut into_columns = Vec::new();
         if matches!(self.peek(), Token::Into) {
@@ -2295,7 +2324,7 @@ impl Parser {
     fn parse_assignments(&mut self) -> CasResult<Vec<Assignment>> {
         let mut assignments = Vec::new();
         loop {
-            let target = self.parse_object_name()?;
+            let target = self.parse_name_parts()?;
             if target.parts.len() >= 2 && matches!(self.peek(), Token::LParen) {
                 let mut parts = target.parts;
                 let member = parts.pop().unwrap();
@@ -2316,7 +2345,7 @@ impl Parser {
                 && matches!(self.peek(), Token::Ident(s) if !s.starts_with('@'))
                 && matches!(self.peek_at(1), Token::Eq)
             {
-                let coluna = self.parse_object_name()?;
+                let coluna = self.parse_name_parts()?;
                 self.expect(&Token::Eq)?;
                 let value = self.parse_expr()?;
                 assignments.push(Assignment { target: coluna, op: AssignOp::Eq, value: value.clone() });
@@ -3471,6 +3500,7 @@ impl Parser {
         }
         self.expect(&Token::As)?;
         let external = self.parse_external_name()?;
+        (self.temp_object_seen, self.sequence_seen) = (false, false);
         let body = match (&returns, &external) {
             (FunctionReturn::ClrTable { .. }, None) => {
                 return Err(self.error("RETURNS TABLE (columns) requires EXTERNAL NAME"));
@@ -3492,6 +3522,8 @@ impl Parser {
             body,
             external,
             null_on_null_input,
+            uses_temp: self.temp_object_seen,
+            uses_sequence: self.sequence_seen,
         })
     }
 
@@ -3739,12 +3771,44 @@ impl Parser {
                 self.advance();
                 let name = self.expect_ident()?;
                 let mut parts = Vec::new();
+                let mut query_store = None;
+                let mut option_start = false;
+                let mut depth = 0usize;
                 while !matches!(self.peek(), Token::Eof | Token::Semicolon | Token::Go) {
-                    parts.push(Self::token_to_display_str(self.advance()));
+                    if option_start && self.is_query_store_option() {
+                        self.advance();
+                        if query_store.is_some() {
+                            return Err(self.query_store_error(12417, "Only one Query Store option can be given in ALTER DATABASE statement."));
+                        }
+                        query_store = Some(self.parse_query_store()?);
+                        // A vírgula que separava a opção sai junto com ela.
+                        let first = parts.len() == 1;
+                        if !first { parts.pop(); }
+                        match self.peek() {
+                            Token::Comma => {
+                                self.advance();
+                                if !first { parts.push(Self::token_to_display_str(Token::Comma)); }
+                                continue;
+                            }
+                            Token::With | Token::Eof | Token::Semicolon | Token::Go => { option_start = false; continue; }
+                            _ if self.is_statement_terminator() => break,
+                            _ => return Err(self.error("opção do ALTER DATABASE")),
+                        }
+                    }
+                    let token = self.advance();
+                    option_start = matches!(token, Token::Set) && parts.is_empty()
+                        || matches!(token, Token::Comma) && depth == 0 && parts.first().is_some_and(|part| part.eq_ignore_ascii_case("SET"));
+                    match token {
+                        Token::LParen => depth += 1,
+                        Token::RParen => depth = depth.saturating_sub(1),
+                        _ => {}
+                    }
+                    parts.push(Self::token_to_display_str(token));
                 }
                 Ok(Statement::AlterDatabase {
                     name,
                     action: parts.join(" "),
+                    query_store,
                 })
             }
             Token::Table => self.parse_alter_table(),
@@ -3798,6 +3862,8 @@ impl Parser {
                     body,
                     external,
                     null_on_null_input,
+                    uses_temp,
+                    uses_sequence,
                     ..
                 } = self.parse_create_function(false)?
                 else {
@@ -3810,6 +3876,8 @@ impl Parser {
                     body,
                     external,
                     null_on_null_input,
+                    uses_temp,
+                    uses_sequence,
                 })
             }
             Token::Trigger => {
@@ -6428,6 +6496,16 @@ fn expr_has_aggregate(e: &Expr) -> bool {
 /// Parse a T-SQL input string into a list of AST statements.
 pub fn parse_sql(input: &str) -> CasResult<Vec<Statement>> {
     parse_sql_impl(input, None)
+}
+
+/// Recupera o texto da instrução que realmente executou, mesmo dentro de um lote ou bloco.
+pub fn query_store_statement_text(input: &str, tokens: Vec<SpannedToken>, target: &Statement) -> Option<String> {
+    let mut parser = Parser::new_spanned(tokens);
+    parser.src = input.chars().collect();
+    parser.query_store_spans = Some(Vec::new());
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parser.parse_all())).ok()?.ok()?;
+    let (_, range) = parser.query_store_spans?.into_iter().find(|(statement, _)| statement == target)?;
+    Some(parser.src.get(range)?.iter().collect())
 }
 
 /// RT: como `parse_sql`, mas com marcadores de linha (`Statement::Label` com `LINE_MARKER_PREFIX`) antes de cada

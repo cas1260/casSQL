@@ -279,3 +279,35 @@ export function arcPath(cx, cy, r, a0, a1) {
   const p = (a) => `${(cx + r * Math.sin(a)).toFixed(2)} ${(cy - r * Math.cos(a)).toFixed(2)}`;
   return `M${cx} ${cy} L${p(a0)} A${r} ${r} 0 ${a1 - a0 > Math.PI ? 1 : 0} 1 ${p(a1)} Z`;
 }
+
+// --- arquivos de log de erros -------------------------------------------------------------------
+/** Linhas de sp_enumerrorlogs (sem ordem garantida) ordenadas pelo número do arquivo. */
+export function logFiles(rows) {
+  return rows.map((r) => ({ archive: Number(r['Archive #']), date: r.Date, size: Number(r['Log File Size (Byte)']) || 0, row: r }))
+    .sort((a, b) => a.archive - b.archive);
+}
+
+export function fmtLogSize(bytes) {
+  if (bytes == null || bytes === '') return '';
+  let n = Number(bytes), i = 0;
+  while (n >= 1024 && i < 3) { n /= 1024; i++; }
+  return `${i ? n.toFixed(1).replace('.', ',') : n} ${['B', 'KB', 'MB', 'GB'][i]}`;
+}
+
+/** f = {archive, date ('MM/DD/AAAA  hh:mm'), size (bytes)}; data e tamanho são opcionais. */
+export function logFileLabel({ archive, date, size }) {
+  const d = String(date ?? '').replace(/^(\d\d)\/(\d\d)\/(\d{4})\s+/, '$2/$1/$3 ');
+  const s = fmtLogSize(size);
+  return `${archive === 0 ? 'Atual' : `Arquivo nº ${archive}`}${d ? ` - ${d}` : ''}${s ? ` (${s})` : ''}`;
+}
+
+/** ErrorLevel do log do Agent. */
+export const agentLevel = (v) => ({ 1: 'Erro', 2: 'Aviso', 3: 'Informação' })[Number(v)] ?? String(v ?? '');
+
+export const isPermissionError = (e) => [e?.number, ...(e?.response?.messages || []).filter((m) => m.kind === 'error').map((m) => m.number)]
+  .some((n) => Number(n) === 229 || Number(n) === 27219);
+
+export function logErrorText(e, kind = 1) {
+  if (isPermissionError(e)) return `Sem permissão no log de erros do ${kind === 2 ? 'SQL Server Agent' : 'SQL Server'}.`;
+  return e?.message || String(e);
+}

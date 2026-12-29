@@ -2,7 +2,10 @@ use crate::{procedural, query, CteMap, Engine, ResultSet, SessionState};
 use cassql_catalog::CatalogManager;
 use cassql_core::{CasError, CasResult};
 use cassql_funcs::{eval_function, FuncContext};
-use cassql_plan::{BindContext, Binder, BoundColumn, BoundTableRef};
+use cassql_plan::{
+    function_literals, infer_binary_type, infer_literal_type, integer_literal_type, merge_branch_types, BindContext, Binder,
+    BoundColumn, BoundTableRef,
+};
 use cassql_sql_lexer::{tokenize_spanned, Token};
 use cassql_sql_parser::{
     AssignOp, BinOp, DataType, Expr, FunctionArg, Literal, MaxOrLen, ObjectName, Quantifier, Query,
@@ -52,7 +55,7 @@ thread_local! {
 #[derive(Default)]
 struct BinaryTextTypes {
     // A referência mantém a identidade do AST válida até o fim da instrução.
-    subqueries: HashMap<usize, (Arc<Query>, UnicodeText)>,
+    subqueries: HashMap<usize, (Arc<Query>, SqlType)>,
     functions: HashMap<String, HashMap<Vec<String>, UnicodeText>>,
     // Separado de `subqueries`: a inferência CLR liga sem as CTEs.
     udt_subqueries: HashMap<usize, (Arc<Query>, Option<cassql_types::ClrUdtType>)>,
@@ -96,7 +99,7 @@ fn bind_text_row(row: &RowContext<'_>) -> Vec<BoundTableRef> {
         if !columns.iter().any(|c| c.name.eq_ignore_ascii_case(&col.column_name)) {
             let ty = if let Some(ty) = &col.clr_type { SqlType::ClrUdt(Box::new((**ty).clone())) }
                 else { match col.unicode {
-                    UnicodeText::None => SqlType::SqlVariant,
+                    UnicodeText::None => col.exact.clone().filter(|_| !cassql_core::det::is_active()).unwrap_or(SqlType::SqlVariant),
                     UnicodeText::Bounded => SqlType::NVarChar { max: Some(4000) },
                     UnicodeText::Max => SqlType::NVarChar { max: None },
                 } };
@@ -106,20 +109,20 @@ fn bind_text_row(row: &RowContext<'_>) -> Vec<BoundTableRef> {
     tables
 }
 
-fn scalar_subquery_unicode(engine: &Engine, session: &SessionState, row: &RowContext<'_>, ctes: &CteMap, query: &Arc<Query>) -> UnicodeText {
+fn scalar_subquery_type(engine: &Engine, session: &SessionState, row: &RowContext<'_>, ctes: &CteMap, query: &Arc<Query>) -> SqlType {
     let key = Arc::as_ptr(query) as usize;
-    if let Some(unicode) = BINARY_TEXT_TYPES.with(|cache| {
+    if let Some(ty) = BINARY_TEXT_TYPES.with(|cache| {
         let cache = cache.borrow();
-        cache.as_ref()?.subqueries.get(&key).map(|(_, unicode)| *unicode)
+        cache.as_ref()?.subqueries.get(&key).map(|(_, ty)| ty.clone())
     }) {
-        return unicode;
+        return ty;
     }
 
-    let unicode = bind_subquery_type(engine, session, row, ctes, query).as_ref().map_or(UnicodeText::None, unicode_sql_type);
+    let ty = bind_subquery_type(engine, session, row, ctes, query).unwrap_or(SqlType::SqlVariant);
     BINARY_TEXT_TYPES.with(|cache| {
-        if let Some(cache) = cache.borrow_mut().as_mut() { cache.subqueries.insert(key, (query.clone(), unicode)); }
+        if let Some(cache) = cache.borrow_mut().as_mut() { cache.subqueries.insert(key, (query.clone(), ty.clone())); }
     });
-    unicode
+    ty
 }
 
 fn bind_subquery_type(engine: &Engine, session: &SessionState, row: &RowContext<'_>, ctes: &CteMap, query: &Query) -> CasResult<SqlType> {
@@ -131,13 +134,13 @@ fn bind_subquery_type(engine: &Engine, session: &SessionState, row: &RowContext<
         context.add_cte(name, rs.columns.iter().map(|c| bound_text_column(&c.name, c.sql_type.clone())).collect());
     }
     for (name, value) in &session.variables {
-        if let (Some(name), SqlValue::String(ty)) = (name.strip_prefix("decl:"), value) {
+        if let (Some(name), SqlValue::String(ty)) = (name.strip_prefix("decl:").or_else(|| name.strip_prefix("param:")), value) {
             context.declare_variable(name, parse_sql_type_str(ty));
         } else if let Some(name) = name.strip_prefix("udt:") {
             if let Some(ty) = procedural::clr_var_type(&session.variables, name) { context.declare_variable(name, SqlType::ClrUdt(Box::new(ty))); }
         }
     }
-    // RowContext informa a classe Unicode das colunas externas, sem os demais tipos declarados.
+    // RowContext informa a classe Unicode e o tipo numérico exato das colunas externas, sem os demais tipos declarados.
     let mut scopes = vec![row];
     while let Some(outer) = scopes.last().and_then(|row| row.outer) {
         scopes.push(outer);
@@ -146,7 +149,7 @@ fn bind_subquery_type(engine: &Engine, session: &SessionState, row: &RowContext<
         context.push_outer_scope(bind_text_row(row));
     }
     let catalog = engine.catalog.lock().unwrap();
-    let query = Binder::new(&catalog, session.names_db.as_ref().unwrap_or(&session.current_db)).bind_query_with_context(query, &context)?;
+    let query = Binder::new(&catalog, session.names_db.as_ref().unwrap_or(&session.current_db)).for_division().bind_query_with_context(query, &context)?;
     Ok(match query.output_columns.as_slice() { [column] => column.data_type.clone(), _ => SqlType::SqlVariant })
 }
 
@@ -335,6 +338,8 @@ pub struct ColumnBinding {
     pub table_alias: Option<String>,
     pub column_name: String,
     pub unicode: UnicodeText,
+    /// Tipo da coluna inteira, `decimal` ou `money`.
+    pub exact: Option<SqlType>,
     pub clr_type: Option<Arc<cassql_types::ClrUdtType>>,
 }
 
@@ -343,7 +348,7 @@ pub struct ColumnBinding {
 fn clone_do_vinculo_compartilha_metadados_clr() {
     let ty = Arc::new(cassql_types::ClrUdtType { database: "ClrDemo".into(), schema: "dbo".into(),
         name: "Ponto".into(), assembly_qualified_name: "Ponto, Exemplo".into(), maximum: 9, byte_ordered: true });
-    let binding = ColumnBinding { table_alias: None, column_name: "p".into(), unicode: UnicodeText::None, clr_type: Some(ty.clone()) };
+    let binding = ColumnBinding { table_alias: None, column_name: "p".into(), unicode: UnicodeText::None, exact: None, clr_type: Some(ty.clone()) };
     assert!(Arc::ptr_eq(binding.clone().clr_type.as_ref().unwrap(), &ty));
 }
 
@@ -362,6 +367,15 @@ pub(crate) fn unicode_sql_type(t: &SqlType) -> UnicodeText {
         SqlType::NVarChar { max: None } | SqlType::Xml => UnicodeText::Max,
         _ => UnicodeText::None,
     }
+}
+
+pub(crate) fn exact_sql_type(t: &SqlType) -> Option<SqlType> {
+    matches!(t, SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::BigInt | SqlType::Decimal { .. }
+        | SqlType::Numeric { .. } | SqlType::Money | SqlType::SmallMoney).then(|| t.clone())
+}
+
+pub(crate) fn exact_type(type_name: &str) -> Option<SqlType> {
+    exact_sql_type(&parse_sql_type_str(type_name))
 }
 
 /// O mesmo que `unicode_sql_type`, pelo nome do tipo no catálogo.
@@ -449,7 +463,11 @@ impl<'a> RowContext<'a> {
 
     /// Se a coluna é nvarchar/nchar/xml; acha-a na mesma ordem de `resolve_unqualified`/`resolve_qualified`.
     fn unicode(&self, parts: &[String]) -> UnicodeText {
-        let Some(col_name) = parts.last() else { return UnicodeText::None };
+        self.binding(parts).map_or(UnicodeText::None, |c| c.unicode)
+    }
+
+    fn binding(&self, parts: &[String]) -> Option<&ColumnBinding> {
+        let col_name = parts.last()?;
         let tbl_name = parts.len().checked_sub(2).map(|i| &parts[i]);
         let found = self.columns.iter().find(|c| {
             c.column_name.eq_ignore_ascii_case(col_name)
@@ -459,10 +477,7 @@ impl<'a> RowContext<'a> {
                         })
                 })
         });
-        match found {
-            Some(c) => c.unicode,
-            None => self.outer.map_or(UnicodeText::None, |o| o.unicode(parts)),
-        }
+        found.or_else(|| self.outer.and_then(|o| o.binding(parts)))
     }
 
     pub fn resolve_qualified(&self, parts: &[String]) -> Option<SqlValue> {
@@ -1917,7 +1932,7 @@ fn eval_binary_expr(
         BinOp::Add => lv.add(&rv),
         BinOp::Sub => lv.sub(&rv),
         BinOp::Mul => lv.mul(&rv),
-        BinOp::Div => lv.div(&rv),
+        BinOp::Div => lv.div_typed(&rv, || (operand_type(engine, session, row, ctes, left), operand_type(engine, session, row, ctes, right))),
         BinOp::Mod => lv.rem(&rv),
         BinOp::BitAnd => {
             if lv.is_null() || rv.is_null() {
@@ -2332,7 +2347,7 @@ pub(super) fn unicode_expr(engine: &Engine, session: &SessionState, row: &RowCon
         Expr::Collate { expr, .. } => check(expr),
         Expr::Identifier(ident) => row.unicode(std::slice::from_ref(ident)),
         Expr::CompoundIdentifier(idents) => row.unicode(idents),
-        Expr::Subquery(query) => scalar_subquery_unicode(engine, session, row, ctes, query),
+        Expr::Subquery(query) => unicode_sql_type(&scalar_subquery_type(engine, session, row, ctes, query)),
         _ => UnicodeText::None,
     }
 }
@@ -3907,14 +3922,55 @@ fn eval_func_args(
     Ok(out)
 }
 
+/// Tipo de um lado da divisão de `decimal`, em que o literal inteiro vale pelos próprios dígitos.
+pub(crate) fn operand_type(engine: &Engine, session: &SessionState, row: &RowContext<'_>, ctes: &CteMap, expr: &Expr) -> Option<SqlType> {
+    integer_literal_type(expr).or_else(|| exact_sql_type(&numeric_type(engine, session, row, ctes, expr)))
+}
+
+/// Tipo declarado de uma expressão numérica; `sql_variant` quando não é conhecido.
+pub(crate) fn numeric_type(engine: &Engine, session: &SessionState, row: &RowContext<'_>, ctes: &CteMap, expr: &Expr) -> SqlType {
+    let check = |e: &Expr| numeric_type(engine, session, row, ctes, e);
+    let column = |parts: &[String]| row.binding(parts).and_then(|c| c.exact.clone()).unwrap_or(SqlType::SqlVariant);
+    match expr {
+        Expr::Literal(lit) => infer_literal_type(lit, true),
+        Expr::Variable(name) => procedural::operand_var_type(&session.variables, name).unwrap_or(SqlType::SqlVariant),
+        Expr::Identifier(name) => column(std::slice::from_ref(name)),
+        Expr::CompoundIdentifier(parts) => column(parts),
+        Expr::Cast { data_type, .. } | Expr::Convert { data_type, .. } => cast_target_type(data_type),
+        Expr::Unary { op, expr } => match (op, check(expr)) {
+            (UnaryOp::Not, _) => SqlType::Bit,
+            (UnaryOp::Minus, SqlType::TinyInt) => SqlType::SmallInt,
+            (_, ty) => ty,
+        },
+        Expr::Binary { left, op, right } => match (check(left), check(right)) {
+            (SqlType::SqlVariant, _) | (_, SqlType::SqlVariant) => SqlType::SqlVariant,
+            (lt, rt) => infer_binary_type((left, lt), *op, (right, rt)),
+        },
+        Expr::Case { when_clauses, else_result, .. } => {
+            let branches = || when_clauses.iter().map(|(_, r)| r).chain(else_result.as_deref());
+            merge_branch_types(branches(), branches().map(check).collect())
+        }
+        Expr::Subquery(query) => scalar_subquery_type(engine, session, row, ctes, query),
+        Expr::Function { name, args, .. } => {
+            let mut types: Vec<_> = args.iter().map(|a| match a { FunctionArg::Expr(e) => check(e), FunctionArg::Star => SqlType::Int }).collect();
+            function_literals(name, args, &mut types);
+            let catalog = engine.catalog.lock().unwrap();
+            Binder::new(&catalog, session.names_db.as_ref().unwrap_or(&session.current_db)).infer_function_return_type(name, &types)
+        }
+        _ => SqlType::SqlVariant,
+    }
+}
+
 /// Applies compound assignment operator (`=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`).
-pub fn apply_assign_op(cur: &SqlValue, op: AssignOp, rhs: &SqlValue) -> CasResult<SqlValue> {
+/// `types` dá os tipos declarados dos dois lados, só consultados na divisão.
+pub fn apply_assign_op(cur: &SqlValue, op: AssignOp, rhs: &SqlValue,
+    types: impl FnOnce() -> (Option<SqlType>, Option<SqlType>)) -> CasResult<SqlValue> {
     match op {
         AssignOp::Eq => Ok(rhs.clone()),
         AssignOp::PlusEq => cur.add(rhs),
         AssignOp::MinusEq => cur.sub(rhs),
         AssignOp::StarEq => cur.mul(rhs),
-        AssignOp::SlashEq => cur.div(rhs),
+        AssignOp::SlashEq => cur.div_typed(rhs, types),
         AssignOp::ModEq => cur.rem(rhs),
         AssignOp::BitAndEq => {
             if cur.is_null() || rhs.is_null() {

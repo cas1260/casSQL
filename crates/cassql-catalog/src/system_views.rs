@@ -314,6 +314,11 @@ const SUPPORTED_VIEWS: &[(&str, &str)] = &[
     ("INFORMATION_SCHEMA", "DOMAINS"),
     ("INFORMATION_SCHEMA", "COLUMN_DOMAIN_USAGE"),
     ("INFORMATION_SCHEMA", "ROUTINE_COLUMNS"),
+    ("sys", "query_store_query_text"),
+    ("sys", "query_store_query"),
+    ("sys", "query_store_plan"),
+    ("sys", "query_store_runtime_stats"),
+    ("sys", "query_store_runtime_stats_interval"),
 ];
 
 pub fn list_system_views() -> &'static [(&'static str, &'static str)] {
@@ -988,7 +993,7 @@ fn query_system_view_raw(
         ("sys", "security_policies") => Some(empty_view(&["name", "object_id", "principal_id", "schema_id", "parent_object_id", "type", "type_desc", "create_date", "modify_date", "is_ms_shipped", "is_enabled", "is_not_for_replication", "uses_database_collation", "is_schema_bound"])),
         ("sys", "security_predicates") => Some(empty_view(&["object_id", "security_predicate_id", "target_object_id", "predicate_definition", "predicate_type", "predicate_type_desc", "operation", "operation_desc"])),
         ("sys", "masked_columns") => Some(empty_view(&["object_id", "name", "column_id", "is_masked", "masking_function"])),
-        ("sys", "database_query_store_options") => Some(empty_view(&["desired_state", "desired_state_desc", "actual_state", "actual_state_desc", "readonly_reason", "current_storage_size_mb", "flush_interval_seconds", "interval_length_minutes", "max_storage_size_mb", "stale_query_threshold_days", "max_plans_per_query", "query_capture_mode", "query_capture_mode_desc", "size_based_cleanup_mode", "size_based_cleanup_mode_desc"])),
+        ("sys", "database_query_store_options") => Some(empty_view(&["desired_state", "desired_state_desc", "actual_state", "actual_state_desc", "readonly_reason", "current_storage_size_mb", "flush_interval_seconds", "interval_length_minutes", "max_storage_size_mb", "stale_query_threshold_days", "max_plans_per_query", "query_capture_mode", "query_capture_mode_desc", "capture_policy_execution_count", "capture_policy_total_compile_cpu_time_ms", "capture_policy_total_execution_cpu_time_ms", "capture_policy_stale_threshold_hours", "size_based_cleanup_mode", "size_based_cleanup_mode_desc", "wait_stats_capture_mode", "wait_stats_capture_mode_desc", "actual_state_additional_info"])),
         ("sys", "fulltext_stoplists") => Some(empty_view(&["stoplist_id", "name", "create_date", "modify_date", "principal_id"])),
         ("sys", "registered_search_property_lists") => Some(empty_view(&["property_list_id", "name", "create_date", "modify_date", "principal_id"])),
         ("sys", "assemblies") => Some(empty_view(&["name", "principal_id", "assembly_id", "clr_name", "permission_set", "permission_set_desc", "is_visible", "create_date", "modify_date", "is_user_defined"])),

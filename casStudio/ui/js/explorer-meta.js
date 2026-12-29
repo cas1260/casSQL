@@ -288,9 +288,12 @@ export const agentChildren = () => [F('jobs', 'Trabalhos'), { kind: 'job-activit
   F('alerts', 'Alertas'), F('operators', 'Operadores'), F('proxies', 'Proxies'), WARN('Logs de Erros')];
 export const databasesChildren = () => [F('databases-system', 'Bancos de Dados do Sistema'), F('snapshots', 'Instantâneos de Banco de Dados')];
 
-export const databaseChildren = () => [
+export const queryStoreChildren = () => [['top', 'Maior consumo'], ['regressed', 'Consultas em regressão']]
+  .map(([name, label]) => ({ kind: 'query-report', name, label, icon: 'report', expandable: false }));
+
+export const databaseChildren = (db) => [
   F('diagrams', 'Diagramas de Banco de Dados'), F('tables', 'Tabelas'), F('views', 'Exibições'), EMPTY('Recursos Externos'),
-  F('ledger-tables', 'Tabelas de Livro-Razão'), F('synonyms', 'Sinônimos'), F('programmability', 'Programação'), WARN('Repositório de Consultas'),
+  F('ledger-tables', 'Tabelas de Livro-Razão'), F('synonyms', 'Sinônimos'), F('programmability', 'Programação'), ...(SYSTEM_DBS.includes(String(db ?? '').toLowerCase()) ? [] : [F('query-store', 'Repositório de Consultas')]),
   F('service-broker', 'Service Broker'), F('storage', 'Armazenamento'), F('db-security', 'Segurança'),
 ];
 export const serviceBrokerChildren = () => [F('message-types', 'Tipos de Mensagem'), F('contracts', 'Contratos'), F('queues', 'Filas'), F('services', 'Serviços')];

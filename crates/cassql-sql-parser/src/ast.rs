@@ -594,6 +594,29 @@ pub struct LedgerOptions {
     pub history_table: Option<ObjectName>,
 }
 
+/// `ALTER DATABASE ... SET QUERY_STORE`: só o que o comando cita.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct QueryStoreChange {
+    pub clear: bool,
+    /// `= ON` ou `= OFF`.
+    pub enabled: Option<bool>,
+    /// `OPERATION_MODE`.
+    pub read_only: Option<bool>,
+    pub flush_interval_seconds: Option<i32>,
+    pub interval_length_minutes: Option<i32>,
+    pub max_storage_size_mb: Option<i32>,
+    pub stale_query_threshold_days: Option<i32>,
+    pub max_plans_per_query: Option<i32>,
+    /// 1 ALL, 2 AUTO, 3 NONE, 4 CUSTOM.
+    pub capture_mode: Option<u8>,
+    pub size_based_cleanup: Option<bool>,
+    pub wait_stats: Option<bool>,
+    pub policy_execution_count: Option<i32>,
+    pub policy_compile_cpu_ms: Option<i32>,
+    pub policy_execution_cpu_ms: Option<i32>,
+    pub policy_stale_hours: Option<i32>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct LedgerView {
     pub name: ObjectName,
@@ -1162,7 +1185,9 @@ pub enum Statement {
     },
     AlterDatabase {
         name: String,
+        /// Sem a opção `QUERY_STORE`, que vem em `query_store`.
         action: String,
+        query_store: Option<QueryStoreChange>,
     },
     /// `ALTER SERVER CONFIGURATION SET PROCESS AFFINITY CPU = AUTO | n[ TO m][, ...] | NUMANODE = ...`
     /// (`None` = AUTO; `Some(cpus)` = CPUs escolhidas). Outras opcoes: aceitas e ignoradas (`Block`).
@@ -1259,6 +1284,10 @@ pub enum Statement {
         body: Vec<Statement>,
         external: Option<ExternalName>,
         null_on_null_input: bool,
+        /// O corpo cita uma tabela ou procedure temporária.
+        uses_temp: bool,
+        /// O corpo tem `NEXT VALUE FOR`.
+        uses_sequence: bool,
     },
     AlterFunction {
         name: ObjectName,
@@ -1267,6 +1296,10 @@ pub enum Statement {
         body: Vec<Statement>,
         external: Option<ExternalName>,
         null_on_null_input: bool,
+        /// O corpo cita uma tabela ou procedure temporária.
+        uses_temp: bool,
+        /// O corpo tem `NEXT VALUE FOR`.
+        uses_sequence: bool,
     },
     DropFunction {
         if_exists: bool,

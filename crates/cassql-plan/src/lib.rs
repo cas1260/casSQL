@@ -1,7 +1,10 @@
 pub mod logical;
 pub mod physical;
 
-pub use cassql_sql_bind::{BindContext, Binder, BoundColumn, BoundTableRef};
+pub use cassql_sql_bind::{
+    function_literals, infer_binary_type, infer_literal_type, integer_literal_type, merge_branch_types, BindContext, Binder,
+    BoundColumn, BoundTableRef,
+};
 pub use logical::{
     constant_folding, fold_expr, join_reordering, predicate_pushdown, projection_pushdown,
     LogicalPlan, LogicalPlanner, Optimizer,

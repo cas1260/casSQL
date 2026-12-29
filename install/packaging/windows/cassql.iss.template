@@ -370,13 +370,23 @@ begin
   SaPage.Edits[1].Password := not ShowCheck.Checked;
 end;
 
+{ /GENERATEPASSWORD sozinho, como nos READMEs, ou com valor diferente de 0: a constante param do Inno so le a forma com "=". }
+function HasGenerateSwitch(): Boolean;
+var
+  i: Integer;
+begin
+  Result := ExpandConstant('{param:GENERATEPASSWORD|0}') <> '0';
+  for i := 1 to ParamCount() do
+    if CompareText(ParamStr(i), '/GENERATEPASSWORD') = 0 then Result := True;
+end;
+
 { Le os parametros de linha de comando que permitem instalacao silenciosa:
     /SAPASSWORD="..."  /GENERATEPASSWORD  /PORT=1433
     /LISTEN=127.0.0.1  /DATADIR="..."     /LOGDIR="..."  }
 procedure ReadCommandLineParams();
 begin
   CmdSaPassword := ExpandConstant('{param:SAPASSWORD}');
-  CmdGenerate := ExpandConstant('{param:GENERATEPASSWORD|0}') <> '0';
+  CmdGenerate := HasGenerateSwitch();
   CmdPort := ExpandConstant('{param:PORT|1433}');
   CmdListen := ExpandConstant('{param:LISTEN|127.0.0.1}');
   { Vazios por padrao: viram data e logs dentro da pasta de instalacao, que ainda

@@ -2,7 +2,8 @@ use std::sync::Arc;
 use crate::eval::{
     apply_assign_op, eval_bool, eval_expr, expr_group_collation, expr_key, parse_sql_type_str,
     resolve_object_with_synonym, sql_type_to_string, sql_value_cmp, sql_value_eq_for_grouping,
-    sql_value_group_key, sql_value_group_key_multi, ColumnBinding, RowContext, UnicodeText, unicode_sql_type, unicode_type,
+    sql_value_group_key, sql_value_group_key_multi, ColumnBinding, RowContext, UnicodeText, exact_sql_type,
+    exact_type, unicode_sql_type, unicode_type,
 };
 use crate::{procedural, CteMap, Engine, ResultSet, SessionState, TypedColumn};
 use cassql_catalog::{query_system_view, ColumnMeta, TableMeta};
@@ -111,6 +112,19 @@ pub fn infer_column_type_from_rows(
         }
         other => other,
     }
+}
+
+/// Troca o `decimal(38, s)` deduzido das linhas pelo tipo da expressão, se ele comporta todas: a divisão sobre a coluna depende dele.
+fn declared_decimal(rows: &[Vec<SqlValue>], col_idx: usize, inferred: SqlType, declared: impl FnOnce() -> Option<SqlType>) -> SqlType {
+    if !matches!(inferred, SqlType::Decimal { .. }) || cassql_core::det::is_active() { return inferred; }
+    let Some(SqlType::Decimal { precision, scale } | SqlType::Numeric { precision, scale }) = declared() else { return inferred };
+    let fits = rows.iter().filter_map(|r| r.get(col_idx)).all(|v| match v {
+        SqlValue::Null => true,
+        SqlValue::Decimal { .. } | SqlValue::I8(_) | SqlValue::I16(_) | SqlValue::I32(_) | SqlValue::I64(_) => v.to_decimal()
+            .is_ok_and(|d| d.scale <= scale && decimal_scale_that_fits(38, 0, std::iter::once((d.value, d.scale))) >= 38 - (precision - scale)),
+        _ => false,
+    });
+    if fits { SqlType::Decimal { precision, scale } } else { inferred }
 }
 
 /// Escala de uma coluna `decimal(38, s)` que comporta os valores dados: a maior escala pedida, reduzida para os dígitos inteiros
@@ -284,7 +298,7 @@ impl RelTable {
             .map(|c| ColumnBinding {
                 table_alias: alias.clone(),
                 column_name: c.name.clone(),
-                unicode: unicode_sql_type(&c.sql_type), clr_type: clr_binding(&c.sql_type),
+                unicode: unicode_sql_type(&c.sql_type), exact: exact_sql_type(&c.sql_type), clr_type: clr_binding(&c.sql_type),
             })
             .collect();
         Self {
@@ -557,6 +571,13 @@ fn eval_recursive_cte(
         working = next_working;
     }
 
+    // O tipo da âncora pode não comportar o passo recursivo (o SQL Server dá 240): aí vale o deduzido de todas as linhas.
+    for (i, column) in columns.iter_mut().enumerate() {
+        if matches!(column.sql_type, SqlType::Decimal { .. }) {
+            let anchor = column.sql_type.clone();
+            column.sql_type = declared_decimal(&accumulated, i, infer_column_type_from_rows(&accumulated, i, anchor.clone()), || Some(anchor));
+        }
+    }
     Ok(ResultSet {
         columns,
         rows: accumulated,
@@ -867,8 +888,12 @@ fn unify_set_columns(engine: &Engine, session: &SessionState, l: &mut ResultSet,
                 Some(v @ (SqlValue::I8(_) | SqlValue::I16(_) | SqlValue::I32(_) | SqlValue::I64(_))) => v.to_i64().ok().map(|n| (i128::from(n), 0)),
                 _ => None,
             });
-            let scale = decimal_scale_that_fits(scale, digitos_inteiros_do_tipo(&lt).max(digitos_inteiros_do_tipo(&rt)), inteiros);
-            target = SqlType::Decimal { precision: 38, scale };
+            let declarados = digitos_inteiros_do_tipo(&lt).max(digitos_inteiros_do_tipo(&rt));
+            let scale = decimal_scale_that_fits(scale, declarados, inteiros);
+            // `decimal(38, s)` conta só pelos valores e `bit` não conta: aí a precisão segue 38.
+            let aberto = |t: &SqlType| matches!(t, SqlType::Decimal { precision: 38, .. } | SqlType::Numeric { precision: 38, .. } | SqlType::Bit);
+            let precision = if aberto(&lt) || aberto(&rt) || cassql_core::det::is_active() { 38 } else { (declarados + scale).clamp(1, 38) };
+            target = SqlType::Decimal { precision, scale };
         }
         for rs in [&mut *l, &mut *r] {
             for row in rs.rows.iter_mut() {
@@ -950,6 +975,11 @@ fn execute_set_expr(
                         SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::BigInt => promote_int_column(&rows, i, sql_type, true),
                         other => other,
                     };
+                    let sql_type = declared_decimal(&rows, i, sql_type, || {
+                        let exprs = || rows_exprs.iter().filter_map(|r| r.get(i));
+                        let types = exprs().map(|e| crate::eval::numeric_type(engine, session, &empty_row, ctes, e)).collect();
+                        exact_sql_type(&cassql_plan::merge_branch_types(exprs(), types))
+                    });
                     TypedColumn {
                         name: format!("column{}", i + 1),
                         sql_type,
@@ -1080,7 +1110,7 @@ fn exec_select_var_assign(
                     let rhs = row.get(idx).cloned().unwrap_or(SqlValue::Null);
                     let key = variable.to_ascii_lowercase();
                     let cur = session.variables.get(&key).cloned().unwrap_or(SqlValue::Null);
-                    let next = apply_assign_op(&cur, *op, &rhs)?;
+                    let next = apply_assign_op(&cur, *op, &rhs, || (procedural::operand_var_type(&session.variables, &key), Some(rs.columns[idx].sql_type.clone())))?;
                     let next = crate::procedural::coerce_var_assignment(engine, session, &key, next)?;
                     session.variables.insert(key, next);
                 }
@@ -1117,7 +1147,8 @@ fn exec_select_var_assign(
                     .get(&key)
                     .cloned()
                     .unwrap_or(SqlValue::Null);
-                let next = apply_assign_op(&cur, *op, &rhs)?;
+                let next = apply_assign_op(&cur, *op, &rhs, || (procedural::operand_var_type(&session.variables, &key),
+                    crate::eval::operand_type(engine, session, &rctx, ctes, expr)))?;
                 let next = crate::procedural::coerce_var_assignment(engine, session, &key, next)?;
                 session.variables.insert(key, next);
                 session.effects += 1;
@@ -1169,10 +1200,25 @@ fn eval_from_with_reservation(
         });
     }
 
+    use crate::query_store::Access;
+    let observation = session.query_store_observation.as_mut().filter(|o| o.target == from.as_ptr() as usize);
+    let observed = observation.is_some();
+    let forced = observation.and_then(|o| {
+        o.access = o.base.clone().unwrap_or(Access::Executor);
+        let (_, plan) = o.forced.as_ref()?;
+        let compatible = match (plan, &o.base) {
+            (Access::Scan { .. }, base) => Some(plan) == base.as_ref(),
+            (Access::Seek { table, object_id, .. }, Some(Access::Scan { table: current, object_id: current_id })) => table == current && object_id == current_id,
+            _ => false,
+        };
+        o.failure = if compatible { 0 } else { 8698 };
+        compatible.then(|| plan.clone())
+    });
     // Index Seek fast-path for single regular table with no joins and equality predicate in WHERE
     if from.len() == 1 && from[0].joins.is_empty() {
         if let TableFactor::Table { name, alias, hints } = &from[0].relation {
             if let Some(reservation) = Reservation::new(session, hints)? {
+                if let Some(o) = session.query_store_observation.as_mut().filter(|_| forced.is_some()) { o.failure = 8698; }
                 let mut filtered = false;
                 let mut rel = eval_named_table(engine, session, (name, alias.as_ref(), hints), ctes, outer_row,
                     Some((reservation, where_clause, queue, false)), &mut filtered)?;
@@ -1181,14 +1227,25 @@ fn eval_from_with_reservation(
                 }
                 return Ok(rel);
             }
-            if let Some(where_expr) = where_clause {
-                if let Some(mut seek_rel) =
-                    try_index_seek_table(engine, session, (name, alias.as_ref(), hints), where_expr, ctes, outer_row)?
-                {
+            if let Some(where_expr) = where_clause.filter(|_| !matches!(forced, Some(Access::Scan { .. }))) {
+                let seek = match &forced {
+                    Some(Access::Seek { index, table, object_id }) => Some((index.as_str(), table.as_str(), *object_id)),
+                    _ => None,
+                };
+                let mut rel = try_index_seek_table(engine, session, (name, alias.as_ref(), hints), where_expr, ctes, (outer_row, observed, seek))?;
+                if rel.is_none() && seek.is_some() {
+                    if let Some(o) = session.query_store_observation.as_mut() {
+                        if o.failure == 0 { o.failure = 8698; }
+                    }
+                    rel = try_index_seek_table(engine, session, (name, alias.as_ref(), hints), where_expr, ctes, (outer_row, observed, None))?;
+                }
+                if let Some(mut seek_rel) = rel {
                     // Apply full WHERE clause to filter any residual predicates
                     filter_udt_where(engine, session, &mut seek_rel, where_expr, ctes, outer_row)?;
                     return Ok(seek_rel);
                 }
+            } else if let Some(o) = session.query_store_observation.as_mut().filter(|_| matches!(forced, Some(Access::Seek { .. } | Access::Executor))) {
+                o.failure = 8698;
             }
         }
     }
@@ -1262,13 +1319,15 @@ fn filter_udt_where(engine: &Engine, session: &mut SessionState, rel: &mut RelTa
 
 /// Checks if a single-table scan can use a B-Tree Index Seek for `WHERE col = literal`
 /// (including inside `AND` conjunctions).
+type SeekRequest<'a> = (Option<&'a RowContext<'a>>, bool, Option<(&'a str, &'a str, i32)>);
+
 fn try_index_seek_table(
     engine: &Engine,
     session: &mut SessionState,
     (name, alias, hints): (&ObjectName, Option<&TableAlias>, &[String]),
     where_expr: &Expr,
     ctes: &CteMap,
-    outer_row: Option<&RowContext<'_>>,
+    (outer_row, observed, forced): SeekRequest<'_>,
 ) -> CasResult<Option<RelTable>> {
     if crate::replica_read(session) {
         return Ok(None);
@@ -1289,7 +1348,7 @@ fn try_index_seek_table(
         let cat = engine.catalog.lock().unwrap();
         let (db, schema, tbl_name) = resolve_object_with_synonym(&cat, &session.current_db, name);
         match cat.get_table_in_db(&db, &schema, &tbl_name).filter(|table| !table.internal) {
-            Some(meta) if !cat.storage_ref().list_table_indexes(&meta.storage_key).is_empty() => meta.clone(),
+            Some(meta) if forced.is_some() || !cat.storage_ref().list_table_indexes(&meta.storage_key).is_empty() => meta.clone(),
             _ => return Ok(None),
         }
     };
@@ -1311,12 +1370,19 @@ fn try_index_seek_table(
         }
         let storage = cat.storage();
         let indexes = storage.list_table_indexes(&meta.storage_key);
+        if let Some((index, table, object_id)) = forced {
+            if table != meta.storage_key || object_id != meta.object_id || !indexes.iter().any(|item| item.name == index) {
+                if let Some(o) = session.query_store_observation.as_mut() { o.failure = 8712; }
+                return Ok(None);
+            }
+        }
         if indexes.is_empty() {
             return Ok(None);
         }
         let mut matched_rids: Option<Vec<RowId>> = None;
         let mut exact: Option<(usize, &str)> = None;
         for idx in &indexes {
+            if forced.is_some_and(|(index, _, _)| idx.name != index) { continue; }
             if let [place] = idx.column_indices[..] {
                 // Pela posição: o nome guardado no índice é o de quando ele foi criado, e a coluna pode ter sido renomeada.
                 let Some(idx_col) = meta.columns.get(place).map(|c| &c.name) else { continue };
@@ -1360,6 +1426,11 @@ fn try_index_seek_table(
                             exact = Some((place, text.trim_end_matches(' ')));
                         }
                         matched_rids = Some(rids);
+                        if observed {
+                            if let Some(observation) = session.query_store_observation.as_mut() {
+                                observation.access = crate::query_store::Access::Seek { index: idx.name.clone(), table: meta.storage_key.clone(), object_id: meta.object_id };
+                            }
+                        }
                         break;
                     }
                 }
@@ -2136,7 +2207,7 @@ fn eval_table_function(
             bindings: vec![ColumnBinding {
                 table_alias: Some(table_alias),
                 column_name: "value".into(),
-                unicode: UnicodeText::None, clr_type: None,
+                unicode: UnicodeText::None, exact: None, clr_type: None,
             }],
             typed_cols: vec![TypedColumn {
                 name: "value".into(),
@@ -2164,7 +2235,7 @@ fn eval_table_function(
         let mut bindings = vec![ColumnBinding {
             table_alias: Some(table_alias.clone()),
             column_name: "value".into(),
-            unicode: UnicodeText::None, clr_type: None,
+            unicode: UnicodeText::None, exact: None, clr_type: None,
         }];
         let mut typed_cols = vec![TypedColumn {
             name: "value".into(),
@@ -2172,7 +2243,7 @@ fn eval_table_function(
             nullable: false,
         }];
         if with_ord {
-            bindings.push(ColumnBinding { table_alias: Some(table_alias), column_name: "ordinal".into(), unicode: UnicodeText::None, clr_type: None, });
+            bindings.push(ColumnBinding { table_alias: Some(table_alias), column_name: "ordinal".into(), unicode: UnicodeText::None, exact: None, clr_type: None, });
             typed_cols.push(TypedColumn { name: "ordinal".into(), sql_type: SqlType::BigInt, nullable: false });
         }
         let mut rel = RelTable {
@@ -2219,7 +2290,7 @@ fn eval_table_function(
             hidden: Vec::new(),
             bindings: cols
                 .iter()
-                .map(|(n, _)| ColumnBinding { table_alias: Some(table_alias.clone()), column_name: (*n).into(), unicode: UnicodeText::None, clr_type: None, })
+                .map(|(n, _)| ColumnBinding { table_alias: Some(table_alias.clone()), column_name: (*n).into(), unicode: UnicodeText::None, exact: None, clr_type: None, })
                 .collect(),
             typed_cols: cols
                 .iter()
@@ -2254,17 +2325,17 @@ fn eval_table_function(
                 ColumnBinding {
                     table_alias: Some(table_alias.clone()),
                     column_name: "key".into(),
-                    unicode: UnicodeText::Bounded, clr_type: None,
+                    unicode: UnicodeText::Bounded, exact: None, clr_type: None,
                 },
                 ColumnBinding {
                     table_alias: Some(table_alias.clone()),
                     column_name: "value".into(),
-                    unicode: UnicodeText::Max, clr_type: None,
+                    unicode: UnicodeText::Max, exact: None, clr_type: None,
                 },
                 ColumnBinding {
                     table_alias: Some(table_alias),
                     column_name: "type".into(),
-                    unicode: UnicodeText::None, clr_type: None,
+                    unicode: UnicodeText::None, exact: None, clr_type: None,
                 },
             ],
             typed_cols: vec![
@@ -2523,7 +2594,11 @@ fn eval_named_table(
             if raw_name.eq_ignore_ascii_case("dm_exec_query_stats") && !crate::sec::sees_all_sessions(engine, session) {
                 return Err(CasError::Sql { number: 300, message: "VIEW SERVER STATE permission was denied on object 'server', database 'master'.".into() });
             }
-            if let Some(rs) = crate::ledger::system_view(engine, session, db_ctx, raw_name)? {
+            let own = match crate::ledger::system_view(engine, session, db_ctx, raw_name)? {
+                None => crate::query_store::system_view(engine, session, db_ctx, raw_name)?,
+                found => found,
+            };
+            if let Some(rs) = own {
                 let mut rel = RelTable::from_result_set(rs, Some(default_alias));
                 if let Some(a) = alias { rel.apply_alias(a); }
                 return Ok(rel);
@@ -2564,6 +2639,7 @@ fn eval_named_table(
             if let Some((cols, mut rows)) = broker.or_else(|| query_system_view(&cat, &db_ctx, schema, raw_name)) {
                 crate::sec::filter_metadata_rows(engine, session, &cat, &db_ctx, (schema, raw_name), &cols, &mut rows);
                 crate::sec::fill_database_owner(engine, raw_name, &cols, &mut rows);
+                crate::query_store::fill_databases(engine, raw_name, &cols, &mut rows);
                 drop(cat);
                 let parameters = schema.eq_ignore_ascii_case("sys") && (raw_name.eq_ignore_ascii_case("parameters") || raw_name.eq_ignore_ascii_case("all_parameters"));
                 if parameters { crate::clr::parameter_defaults(engine, session, &db_ctx, &mut rows)?; }
@@ -2838,7 +2914,7 @@ fn reserved_table(
     let alias_name = alias.map_or(meta.name.as_str(), |a| &a.name);
     let bindings = meta.columns.iter().enumerate().map(|(i, c)| ColumnBinding {
         table_alias: Some(alias_name.to_string()),
-        column_name: alias.and_then(|a| a.columns.get(i)).unwrap_or(&c.name).clone(), unicode: unicode_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new),
+        column_name: alias.and_then(|a| a.columns.get(i)).unwrap_or(&c.name).clone(), unicode: unicode_type(&c.type_name), exact: exact_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new),
     }).collect::<Vec<_>>();
     let mut filters = Vec::new();
     if let Some(predicate) = predicate { and_parts(predicate, &mut filters); }
@@ -3003,7 +3079,7 @@ fn build_rel_table_from_values(
         .map(|c| ColumnBinding {
             table_alias: table_alias.clone(),
             column_name: c.name.clone(),
-            unicode: unicode_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new),
+            unicode: unicode_type(&c.type_name), exact: exact_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new),
         })
         .collect();
     let typed_cols = meta
@@ -3042,7 +3118,7 @@ fn build_rel_table_from_raw(
         .map(|c| ColumnBinding {
             table_alias: Some(table_alias.clone()),
             column_name: c.name.clone(),
-            unicode: unicode_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new),
+            unicode: unicode_type(&c.type_name), exact: exact_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new),
         })
         .collect();
     let typed_cols: Vec<TypedColumn> = meta
@@ -4586,7 +4662,7 @@ fn execute_select(
     if !order_by.is_empty() {
         let columns = proj_names.iter().zip(&proj_types).filter(|(name, _)| !name.is_empty())
             .map(|(name, ty)| ColumnBinding { table_alias: None, column_name: name.clone(),
-                unicode: ty.as_ref().map_or(UnicodeText::None, unicode_sql_type), clr_type: ty.as_ref().and_then(clr_binding) })
+                unicode: ty.as_ref().map_or(UnicodeText::None, unicode_sql_type), exact: ty.as_ref().and_then(exact_sql_type), clr_type: ty.as_ref().and_then(clr_binding) })
             .chain(stage_bindings.iter().cloned()).collect();
         let context = RowContext { columns, values: Vec::new(), outer: outer_row };
         for ob in order_by {
@@ -4606,7 +4682,7 @@ fn execute_select(
                     order_bindings.push(ColumnBinding {
                         table_alias: None,
                         column_name: name.clone(),
-                        unicode: ty.as_ref().map_or(UnicodeText::None, unicode_sql_type), clr_type: ty.as_ref().and_then(clr_binding),
+                        unicode: ty.as_ref().map_or(UnicodeText::None, unicode_sql_type), exact: ty.as_ref().and_then(exact_sql_type), clr_type: ty.as_ref().and_then(clr_binding),
                     });
                     order_values.push(val.clone());
                 }
@@ -4749,6 +4825,13 @@ fn execute_select(
                 }
                 _ => sql_type,
             };
+            let sql_type = match &proj_specs[i] {
+                ProjSpec::Expr(e) => declared_decimal(&final_rows, i, sql_type, || {
+                    let context = RowContext { columns: stage_bindings.clone(), values: Vec::new(), outer: outer_row };
+                    crate::eval::operand_type(engine, session, &context, ctes, e)
+                }),
+                ProjSpec::DirectCol(_) => sql_type,
+            };
             TypedColumn {
                 name,
                 sql_type,
@@ -4788,7 +4871,7 @@ fn apply_order_and_offset(
             .map(|c| ColumnBinding {
                 table_alias: None,
                 column_name: c.name.clone(),
-                unicode: unicode_sql_type(&c.sql_type), clr_type: clr_binding(&c.sql_type),
+                unicode: unicode_sql_type(&c.sql_type), exact: exact_sql_type(&c.sql_type), clr_type: clr_binding(&c.sql_type),
             })
             .collect();
         let context = RowContext { columns: bindings.clone(), values: Vec::new(), outer: outer_row };

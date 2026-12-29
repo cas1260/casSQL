@@ -1,7 +1,7 @@
 // Visualizador do Arquivo de Log (SSMS: Visualizador de Arquivos de Log). Dono: ADMIN-SRV.
 import { studio } from '../studio.js';
-import { h, icon, clear, input, checkbox, showDialog, field, errText, copyText } from '../ui.js';
-import { fmtLogDate, isoToMs, filterLog, parseLogText, csv } from './server-pure.js';
+import { h, icon, clear, input, checkbox, showDialog, confirmBox, alertBox, field, errText, copyText } from '../ui.js';
+import { fmtLogDate, isoToMs, filterLog, parseLogText, csv, logFiles, logFileLabel, agentLevel, logErrorText } from './server-pure.js';
 import { fgrid, saveText, saveCsv, serverLabel } from './server-ui.js';
 
 /** xp_readerrorlog devolve LogDate como datetime; vira texto 'YYYY-MM-DD HH:MM:SS.mmm' para filtrar e formatar. */
@@ -10,16 +10,24 @@ INSERT #adm_log EXEC xp_readerrorlog ${Number(n) || 0}, ${kind === 2 ? 2 : 1};
 SELECT CONVERT(NVARCHAR(23), LogDate, 121) AS d, ProcessInfo AS source, Text AS text FROM #adm_log ORDER BY LogDate DESC;
 DROP TABLE #adm_log;`;
 
-export async function listErrorLogs(s) {
+/** kind: 1 = SQL Server, 2 = SQL Server Agent. */
+export async function listErrorLogs(s, kind = 1) {
+  return logFiles(await studio.query(s, `EXEC sp_enumerrorlogs ${kind === 2 ? 2 : 1}`));
+}
+
+export async function recycleErrorLog(s, kind = 1) {
+  const who = kind === 2 ? 'SQL Server Agent' : 'SQL Server';
+  const r = await confirmBox(`Reciclar o log de erros do ${who}? O log atual será arquivado e outro começará. São guardados seis arquivos: o mais antigo além desses pode ser excluído.`, 'Reciclar Log', ['Sim', 'Não']);
+  if (r !== 'Sim') return;
   try {
-    const rows = await studio.query(s, 'EXEC sp_enumerrorlogs');
-    return rows.map((r) => ({ archive: Number(r['Archive #']), date: r.Date, size: Number(r['Log File Size (Byte)']) || 0 })).sort((a, b) => a.archive - b.archive);
-  } catch { return [{ archive: 0, date: '', size: 0 }]; }
+    await studio.query(s, kind === 2 ? 'EXEC msdb.dbo.sp_cycle_agent_errorlog' : 'EXEC sp_cycle_errorlog');
+  } catch (e) { await alertBox(logErrorText(e, kind), 'Reciclar Log', 'error'); return; }
+  studio.emit('objects-changed', { server: s, folder: 'error-logs' });
 }
 
 export async function readErrorLog(s, archive, kind = 1) {
   const res = await studio.query(s, READ(archive, kind));
-  return res.map((r) => ({ date: r.d ?? '', source: r.source ?? '', text: r.text ?? '' }));
+  return res.map((r) => ({ date: r.d ?? '', source: kind === 2 ? agentLevel(r.source) : r.source ?? '', text: r.text ?? '' }));
 }
 
 /** archive: número do log arquivado a abrir (0 = atual). */
@@ -27,6 +35,7 @@ export async function errorLogViewer(s, archive) {
   const doc = studio.openDocument({
     id: `error-log:${s.id ?? s.name}`, title: `Visualizador do Arquivo de Log - ${serverLabel(s)}`, icon: 'log',
     render: (c, d) => mount(c, d, s, Number(archive) || 0),
+    onClose: () => { doc.off?.(); },
   });
   if (archive != null && doc.selectArchive) doc.selectArchive(Number(archive) || 0);
   return doc;
@@ -34,7 +43,8 @@ export async function errorLogViewer(s, archive) {
 
 function mount(container, doc, s, initial) {
   let rows = [], loaded = null; // loaded = {label}
-  const sel = { sources: new Map(), kind: 1, files: [] };
+  let current = { kind: 1, archive: initial }; // log do servidor escolhido; o que o Atualizar relê
+  const sel = { sources: new Map() };
   const filter = { from: '', to: '', text: '', source: '' };
   const tree = h('div', { class: 'adm-log-tree' });
   const detail = h('textarea', { class: 'inp adm-log-detail', readOnly: true, spellcheck: false, placeholder: 'Selecione uma mensagem para ver os detalhes.' });
@@ -51,12 +61,20 @@ function mount(container, doc, s, initial) {
   const show = () => grid.setRows(filterLog(rows, filter).map((r, i) => ({ ...r, id: r.id ?? i, dateText: fmtLogDate(r.date) })));
   const setRows = (list, label) => { rows = list.map((r, i) => ({ ...r, id: i })); loaded = { label }; show(); detail.value = ''; detailHead.textContent = ''; };
 
+  const keyOf = ({ kind, archive }) => `${kind === 2 ? 'a' : 's'}${archive}`;
+  const mark = () => {
+    tree.querySelectorAll('.adm-log-item.sel').forEach((x) => x.classList.remove('sel'));
+    tree.querySelector(`[data-k="${keyOf(current)}"]`)?.classList.add('sel');
+  };
+
   async function load(archive, kind = 1) {
+    current = { kind, archive };
+    mark();
     status.textContent = 'Carregando...';
     try {
       const list = await readErrorLog(s, archive, kind);
       setRows(list, `${kind === 2 ? 'SQL Server Agent' : 'SQL Server'} - ${archive === 0 ? 'Atual' : `Arquivo nº ${archive}`}`);
-    } catch (e) { rows = []; show(); status.textContent = `Falha ao ler o log: ${errText(e)}`; }
+    } catch (e) { rows = []; show(); status.textContent = `Falha ao ler o log: ${logErrorText(e, kind)}`; }
   }
 
   const tick = (key, label, ic, on) => {
@@ -66,16 +84,33 @@ function mount(container, doc, s, initial) {
   };
 
   async function buildTree() {
-    const files = await listErrorLogs(s);
-    sel.files = files;
+    const group = async (kind) => {
+      let files;
+      try { files = await listErrorLogs(s, kind); } catch (e) {
+        const msg = logErrorText(e, kind);
+        return [h('div', { class: 'adm-log-item adm-dim', title: msg }, icon('warning'), h('span', null, msg))];
+      }
+      // A lista do Agent pode vir vazia ou sem o arquivo 0; o log atual continua legível.
+      if (!files.some((f) => f.archive === 0)) files.unshift({ archive: 0 });
+      return files.map((f) => {
+        const label = logFileLabel(f);
+        return h('div', { class: 'adm-log-item', title: label, onclick: () => load(f.archive, kind), dataset: { k: keyOf({ kind, archive: f.archive }) } }, icon('log'), h('span', null, label));
+      });
+    };
+    const [server, agent] = await Promise.all([group(1), group(2)]);
     clear(tree);
-    const mk = (key, kind, archive, label) => h('div', { class: 'adm-log-item' + (loaded?.key === key ? ' sel' : ''), onclick: () => { loaded = { key, label }; tree.querySelectorAll('.adm-log-item.sel').forEach((x) => x.classList.remove('sel')); tree.querySelector(`[data-k="${key}"]`)?.classList.add('sel'); sel.kind = kind; load(archive, kind); }, dataset: { k: key } }, icon('log'), h('span', null, label));
-    tree.append(h('div', { class: 'adm-log-group' }, icon('server'), ' SQL Server'),
-      ...files.map((f) => mk(`s${f.archive}`, 1, f.archive, f.archive === 0 ? 'Atual' : `Arquivo nº ${f.archive}${f.date ? ` - ${f.date}` : ''}`)),
-      h('div', { class: 'adm-log-group' }, icon('agent'), ' SQL Server Agent'), mk('a0', 2, 0, 'Atual'),
+    tree.append(h('div', { class: 'adm-log-group' }, icon('server'), ' SQL Server'), ...server,
+      h('div', { class: 'adm-log-group' }, icon('agent'), ' SQL Server Agent'), ...agent,
       h('div', { class: 'adm-log-group' }, icon('file'), ' Arquivo externo'),
       h('div', { class: 'adm-log-item', onclick: () => loadFile() }, icon('open'), h('span', null, 'Carregar Log de Arquivo...')));
-    tree.querySelector(`[data-k="s${initial}"]`)?.classList.add('sel');
+    mark();
+  }
+
+  // Relê a lista e o log escolhido; se ele não existir (ou sem permissão no servidor), abre o primeiro disponível.
+  async function refresh() {
+    await buildTree();
+    const item = tree.querySelector(`[data-k="${keyOf(current)}"]`) || tree.querySelector('[data-k]');
+    if (item) item.click(); else setRows([], 'Nenhum log disponível');
   }
 
   async function loadFile() {
@@ -126,7 +161,7 @@ function mount(container, doc, s, initial) {
   const btn = (ic, text, fn, title) => h('button', { class: 'btn', title: title || text, onclick: () => Promise.resolve(fn()).catch((e) => { status.textContent = errText(e); }) }, icon(ic), ' ', text);
   const filterBtn = btn('filter', 'Filtro...', doFilter);
   const bar = h('div', { class: 'adm-mon-bar' },
-    btn('refresh', 'Atualizar', () => { const k = loaded?.key; if (k && k[0] === 's') return load(Number(k.slice(1)), 1); if (k === 'a0') return load(0, 2); return load(initial, 1); }),
+    btn('refresh', 'Atualizar', refresh),
     filterBtn, search, btn('find', 'Pesquisar', () => find(1)), btn('up', '', () => find(-1), 'Anterior'),
     btn('save', 'Exportar', async () => {
       const vis = grid.visible();
@@ -134,11 +169,16 @@ function mount(container, doc, s, initial) {
       return ok;
     }, 'Exportar mensagens visíveis para .log'),
     btn('copy', 'CSV', () => saveCsv('log.csv', ['Data', 'Origem', 'Mensagem'], grid.visible().map((r) => [r.dateText, r.source, r.text])), 'Exportar para CSV'),
-    btn('open', 'Carregar Log de Arquivo', loadFile));
+    btn('open', 'Carregar Log de Arquivo', loadFile),
+    btn('refresh', 'Reciclar Log do Servidor', () => recycleErrorLog(s, 1)),
+    btn('refresh', 'Reciclar Log do Agent', () => recycleErrorLog(s, 2)));
   const left = h('div', { class: 'adm-log-left' }, h('div', { class: 'adm-log-left-head' }, 'Selecionar logs'), tree);
   const right = h('div', { class: 'adm-log-right' }, h('div', { class: 'adm-log-grid' }, grid.el), detailHead, detail);
   container.append(h('div', { class: 'adm-log' }, bar, h('div', { class: 'adm-log-main' }, left, right), h('div', { class: 'adm-log-status' }, status)));
 
   doc.selectArchive = (n) => { tree.querySelector(`[data-k="s${n}"]`)?.click(); };
-  buildTree().then(() => { tree.querySelector(`[data-k="s${initial}"]`)?.click(); }).catch((e) => { status.textContent = errText(e); });
+  doc.off = studio.on('objects-changed', (p) => {
+    if (p?.server === s && p.folder === 'error-logs') refresh().catch((e) => { status.textContent = errText(e); });
+  });
+  refresh().catch((e) => { status.textContent = errText(e); });
 }

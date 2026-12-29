@@ -100,6 +100,7 @@ export function defaultAction(sel) {
   switch (sel.kind) {
     case 'error-log': inv('./admin/server.js', 'errorLogViewer', sel.server, sel.name === '0' ? undefined : Number(sel.name)).catch(showError); return true;
     case 'job-activity': inv('./admin/agent.js', 'jobActivityMonitor', sel.server).catch(showError); return true;
+    case 'query-report': inv('./admin/query-store-report.js', 'openQueryReport', sel.server, sel.db, sel.name).catch(showError); return true;
     case 'diagram': inv('./diagram.js', 'openDiagram', sel.server, sel.db, sel.name).catch(showError); return true;
     default: return false;
   }
@@ -250,10 +251,12 @@ export async function menuFor(sel, ctx) {
       { text: 'Novo', icon: 'add', submenu: [{ text: 'Trabalho...', onClick: () => inv('./admin/agent.js', 'jobProperties', server, null) }, { text: 'Alerta...', onClick: () => inv('./admin/agent.js', 'alertProperties', server, null) },
         { text: 'Operador...', onClick: () => inv('./admin/agent.js', 'operatorProperties', server, null) }] },
       { text: 'Monitor de Atividade de Trabalho', icon: 'activity', onClick: () => inv('./admin/agent.js', 'jobActivityMonitor', server) },
-      { text: 'Exibir Histórico do Trabalho', icon: 'log', onClick: () => inv('./admin/agent.js', 'jobHistory', server, null) }, '-', R,
+      { text: 'Exibir Histórico do Trabalho', icon: 'log', onClick: () => inv('./admin/agent.js', 'jobHistory', server, null) },
+      { text: 'Reciclar Log do Agent', icon: 'refresh', onClick: () => inv('./admin/server.js', 'recycleErrorLog', server, 2) }, '-', R,
       { text: 'Propriedades', icon: 'properties', shortcut: 'F4', onClick: () => inv('./admin/agent.js', 'agentProperties', server) }]);
     case 'job-activity': return [{ text: 'Abrir', icon: 'activity', onClick: () => defaultAction(sel) }, '-', R];
     case 'error-log': return cleanup([{ text: 'Exibir Log do SQL Server', icon: 'log', onClick: () => defaultAction(sel) }, '-', R]);
+    case 'query-report': return [{ text: 'Abrir', icon: 'report', onClick: () => defaultAction(sel) }, '-', R];
     case 'diagram': return cleanup([{ text: 'Modificar', icon: 'edit', onClick: () => defaultAction(sel) },
       { text: 'Excluir', icon: 'delete', shortcut: 'Del', onClick: () => A.confirmRun(`Excluir o diagrama "${sel.name}"?`, async () => { await inv('./diagram.js', 'deleteDiagram', server, db, sel.name); await studio.explorer?.reload(sel.node.parent); }) }, '-', R]);
     case 'info': case 'error': return sel.kind === 'error' ? [{ text: 'Atualizar', icon: 'refresh', onClick: () => ctx.refresh(sel) }] : [];
@@ -294,7 +297,8 @@ function folderMenu(sel, ctx, folderNew, rep) {
     case f === 'operators': return Promise.resolve(folderNew('Novo Operador...', () => inv('./admin/agent.js', 'operatorProperties', server, null)));
     case f === 'alerts': return Promise.resolve(folderNew('Novo Alerta...', () => inv('./admin/agent.js', 'alertProperties', server, null)));
     case f === 'diagrams': return Promise.resolve(folderNew('Novo Diagrama de Banco de Dados', () => inv('./diagram.js', 'openDiagram', server, db, null)));
-    case f === 'error-logs': return Promise.resolve(cleanup([{ text: 'Exibir', submenu: [{ text: 'Log do SQL Server', icon: 'log', onClick: () => inv('./admin/server.js', 'errorLogViewer', server) }] }, '-', R]));
+    case f === 'error-logs': return Promise.resolve(cleanup([{ text: 'Exibir', submenu: [{ text: 'Log do SQL Server', icon: 'log', onClick: () => inv('./admin/server.js', 'errorLogViewer', server) }] },
+      { text: 'Reciclar Log do Servidor', icon: 'refresh', onClick: () => inv('./admin/server.js', 'recycleErrorLog', server, 1) }, '-', R]));
     case f === 'columns': return Promise.resolve(cleanup([{ text: 'Nova Coluna...', icon: 'add', disabled: !['table'].includes(sel.node?.parent?.d.kind), onClick: () => inv('./designer.js', 'tableDesigner', server, db, { schema: sel.schema, name: sel.parentName, type: 'TABLE' }) }, '-', R]));
     case f === 'keys': return Promise.resolve(cleanup([{ text: 'Nova Chave...', icon: 'add', onClick: () => inv('./designer.js', 'tableDesigner', server, db, { schema: sel.schema, name: sel.parentName, type: 'TABLE' }) }, '-', R]));
     case f === 'constraints': return Promise.resolve(cleanup([{ text: 'Nova Restrição...', icon: 'add', onClick: () => inv('./designer.js', 'tableDesigner', server, db, { schema: sel.schema, name: sel.parentName, type: 'TABLE' }) }, '-', R]));

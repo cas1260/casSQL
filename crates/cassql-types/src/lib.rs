@@ -453,6 +453,22 @@ impl SqlValue {
         numeric_binary_op(self, rhs, ArithOp::Div)
     }
 
+    /// Divisão de `decimal` por `decimal` ou inteiro com o tipo declarado de cada lado; sem ele, vale `div`.
+    /// Toda entrada Raft segue em `div`: a 0.2.4 já gravou entradas V2, que não têm versão para separar o cálculo.
+    pub fn div_typed(&self, rhs: &SqlValue, types: impl FnOnce() -> (Option<SqlType>, Option<SqlType>)) -> CasResult<SqlValue> {
+        let exact = |v: &SqlValue| matches!(v, SqlValue::Decimal { .. } | SqlValue::I8(_) | SqlValue::I16(_) | SqlValue::I32(_) | SqlValue::I64(_));
+        let decimal = matches!(self, SqlValue::Decimal { .. }) || matches!(rhs, SqlValue::Decimal { .. });
+        if !decimal || !exact(self) || !exact(rhs) || cassql_core::det::is_active() {
+            return self.div(rhs);
+        }
+        let (lt, rt) = types();
+        if [&lt, &rt].into_iter().any(|ty| matches!(ty, Some(SqlType::Money | SqlType::SmallMoney))) {
+            return self.div(rhs);
+        }
+        let Some((ls, rs)) = exact_shape(self, lt).zip(exact_shape(rhs, rt)) else { return self.div(rhs) };
+        Ok(self.to_decimal()?.checked_div_as(&rhs.to_decimal()?, ls, rs)?.to_sql_value())
+    }
+
     /// Remainder (`%`) with SQL Server NULL propagation, type promotion, and error 8134 on divide by zero.
     pub fn rem(&self, rhs: &SqlValue) -> CasResult<SqlValue> {
         if self.is_null() || rhs.is_null() {
@@ -460,6 +476,24 @@ impl SqlValue {
         }
         numeric_binary_op(self, rhs, ArithOp::Rem)
     }
+}
+
+/// Precisão e escala do tipo, se ele comporta o valor. O inteiro sem tipo conhecido vale pelo do próprio valor.
+fn exact_shape(value: &SqlValue, ty: Option<SqlType>) -> Option<(u8, u8)> {
+    let shape = |ty: &SqlType| match ty {
+        SqlType::Decimal { precision, scale } | SqlType::Numeric { precision, scale } => Some((*precision, *scale)),
+        SqlType::TinyInt => Some((3, 0)),
+        SqlType::SmallInt => Some((5, 0)),
+        SqlType::Int => Some((10, 0)),
+        SqlType::BigInt => Some((19, 0)),
+        _ => None,
+    };
+    let d = value.to_decimal().ok()?;
+    let d = SqlDecimal::from_value_scale(d.value, d.scale).ok()?;
+    let fits = |&(p, s): &(u8, u8)| d.scale <= s && (d.value == 0 || d.precision - d.scale <= p - s);
+    let decimal = matches!(value, SqlValue::Decimal { .. });
+    let known = ty.filter(|ty| !decimal || matches!(ty, SqlType::Decimal { .. } | SqlType::Numeric { .. }));
+    known.as_ref().and_then(shape).filter(fits).or_else(|| if decimal { None } else { shape(&value.sql_type()) })
 }
 
 #[derive(Clone, Copy)]
@@ -580,7 +614,7 @@ fn numeric_binary_op(lhs: &SqlValue, rhs: &SqlValue, op: ArithOp) -> CasResult<S
         }
         NumKind::Decimal => {
             // ponytail: em divisao, inteiros entram com precisao minima (como literais do SQL Server:
-            // 7.0/2 = 3.500000); uma coluna int real teria precisao 10. Sem tipo estatico no valor.
+            // 7.0/2 = 3.500000); quem conhece os tipos usa `div_typed`.
             let narrow = |v: &SqlValue| -> CasResult<SqlDecimal> {
                 match v {
                     SqlValue::I8(_) | SqlValue::I16(_) | SqlValue::I32(_) | SqlValue::I64(_) => {

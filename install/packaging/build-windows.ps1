@@ -1,12 +1,13 @@
 <#
 .SYNOPSIS
-  Gera o instalador .exe do casSQL para Windows x64.
+  Gera os dois instaladores .exe para Windows x64: o completo do casSQL e o so do casStudio.
 
 .DESCRIPTION
   Compila cassql, cassql-cli, cassql-installer e casstudio (cas Management Studio), monta o
   diretorio de staging e produz:
     dist/casSQL-<versao>-x86_64-setup.exe  (instalador grafico/silencioso)
     dist/casSQL-<versao>-x86_64.zip        (pacote portavel)
+    dist/casStudio-<versao>-x86_64-setup.exe  (so o casStudio; exige o Inno Setup)
   mais os .sha256 correspondentes.
 
   Sem Inno Setup ou NSIS instalados, o .exe e um self-extractor PowerShell
@@ -113,6 +114,10 @@ Compress-Archive -Path (Join-Path $Stage "*") -DestinationPath $ZipPath -Force
 # Instalador .exe
 # --------------------------------------------------------------------------
 $SetupPath = Join-Path $OutputDir "$PkgName-setup.exe"
+$StudioName = "casStudio-$Version-x86_64-setup"
+$StudioPath = Join-Path $OutputDir "$StudioName.exe"
+# Um instalador de outra rodada nao pode passar por novo se esta falhar.
+if (Test-Path $StudioPath) { Remove-Item $StudioPath -Force }
 $Iscc = Find-Tool "iscc"
 if (-not $Iscc) {
     $Candidate = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
@@ -159,27 +164,30 @@ if ($Iscc) {
 
     # Nomes distintos de proposito: variaveis do PowerShell nao diferenciam
     # maiusculas, e "$iss" sobrescrevia o caminho "$Iss" com o conteudo do script.
-    $Iss = Join-Path $StageDir "cassql.iss"
-    $template = [System.IO.File]::ReadAllText(
-        (Join-Path $ScriptDir "windows\cassql.iss.template"), $Utf8)
-    $issText = $template.
-        Replace("@VERSION@", $Version).
-        Replace("@VERSION4@", $Version4).
-        Replace("@STAGE@", $Stage).
-        Replace("@ASSETS@", (Resolve-Path $Assets).Path).
-        Replace("@VENDOR@", (Resolve-Path $Vendor).Path).
-        Replace("@OUTDIR@", (Resolve-Path $OutputDir).Path).
-        Replace("@OUTNAME@", "$PkgName-setup")
-    if ($issText -match '@[A-Z0-9]+@') {
-        throw "Marcador nao substituido no .iss: $($Matches[0])"
+    foreach ($Setup in @(@("cassql", "$PkgName-setup"), @("casstudio", $StudioName))) {
+        $Iss = Join-Path $StageDir "$($Setup[0]).iss"
+        $template = [System.IO.File]::ReadAllText(
+            (Join-Path $ScriptDir "windows\$($Setup[0]).iss.template"), $Utf8)
+        $issText = $template.
+            Replace("@VERSION@", $Version).
+            Replace("@VERSION4@", $Version4).
+            Replace("@STAGE@", $Stage).
+            Replace("@ASSETS@", (Resolve-Path $Assets).Path).
+            Replace("@VENDOR@", (Resolve-Path $Vendor).Path).
+            Replace("@OUTDIR@", (Resolve-Path $OutputDir).Path).
+            Replace("@OUTNAME@", $Setup[1])
+        if ($issText -match '@[A-Z0-9]+@') {
+            throw "Marcador nao substituido em $($Setup[0]).iss: $($Matches[0])"
+        }
+        [System.IO.File]::WriteAllText($Iss, $issText, $Utf8Bom)
+        & $Iscc "/Q" $Iss
+        if ($LASTEXITCODE -ne 0) { throw "Inno Setup falhou em $($Setup[0]).iss (codigo $LASTEXITCODE)." }
     }
-    [System.IO.File]::WriteAllText($Iss, $issText, $Utf8Bom)
-    & $Iscc "/Q" $Iss
-    if ($LASTEXITCODE -ne 0) { throw "Inno Setup falhou (codigo $LASTEXITCODE)." }
 } else {
     Write-Host "Inno Setup ausente; gerando self-extractor .exe..."
     & (Join-Path $ScriptDir "windows\New-SelfExtractor.ps1") `
         -PayloadZip $ZipPath -OutputExe $SetupPath -Version $Version
+    Write-Warning "Sem o Inno Setup nao ha instalador so do casStudio. Uma versao publicada precisa dos dois."
 }
 
 # O instalador .exe sai do mesmo staging (Inno Setup) ou deste .zip (self-extractor).
@@ -190,7 +198,7 @@ foreach ($f in $ClrFiles) {
     if ($entries -notcontains "bin/clr/$f") { throw "Pacote sem o auxiliar CLR: falta bin/clr/$f em $ZipPath." }
 }
 
-foreach ($f in @($ZipPath, $SetupPath)) {
+foreach ($f in @($ZipPath, $SetupPath, $StudioPath)) {
     if (Test-Path $f) {
         $h = (Get-FileHash -Path $f -Algorithm SHA256).Hash.ToLowerInvariant()
         "$h  $(Split-Path $f -Leaf)`n" | Out-File "$f.sha256" -Encoding ascii -NoNewline
@@ -198,5 +206,5 @@ foreach ($f in @($ZipPath, $SetupPath)) {
 }
 
 Write-Host "`nArtefatos em $((Resolve-Path $OutputDir).Path):"
-Get-ChildItem $OutputDir -File | Where-Object Name -like "$PkgName*" |
+Get-ChildItem $OutputDir -File | Where-Object { $_.Name -like "$PkgName*" -or $_.Name -like "$StudioName*" } |
     ForEach-Object { "  {0,-46} {1,10:N0} bytes" -f $_.Name, $_.Length }

@@ -1,0 +1,125 @@
+; Instalador só do cas Management Studio (casStudio) para Windows (Inno Setup 6).
+; Sem servidor, serviço, porta, senha nem PATH. Os marcadores @...@ são substituídos
+; por install/packaging/build-windows.ps1.
+
+; Sobrescrevíveis com ISCC /D (build de teste ao lado de uma instalação real).
+#ifndef MyAppName
+  #define MyAppName "cas Management Studio"
+#endif
+; GUID próprio, diferente do instalador completo: um não atualiza nem remove o outro.
+#ifndef MyAppId
+  #define MyAppId "3E9B6C52-71D4-4A8F-B0E3-CA5510D10001"
+#endif
+; Montado aqui pelo mesmo motivo de cassql.iss.template: o ISPP fecha o inline no "}".
+#define MyAppIdSetup "{{" + MyAppId + "}"
+#define MyAppURL "https://github.com/cas1260/casSQL"
+
+[Setup]
+AppId={#MyAppIdSetup}
+AppName={#MyAppName}
+AppVersion=@VERSION@
+AppVerName={#MyAppName} @VERSION@
+AppPublisher=casSQL Team
+AppPublisherURL={#MyAppURL}
+AppSupportURL={#MyAppURL}/issues
+AppUpdatesURL={#MyAppURL}/releases
+VersionInfoVersion=@VERSION4@
+VersionInfoDescription={#MyAppName} @VERSION@ - instalador
+DefaultDirName={autopf}\{#MyAppName}
+DisableProgramGroupPage=yes
+LicenseFile=@STAGE@\LICENSE
+OutputDir=@OUTDIR@
+OutputBaseFilename=@OUTNAME@
+SetupIconFile=@ASSETS@\studio.ico
+WizardStyle=modern
+ShowLanguageDialog=auto
+Compression=lzma2/max
+SolidCompression=yes
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+; Pergunta se instala para todos ou só para o usuário atual, que não exige administrador.
+PrivilegesRequired=admin
+PrivilegesRequiredOverridesAllowed=dialog
+UninstallDisplayName={#MyAppName} @VERSION@
+UninstallDisplayIcon={app}\studio.ico
+CloseApplications=yes
+CloseApplicationsFilter=casstudio.exe
+
+[Languages]
+Name: "brazilianportuguese"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[CustomMessages]
+brazilianportuguese.DesktopTask=Criar atalho na área de trabalho
+brazilianportuguese.SqlTask=Abrir arquivos .sql com o cas Management Studio
+brazilianportuguese.OpenStudio=Abrir o cas Management Studio
+brazilianportuguese.LinkComment=Administração e consultas do casSQL
+english.DesktopTask=Create a desktop shortcut
+english.SqlTask=Open .sql files with cas Management Studio
+english.OpenStudio=Open cas Management Studio
+english.LinkComment=casSQL administration and queries
+
+[Tasks]
+Name: "desktopicon"; Description: "{cm:DesktopTask}"
+Name: "sqlassoc"; Description: "{cm:SqlTask}"; Flags: unchecked
+
+[Files]
+Source: "@STAGE@\bin\casstudio.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "@STAGE@\LICENSE";           DestDir: "{app}"; Flags: ignoreversion
+Source: "@ASSETS@\studio.ico";       DestDir: "{app}"; Flags: ignoreversion
+
+[Registry]
+; Identificador diferente do "casStudio.sql" do instalador completo: desinstalar um
+; não tira a associação do outro.
+Root: HKA; Subkey: "Software\Classes\.sql\OpenWithProgids"; ValueType: string; ValueName: "casStudioApp.sql"; ValueData: ""; Flags: uninsdeletevalue; Tasks: sqlassoc
+Root: HKA; Subkey: "Software\Classes\casStudioApp.sql"; ValueType: string; ValueName: ""; ValueData: "Script SQL (cas Management Studio)"; Flags: uninsdeletekey; Tasks: sqlassoc
+Root: HKA; Subkey: "Software\Classes\casStudioApp.sql\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\studio.ico"; Tasks: sqlassoc
+Root: HKA; Subkey: "Software\Classes\casStudioApp.sql\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\casstudio.exe"" ""%1"""; Tasks: sqlassoc
+
+[Run]
+Filename: "{app}\casstudio.exe"; Description: "{cm:OpenStudio}"; Flags: postinstall nowait skipifsilent
+
+; Sem [Icons], como em cassql.iss.template: ele pode travar em "Criando atalhos...".
+[UninstallDelete]
+Type: files; Name: "{autoprograms}\{#MyAppName}.lnk"
+Type: files; Name: "{autodesktop}\{#MyAppName}.lnk"; Tasks: desktopicon; Check: DesktopLinkIsOurs
+
+[Code]
+var
+  DesktopFree: Boolean;
+
+function DesktopLink(): String;
+begin
+  Result := ExpandConstant('{autodesktop}\{#MyAppName}.lnk');
+end;
+
+{ O instalador completo cria um atalho com o mesmo nome. Se ele já existe, fica como
+  está e não é apagado na desinstalação. }
+function DesktopLinkIsOurs(): Boolean;
+begin
+  Result := DesktopFree;
+end;
+
+{ Falhar num atalho não invalida a instalação: só registra no log. }
+procedure AddShortcut(const LinkFile: String);
+begin
+  try
+    CreateShellLink(LinkFile, ExpandConstant('{cm:LinkComment}'),
+      ExpandConstant('{app}\casstudio.exe'), '', ExpandConstant('{app}'),
+      ExpandConstant('{app}\studio.ico'), 0, SW_SHOWNORMAL);
+  except
+    Log('casStudio: falha ao criar o atalho ' + LinkFile + ': ' + GetExceptionMessage);
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssInstall then
+    DesktopFree := not FileExists(DesktopLink());
+  if CurStep = ssPostInstall then
+  begin
+    AddShortcut(ExpandConstant('{autoprograms}\{#MyAppName}.lnk'));
+    if WizardIsTaskSelected('desktopicon') and DesktopFree then
+      AddShortcut(DesktopLink());
+  end;
+end;

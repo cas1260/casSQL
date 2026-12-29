@@ -2,6 +2,7 @@
 // n = {server, db, kind, folder, schema, name, parentName}; devolve descritores de nó (ver explorer-meta.js).
 import { studio } from './studio.js';
 import * as M from './explorer-meta.js';
+import { logFiles, logFileLabel, logErrorText, isPermissionError } from './admin/server-pure.js';
 
 const DB_SCOPED = new Set(['assemblies', 'xml-schemas', 'fulltext', 'partition-schemes', 'partition-functions', 'asym-keys', 'certificates', 'sym-keys', 'db-audit-specs', 'security-policies']);
 const FIXED_ROLE_SCHEMAS = ['db_owner', 'db_accessadmin', 'db_securityadmin', 'db_ddladmin', 'db_backupoperator', 'db_datareader', 'db_datawriter', 'db_denydatareader', 'db_denydatawriter'];
@@ -73,7 +74,7 @@ export async function childrenOf(n, filter) {
       return list;
     }
     case 'agent': return M.agentChildren();
-    case 'database': return M.databaseChildren();
+    case 'database': return M.databaseChildren(n.db);
     case 'table': return M.tableChildren();
     case 'view': return M.viewChildren();
     case 'procedure': case 'function': return M.routineChildren();
@@ -104,6 +105,7 @@ export async function childrenOf(n, filter) {
   const colsOf = () => [n.schema, n.parentName ?? n.name];
   switch (f) {
     case 'service-broker': return M.serviceBrokerChildren();
+    case 'query-store': return M.queryStoreChildren();
     case 'security': return M.securityChildren();
     case 'server-objects': return M.serverObjectsChildren();
     case 'management': return M.managementChildren();
@@ -180,11 +182,12 @@ export async function childrenOf(n, filter) {
     case 'jobs':
       return (await studio.query(S, M.sqlJobs(filter))).map((r) => ({ kind: 'job', label: r.name, icon: rowBool(r.enabled) ? 'job' : 'jobDisabled', expandable: false, name: r.name, extra: r, disabled: !rowBool(r.enabled) }));
     case 'error-logs': {
-      const rows = await studio.query(S, M.sqlErrorLogs());
-      return rows.map((r) => {
-        const num = String(r['Archive #'] ?? r.archive ?? '0');
-        return { kind: 'error-log', label: num === '0' ? 'Atual' : `Arquivo nº ${num}`, icon: 'log', expandable: false, name: num, extra: r, tooltip: r.Date };
-      });
+      let rows;
+      try { rows = await studio.query(S, M.sqlErrorLogs()); } catch (e) {
+        if (!isPermissionError(e)) throw e;
+        return [M.infoNode(logErrorText(e), true)];
+      }
+      return logFiles(rows).map((x) => ({ kind: 'error-log', label: logFileLabel(x), icon: 'log', expandable: false, name: String(x.archive), extra: x.row, tooltip: x.date }));
     }
     default:
       if (NAME_KIND[f]) {

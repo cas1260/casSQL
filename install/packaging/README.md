@@ -13,13 +13,14 @@ binários já compilados.
 
 ```powershell
 .\install\packaging\build-windows.ps1
-.\install\packaging\build-windows.ps1 -Version 0.2.4 -SkipBuild
+.\install\packaging\build-windows.ps1 -Version 0.2.5 -SkipBuild
 ```
 
 | Artefato | Conteúdo |
 | :--- | :--- |
 | `casSQL-<versão>-x86_64-setup.exe` | Instalador gráfico |
 | `casSQL-<versão>-x86_64.zip` | Pacote portável |
+| `casStudio-<versão>-x86_64-setup.exe` | Instalador só do cas Management Studio (exige o Inno Setup) |
 
 ### Instalador gráfico (Inno Setup)
 
@@ -109,11 +110,24 @@ O `cassql-service.exe` é o WinSW, baixado por `windows\Get-WinSW.ps1` e aceito 
 SHA256 bater com o valor fixado no script. `cassql.exe` já é um serviço nativo do Windows
 (`sc.exe start` funciona direto); o instalador ainda usa o wrapper para registrar o serviço.
 
+### Instalador só do casStudio
+
+Feito de `windows/casstudio.iss.template`, na mesma rodada do completo e com o mesmo `casstudio.exe`. Não instala
+servidor, serviço nem linha de comando, e não pede senha nem porta. Pergunta se é para todos os usuários ou só para o
+atual (sem administrador). Tem `AppId` próprio: atualizar ou desinstalar um não mexe no outro. Se já houver na área de
+trabalho um atalho "cas Management Studio", ele fica como está.
+
+```
+casStudio-setup.exe /VERYSILENT                para todos os usuários
+casStudio-setup.exe /VERYSILENT /CURRENTUSER   só para o usuário atual
+casStudio-setup.exe /VERYSILENT /MERGETASKS="sqlassoc"   abre arquivos .sql com ele
+```
+
 ### Fallback sem Inno Setup
 
 Sem o Inno Setup, o script gera um self-extractor compilado com o `csc.exe` do .NET
 Framework (presente em qualquer Windows). Não tem wizard nem entrada em "Adicionar ou
-remover programas":
+remover programas", e não gera o instalador só do casStudio. Não serve para publicar:
 
 ```
 casSQL-setup.exe                 instalação interativa
@@ -126,7 +140,7 @@ casSQL-setup.exe /EXTRACT=C:\x   apenas extrai
 
 ```bash
 install/packaging/build-linux.sh
-install/packaging/build-linux.sh --version 0.2.4 --arch amd64 --skip-build
+install/packaging/build-linux.sh --version 0.2.5 --arch amd64 --skip-build
 ```
 
 | Artefato | Requer |
@@ -134,10 +148,16 @@ install/packaging/build-linux.sh --version 0.2.4 --arch amd64 --skip-build
 | `cassql_<versão>_<arch>.deb` | `dpkg-deb` |
 | `cassql-<versão>-1.<arch>.rpm` | `rpmbuild` (opcional) |
 | `cassql-<versão>-<arch>-linux.tar.gz` | — |
+| `casstudio_<versão>_<arch>.deb` (só o casStudio) | `dpkg-deb` |
+| `casstudio-<versão>-1.<arch>.rpm` (só o casStudio) | `rpmbuild` (opcional) |
 
 O `.deb` instala em `/usr/bin`, grava a unit em `/lib/systemd/system/cassql.service`,
 cria o usuário de sistema `cassql` e deixa `/var/lib/cassql` e `/var/log/cassql` com
 permissão `0750`. O serviço **não** é iniciado: a senha do `sa` precisa ser definida antes.
+
+Os pacotes `casstudio` são montados por `linux-studio-pkg.sh`, sem servidor nem serviço. O pacote `cassql` já traz o
+casStudio e assume o lugar do avulso (`Replaces` no `.deb`, `Obsoletes` no `.rpm`). No Fedora, instalar o avulso com o
+completo presente é recusado, e nada muda.
 
 A unit systemd é gerada pelo próprio `cassql-installer`, então os caminhos do pacote e
 os do instalador não divergem.
@@ -155,6 +175,7 @@ install/packaging/build-macos.sh --arch universal
 | :--- | :--- |
 | `casSQL-<versão>-<arch>.dmg` | `casSQL Setup.app`, os binários, o `.pkg` e o `.command` |
 | `casSQL-<versão>-<arch>.pkg` | Instalador nativo (payload em `/usr/local`) |
+| `casStudio-<versão>-<arch>.dmg` | Só o `cas Management Studio.app`, para arrastar para Applications |
 
 O `casSQL Setup.app` dentro do `.dmg` abre **o mesmo assistente retrô** do Windows: a
 interface é servida pelo `cassql-installer gui` em `127.0.0.1` e renderizada no navegador,
@@ -216,10 +237,10 @@ Para assinar os artefatos macOS no CI, defina o secret `CASSQL_CODESIGN_ID`.
 ## Verificação
 
 ```bash
-sha256sum -c dist/cassql_0.2.4_amd64.deb.sha256   # Linux / macOS (shasum -a 256 -c)
+sha256sum -c dist/cassql_0.2.5_amd64.deb.sha256   # Linux / macOS (shasum -a 256 -c)
 ```
 
 ```powershell
-(Get-FileHash dist\casSQL-0.2.4-x86_64-setup.exe -Algorithm SHA256).Hash
-Get-Content dist\casSQL-0.2.4-x86_64-setup.exe.sha256
+(Get-FileHash dist\casSQL-0.2.5-x86_64-setup.exe -Algorithm SHA256).Hash
+Get-Content dist\casSQL-0.2.5-x86_64-setup.exe.sha256
 ```

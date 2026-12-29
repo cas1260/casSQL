@@ -5,6 +5,7 @@ import {
   distinctValues, filterRows, headBlockers, parseLogText, filterLog, statEvents, requestChanges, attributeEvents,
   fnvHex, handleHash, textForHandle, pieSlices, arcPath, fmtNum, batchRate, cpuEstimate,
   parseConnList, addConn, removeConn, staleConns,
+  logFiles, logFileLabel, fmtLogSize, agentLevel, logErrorText,
 } from '../js/admin/server-pure.js';
 import { configMap, diffConfig, buildConfigSql, splitGo, userOptionsSet, userOptionsValue, pendingRestart, permissionSql } from '../js/admin/server-config.js';
 import { tableUsage, diskUsage, topQueries, norm, fmtKb, pagesToKb } from '../js/admin/server-report-defs.js';
@@ -337,4 +338,30 @@ export function pizza() {
   assert.match(arcPath(50, 50, 40, 0, Math.PI / 2), /^M50 50 L50\.00 10\.00 A40 40 0 0 1 90\.00 50\.00 Z$/);
   assert.match(arcPath(50, 50, 40, 0, Math.PI * 1.5), / 0 1 1 /); // arco grande
   assert.match(arcPath(50, 50, 40, 0, Math.PI * 2), /^M50 10 A40 40 0 1 1/); // círculo completo
+}
+
+export function arquivosDeLogOrdenados() {
+  const row = (n) => ({ 'Archive #': String(n), Date: '12/29/2026  04:17', 'Log File Size (Byte)': '2048' });
+  const files = logFiles([row(2), row(10), row(0)]);
+  assert.deepEqual(files.map((f) => f.archive), [0, 2, 10]);
+  assert.equal(logFileLabel(files[0]), 'Atual - 29/12/2026 04:17 (2,0 KB)');
+  assert.equal(logFileLabel({ archive: 0 }), 'Atual');
+}
+
+export function tamanhoDoLog() {
+  assert.equal(fmtLogSize(0), '0 B');
+  assert.equal(fmtLogSize(1023), '1023 B');
+  assert.equal(fmtLogSize(1536), '1,5 KB');
+  assert.equal(fmtLogSize(3 * 1024 * 1024), '3,0 MB');
+  assert.equal(fmtLogSize(undefined), '');
+}
+
+export function origemDoAgent() {
+  assert.deepEqual(['1', 2, '3', '9', null].map(agentLevel), ['Erro', 'Aviso', 'Informação', '9', '']);
+}
+
+export function mensagemDePermissaoDoLog() {
+  assert.equal(logErrorText({ number: 229 }), 'Sem permissão no log de erros do SQL Server.');
+  assert.equal(logErrorText({ response: { messages: [{ kind: 'error', number: 27219 }] } }, 2), 'Sem permissão no log de erros do SQL Server Agent.');
+  assert.equal(logErrorText(new Error('conexão perdida')), 'conexão perdida');
 }
