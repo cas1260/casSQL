@@ -38,7 +38,7 @@ if(c?c==='en':!(navigator.languages||[navigator.language]).some(l=>/^pt/i.test(l
 <meta name="twitter:card" content="summary_large_image">
 <script type="application/ld+json">
 {"@context":"https://schema.org","@graph":[
-{"@type":"SoftwareApplication","name":"casSQL","url":"https://cassql.pages.dev/en/","image":"https://cassql.pages.dev/og.png","description":"Open source relational database written in Rust, compatible with the MS-TDS protocol and the T-SQL language of Microsoft SQL Server.","applicationCategory":"DeveloperApplication","applicationSubCategory":"Database","operatingSystem":"Windows, macOS, Linux","softwareVersion":"0.2.4","license":"https://opensource.org/licenses/MIT","downloadUrl":"https://github.com/cas1260/casSQL/releases/latest","offers":{"@type":"Offer","price":"0","priceCurrency":"BRL"},"author":{"@id":"#autor"},"sameAs":["https://github.com/cas1260/casSQL"]},
+{"@type":"SoftwareApplication","name":"casSQL","url":"https://cassql.pages.dev/en/","image":"https://cassql.pages.dev/og.png","description":"Open source relational database written in Rust, compatible with the MS-TDS protocol and the T-SQL language of Microsoft SQL Server.","applicationCategory":"DeveloperApplication","applicationSubCategory":"Database","operatingSystem":"Windows, macOS, Linux","softwareVersion":"0.2.5","license":"https://opensource.org/licenses/MIT","downloadUrl":"https://github.com/cas1260/casSQL/releases/latest","offers":{"@type":"Offer","price":"0","priceCurrency":"BRL"},"author":{"@id":"#autor"},"sameAs":["https://github.com/cas1260/casSQL"]},
 {"@type":"Person","@id":"#autor","name":"Cleber Almeida Soares","email":"mailto:cas1260@gmail.com","url":"https://github.com/cas1260"},
 {"@type":"FAQPage","inLanguage":"en","mainEntity":[
 {"@type":"Question","name":"What is casSQL?","acceptedAnswer":{"@type":"Answer","text":"An open source relational database, written in Rust, that implements the MS-TDS protocol and the T-SQL language of Microsoft SQL Server. To tools and drivers, it presents itself as SQL Server 2025."}},
@@ -389,7 +389,7 @@ footer a:hover{text-decoration:underline;color:#262626}
     </details>
   </div>
 </header>
-<p class="news"><strong>casSQL 0.2.4 is out.</strong> Service Broker, C# on the server (CLR) and Ledger. <a href="#novidades">See what changed</a></p>
+<p class="news"><strong>casSQL 0.2.5 is out.</strong> Query Store, real error logs and a casStudio-only installer. <a href="#novidades">See what changed</a></p>
 
 <main id="conteudo">
 <section class="hero" aria-labelledby="titulo">
@@ -398,7 +398,7 @@ footer a:hover{text-decoration:underline;color:#262626}
     <h1 id="titulo">casSQL</h1>
     <p class="lead">The open source relational database, written in Rust, that speaks SQL Server's MS-TDS protocol and T-SQL language. Your tools, drivers and scripts connect to it with no changes.</p>
     <div class="ctas">
-      <a class="btn pri" href="#download"><svg aria-hidden="true"><use href="#down"/></svg>Download v0.2.4</a>
+      <a class="btn pri" href="#download"><svg aria-hidden="true"><use href="#down"/></svg>Download v0.2.5</a>
       <a class="btn sec" href="https://github.com/cas1260/casSQL" rel="noopener"><svg aria-hidden="true"><use href="#gh"/></svg>View on GitHub</a>
     </div>
     <div class="glass">
@@ -681,10 +681,68 @@ Bruno    <span class="n"> 80.00</span>  <span class="n">2</span>
 <section id="novidades" aria-labelledby="t-nov">
   <div class="wrap">
     <div class="head">
+      <span class="eyebrow">What's new in 0.2.5</span>
+      <h2 id="t-nov">Query Store, real error logs and a casStudio-only installer</h2>
+      <p class="lead">The history of your queries, the server and Agent logs, and the graphical tool in its own installer. Plus fixes to decimal division, functions and <code>OUTPUT</code>.</p>
+      <nav class="lead" style="margin-top:16px" aria-label="What's new by version">Versions: <a href="#novidades">0.2.5</a> · <a href="#novidades-024">0.2.4</a> · <a href="#novidades-023">0.2.3</a> · <a href="#novidades-022">0.2.2</a> · <a href="#novidades-021">0.2.1</a> · <a href="#novidades-020">0.2.0</a> · <a href="#novidades-011">0.1.1</a> · <a href="#novidades-010">0.1.0</a></nav>
+    </div>
+    <div class="nov">
+        <article class="card">
+          <h3>Query Store</h3>
+          <ul class="ck">
+            <li>Keeps the text, plan, duration, rows and executions of each query</li>
+            <li>The history survives a server restart</li>
+            <li>Top consumers and regressed queries reports in casStudio</li>
+            <li><code>sp_query_store_force_plan</code> forces a scan or an index seek in single-table queries</li>
+            <li>Off by default: turn it on per database with <code>SET QUERY_STORE = ON</code></li>
+          </ul>
+        </article>
+        <article class="card">
+          <h3>Real error logs</h3>
+          <ul class="ck">
+            <li><code>sp_readerrorlog</code> and <code>xp_readerrorlog</code> read the server and Agent logs</li>
+            <li>Filter by text, period and order</li>
+            <li><code>sp_cycle_errorlog</code> archives the current log and starts a new one</li>
+            <li>The Agent records the start, failure and end of each job</li>
+          </ul>
+        </article>
+        <article class="card">
+          <h3>casStudio-only installer</h3>
+          <ul class="ck">
+            <li>Just the graphical tool, with no server and no service</li>
+            <li>For Windows, macOS, Debian, Ubuntu, Fedora, RHEL and openSUSE</li>
+            <li>The full installer still has casStudio as an option</li>
+            <li><a href="#download">See the downloads</a></li>
+          </ul>
+        </article>
+        <article class="card">
+          <h3>Fixes</h3>
+          <ul class="ck">
+            <li><code>decimal</code> division with SQL Server precision</li>
+            <li>Computed columns in views, CTEs and unions have the type of their expression</li>
+            <li>A function that uses <code>#temp</code> or writes to a table is refused on creation</li>
+            <li>A subquery in <code>OUTPUT</code> raises error 10705</li>
+            <li>Silent installation on Windows accepts <code>/GENERATEPASSWORD</code> on its own</li>
+          </ul>
+        </article>
+        <article class="card">
+          <h3>When you upgrade</h3>
+          <ul class="ck">
+            <li>Stop the server and copy the data folder before installing</li>
+            <li><code>decimal</code> divisions may have more digits, and the last one may change</li>
+            <li><a href="https://github.com/cas1260/casSQL/blob/main/CHANGELOG.md" rel="noopener">Read the changelog before upgrading (in Portuguese)</a></li>
+          </ul>
+        </article>
+    </div>
+  </div>
+</section>
+
+<section id="novidades-024" aria-labelledby="t-nov24">
+  <div class="wrap">
+    <div class="head">
       <span class="eyebrow">What's new in 0.2.4</span>
-      <h2 id="t-nov">Service Broker, C# on the server and Ledger</h2>
+      <h2 id="t-nov24">Service Broker, C# on the server and Ledger</h2>
       <p class="lead">Message queues, C# code and tamper-evident tables, straight from T-SQL. Plus fixes to types, temporary tables, permissions and the cluster.</p>
-      <nav class="lead" style="margin-top:16px" aria-label="What's new by version">Versions: <a href="#novidades">0.2.4</a> · <a href="#novidades-023">0.2.3</a> · <a href="#novidades-022">0.2.2</a> · <a href="#novidades-021">0.2.1</a> · <a href="#novidades-020">0.2.0</a> · <a href="#novidades-011">0.1.1</a> · <a href="#novidades-010">0.1.0</a></nav>
     </div>
     <div class="nov">
         <article class="card">
@@ -1080,7 +1138,7 @@ Bruno    <span class="n"> 80.00</span>  <span class="n">2</span>
 <section id="download" aria-labelledby="t-dl">
   <div class="wrap">
     <div class="head">
-      <span class="eyebrow">Download · v0.2.4</span>
+      <span class="eyebrow">Download · v0.2.5</span>
       <h2 id="t-dl">Get started with casSQL today</h2>
       <p class="lead">Native installers with a system service, portable packages and SHA-256 checksums in every release.</p>
     </div>
@@ -1088,26 +1146,30 @@ Bruno    <span class="n"> 80.00</span>  <span class="n">2</span>
       <div class="card">
         <h3>Windows x64</h3>
         <p>Graphical installer with a native service and casStudio.</p>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.4/casSQL-0.2.4-x86_64-setup.exe">Installer <small>.exe</small></a>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.4/casSQL-0.2.4-x86_64.zip">Portable <small>.zip</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.5/casSQL-0.2.5-x86_64-setup.exe">Installer <small>.exe</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.5/casSQL-0.2.5-x86_64.zip">Portable <small>.zip</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.5/casStudio-0.2.5-x86_64-setup.exe">casStudio only <small>.exe</small></a>
       </div>
       <div class="card">
         <h3>macOS</h3>
         <p>Universal: Intel and Apple Silicon. Not signed by Apple: open it with right-click → Open.</p>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.4/casSQL-0.2.4-universal.dmg">Disk image <small>.dmg</small></a>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.4/casSQL-0.2.4-universal.pkg">Apple installer <small>.pkg</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.5/casSQL-0.2.5-universal.dmg">Disk image <small>.dmg</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.5/casSQL-0.2.5-universal.pkg">Apple installer <small>.pkg</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.5/casStudio-0.2.5-universal.dmg">casStudio only <small>.dmg</small></a>
       </div>
       <div class="card">
         <h3>Linux</h3>
         <p>x86-64 with glibc 2.39 or newer (Ubuntu 24.04+). systemd unit and a dedicated user.</p>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.4/cassql_0.2.4_amd64.deb">Debian and Ubuntu <small>.deb</small></a>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.4/cassql-0.2.4-1.x86_64.rpm">Fedora, RHEL and openSUSE <small>.rpm</small></a>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.4/cassql-0.2.4-amd64-linux.tar.gz">Portable <small>.tar.gz</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.5/cassql_0.2.5_amd64.deb">Debian and Ubuntu <small>.deb</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.5/cassql-0.2.5-1.x86_64.rpm">Fedora, RHEL and openSUSE <small>.rpm</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.5/cassql-0.2.5-amd64-linux.tar.gz">Portable <small>.tar.gz</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.5/casstudio_0.2.5_amd64.deb">casStudio only <small>.deb</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.5/casstudio-0.2.5-1.x86_64.rpm">casStudio only <small>.rpm</small></a>
       </div>
       <div class="card">
         <h3>Docker</h3>
         <p>Ready-made image on <a href="https://hub.docker.com/r/webfinan/cassql" rel="noopener">Docker Hub</a>, for 64-bit Intel/AMD: only the engine and the command line. Change the password.</p>
-<pre>docker run -d --name cassql -p 127.0.0.1:1433:1433 -e CASSQL_SA_PASSWORD='MyStrongPassword!2026' -v cassql_data:/var/lib/cassql webfinan/cassql:0.2.4</pre>
+<pre>docker run -d --name cassql -p 127.0.0.1:1433:1433 -e CASSQL_SA_PASSWORD='MyStrongPassword!2026' -v cassql_data:/var/lib/cassql webfinan/cassql:0.2.5</pre>
         <a class="f" href="https://github.com/cas1260/casSQL/blob/main/README.en.md#docker" rel="noopener">Docker guide <small>Compose and TLS</small></a>
       </div>
     </div>
