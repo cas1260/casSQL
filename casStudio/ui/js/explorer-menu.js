@@ -101,6 +101,7 @@ export function defaultAction(sel) {
     case 'error-log': inv('./admin/server.js', 'errorLogViewer', sel.server, sel.name === '0' ? undefined : Number(sel.name)).catch(showError); return true;
     case 'job-activity': inv('./admin/agent.js', 'jobActivityMonitor', sel.server).catch(showError); return true;
     case 'query-report': inv('./admin/query-store-report.js', 'openQueryReport', sel.server, sel.db, sel.name).catch(showError); return true;
+    case 'ha-dashboard': case 'ha-replica': inv('./admin/ha.js', 'haDashboard', sel.server).catch(showError); return true;
     case 'diagram': inv('./diagram.js', 'openDiagram', sel.server, sel.db, sel.name).catch(showError); return true;
     default: return false;
   }
@@ -257,6 +258,7 @@ export async function menuFor(sel, ctx) {
     case 'job-activity': return [{ text: 'Abrir', icon: 'activity', onClick: () => defaultAction(sel) }, '-', R];
     case 'error-log': return cleanup([{ text: 'Exibir Log do SQL Server', icon: 'log', onClick: () => defaultAction(sel) }, '-', R]);
     case 'query-report': return [{ text: 'Abrir', icon: 'report', onClick: () => defaultAction(sel) }, '-', R];
+    case 'ha-dashboard': case 'ha-replica': return cleanup([{ text: 'Abrir Painel do Cluster', icon: 'activity', onClick: () => defaultAction(sel) }, sel.kind === 'ha-replica' ? copyName(sel) : null, '-', R]);
     case 'diagram': return cleanup([{ text: 'Modificar', icon: 'edit', onClick: () => defaultAction(sel) },
       { text: 'Excluir', icon: 'delete', shortcut: 'Del', onClick: () => A.confirmRun(`Excluir o diagrama "${sel.name}"?`, async () => { await inv('./diagram.js', 'deleteDiagram', server, db, sel.name); await studio.explorer?.reload(sel.node.parent); }) }, '-', R]);
     case 'info': case 'error': return sel.kind === 'error' ? [{ text: 'Atualizar', icon: 'refresh', onClick: () => ctx.refresh(sel) }] : [];
@@ -309,6 +311,7 @@ function folderMenu(sel, ctx, folderNew, rep) {
       { text: 'Recompilar Tudo...', onClick: () => A.confirmRun('Recompilar todos os índices da tabela?', () => A.doIndexAll({ ...sel }, 'rebuild')) }, '-', R]));
     case f === 'stats': return Promise.resolve(cleanup([{ text: 'Nova Estatística...', icon: 'add', onClick: () => templateQuery(sel, 'statistics') },
       { text: 'Atualizar Estatísticas', onClick: () => A.doStats(sel, null) }, '-', R]));
+    case f === 'availability': return Promise.resolve(cleanup([{ text: 'Abrir Painel do Cluster', icon: 'activity', onClick: () => inv('./admin/ha.js', 'haDashboard', server) }, '-', R]));
     case f === 'warn': return Promise.resolve([]);
     case f === 'empty': return Promise.resolve([]);
     default: return Promise.resolve(cleanup([R]));

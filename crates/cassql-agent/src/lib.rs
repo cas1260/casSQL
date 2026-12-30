@@ -983,6 +983,21 @@ impl AgentManager {
         Some((&self.store.jobs.get(&job)?.owner, *self.store.raft_owners.get(&job)?))
     }
 
+    pub fn conversion_incompatible_schedules(&self) -> impl Iterator<Item = &JobSchedule> {
+        self.store.schedules.iter().filter(|schedule| schedule.kind != ScheduleKind::SpecUtc)
+    }
+
+    pub fn conversion_running_jobs(&self) -> impl Iterator<Item = Uuid> + '_ { self.store.raft_runs.keys().copied() }
+
+    /// A conversão já conferiu o trabalho e o principal no catálogo da cópia privada.
+    pub fn bind_converted_raft_jobs(&mut self, owners: BTreeMap<Uuid, i32>) -> CasResult<()> {
+        if owners.keys().any(|job| !self.store.jobs.contains_key(job)) || !self.store.raft_runs.is_empty() {
+            return Err(raft_agent_error("Trabalho de conversão ausente ou ainda em execução."));
+        }
+        self.store.raft_owners = owners;
+        self.persist()
+    }
+
     pub fn start_raft_job(&mut self, job: Uuid, run: Uuid, scheduled: Option<(Uuid, DateTime<Utc>)>, now: DateTime<Utc>, authorized: bool) -> CasResult<()> {
         if self.store.raft_runs.values().any(|active| active.id == run)
             || self.store.history.iter().any(|entry| entry.run_id == run)

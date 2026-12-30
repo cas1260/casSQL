@@ -2495,6 +2495,9 @@ fn eval_named_table(
     let default_alias = alias
         .map(|a| a.name.clone())
         .unwrap_or_else(|| raw_name.to_string());
+    if cassql_core::det::is_local_query() {
+        if let Some(db) = name.database() { crate::sec::check_foreign_db(engine, session, db)?; }
+    }
 
     // 1. CTE lookup (unqualified)
     if name.parts.len() == 1 {
@@ -2591,6 +2594,27 @@ fn eval_named_table(
         }
         if schema.eq_ignore_ascii_case("sys") {
             let db_ctx = name.database().unwrap_or(&session.current_db);
+            let view = raw_name.to_ascii_lowercase();
+            if let Some(hadr_columns) = cassql_catalog::system_views::hadr_columns(&view) {
+                let rows = if let Some(source) = engine.ha_status_source() {
+                    let allowed = crate::sec::sees_all_sessions(engine, session);
+                    if !allowed && view.starts_with("dm_hadr_") {
+                        return Err(CasError::Sql { number: 300, message: "VIEW SERVER STATE permission was denied on object 'server', database 'master'.".into() });
+                    }
+                    if allowed {
+                        crate::eval::ha_sample(source).map_or_else(Vec::new, |status| {
+                            let cat = engine.catalog.lock().unwrap();
+                            cassql_catalog::system_views::hadr_rows(&cat, &view, &status)
+                        })
+                    } else { Vec::new() }
+                } else { Vec::new() };
+                let columns = hadr_columns.iter().map(|(name, sql_type)| TypedColumn {
+                    name: (*name).into(), sql_type: sql_type.clone(), nullable: true,
+                }).collect();
+                let mut rel = RelTable::from_result_set(ResultSet { columns, rows }, Some(default_alias));
+                if let Some(a) = alias { rel.apply_alias(a); }
+                return Ok(rel);
+            }
             if raw_name.eq_ignore_ascii_case("dm_exec_query_stats") && !crate::sec::sees_all_sessions(engine, session) {
                 return Err(CasError::Sql { number: 300, message: "VIEW SERVER STATE permission was denied on object 'server', database 'master'.".into() });
             }
@@ -2603,12 +2627,12 @@ fn eval_named_table(
                 if let Some(a) = alias { rel.apply_alias(a); }
                 return Ok(rel);
             }
-            let clr = crate::clr::view(engine, session, db_ctx, &raw_name.to_ascii_lowercase())?;
+            let clr = crate::clr::view(engine, session, db_ctx, &view)?;
             if let Some(mut rs) = clr.or_else(|| crate::broker::activation_view(engine, session, raw_name))
                 .or_else(|| query_live_dmv_or_security_view(engine, session, db_ctx, raw_name)) {
                 // sem VIEW SERVER STATE só a própria sessão (Learn, sys.dm_exec_sessions, Permissions)
                 if matches!(
-                    raw_name.to_ascii_lowercase().as_str(),
+                    view.as_str(),
                     "dm_exec_sessions" | "dm_exec_requests" | "dm_exec_connections" | "sysprocesses"
                 ) && !crate::sec::sees_all_sessions(engine, session)
                 {
@@ -2735,6 +2759,9 @@ fn eval_named_table(
             }
             CatalogSource::Table(tbl.clone())
         } else if let Some(view) = cat.get_view_in_db(&db, &schema, &obj_name) {
+            if cassql_core::det::is_local_query() && cat.ledger_view_table(view).is_none() {
+                return Err(CasError::Sql { number: 40510, message: "View de usuário fora da leitura local Raft.".into() });
+            }
             CatalogSource::View(view.database.clone(), view.definition_sql.clone())
         } else {
             return Err(CasError::Sql {
@@ -2872,6 +2899,7 @@ struct Reservation {
 
 impl Reservation {
     fn new(session: &SessionState, hints: &[String]) -> CasResult<Option<Self>> {
+        if cassql_core::det::is_local_query() { return Ok(None); }
         let readpast = has_hint(hints, "READPAST");
         let deterministic = cassql_core::det::is_active();
         let serializable_hint = has_hint(hints, "HOLDLOCK") || has_hint(hints, "SERIALIZABLE");
@@ -3108,6 +3136,10 @@ fn build_rel_table_from_raw(
     ctes: &CteMap,
     outer_row: Option<&RowContext<'_>>,
 ) -> CasResult<RelTable> {
+    let local = cassql_core::det::is_local_query();
+    if local && meta.columns.iter().any(|col| col.clr_type.is_some() || col.computed_expr.is_some() && !col.is_persisted) {
+        return Err(CasError::Sql { number: 40510, message: "Coluna calculada ou CLR fora da leitura local Raft.".into() });
+    }
     if meta.columns.iter().any(|col| col.clr_type.is_some()) { crate::clr::udt_local_only()?; }
     let table_alias = alias
         .map(|a| a.name.clone())
@@ -3162,7 +3194,8 @@ fn build_rel_table_from_raw(
         .collect();
 
     let mut rows = Vec::with_capacity(raw_rows.len());
-    for raw in raw_rows {
+    for (position, raw) in raw_rows.into_iter().enumerate() {
+        if local && position.is_multiple_of(1024) { crate::ensure_not_interrupted(engine, session)?; }
         let mut vals = crate::ledger::decode_row(meta, &raw)?;
         if vals.len() < meta.columns.len() {
             vals.resize(meta.columns.len(), SqlValue::Null);
@@ -3609,8 +3642,12 @@ fn query_live_dmv_or_security_view(
                 let live: std::collections::HashSet<u64> =
                     engine.txn.lock().unwrap().active_txns().iter().map(|t| t.0).collect();
                 let mut m = engine.txn_spid.lock().unwrap();
-                m.retain(|k, _| live.contains(k));
-                m.clone()
+                if cassql_core::det::is_local_query() {
+                    m.iter().filter(|(id, _)| live.contains(id)).map(|(&id, &spid)| (id, spid)).collect()
+                } else {
+                    m.retain(|k, _| live.contains(k));
+                    m.clone()
+                }
             };
             let rows = locks
                 .into_iter()
@@ -4595,7 +4632,9 @@ fn execute_select(
         }
     }
     let mut projected_rows: Vec<ProjectedRow> = Vec::with_capacity(stage_rows.len());
-    for (row_vals, overrides) in stage_rows {
+    let local = cassql_core::det::is_local_query();
+    for (position, (row_vals, overrides)) in stage_rows.into_iter().enumerate() {
+        if local && position.is_multiple_of(1024) { crate::ensure_not_interrupted(engine, session)?; }
         let rctx = RowContext {
             columns: stage_bindings.clone(),
             values: row_vals.clone(),
@@ -6074,6 +6113,9 @@ fn eval_window_functions(
                                 .zip(sorted_keys[pos].iter())
                                 .all(|(a, b)| sql_value_eq_for_grouping(a, b, collation))
                         {
+                            if last_peer.is_multiple_of(1024) && cassql_core::det::is_local_query() {
+                                crate::ensure_not_interrupted(engine, session)?;
+                            }
                             last_peer += 1;
                         }
                         SqlValue::F64((last_peer + 1) as f64 / (plen as f64))
@@ -7148,6 +7190,79 @@ mod qry_tests {
                 _ => None,
             }),
         }
+    }
+
+    #[test]
+    fn qry_hadr_so_na_leitura_local_com_permissao() {
+        use cassql_catalog::system_views::{HaReplica, HaStatus};
+        use cassql_types::SqlType;
+        use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+
+        let (mut e, dir) = engine("hadr");
+        let property = "SELECT CAST(SERVERPROPERTY('IsHadrEnabled') AS INT)";
+        let sql = "SELECT s.raft_term, d.raft_entries_behind FROM sys.dm_hadr_availability_replica_states s \
+            JOIN sys.dm_hadr_database_replica_states d ON s.replica_id = d.replica_id WHERE d.database_id = 1";
+        let views = [
+            ("SELECT failure_condition_level, automated_backup_preference, version, resource_id, basic_features, cluster_type, cluster_type_desc FROM sys.availability_groups",
+                vec![SqlType::Int, SqlType::TinyInt, SqlType::SmallInt, SqlType::NVarChar { max: Some(40) }, SqlType::Bit, SqlType::TinyInt, SqlType::NVarChar { max: Some(60) }],
+                vec![SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Bool(false), SqlValue::I8(2), SqlValue::String("EXTERNAL".into())]),
+            ("SELECT owner_sid FROM sys.availability_replicas", vec![SqlType::VarBinary { max: Some(85) }], vec![SqlValue::Null]),
+            ("SELECT primary_replica FROM sys.dm_hadr_availability_group_states", vec![SqlType::VarChar { max: Some(128) }], vec![SqlValue::Null]),
+            ("SELECT recovery_health, current_configuration_commit_start_time_utc, raft_is_voter FROM sys.dm_hadr_availability_replica_states",
+                vec![SqlType::TinyInt, SqlType::DateTime, SqlType::Bit], vec![SqlValue::Null, SqlValue::Null, SqlValue::Bool(true)]),
+            ("SELECT last_hardened_lsn, last_redone_lsn, redo_queue_size FROM sys.dm_hadr_database_replica_states WHERE database_id = 1",
+                vec![SqlType::Numeric { precision: 25, scale: 0 }, SqlType::Numeric { precision: 25, scale: 0 }, SqlType::BigInt],
+                vec![SqlValue::Null, SqlValue::Decimal { value: 0, scale: 0 }, SqlValue::Null]),
+            ("SELECT quorum_type_desc FROM sys.dm_hadr_cluster", vec![SqlType::VarChar { max: Some(50) }], vec![SqlValue::String("NODE_MAJORITY".into())]),
+            ("SELECT member_name FROM sys.dm_hadr_cluster_members", vec![SqlType::NVarChar { max: Some(256) }], vec![SqlValue::Null]),
+        ];
+        let types = |out: &crate::ExecResult| out.typed_columns.iter().map(|col| col.sql_type.clone()).collect::<Vec<_>>();
+        assert_eq!(e.execute(property).unwrap().typed_rows, [[SqlValue::I32(0)]]);
+        assert!(e.execute(sql).unwrap().typed_rows.is_empty());
+        for (view, expected_types, _) in &views {
+            let out = e.execute(view).unwrap();
+            assert!(out.typed_rows.is_empty(), "{view}");
+            assert_eq!(&types(&out), expected_types, "{view}");
+        }
+
+        let samples = Arc::new(AtomicU64::new(0));
+        let source: crate::HaStatusSource = Arc::new({ let samples = samples.clone(); move || {
+            let term = samples.fetch_add(1, Ordering::Relaxed) + 1;
+            Some(HaStatus { group_id: [1; 16], node_id: 1, leader: Some(1), term, committed: Some(term),
+                quorum_committed: Some(term), applied: Some(0), quorum_recent: Some(true), replicas: vec![HaReplica {
+                    id: 1, server_name: None, raft_addr: "127.0.0.1:17601".into(), voter: true, connected: Some(true),
+                    replicated: None, entries_behind: Some(term), log_lost: None,
+                }] })
+        }});
+        e.attach_ha_status(&source);
+        assert_eq!(e.execute(property).unwrap().typed_rows, [[SqlValue::I32(1)]]);
+        for term in [1, 2] {
+            assert_eq!(e.execute(sql).unwrap().typed_rows, [[SqlValue::I64(term), SqlValue::I64(term)]]);
+        }
+
+        let mut reader = crate::SessionState { login_name: "leitor".into(), auth_disabled: false, ..Default::default() };
+        e.execute("CREATE LOGIN leitor WITH PASSWORD = 'Abc12345', CHECK_POLICY = OFF; CREATE USER leitor FOR LOGIN leitor").unwrap();
+        assert!(matches!(e.execute_in_session_strict(&mut reader, sql), Err(cassql_core::CasError::Sql { number: 300, .. })));
+        e.execute("GRANT VIEW SERVER STATE TO leitor").unwrap();
+        assert_eq!(e.execute_in_session_strict(&mut reader, sql).unwrap().typed_rows.len(), 1);
+        assert_eq!(samples.load(Ordering::Relaxed), 3);
+
+        cassql_core::det::scope(cassql_core::det::DetSeed::fresh(), || {
+            assert_eq!(e.execute(property).unwrap().typed_rows, [[SqlValue::I32(0)]]);
+            assert!(e.execute(sql).unwrap().typed_rows.is_empty());
+        });
+        assert_eq!(samples.load(Ordering::Relaxed), 3);
+
+        for (view, expected_types, expected_row) in &views {
+            let out = e.execute(view).unwrap();
+            assert_eq!(out.typed_rows.as_slice(), std::slice::from_ref(expected_row), "{view}");
+            assert_eq!(&types(&out), expected_types, "{view}");
+            let empty = e.execute(&format!("SELECT TOP (0) * FROM ({view}) AS v")).unwrap();
+            assert!(empty.typed_rows.is_empty(), "{view}");
+            assert_eq!(&types(&empty), expected_types, "{view}");
+        }
+        drop(e);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

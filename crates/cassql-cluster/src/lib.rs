@@ -17,9 +17,9 @@ use cassql_core::{CasError, CasResult};
 use cassql_crypto::Aes256GcmCipher;
 use openraft::async_runtime::WatchReceiver;
 use openraft::errors::{ClientWriteError, Fatal, InitializeError, RaftError};
-use openraft::metrics::Metric;
+use openraft::metrics::{Metric, RaftMetrics};
 use openraft::type_config::alias::{EntryOf, LogIdOf, VoteOf};
-use openraft::{BasicNode, ChangeMembers, Config, Precondition, Raft, ReadPolicy, ServerState, SnapshotPolicy};
+use openraft::{BasicNode, ChangeMembers, Config, Instant as _, Precondition, Raft, ReadPolicy, ServerState, SnapshotPolicy};
 use openraft::raft::linearizable_read::Linearizer;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
@@ -30,7 +30,9 @@ use crate::disk::{DirectoryLock, LogStore};
 use crate::network::{Network, Server};
 use crate::state::StateMachine;
 pub use crate::network::{BrokerTransport, PeerTls, ShardPeerId, ShardTransport};
+pub use crate::network::check_disk_space;
 pub use crate::state::{ShardDecision, ShardRecord, ShardTransition};
+pub use crate::state::MAX_SNAPSHOT_BYTES;
 
 const AEAD_OVERHEAD: usize = 28;
 const MAX_FRAME: usize = 64 * 1024 * 1024;
@@ -41,6 +43,7 @@ const SNAPSHOT_LOG_THRESHOLD: u64 = 1024;
 const SNAPSHOT_RETAINED_LOGS: u64 = 64;
 const SNAPSHOT_MAX_UNPURGED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const SNAPSHOT_PRESSURE_RETRY: Duration = Duration::from_secs(1);
+const MEMBER_CONTACT_LIMIT: Duration = Duration::from_secs(3);
 
 // OpenRaft exige Display. Os bytes não aparecem em logs ou erros.
 #[derive(Clone, Serialize, Deserialize)]
@@ -48,6 +51,7 @@ const SNAPSHOT_PRESSURE_RETRY: Duration = Duration::from_secs(1);
 enum Payload {
     Sql(Vec<u8>),
     SqlV2 { sql_v2: Vec<u8> },
+    SqlV3 { sql_v3: Vec<u8> },
     ReplaceNode(RecordedReplacement),
     Shard(ShardTransition),
 }
@@ -88,7 +92,7 @@ impl fmt::Debug for Payload {
 impl fmt::Display for Payload {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Sql(bytes) | Self::SqlV2 { sql_v2: bytes } => write!(f, "{} bytes SQL", bytes.len()),
+            Self::Sql(bytes) | Self::SqlV2 { sql_v2: bytes } | Self::SqlV3 { sql_v3: bytes } => write!(f, "{} bytes SQL", bytes.len()),
             Self::ReplaceNode(record) => write!(f, "Substituição Raft {}", record.replacement.request),
             Self::Shard(change) => write!(f, "Transição de shard {}", change.shard_transaction),
         }
@@ -116,6 +120,11 @@ pub trait Applier: Send + Sync + 'static {
     fn apply_sql_v2(&self, _index: u64, _epoch: LeaderEpoch, _payload: &[u8]) {
         panic!("aplicador Raft não suporta SQL V2");
     }
+    fn supports_sql_v3(&self) -> bool { false }
+    fn sql_v3_enabled(&self) -> bool { false }
+    fn apply_sql_v3(&self, _index: u64, _epoch: LeaderEpoch, _payload: &[u8]) {
+        panic!("aplicador Raft não suporta SQL V3");
+    }
     /// Aplica uma entrada confirmada em ordem de índice, fora do runtime assíncrono.
     /// Deve ser determinística e tornar seus efeitos duráveis antes de retornar.
     /// Após reinício, entradas já aplicadas não são reaplicadas.
@@ -132,6 +141,12 @@ pub trait Applier: Send + Sync + 'static {
 
     /// Executado em uma fronteira aplicada, sem aplicação concorrente. `false` adia a captura.
     fn capture_snapshot(&self, _output: &mut dyn Write) -> io::Result<bool> { Ok(false) }
+
+    /// Fixa a fronteira aplicada antes de liberar a escrita; o trabalho pesado roda no builder.
+    fn begin_snapshot(&self) -> io::Result<SnapshotCapture> { Ok(SnapshotCapture::Inline) }
+
+    /// Espaço adicional no volume da recepção para materializar a imagem.
+    fn snapshot_install_bytes(&self, _len: u64) -> io::Result<u64> { Ok(0) }
 
     /// Validação e drenagem recusáveis, antes de entregar a instalação ao consenso.
     /// Trabalho que sobreviva ao cancelamento deve reter `slot` até concluir e descartar o resultado.
@@ -160,10 +175,21 @@ pub trait Applier: Send + Sync + 'static {
     }
 }
 
+pub enum SnapshotCapture {
+    Inline,
+    Deferred,
+    Background(SnapshotWriter),
+}
+
+pub type SnapshotWriter = Box<dyn FnOnce(&mut dyn Write) -> io::Result<()> + Send + Sync>;
+
 pub trait SnapshotRecovery {
     fn apply(&mut self, index: u64, epoch: LeaderEpoch, payload: Option<&[u8]>);
     fn apply_sql_v2(&mut self, _index: u64, _epoch: LeaderEpoch, _payload: &[u8]) -> io::Result<()> {
         Err(io::Error::other("recuperação Raft não suporta SQL V2"))
+    }
+    fn apply_sql_v3(&mut self, _index: u64, _epoch: LeaderEpoch, _payload: &[u8]) -> io::Result<()> {
+        Err(io::Error::other("recuperação Raft não suporta SQL V3"))
     }
     fn authorize_replacement(&self, _operator: &ReplacementOperator) -> bool { false }
     fn checkpoint(&mut self) -> io::Result<Option<RecoveryProof>>;
@@ -184,6 +210,34 @@ pub trait PreparedSnapshot: Send + Sync {
     fn begin_publication(&mut self);
     fn install(&mut self, index: u64, epoch: LeaderEpoch) -> io::Result<()>;
     fn complete(&mut self);
+}
+
+/// Retrato local do consenso. Só o líder conhece o progresso de replicação dos demais nós.
+#[derive(Debug, Clone)]
+pub struct ClusterStatus {
+    /// Igual em todos os nós: vem da filiação inicial, que não muda.
+    pub group_id: [u8; 16],
+    pub node_id: u64,
+    pub leader: Option<u64>,
+    pub term: u64,
+    pub committed: Option<u64>,
+    pub quorum_committed: Option<u64>,
+    pub applied: Option<u64>,
+    pub quorum_recent: Option<bool>,
+    pub members: Vec<MemberStatus>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MemberStatus {
+    pub id: u64,
+    pub raft_addr: String,
+    pub voter: bool,
+    /// `None`: este nó não tem como saber.
+    pub connected: Option<bool>,
+    /// Índice recebido pela réplica remota, não o índice aplicado por ela.
+    pub replicated: Option<u64>,
+    pub entries_behind: Option<u64>,
+    pub log_lost: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -323,6 +377,27 @@ impl ClusterNode {
         Self::start_node_with_transport(opts, applier, listener, SNAPSHOT_MAX_UNPURGED_BYTES, recover, Some(tls), learner).await
     }
 
+    /// Semeia apenas um diretório novo, no menor ID. Os demais recebem o snapshot pelo Raft.
+    pub fn seed(opts: ClusterOptions, applier: &dyn Applier) -> CasResult<()> {
+        let mut members = BTreeMap::new();
+        for peer in opts.peers {
+            if peer.raft_addr.is_empty() || members.insert(peer.id, BasicNode::new(peer.raft_addr)).is_some() {
+                return Err(CasError::Invalid("Peer Raft duplicado ou sem endereço.".into()));
+            }
+        }
+        if members.keys().next() != Some(&opts.node_id) || opts.secret.is_empty() {
+            return Err(CasError::Invalid("A semente Raft exige o menor ID, segredo e pasta nova de consenso.".into()));
+        }
+        std::fs::create_dir(&opts.dir)?;
+        let (released, _) = oneshot::channel();
+        let directory = Arc::new(DirectoryLock::open(&opts.dir, released)?);
+        let cipher = Arc::new(group_cipher(&opts.secret, applier.shard_group()));
+        directory.bootstrap(opts.node_id, &cipher)?;
+        let vote = Vote::new_committed(1, opts.node_id);
+        let boundary = StateMachine::seed(&directory, &cipher, applier, vote, members).map_err(storage_error)?;
+        LogStore::seed(directory, cipher, vote, boundary).map_err(storage_error)
+    }
+
     async fn start_node(
         opts: ClusterOptions, applier: Arc<dyn Applier>, listener: TcpListener, snapshot_byte_limit: u64, recover: bool,
     ) -> CasResult<Self> {
@@ -346,6 +421,7 @@ impl ClusterNode {
             return Err(CasError::Invalid("Transporte TLS Raft exige identidade para todos os peers iniciais e o nó local".into()));
         }
         let snapshots = applier.snapshots_enabled();
+        let first_snapshot = snapshots && applier.shard_group().is_none();
         let snapshot_applier = applier.clone();
         let config = Config {
             cluster_name: "casSQL".into(),
@@ -367,9 +443,10 @@ impl ClusterNode {
             let directory_path = directory.path.clone();
             let cipher = Arc::new(group_cipher(&opts.secret, applier.shard_group()));
             if learner { directory.bootstrap(opts.node_id, &cipher).map_err(storage_error)?; }
-            let pending_learner = learner && StateMachine::awaiting_first_snapshot(&directory.path, &cipher).map_err(storage_error)?;
-            let (machine, logs, pristine) = if let Some(members) = recovery_members.filter(|_| !pending_learner) {
-                DirectoryLock::verify_reopen(&directory.path, opts.node_id, &cipher)?;
+            if recovery_members.is_some() { DirectoryLock::verify_reopen(&directory.path, opts.node_id, &cipher)?; }
+            let awaiting_image = (learner || recovery_members.is_some())
+                && StateMachine::awaiting_first_snapshot(&directory.path, &cipher).map_err(storage_error)?;
+            let (machine, logs, pristine) = if let Some(members) = recovery_members.filter(|_| !awaiting_image) {
                 let (machine, logs) = StateMachine::recover(directory, cipher.clone(), applier, &members, dynamic)?;
                 (machine, logs, false)
             } else {
@@ -379,7 +456,7 @@ impl ClusterNode {
                     return Err(CasError::Invalid("Filiação reconfigurada exige manter transporte TLS por nó".into()));
                 }
                 let (logs, pristine) = LogStore::open(directory, cipher.clone(), machine.last_applied()).map_err(storage_error)?;
-                (machine, logs, pristine)
+                (machine, logs, pristine && !recover)
             };
             Ok::<_, CasError>((cipher, directory_path, logs, machine, pristine))
         })
@@ -403,10 +480,12 @@ impl ClusterNode {
         let raft = Raft::new(opts.node_id, Arc::new(config), network.clone(), logs, machine)
             .await
             .map_err(storage_error)?;
+        let _ = network.metrics.set(raft.metrics());
 
         let bootstrap = !learner && pristine && members.first_key_value().map(|(&id, _)| id) == Some(opts.node_id);
         let admission = Arc::new(RwLock::new(()));
         network.sql_v2 = snapshot_applier.supports_sql_v2();
+        network.sql_v3 = snapshot_applier.supports_sql_v3();
         let server = network.clone().serve(listener, raft.clone(), members.clone(), admission.clone(),
             snapshots.then(|| (directory_path.clone(), snapshot_applier.clone())));
         if bootstrap {
@@ -438,6 +517,9 @@ impl ClusterNode {
         let mut snapshot_tasks = tokio::task::JoinSet::new();
         if let Some(bytes) = &snapshot_log_bytes {
             snapshot_tasks.spawn(snapshot_under_pressure(raft.clone(), admission.clone(), bytes.clone(), snapshot_byte_limit));
+        }
+        if first_snapshot {
+            snapshot_tasks.spawn(publish_first_snapshot(raft.clone(), admission.clone()));
         }
 
         Ok(Self { node_id: opts.node_id, applier: snapshot_applier, raft, leader, server, directory_released, directory_path, cipher, network, peers: members,
@@ -479,7 +561,7 @@ impl ClusterNode {
 
     async fn write_in_epoch(&self, payload: Payload, epoch: LeaderEpoch) -> CasResult<u64> {
         let _permit = self.proposal_permit()?;
-        if matches!(&payload, Payload::Sql(bytes) | Payload::SqlV2 { sql_v2: bytes } if bytes.len() > MAX_SQL_PAYLOAD_BYTES) {
+        if matches!(&payload, Payload::Sql(bytes) | Payload::SqlV2 { sql_v2: bytes } | Payload::SqlV3 { sql_v3: bytes } if bytes.len() > MAX_SQL_PAYLOAD_BYTES) {
             return Err(CasError::Storage("carga Raft excede o tamanho máximo da entrada".into()));
         }
         let leader = openraft::impls::leader_id_adv::LeaderId { term: epoch.term, node_id: epoch.node_id };
@@ -508,9 +590,7 @@ impl ClusterNode {
 
     pub fn replacements(&self) -> CasResult<Vec<NodeReplacement>> {
         if !self.dynamic { return Ok(Vec::new()); }
-        StateMachine::replacements(&self.directory_path, &self.cipher)
-            .map(|records| records.into_iter().map(|record| record.replacement).collect())
-            .map_err(storage_error)
+        read_replacements(&self.directory_path, &self.cipher)
     }
 
     /// Registra a intenção, sincroniza o aprendiz e usa o protocolo de membership do OpenRaft.
@@ -554,6 +634,9 @@ impl ClusterNode {
         }
         if self.applier.sql_v2_enabled() && !self.network.supports_sql_v2(intent.new_id, &intent.raft_addr.to_string()).await {
             return Err(sql_v2::unavailable());
+        }
+        if self.applier.sql_v3_enabled() && !self.network.supports_sql_v3(intent.new_id, &intent.raft_addr.to_string()).await {
+            return Err(sql_v2::unavailable_v3());
         }
         if previous.is_none() {
             if self.peers.values().any(|peer| peer.addr == intent.raft_addr.to_string())
@@ -659,6 +742,73 @@ impl ClusterNode {
         }).await.map_err(|_| unavailable())
     }
 
+    pub fn status(&self) -> ClusterStatus {
+        let metrics = self.raft.metrics();
+        let metrics = metrics.borrow_watched();
+        let logs = self.network.empty_logs.lock().unwrap_or_else(|error| error.into_inner());
+        Self::status_from_metrics(&metrics, self.node_id, self.status_group_id(), &logs)
+    }
+
+    /// Primeira imagem local que o consenso já reconhece como publicada.
+    pub fn snapshot_index(&self) -> Option<u64> {
+        self.raft.metrics().borrow_watched().snapshot.map(|id| id.index)
+    }
+
+    /// A consulta pode continuar após o cancelamento do TDS. Retém só o receptor e os dados de leitura.
+    pub fn status_reader(&self) -> impl Fn() -> Option<(ClusterStatus, Vec<NodeReplacement>)> + Send + Sync + 'static {
+        let metrics = self.raft.metrics();
+        let (node_id, group_id) = (self.node_id, self.status_group_id());
+        let empty_logs = self.network.empty_logs.clone();
+        let replacements = self.dynamic.then(|| (self.directory_path.clone(), self.cipher.clone()));
+        move || {
+            let status = {
+                let metrics = metrics.borrow_watched();
+                metrics.running_state.as_ref().ok()?;
+                let logs = empty_logs.lock().unwrap_or_else(|error| error.into_inner());
+                Self::status_from_metrics(&metrics, node_id, group_id, &logs)
+            };
+            let replacements = replacements.as_ref().map_or_else(Vec::new, |(path, cipher)| {
+                read_replacements(path, cipher).unwrap_or_default()
+            });
+            Some((status, replacements))
+        }
+    }
+
+    fn status_group_id(&self) -> [u8; 16] {
+        let mut identity = sha2::Sha256::new();
+        for (id, peer) in &self.peers { identity.update(format!("{id}={};", peer.addr)); }
+        let mut group_id = [0; 16];
+        group_id.copy_from_slice(&identity.finalize()[..16]);
+        group_id
+    }
+
+    fn status_from_metrics(metrics: &RaftMetrics<Types>, node_id: u64, group_id: [u8; 16], logs: &network::EmptyLogs) -> ClusterStatus {
+        let leader = metrics.current_leader;
+        let committed = metrics.local_committed.map(|id| id.index);
+        let quorum_committed = metrics.cluster_committed.map(|id| id.index);
+        let applied = metrics.last_applied.map(|id| id.index);
+        let quorum_recent = metrics.last_quorum_acked.map(|at| at.elapsed() < MEMBER_CONTACT_LIMIT);
+        let membership = &metrics.committed_membership_config;
+        let voters: std::collections::BTreeSet<_> = membership.voter_ids().collect();
+        let members = membership.nodes().map(|(&id, node)| {
+            let (connected, replicated, progress) = if id == node_id {
+                (Some(true), None, applied)
+            } else if let Some(replication) = &metrics.replication {
+                let connected = metrics.heartbeat.as_ref().and_then(|acks| acks.get(&id))
+                    .map(|contact| contact.is_some_and(|at| at.elapsed() < MEMBER_CONTACT_LIMIT));
+                let matched = replication.get(&id).copied().flatten().map(|id| id.index);
+                (connected, matched, matched.filter(|_| connected == Some(true)))
+            } else {
+                let contact = metrics.last_leader_contact.filter(|_| leader == Some(id));
+                (contact.map(|at| at.elapsed() < MEMBER_CONTACT_LIMIT), None, None)
+            };
+            let entries_behind = quorum_committed.zip(progress).map(|(end, index)| end.saturating_sub(index));
+            let log_lost = logs.observed(id == node_id, id, metrics.vote, metrics.state == ServerState::Leader);
+            MemberStatus { id, raft_addr: node.addr.clone(), voter: voters.contains(&id), connected, replicated, entries_behind, log_lost }
+        }).collect();
+        ClusterStatus { group_id, node_id, leader, term: metrics.current_term, committed, quorum_committed, applied, quorum_recent, members }
+    }
+
     pub fn is_leader(&self) -> bool {
         let metrics = self.raft.metrics();
         let metrics = metrics.borrow_watched();
@@ -754,6 +904,12 @@ impl ClusterNode {
     }
 }
 
+fn read_replacements(path: &std::path::Path, cipher: &Aes256GcmCipher) -> CasResult<Vec<NodeReplacement>> {
+    StateMachine::replacements(path, cipher)
+        .map(|records| records.into_iter().map(|record| record.replacement).collect())
+        .map_err(storage_error)
+}
+
 async fn snapshot_under_pressure(raft: ClusterRaft, admission: Arc<RwLock<()>>, bytes: Arc<AtomicU64>, limit: u64) {
     let mut retries = tokio::time::interval(SNAPSHOT_PRESSURE_RETRY);
     retries.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -775,6 +931,26 @@ async fn snapshot_under_pressure(raft: ClusterRaft, admission: Arc<RwLock<()>>, 
             raft.trigger().snapshot().await
         };
         if result.is_err() { break; }
+    }
+}
+
+async fn publish_first_snapshot(raft: ClusterRaft, admission: Arc<RwLock<()>>) {
+    let mut metrics = raft.metrics();
+    loop {
+        let ready = {
+            let current = metrics.borrow_and_update();
+            if current.running_state.is_err() || current.snapshot.is_some() { return; }
+            current.committed_membership_config.log_id().is_some_and(|id| disk::covers(current.last_applied, id))
+        };
+        if ready {
+            if let Ok(_permit) = admission.try_read() {
+                if raft.trigger().snapshot().await.is_err() { return; }
+            }
+            // A máquina pode adiar a captura; não reagir a cada aplicação ou heartbeat.
+            tokio::time::sleep(SNAPSHOT_PRESSURE_RETRY).await;
+        } else if metrics.changed().await.is_err() {
+            return;
+        }
     }
 }
 
@@ -1054,8 +1230,30 @@ mod tests {
         let (follower, applied) = nodes.pop().unwrap();
         follower.authorize_read(Duration::from_secs(8)).await.unwrap();
         assert!(applied.0.load(Ordering::Acquire) >= index);
+        let observed = follower.status();
+        assert_eq!(observed.leader, Some(primary.node_id()));
+        assert_eq!(observed.group_id, primary.status().group_id);
+        assert_eq!(observed.members.len(), 3);
+        assert!(observed.members.iter().all(|member| member.voter));
+        assert!(observed.members.iter().filter(|member| member.id != follower.node_id()).all(|member| member.entries_behind.is_none()));
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let leader_status = primary.status();
+                let follower_status = follower.status();
+                if leader_status.members.iter().all(|member| member.entries_behind == Some(0))
+                    && follower_status.applied.is_some_and(|applied| applied >= index)
+                    && follower_status.members.iter().any(|member| member.id == follower.node_id() && member.entries_behind == Some(0))
+                { break; }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        }).await.expect("métricas de replicação alcançaram o índice confirmado");
         let primary_options = options(primary.node_id() as usize - 1);
+        let primary = Arc::new(primary);
+        let read_status = primary.status_reader();
+        assert_eq!(read_status().unwrap().0.leader, Some(primary.node_id()));
+        let primary = Arc::try_unwrap(primary).ok().expect("a fonte de status não retém o nó");
         primary.shutdown().await.unwrap();
+        assert!(read_status().is_none());
         nodes.pop().unwrap().0.shutdown().await.unwrap();
         for _ in 0..3 {
             assert!(follower.wait_for_recovery(Duration::from_millis(200)).await.is_err());

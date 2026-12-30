@@ -3,7 +3,8 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 use std::time::Duration;
 
 use cassql_crypto::Aes256GcmCipher;
@@ -11,7 +12,8 @@ use openraft::async_runtime::WatchReceiver;
 use openraft::errors::{RPCError, ReplicationClosed, StreamingError, Timeout, Unreachable};
 use openraft::network::RPCOption;
 use openraft::raft::{AppendEntriesRequest, AppendError, AppendResult, ConflictHint, SnapshotResponse, VoteRequest, VoteResponse};
-use openraft::type_config::alias::SnapshotOf;
+use openraft::metrics::RaftMetrics;
+use openraft::type_config::alias::{SnapshotOf, WatchReceiverOf};
 use openraft::vote::RaftLeaderId;
 use openraft::{BasicNode, RaftNetworkFactory, RaftNetworkV2, RPCTypes, Snapshot};
 use rustls::pki_types::{CertificateDer, ServerName};
@@ -28,13 +30,14 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use uuid::Uuid;
 
 use crate::disk::{decode, decrypt, encode, encrypt, invalid};
-use crate::state::{SnapshotFile, SnapshotManifest, SNAPSHOT_CHUNK};
+use crate::state::{SnapshotFile, SnapshotManifest, LEGACY_SNAPSHOT_BYTES, SNAPSHOT_CHUNK};
 use crate::{Applier, ClusterRaft, LogId, Types, Vote, AEAD_OVERHEAD, MAX_FRAME};
 
 const MAX_CONNECTIONS: usize = 256;
 const HANDSHAKE_LIMIT: Duration = Duration::from_secs(5);
 const IDLE_LIMIT: Duration = Duration::from_secs(30);
 const SNAPSHOT_LIMIT: Duration = Duration::from_secs(300);
+const SNAPSHOT_MIN_RATE: u64 = 2 * 1024 * 1024;
 /// A réplica só responde a um envio com entradas depois de ler o lote e do fsync do log dela. No prazo do heartbeat, de cerca de
 /// 110 ms, um lote grande ou o disco ocupado estouraria sempre, e as mesmas entradas seriam reenviadas sem fim.
 const APPEND_LIMIT: Duration = Duration::from_secs(2);
@@ -49,11 +52,66 @@ const SHARD_ALPN: &[u8] = b"cassql-shard/1";
 const SHARD_FRAME_LIMIT: usize = 1024 * 1024;
 const BROKER_ALPN: &[u8] = b"cassql-broker/1";
 
+fn snapshot_prepare_limit(len: u64) -> Duration {
+    SNAPSHOT_LIMIT + Duration::from_secs(len / SNAPSHOT_MIN_RATE)
+}
+
+pub fn check_disk_space(path: &Path, needed: u64) -> io::Result<()> {
+    require_disk_space(needed, available_disk_bytes(path)?)
+}
+
+fn require_disk_space(needed: u64, available: u64) -> io::Result<()> {
+    if needed > available {
+        return Err(io::Error::new(io::ErrorKind::StorageFull,
+            format!("Espaço em disco insuficiente: necessários {needed} bytes, disponíveis {available} bytes.")));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn available_disk_bytes(path: &Path) -> io::Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(path: *const u16, available: *mut u64, total: *mut u64, free: *mut u64) -> i32;
+    }
+    let path = path.canonicalize()?;
+    let path: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut available = 0;
+    // SAFETY: caminho UTF-16 terminado em zero e saída válida durante a chamada.
+    if unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut available, std::ptr::null_mut(), std::ptr::null_mut()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(available)
+}
+
+#[cfg(unix)]
+fn available_disk_bytes(path: &Path) -> io::Result<u64> {
+    let result = std::process::Command::new("df").args(["-kP", "."]).env("LC_ALL", "C").current_dir(path).output()?;
+    if result.status.success() {
+        let text = String::from_utf8_lossy(&result.stdout);
+        if let Some(bytes) = text.lines().nth(1).and_then(|line| {
+            let fields: Vec<_> = line.split_ascii_whitespace().collect();
+            let capacity = fields.iter().position(|field| field.strip_suffix('%').is_some_and(|n| n.parse::<u64>().is_ok()))?;
+            let blocks = fields.get(capacity.checked_sub(1)?)?.parse::<i64>().ok()?;
+            (blocks.max(0) as u64).checked_mul(1024)
+        }) { return Ok(bytes); }
+    }
+    Err(io::Error::other("Não foi possível medir o espaço livre com df -kP."))
+}
+
+#[cfg(not(any(windows, unix)))]
+fn available_disk_bytes(_path: &Path) -> io::Result<u64> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "Medição de espaço livre indisponível neste sistema."))
+}
+
 struct SnapshotReceiver {
     dir: PathBuf,
     applier: Arc<dyn Applier>,
     slots: Arc<Semaphore>,
 }
+
+const EMPTY_LOG_PROBE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Configuração TLS e identidade de transporte por ID Raft.
 #[derive(Clone)]
@@ -348,11 +406,31 @@ pub(crate) struct Network {
     tls: Option<PeerTls>,
     learner: bool,
     pub(crate) sql_v2: bool,
+    pub(crate) sql_v3: bool,
+    pub(crate) metrics: Arc<OnceLock<WatchReceiverOf<Types, RaftMetrics<Types>>>>,
+    pub(crate) empty_logs: Arc<Mutex<EmptyLogs>>,
 }
+
+#[derive(Default)]
+pub(crate) struct EmptyLogs {
+    // Prova recebida enquanto este processo ainda estava vazio; não aceite prefixo com a identidade antiga.
+    local: Option<Vote>,
+    remote: BTreeMap<u64, (Vote, Instant)>,
+}
+
+impl EmptyLogs {
+    pub(crate) fn observed(&self, local: bool, id: u64, vote: Vote, leader: bool) -> Option<bool> {
+        if local { return self.local.map(|_| true); }
+        self.remote.get(&id).filter(|(epoch, at)| leader && *epoch == vote && at.elapsed() < crate::MEMBER_CONTACT_LIMIT).map(|_| true)
+    }
+}
+
+const EMPTY_LOG_GUIDANCE: &str = "O nó voltou vazio com o mesmo ID; reponha com identidade nova, TLS mútuo e replacement_learner.";
 
 impl Network {
     pub(crate) fn new(id: u64, cipher: Arc<Aes256GcmCipher>) -> Self {
-        Self { id, cipher, tls: None, learner: false, sql_v2: false }
+        Self { id, cipher, tls: None, learner: false, sql_v2: false, sql_v3: false,
+            metrics: Arc::default(), empty_logs: Arc::default() }
     }
 
     pub(crate) fn with_peer_tls(mut self, tls: PeerTls) -> Self {
@@ -373,6 +451,18 @@ impl Network {
         self.tls.as_ref()?.peers.get(&id).map(|(_, leaf)| leaf.as_ref())
     }
 
+    fn empty_log_local(&self) -> bool {
+        self.empty_logs.lock().unwrap_or_else(|error| error.into_inner()).local.is_some()
+    }
+
+    async fn inspect_peer_log(&self, target: u64, addr: &str, vote: Vote, matched: Option<LogId>) -> io::Result<Option<(Option<u64>, bool)>> {
+        timeout(HANDSHAKE_LIMIT, async {
+            let mut session = Session::connect(addr, self, target, Rpc::PeerLog).await?;
+            session.write(&self.cipher, REQUEST, &encode(&(vote, matched))?).await?;
+            decode(&session.read(&self.cipher, RESPONSE).await?)
+        }).await?
+    }
+
     pub(crate) async fn replacement_applied(&self, target: u64, addr: &str, request: Uuid, boundary: LogId) -> io::Result<bool> {
         timeout(HANDSHAKE_LIMIT, async {
             let mut session = Session::connect(addr, self, target, Rpc::ReplacementApplied).await?;
@@ -389,8 +479,16 @@ impl Network {
     }
 
     pub(crate) async fn supports_sql_v2(&self, target: u64, addr: &str) -> bool {
+        self.supports_sql(target, addr, Rpc::SqlV2).await
+    }
+
+    pub(crate) async fn supports_sql_v3(&self, target: u64, addr: &str) -> bool {
+        self.supports_sql(target, addr, Rpc::SqlV3).await
+    }
+
+    async fn supports_sql(&self, target: u64, addr: &str, rpc: Rpc) -> bool {
         timeout(HANDSHAKE_LIMIT, async {
-            let mut session = Session::connect(addr, self, target, Rpc::SqlV2).await?;
+            let mut session = Session::connect(addr, self, target, rpc).await?;
             session.write(&self.cipher, REQUEST, &[]).await?;
             decode::<bool>(&session.read(&self.cipher, RESPONSE).await?)
         }).await.is_ok_and(|result| matches!(result, Ok(true)))
@@ -425,11 +523,12 @@ impl Network {
 
     async fn receive(&self, stream: TcpStream, raft: ClusterRaft, peers: Arc<BTreeMap<u64, BasicNode>>, admission: Arc<RwLock<()>>, snapshots: Option<Arc<SnapshotReceiver>>) -> io::Result<()> {
         let mut session = timeout(HANDSHAKE_LIMIT, Session::accept(stream, self, &peers)).await??;
-        if session.rpc == Rpc::Snapshot {
+        if session.rpc.is_snapshot() {
             self.authorize_peer(&raft, &peers, &session)?;
+            if self.empty_log_local() { return Err(invalid(EMPTY_LOG_GUIDANCE)); }
             let receiver = snapshots.as_deref().ok_or_else(crate::state::snapshot_unsupported)?;
             let slot = Arc::new(receiver.slots.clone().try_acquire_owned().map_err(|_| io::Error::other("recepção de snapshot Raft ocupada"))?);
-            let (vote, manifest, mut snapshot) = timeout(SNAPSHOT_LIMIT, self.receive_snapshot(&mut session, &receiver.dir, &peers)).await??;
+            let (vote, manifest, mut snapshot) = self.receive_snapshot(&mut session, &receiver.dir, &peers, receiver.applier.as_ref(), slot.clone()).await?;
             self.authorize_peer(&raft, &peers, &session)?;
             let last = manifest.validate()?;
             let should_prepare = raft.with_raft_state(move |state| {
@@ -437,7 +536,7 @@ impl Network {
                     && state.local_committed().is_none_or(|id| last.index > id.index)
             }).await.map_err(io::Error::other)?;
             if should_prepare {
-                let deadline = tokio::time::Instant::now() + SNAPSHOT_LIMIT;
+                let deadline = tokio::time::Instant::now() + snapshot_prepare_limit(manifest.len);
                 snapshot.prepared = tokio::time::timeout_at(deadline,
                     receiver.applier.prepare_snapshot(snapshot.file.try_clone()?, slot.clone(), deadline)).await??;
                 if tokio::time::Instant::now() >= deadline {
@@ -453,7 +552,8 @@ impl Network {
                 Some(committed) if last.index <= committed.index => false,
                 _ => should_prepare && state.server_state != openraft::ServerState::Leader,
             }).await.map_err(io::Error::other)?;
-            if !valid { return Err(invalid("snapshot Raft incompatível com estado local")); }
+            if !valid || self.empty_log_local() { return Err(invalid("snapshot Raft incompatível com estado local")); }
+            snapshot.discard_on_drop();
             snapshot.receipt_slot = Some(slot.clone());
             let result = raft.install_full_snapshot(vote, Snapshot { meta: manifest.meta, snapshot }).await;
             drop(permit);
@@ -463,33 +563,74 @@ impl Network {
             timeout(IDLE_LIMIT, async {
                 self.authorize_peer(&raft, &peers, &session)?;
                 let bytes = session.read(&self.cipher, REQUEST).await?;
-                let permit = admission.try_read().map_err(|_| io::Error::other("recepção Raft pausada para encerramento"))?;
+                let exclusive = (session.rpc == Rpc::PeerLog).then(|| admission.try_write()).transpose()
+                    .map_err(|_| io::Error::other("sondagem de log Raft ocupada"))?;
+                let permit = exclusive.is_none().then(|| admission.try_read()).transpose()
+                    .map_err(|_| io::Error::other("recepção Raft pausada para encerramento"))?;
                 self.authorize_peer(&raft, &peers, &session)?;
                 let response = match session.rpc {
                     Rpc::Append => {
                         let rpc: AppendEntriesRequest<Types> = decode(&bytes)?;
                         session.verify_sender(&rpc.vote)?;
-                        if self.learner && raft.metrics().borrow_watched().snapshot.is_none() && rpc.prev_log_id.is_none() {
-                            // O aprendiz não aplica um prefixo vazio antes da imagem autorizada.
-                            return Err(invalid("aprendiz Raft aguarda snapshot confirmado"));
+                        if self.empty_log_local() {
+                            // Sinal autenticado para renovar a prova ou avisar um novo líder.
+                            reply(Ok::<_, io::Error>(Err::<Option<LogId>, _>(AppendRejection::EmptyLog)))
+                        } else {
+                            if self.learner && raft.metrics().borrow_watched().snapshot.is_none() && rpc.prev_log_id.is_none() {
+                                // O aprendiz não aplica um prefixo vazio antes da imagem autorizada.
+                                return Err(invalid("aprendiz Raft aguarda snapshot confirmado"));
+                            }
+                            reply(raft.append_entries(rpc).await.map(|result| result.map_err(AppendRejection::from)))
                         }
-                        reply(raft.append_entries(rpc).await.map(|result| result.map_err(AppendRejection::from)))
                     }
                     Rpc::Vote => {
                         let rpc: VoteRequest<Types> = decode(&bytes)?;
                         session.verify_sender(&rpc.vote)?;
+                        if self.empty_log_local() { return Err(invalid(EMPTY_LOG_GUIDANCE)); }
                         reply(raft.vote(rpc).await)
                     }
                     Rpc::PreVote => {
                         let rpc: VoteRequest<Types> = decode(&bytes)?;
                         session.verify_sender(&rpc.vote)?;
+                        if self.empty_log_local() { return Err(invalid(EMPTY_LOG_GUIDANCE)); }
                         reply(raft.pre_vote(rpc).await)
                     }
-                    Rpc::Snapshot => unreachable!("snapshot tem sessão própria"),
+                    Rpc::Snapshot | Rpc::SnapshotResume => unreachable!("snapshot tem sessão própria"),
                     Rpc::ReadIndex if bytes.is_empty() => reply(crate::read_index(&raft).await),
                     Rpc::ReadIndex => return Err(invalid("solicitação de leitura Raft inválida")),
                     Rpc::SqlV2 if bytes.is_empty() => encode(&self.sql_v2),
-                    Rpc::SqlV2 => return Err(invalid("sondagem SQL V2 inválida")),
+                    Rpc::SqlV3 if bytes.is_empty() => encode(&self.sql_v3),
+                    Rpc::SqlV2 | Rpc::SqlV3 => return Err(invalid("sondagem do formato SQL Raft inválida")),
+                    Rpc::PeerLog => {
+                        let (vote, matched): (Vote, Option<LogId>) = decode(&bytes)?;
+                        session.verify_sender(&vote)?;
+                        if !vote.is_committed() || self.learner { return Err(auth_error()); }
+                        // Durante a cópia inicial, vazio ainda não prova perda. A vaga fica retida até concluir a prova.
+                        let _receipt = snapshots.as_ref().map(|receiver| receiver.slots.try_acquire()).transpose()
+                            .map_err(|_| io::Error::other("recepção de snapshot Raft em andamento"))?;
+                        let fenced = self.empty_log_local();
+                        let state = raft.with_raft_state(move |state| {
+                            (state.vote_ref() == &vote || fenced && vote.leader_id().term >= state.vote_ref().leader_id().term).then(|| {
+                                let last = state.log_ids.last().map(|id| id.index);
+                                let snapshot = state.snapshot_meta.last_log_id.is_some();
+                                (last, snapshot)
+                            })
+                        }).await.map_err(io::Error::other)?;
+                        let result = state.map(|(last, snapshot)| {
+                            let mut logs = self.empty_logs.lock().unwrap_or_else(|error| error.into_inner());
+                            if last.is_none() && !snapshot && (matched.is_some() || logs.local.is_some()) {
+                                if logs.local != Some(vote) {
+                                    tracing::warn!(node_id = self.id, leader_id = session.from, "{EMPTY_LOG_GUIDANCE}");
+                                    logs.local = Some(vote);
+                                    raft.runtime_config().elect(false);
+                                }
+                                (last, true)
+                            } else {
+                                (last, false)
+                            }
+                        });
+                        encode(&result)
+                    }
                     Rpc::ReplacementApplied => {
                         let (request, boundary): (Uuid, LogId) = decode(&bytes)?;
                         let Some(receiver) = snapshots.as_ref() else { return Err(auth_error()); };
@@ -505,6 +646,7 @@ impl Network {
                     }
                 }?;
                 drop(permit);
+                drop(exclusive);
                 session.write(&self.cipher, RESPONSE, &response).await?;
                 session.advance()
             }).await??;
@@ -517,7 +659,8 @@ impl Network {
         let metrics = metrics.borrow_watched();
         let membership = &metrics.committed_membership_config;
         let allowed = match session.rpc {
-            Rpc::Append | Rpc::Snapshot if membership.log_id().is_none() => peers.contains_key(&session.from),
+            Rpc::Append | Rpc::Snapshot | Rpc::SnapshotResume | Rpc::SqlV2 | Rpc::SqlV3 | Rpc::PeerLog if membership.log_id().is_none() => peers.contains_key(&session.from),
+            Rpc::SqlV2 | Rpc::SqlV3 if self.learner && metrics.snapshot.is_none() => peers.contains_key(&session.from),
             Rpc::Vote | Rpc::PreVote if membership.log_id().is_none() && !self.learner => peers.contains_key(&session.from),
             Rpc::Vote | Rpc::PreVote => membership.voter_ids().any(|id| id == self.id)
                 && membership.voter_ids().any(|id| id == session.from),
@@ -528,7 +671,9 @@ impl Network {
         Ok(())
     }
 
-    async fn receive_snapshot(&self, session: &mut Session, dir: &Path, peers: &BTreeMap<u64, BasicNode>) -> io::Result<(Vote, SnapshotManifest, SnapshotFile)> {
+    async fn receive_snapshot(&self, session: &mut Session, dir: &Path, peers: &BTreeMap<u64, BasicNode>,
+        applier: &dyn Applier, slot: Arc<tokio::sync::OwnedSemaphorePermit>,
+    ) -> io::Result<(Vote, SnapshotManifest, SnapshotFile)> {
         let bytes = timeout(IDLE_LIMIT, session.read(&self.cipher, REQUEST)).await??;
         let (vote, manifest): (Vote, SnapshotManifest) = decode(&bytes)?;
         session.verify_sender(&vote)?;
@@ -552,41 +697,93 @@ impl Network {
         } else if config.len() != 1 || !config[0].iter().eq(peers.keys()) || !members.nodes().eq(peers.iter()) {
             return Err(invalid("snapshot Raft incompatível com os membros fixos"));
         }
+        let resumable = session.rpc == Rpc::SnapshotResume;
+        if !resumable && manifest.len > LEGACY_SNAPSHOT_BYTES { return Err(invalid("snapshot Raft antigo excede 1 GiB")); }
+        if manifest.sql_v3 && !applier.supports_sql_v3() {
+            let error = v3_snapshot_unsupported();
+            if resumable {
+                timeout(IDLE_LIMIT, session.write(&self.cipher, RESPONSE, &encode(&Err::<u64, _>(error.to_string()))?)).await??;
+            }
+            return Err(error);
+        }
+        let generation = applier.snapshot_install_bytes(manifest.len)?;
+        let check_space = |offset| {
+            let needed = manifest.len.checked_sub(offset).and_then(|remaining| remaining.checked_add(generation))
+                .ok_or_else(|| invalid("tamanho de instalação de snapshot Raft inválido"))?;
+            check_disk_space(dir, needed)
+        };
+        let receipt = if resumable {
+            let identity = sha2::Sha256::digest(encode(&(session.from, self.peer_leaf(session.from), &manifest))?).into();
+            SnapshotFile::resume(dir, identity, manifest.len, check_space)
+        } else {
+            check_space(0).and_then(|()| SnapshotFile::stage(dir).map(|snapshot| (snapshot, 0)))
+        };
+        if resumable {
+            let response = receipt.as_ref().map(|(_, offset)| *offset).map_err(|error| error.to_string());
+            timeout(IDLE_LIMIT, session.write(&self.cipher, RESPONSE, &encode(&response)?)).await??;
+        }
+        let (mut snapshot, offset) = receipt?;
         session.advance()?;
 
-        let mut snapshot = SnapshotFile::stage(dir)?;
-        let mut file = tokio::fs::File::from_std(snapshot.file.try_clone()?);
-        let mut remaining = manifest.len;
+        let mut remaining = manifest.len - offset;
+        let mut position = offset;
         while remaining != 0 {
             let bytes = timeout(IDLE_LIMIT, session.read(&self.cipher, REQUEST)).await??;
             if bytes.len() as u64 != remaining.min(SNAPSHOT_CHUNK as u64) {
                 return Err(invalid("bloco de snapshot Raft inválido"));
             }
-            file.write_all(&bytes).await?;
-            remaining -= bytes.len() as u64;
+            let count = bytes.len() as u64;
+            let mut file = snapshot.file.try_clone()?;
+            let guard = slot.clone();
+            // Se a sessão for cancelada, outra recepção só mede o arquivo após esta escrita terminar.
+            timeout(IDLE_LIMIT, tokio::task::spawn_blocking(move || -> io::Result<()> {
+                use std::io::{Seek, Write};
+                let _guard = guard;
+                file.seek(io::SeekFrom::Start(position))?;
+                file.write_all(&bytes)
+            })).await?.map_err(io::Error::other)??;
+            remaining -= count;
+            position += count;
             session.advance()?;
         }
-        verify_snapshot_staging(&mut file, &manifest).await?;
-        drop(file);
+        if resumable {
+            // Depois do último bloco o próximo trabalho é leitura/validação local, não tráfego de imagem.
+            timeout(IDLE_LIMIT, session.write(&self.cipher, RESPONSE, &[])).await??;
+            session.advance()?;
+        }
+        let mut file = tokio::fs::File::from_std(snapshot.file.try_clone()?);
+        if let Err(error) = verify_snapshot_staging(&mut file, &manifest, Some(slot)).await {
+            drop(file);
+            if error.kind() == io::ErrorKind::InvalidData { snapshot.discard_on_drop(); }
+            return Err(error);
+        }
         snapshot.manifest = Some(manifest.clone());
         Ok((vote, manifest, snapshot))
     }
 }
 
-async fn verify_snapshot_staging(file: &mut tokio::fs::File, manifest: &SnapshotManifest) -> io::Result<()> {
+async fn verify_snapshot_staging(file: &mut tokio::fs::File, manifest: &SnapshotManifest,
+    slot: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+) -> io::Result<()> {
     // Tokio pode confirmar write_all enquanto a escrita bloqueante ainda está pendente.
-    file.flush().await?;
-    file.sync_all().await?;
-    if file.metadata().await?.len() != manifest.len {
+    timeout(IDLE_LIMIT, file.flush()).await??;
+    let sync_limit = IDLE_LIMIT + Duration::from_secs(manifest.len / SNAPSHOT_MIN_RATE);
+    let synced = file.try_clone().await?.into_std().await;
+    timeout(sync_limit, tokio::task::spawn_blocking(move || {
+        // Um fsync bloqueado pode sobreviver ao timeout; retenha a vaga até ele terminar.
+        let _slot = slot;
+        synced.sync_all()
+    })).await?.map_err(io::Error::other)??;
+    if timeout(IDLE_LIMIT, file.metadata()).await??.len() != manifest.len {
         return Err(invalid("tamanho do snapshot Raft em staging diverge do manifesto"));
     }
-    file.rewind().await?;
+    timeout(IDLE_LIMIT, file.rewind()).await??;
     let mut digest = sha2::Sha256::new();
     let mut buffer = vec![0; SNAPSHOT_CHUNK];
     let mut remaining = manifest.len;
     while remaining != 0 {
         let len = remaining.min(SNAPSHOT_CHUNK as u64) as usize;
-        file.read_exact(&mut buffer[..len]).await?;
+        timeout(IDLE_LIMIT, file.read_exact(&mut buffer[..len])).await??;
         digest.update(&buffer[..len]);
         remaining -= len as u64;
     }
@@ -605,6 +802,7 @@ fn reply(value: Result<impl Serialize, impl std::error::Error>) -> io::Result<Ve
 enum AppendRejection {
     Conflict { log_id: LogId, hint: Option<Vec<LogId>> },
     HigherVote(Vote),
+    EmptyLog,
 }
 
 impl From<AppendError<Types>> for AppendRejection {
@@ -612,15 +810,6 @@ impl From<AppendError<Types>> for AppendRejection {
         match error {
             AppendError::Conflict { log_id, hint } => Self::Conflict { log_id, hint: hint.map(|hint| hint.log_ids) },
             AppendError::HigherVote(vote) => Self::HigherVote(vote),
-        }
-    }
-}
-
-impl From<AppendRejection> for AppendError<Types> {
-    fn from(error: AppendRejection) -> Self {
-        match error {
-            AppendRejection::Conflict { log_id, hint } => Self::Conflict { log_id, hint: hint.map(ConflictHint::new) },
-            AppendRejection::HigherVote(vote) => Self::HigherVote(vote),
         }
     }
 }
@@ -649,6 +838,9 @@ enum Rpc {
     ReadIndex = 5,
     ReplacementApplied = 6,
     SqlV2 = 7,
+    SqlV3 = 8,
+    SnapshotResume = 16,
+    PeerLog = 17,
 }
 
 impl Rpc {
@@ -661,17 +853,22 @@ impl Rpc {
             5 => Ok(Self::ReadIndex),
             6 => Ok(Self::ReplacementApplied),
             7 => Ok(Self::SqlV2),
+            8 => Ok(Self::SqlV3),
+            16 => Ok(Self::SnapshotResume),
+            17 => Ok(Self::PeerLog),
             _ => Err(invalid("tipo de RPC Raft inválido")),
         }
     }
+
+    fn is_snapshot(self) -> bool { matches!(self, Self::Snapshot | Self::SnapshotResume) }
 
     fn action(self) -> RPCTypes {
         match self {
             Self::Append => RPCTypes::AppendEntries,
             Self::Vote => RPCTypes::Vote,
             Self::PreVote => RPCTypes::PreVote,
-            Self::Snapshot => RPCTypes::InstallSnapshot,
-            Self::ReadIndex | Self::ReplacementApplied | Self::SqlV2 => unreachable!("RPC auxiliar não é enviado pelo RaftNetwork"),
+            Self::Snapshot | Self::SnapshotResume => RPCTypes::InstallSnapshot,
+            Self::ReadIndex | Self::ReplacementApplied | Self::SqlV2 | Self::SqlV3 | Self::PeerLog => unreachable!("RPC auxiliar não é enviado pelo RaftNetwork"),
         }
     }
 }
@@ -777,12 +974,12 @@ impl Session {
     async fn read(&mut self, cipher: &Aes256GcmCipher, kind: u8) -> io::Result<Vec<u8>> {
         let len = self.stream.read_u32_le().await? as usize;
         let max = match (self.rpc, kind) {
-            (_, CLIENT_PROOF | SERVER_PROOF) | (Rpc::ReadIndex | Rpc::SqlV2, REQUEST) => AEAD_OVERHEAD,
+            (_, CLIENT_PROOF | SERVER_PROOF) | (Rpc::ReadIndex | Rpc::SqlV2 | Rpc::SqlV3, REQUEST) => AEAD_OVERHEAD,
             (Rpc::ReadIndex, RESPONSE) => AEAD_OVERHEAD + 256,
-            (Rpc::ReplacementApplied | Rpc::SqlV2, _) => AEAD_OVERHEAD + 256,
-            (Rpc::Snapshot, REQUEST) if self.sequence == 0 => AEAD_OVERHEAD + SNAPSHOT_MANIFEST_LIMIT,
-            (Rpc::Snapshot, REQUEST) => AEAD_OVERHEAD + SNAPSHOT_CHUNK,
-            (Rpc::Snapshot, RESPONSE) => AEAD_OVERHEAD + 1024,
+            (Rpc::ReplacementApplied | Rpc::SqlV2 | Rpc::SqlV3 | Rpc::PeerLog, _) => AEAD_OVERHEAD + 256,
+            (rpc, REQUEST) if rpc.is_snapshot() && self.sequence == 0 => AEAD_OVERHEAD + SNAPSHOT_MANIFEST_LIMIT,
+            (rpc, REQUEST) if rpc.is_snapshot() => AEAD_OVERHEAD + SNAPSHOT_CHUNK,
+            (rpc, RESPONSE) if rpc.is_snapshot() => AEAD_OVERHEAD + 1024,
             _ => MAX_FRAME,
         };
         if !(AEAD_OVERHEAD..=max).contains(&len) {
@@ -819,9 +1016,15 @@ fn auth_error() -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, "falha de autenticação do peer Raft")
 }
 
+fn v3_snapshot_unsupported() -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, "Imagem SQL Raft V3 exige atualizar o nó de destino para 0.2.6 ou posterior.")
+}
+
 fn warn_auth(error: &io::Error) {
     if error.kind() == io::ErrorKind::PermissionDenied {
         tracing::warn!("conexão Raft encerrada: falha de autenticação");
+    } else if matches!(error.kind(), io::ErrorKind::StorageFull | io::ErrorKind::Unsupported) {
+        tracing::warn!(%error, "conexão Raft encerrada");
     }
 }
 
@@ -833,6 +1036,45 @@ pub(crate) struct Client {
 }
 
 impl Client {
+    fn matching(&self, vote: Vote) -> Option<LogId> {
+        let metrics = self.network.metrics.get()?.borrow_watched();
+        if metrics.vote != vote || metrics.state != openraft::ServerState::Leader
+            || !metrics.committed_membership_config.voter_ids().any(|id| id == self.target) { return None; }
+        metrics.replication.as_ref()?.get(&self.target).copied().flatten()
+    }
+
+    async fn confirm_empty_log(&self, vote: Vote, matched: Option<LogId>) {
+        {
+            let logs = self.network.empty_logs.lock().unwrap_or_else(|error| error.into_inner());
+            if logs.remote.get(&self.target).is_some_and(|(epoch, at)| *epoch == vote && at.elapsed() < EMPTY_LOG_PROBE_INTERVAL) { return; }
+        }
+        let proof = self.network.inspect_peer_log(self.target, &self.addr, vote, matched).await;
+        if let Ok(Some((last, fenced))) = proof {
+            let lost = last.is_none() && fenced;
+            let Some(metrics) = self.network.metrics.get() else { return; };
+            let metrics = metrics.borrow_watched();
+            if metrics.vote != vote || metrics.state != openraft::ServerState::Leader
+                || !metrics.committed_membership_config.voter_ids().any(|id| id == self.target) { return; }
+            let mut logs = self.network.empty_logs.lock().unwrap_or_else(|error| error.into_inner());
+            if !lost { return; }
+            if logs.remote.get(&self.target).is_none_or(|(epoch, _)| *epoch != vote) {
+                tracing::warn!(node_id = self.target, leader_id = self.network.id, "{EMPTY_LOG_GUIDANCE}");
+            }
+            logs.remote.insert(self.target, (vote, Instant::now()));
+        }
+    }
+
+    async fn snapshot_session(&self, len: u64, legacy_handshake_limit: Duration) -> io::Result<Session> {
+        match timeout(HANDSHAKE_LIMIT, Session::connect(&self.addr, &self.network, self.target, Rpc::SnapshotResume)).await {
+            Ok(Ok(session)) => Ok(session),
+            Ok(Err(error)) if error.kind() == io::ErrorKind::PermissionDenied => Err(error),
+            _ if len <= LEGACY_SNAPSHOT_BYTES => timeout(legacy_handshake_limit, Session::connect(
+                &self.addr, &self.network, self.target, Rpc::Snapshot,
+            )).await?,
+            _ => Err(io::Error::new(io::ErrorKind::Unsupported, "Cópia acima de 1 GiB exige que o destino aceite retomada.")),
+        }
+    }
+
     async fn call<T: DeserializeOwned>(
         &mut self,
         rpc: Rpc,
@@ -884,8 +1126,27 @@ impl RaftNetworkV2<Types> for Client {
     async fn append_entries(&mut self, rpc: AppendEntriesRequest<Types>, option: RPCOption) -> Result<AppendResult<Types>, RPCError<Types>> {
         // Sem entradas é heartbeat: continua curto.
         let limit = if rpc.entries.is_empty() { option.soft_ttl() } else { option.soft_ttl().max(APPEND_LIMIT) };
+        let vote = rpc.vote;
         let result: Result<Option<LogId>, AppendRejection> = self.call(Rpc::Append, rpc, limit).await?;
-        Ok(result.map_err(AppendError::from))
+        match result {
+            Ok(id) => Ok(Ok(id)),
+            Err(AppendRejection::HigherVote(vote)) => Ok(Err(AppendError::HigherVote(vote))),
+            Err(AppendRejection::EmptyLog) => {
+                self.confirm_empty_log(vote, None).await;
+                Err(Unreachable::new(&io::Error::other(EMPTY_LOG_GUIDANCE)).into())
+            }
+            Err(AppendRejection::Conflict { log_id, hint }) => {
+                // Não entregue ACK ou conflito regressivo ao consenso sem conferir a perda de log.
+                if hint.as_ref().is_some_and(Vec::is_empty) {
+                    let matched = self.matching(vote).filter(|id| log_id.index <= id.index);
+                    if matched.is_some() {
+                        self.confirm_empty_log(vote, matched).await;
+                        return Err(Unreachable::new(&io::Error::other("Peer Raft não confirmou o prefixo já reconhecido.")).into());
+                    }
+                }
+                Ok(Err(AppendError::Conflict { log_id, hint: hint.map(ConflictHint::new) }))
+            }
+        }
     }
 
     async fn vote(&mut self, rpc: VoteRequest<Types>, option: RPCOption) -> Result<VoteResponse<Types>, RPCError<Types>> {
@@ -907,30 +1168,48 @@ impl RaftNetworkV2<Types> for Client {
             let manifest = snapshot.snapshot.manifest.as_ref().ok_or_else(|| invalid("snapshot Raft sem manifesto"))?;
             manifest.validate()?;
             if manifest.meta != snapshot.meta { return Err(invalid("metadados divergentes do snapshot Raft")); }
-            let mut session = timeout(option.soft_ttl(), Session::connect(
-                &self.addr, &self.network, self.target, Rpc::Snapshot,
-            )).await??;
-            session.write(&self.network.cipher, REQUEST, &encode(&(vote, manifest))?).await?;
+            if manifest.sql_v3 && !self.network.supports_sql_v3(self.target, &self.addr).await {
+                return Err(v3_snapshot_unsupported());
+            }
+            let mut session = self.snapshot_session(manifest.len, option.soft_ttl()).await?;
+            let resumable = session.rpc == Rpc::SnapshotResume;
+            timeout(IDLE_LIMIT, session.write(&self.network.cipher, REQUEST, &encode(&(vote, manifest))?)).await??;
+            let offset = if resumable {
+                decode::<Result<u64, String>>(&timeout(IDLE_LIMIT, session.read(&self.network.cipher, RESPONSE)).await??)?
+                    .map_err(io::Error::other)?
+            } else { 0 };
             session.advance()?;
+            if offset > manifest.len || (offset != manifest.len && !offset.is_multiple_of(SNAPSHOT_CHUNK as u64)) {
+                return Err(invalid("posição de retomada de snapshot Raft inválida"));
+            }
             let mut file = tokio::fs::File::from_std(snapshot.snapshot.file.try_clone()?);
-            let mut remaining = manifest.len;
+            timeout(IDLE_LIMIT, file.seek(io::SeekFrom::Start(offset))).await??;
+            let mut remaining = manifest.len - offset;
             let mut buffer = vec![0; SNAPSHOT_CHUNK];
             while remaining != 0 {
                 let len = remaining.min(SNAPSHOT_CHUNK as u64) as usize;
-                file.read_exact(&mut buffer[..len]).await?;
+                timeout(IDLE_LIMIT, file.read_exact(&mut buffer[..len])).await??;
                 timeout(IDLE_LIMIT, session.write(&self.network.cipher, REQUEST, &buffer[..len])).await??;
                 session.advance()?;
                 remaining -= len as u64;
             }
-            let bytes = session.read(&self.network.cipher, RESPONSE).await?;
+            if resumable {
+                if !timeout(IDLE_LIMIT, session.read(&self.network.cipher, RESPONSE)).await??.is_empty() {
+                    return Err(invalid("confirmação de recepção de snapshot Raft inválida"));
+                }
+                session.advance()?;
+            }
+            let bytes = timeout(snapshot_prepare_limit(manifest.len).saturating_mul(3), session.read(&self.network.cipher, RESPONSE)).await??;
             decode::<Result<SnapshotResponse<Types>, String>>(&bytes)?.map_err(|_| invalid("snapshot Raft não instalado"))
         };
         tokio::select! {
             closed = cancel => Err(closed.into()),
-            result = timeout(SNAPSHOT_LIMIT, transfer) => match result {
-                Ok(Ok(response)) => Ok(response),
-                Ok(Err(error)) => Err(Unreachable::new(&error).into()),
-                Err(_) => Err(Timeout { action: RPCTypes::InstallSnapshot, id: self.network.id, target: self.target, timeout: SNAPSHOT_LIMIT }.into()),
+            result = transfer => match result {
+                Ok(response) => Ok(response),
+                Err(error) => {
+                    warn_auth(&error);
+                    Err(Unreachable::new(&error).into())
+                }
             }
         }
     }
@@ -1109,7 +1388,7 @@ mod tests {
         assert!(matches!(client, Err(error) if error.kind() == io::ErrorKind::PermissionDenied));
         assert!(server.is_err());
 
-        for (name, serial) in [("third.test", "3"), ("fourth.test", "4")] {
+        for (name, serial) in [("third.test", "3"), ("fourth.test", "4"), ("outside.test", "5")] {
             fixture.leaf(name, serial);
         }
         exercita_substituicao_com_snapshot(&fixture.0).await;
@@ -1124,6 +1403,8 @@ mod tests {
         impl Applier for Counter {
             fn apply(&self, _: u64, _: &[u8]) { self.0.fetch_add(1, Ordering::Relaxed); }
             fn authorize_replacement(&self, operator: &ReplacementOperator) -> bool { operator.principal_id == 1 }
+            fn supports_sql_v2(&self) -> bool { true }
+            fn supports_sql_v3(&self) -> bool { true }
             fn snapshots_enabled(&self) -> bool { true }
             fn capture_snapshot(&self, output: &mut dyn io::Write) -> io::Result<bool> {
                 output.write_all(&self.0.load(Ordering::Relaxed).to_le_bytes())?;
@@ -1138,7 +1419,7 @@ mod tests {
         }
 
         let mut listeners = Vec::new();
-        for port in 17660..=17699 {
+        for port in 17760..=17799 {
             if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await { listeners.push(listener); }
             if listeners.len() == 4 { break; }
         }
@@ -1147,7 +1428,7 @@ mod tests {
         let peers: Vec<_> = addresses[..3].iter().enumerate().map(|(i, addr)| PeerAddr {
             id: i as u64 + 1, raft_addr: addr.to_string(),
         }).collect();
-        let names = ["first.test", "second.test", "third.test", "fourth.test"];
+        let names = ["first.test", "second.test", "third.test", "fourth.test", "outside.test"];
         let tls_peers: BTreeMap<_, _> = names.iter().enumerate().map(|(i, name)| {
             (i as u64 + 1, (name.to_string(), root.join(format!("{name}.pem"))))
         }).collect();
@@ -1181,9 +1462,20 @@ mod tests {
         primary.propose(b"registro confirmado".to_vec()).await.unwrap();
         let (learner, counter) = nodes.iter().find(|(node, _)| node.node_id() == 4).unwrap();
         assert!(!learner.is_voter(4));
+        assert!(learner.snapshot_index().is_none());
+        let address = addresses[3].to_string();
+        let outside = Network::new(5, primary.cipher.clone()).with_peer_tls(PeerTls::from_files(
+            &root.join("ca.pem"), &root.join("outside.test.pem"), &root.join("outside.test.key"), tls_peers.clone(),
+        ).unwrap());
+        for (rpc, version) in [(Rpc::SqlV2, "V2"), (Rpc::SqlV3, "V3")] {
+            assert!(primary.network.supports_sql(4, &address, rpc).await, "sondagem {version} antes da admissão");
+            let mut session = Session::connect(&address, &outside, 4, rpc).await.unwrap();
+            let _ = session.write(&outside.cipher, REQUEST, &[]).await;
+            assert!(timeout(HANDSHAKE_LIMIT, session.read(&outside.cipher, RESPONSE)).await.unwrap().is_err());
+        }
         let intent = NodeReplacement {
             request: Uuid::new_v4(), retired_id, new_id: 4, raft_addr: addresses[3],
-            tds_addr: "127.0.0.1:17659".parse().unwrap(),
+            tds_addr: "127.0.0.1:17799".parse().unwrap(),
         };
         let operator = ReplacementOperator { login: "fixture".into(), principal_id: 1 };
         let denied = ReplacementOperator { login: "fixture".into(), principal_id: 2 };
@@ -1245,17 +1537,17 @@ mod tests {
         let bytes = vec![b'a'; SNAPSHOT_CHUNK + 1];
         let manifest = SnapshotManifest {
             meta: SnapshotMeta::default(), len: bytes.len() as u64,
-            digest: sha2::Sha256::digest(&bytes).into(), format: 1, replacements: Vec::new(), shard_records: Default::default(),
+            digest: sha2::Sha256::digest(&bytes).into(), format: 1, sql_v3: false, replacements: Vec::new(), shard_records: Default::default(),
         };
         file.write_all(&bytes).await.unwrap();
-        verify_snapshot_staging(&mut file, &manifest).await.unwrap();
+        verify_snapshot_staging(&mut file, &manifest, None).await.unwrap();
 
         file.rewind().await.unwrap();
         file.write_all(b"b").await.unwrap();
-        assert!(matches!(verify_snapshot_staging(&mut file, &manifest).await,
+        assert!(matches!(verify_snapshot_staging(&mut file, &manifest, None).await,
             Err(error) if error.kind() == io::ErrorKind::InvalidData));
         file.set_len(1).await.unwrap();
-        assert!(matches!(verify_snapshot_staging(&mut file, &manifest).await,
+        assert!(matches!(verify_snapshot_staging(&mut file, &manifest, None).await,
             Err(error) if error.kind() == io::ErrorKind::InvalidData));
     }
 
@@ -1272,48 +1564,150 @@ mod tests {
         let bytes = b"checkpoint";
         let manifest = SnapshotManifest {
             meta: SnapshotMeta::default(), len: bytes.len() as u64,
-            digest: sha2::Sha256::digest(bytes).into(), format: 1, replacements: Vec::new(), shard_records: Default::default(),
+            digest: sha2::Sha256::digest(bytes).into(), format: 1, sql_v3: false, replacements: Vec::new(), shard_records: Default::default(),
         };
         file.write_all(bytes).await.unwrap();
-        let error = verify_snapshot_staging(&mut file, &manifest).await.unwrap_err();
+        let error = verify_snapshot_staging(&mut file, &manifest, None).await.unwrap_err();
         assert_eq!(error.raw_os_error(), Some(33));
         assert_eq!(snapshot.file.metadata().unwrap().len(), 0);
     }
 
     #[tokio::test]
-    async fn transferencia_interrompida_nao_entrega_snapshot_ao_core() {
+    async fn transferencia_retoma_apos_queda_e_recusa_identidade_diferente() {
+        struct Fixture;
+        impl Applier for Fixture { fn apply(&self, _: u64, _: &[u8]) {} }
         let listener = (17660..=17699).find_map(|port| std::net::TcpListener::bind(("127.0.0.1", port)).ok())
             .expect("porta 176xx disponível");
         listener.set_nonblocking(true).unwrap();
         let listener = TcpListener::from_std(listener).unwrap();
         let address = listener.local_addr().unwrap().to_string();
-        let peers = BTreeMap::from([(1, BasicNode::default()), (2, BasicNode::default())]);
+        let peers = BTreeMap::from([(1, BasicNode::default()), (2, BasicNode::default()), (3, BasicNode::default())]);
         let cipher = Arc::new(Aes256GcmCipher::generate());
         let root = std::env::temp_dir().join(format!("cassql_snapshot_receive_{}", Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
-        let node = Network::new(2, cipher.clone());
-        let sender = Network::new(1, cipher.clone());
         let vote = Vote::new_committed(1, 1);
         let boundary = LogId::new(vote.leader_id().to_committed(), 0);
         let members = Membership::new(vec![peers.keys().copied().collect()], peers.clone()).unwrap();
         let data = vec![b'a'; SNAPSHOT_CHUNK + 1];
         let manifest = SnapshotManifest {
             meta: SnapshotMeta { last_log_id: Some(boundary), last_membership: StoredMembership::new(Some(boundary), members) },
-            len: data.len() as u64, digest: sha2::Sha256::digest(&data).into(), format: 1, replacements: Vec::new(), shard_records: Default::default(),
+            len: data.len() as u64, digest: sha2::Sha256::digest(&data).into(), format: 1, sql_v3: false, replacements: Vec::new(), shard_records: Default::default(),
         };
-        let receive = async {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut session = Session::accept(stream, &node, &peers).await.unwrap();
-            node.receive_snapshot(&mut session, &root, &peers).await
+        let transfer = |manifest: SnapshotManifest, from, vote, end| {
+            let (listener, address, peers, cipher, root, data) = (&listener, &address, &peers, &cipher, &root, &data);
+            async move {
+                let node = Network::new(2, cipher.clone()); // Nova instância, sem estado de recepção em memória.
+                let sender = Network::new(from, cipher.clone());
+                let receive = async {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut session = Session::accept(stream, &node, peers).await?;
+                    let slot = Arc::new(Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap());
+                    node.receive_snapshot(&mut session, root, peers, &Fixture, slot).await
+                };
+                let send = async {
+                    let mut session = Session::connect(address, &sender, 2, Rpc::SnapshotResume).await.ok()?;
+                    session.write(cipher, REQUEST, &encode(&(vote, manifest)).unwrap()).await.ok()?;
+                    let offset = decode::<Result<u64, String>>(&session.read(cipher, RESPONSE).await.ok()?).unwrap().ok()?;
+                    session.advance().unwrap();
+                    for chunk in data[offset as usize..end].chunks(SNAPSHOT_CHUNK) {
+                        session.write(cipher, REQUEST, chunk).await.unwrap();
+                        session.advance().unwrap();
+                    }
+                    if end == data.len() { assert!(session.read(cipher, RESPONSE).await.unwrap().is_empty()); }
+                    Some(offset)
+                };
+                timeout(Duration::from_secs(10), async { tokio::join!(send, receive) }).await.unwrap()
+            }
         };
-        let send = async {
-            let mut session = Session::connect(&address, &sender, 2, Rpc::Snapshot).await.unwrap();
-            session.write(&cipher, REQUEST, &encode(&(vote, manifest)).unwrap()).await.unwrap();
-            session.advance().unwrap();
-            session.write(&cipher, REQUEST, &data[..SNAPSHOT_CHUNK]).await.unwrap();
-        };
-        let (result, ()) = timeout(Duration::from_secs(10), async { tokio::join!(receive, send) }).await.unwrap();
+        let (offset, result) = transfer(manifest.clone(), 1, vote, SNAPSHOT_CHUNK).await;
+        assert_eq!(offset, Some(0));
         assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::UnexpectedEof));
-        assert_eq!(std::fs::read_dir(root).unwrap().count(), 0);
+        let (offset, result) = transfer(manifest.clone(), 4, Vote::new_committed(2, 4), 0).await;
+        assert_eq!(offset, None);
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied));
+        let (offset, result) = transfer(manifest.clone(), 1, vote, data.len()).await;
+        assert_eq!(offset, Some(SNAPSHOT_CHUNK as u64));
+        drop(result.unwrap());
+
+        let changed = SnapshotManifest { meta: SnapshotMeta { last_log_id: Some(LogId::new(vote.leader_id().to_committed(), 1)),
+            ..manifest.meta.clone() }, ..manifest.clone() };
+        let (offset, result) = transfer(changed.clone(), 1, vote, SNAPSHOT_CHUNK).await;
+        assert_eq!(offset, Some(0), "mesmo conteúdo, outro manifesto");
+        assert!(result.is_err());
+        let (offset, result) = transfer(changed, 3, Vote::new_committed(2, 3), data.len()).await;
+        assert_eq!(offset, Some(0), "mesmo manifesto, outro remetente autorizado");
+        drop(result.unwrap());
+
+        let changed = SnapshotManifest { digest: [0; 32], ..manifest };
+        let (offset, result) = transfer(changed, 1, vote, data.len()).await;
+        assert_eq!(offset, Some(0));
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidData));
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn espaco_insuficiente_recusa_antes_de_criar_parcial() {
+        let root = std::env::temp_dir().join(format!("cassql_snapshot_space_{}", Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let len = 2 << 30;
+        let denied = SnapshotFile::resume(&root, [1; 32], len, |offset| require_disk_space(len - offset + len, 3 << 30));
+        assert!(matches!(denied, Err(error) if error.kind() == io::ErrorKind::StorageFull));
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn no_antigo_mantem_protocolo_ate_um_gib() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cipher = Arc::new(Aes256GcmCipher::generate());
+        let peer = Network::new(2, cipher.clone());
+        let client = Client { network: Network::new(1, cipher), target: 2,
+            addr: listener.local_addr().unwrap().to_string(), session: None };
+        let reject_resume = || async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert_eq!(stream.read_u64_le().await.unwrap(), 1);
+            assert_eq!(stream.read_u8().await.unwrap(), Rpc::SnapshotResume as u8);
+            // O parser antigo recusa o RPC antes da prova do servidor.
+        };
+        let legacy = async {
+            reject_resume().await;
+            let (stream, _) = listener.accept().await.unwrap();
+            assert!(matches!(Session::accept(stream, &peer, &BTreeMap::from([(1, BasicNode::default())])).await,
+                Ok(session) if session.rpc == Rpc::Snapshot));
+        };
+        let (session, ()) = tokio::join!(client.snapshot_session(LEGACY_SNAPSHOT_BYTES, HANDSHAKE_LIMIT), legacy);
+        assert!(matches!(session, Ok(session) if session.rpc == Rpc::Snapshot));
+        let (session, ()) = tokio::join!(client.snapshot_session(LEGACY_SNAPSHOT_BYTES + 1, HANDSHAKE_LIMIT), reject_resume());
+        assert!(matches!(session, Err(error) if error.kind() == io::ErrorKind::Unsupported));
+    }
+
+    #[tokio::test]
+    async fn imagem_v3_recusada_antes_de_enviar_a_no_antigo() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cipher = Arc::new(Aes256GcmCipher::generate());
+        let mut client = Client { network: Network::new(1, cipher), target: 2,
+            addr: listener.local_addr().unwrap().to_string(), session: None };
+        let dir = std::env::temp_dir().join(format!("cassql_v3_snapshot_{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let vote = Vote::new_committed(1, 1);
+        let boundary = LogId::new(vote.leader_id().to_committed(), 0);
+        let peers = BTreeMap::from([(1, BasicNode::default()), (2, BasicNode::default())]);
+        let members = Membership::new(vec![peers.keys().copied().collect()], peers).unwrap();
+        let meta = SnapshotMeta { last_log_id: Some(boundary), last_membership: StoredMembership::new(Some(boundary), members) };
+        let mut snapshot = SnapshotFile::stage(&dir).unwrap();
+        snapshot.manifest = Some(SnapshotManifest { meta: meta.clone(), len: 1, digest: [0; 32], format: 1, sql_v3: true,
+            replacements: Vec::new(), shard_records: Default::default() });
+        let old = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert_eq!(stream.read_u64_le().await.unwrap(), 1);
+            assert_eq!(stream.read_u8().await.unwrap(), Rpc::SqlV3 as u8);
+            // O 0.2.5 fecha a conexão ao ver o tipo desconhecido, sem receber o manifesto.
+        };
+        let (result, ()) = tokio::join!(client.full_snapshot(vote, Snapshot { meta, snapshot }, std::future::pending(),
+            RPCOption::new(HANDSHAKE_LIMIT)), old);
+        assert!(result.unwrap_err().to_string().contains("exige atualizar o nó"));
+        assert!(timeout(Duration::from_millis(50), listener.accept()).await.is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

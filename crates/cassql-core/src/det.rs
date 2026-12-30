@@ -34,10 +34,12 @@ pub struct DetContext {
     seed: Option<DetSeed>,
     counter: Arc<AtomicU64>,
     read_only: bool,
+    local_query: bool,
 }
 
 thread_local! {
     static CONTEXT: RefCell<Option<DetContext>> = const { RefCell::new(None) };
+    static QUERY_INTERRUPTED: RefCell<Option<Box<dyn Fn() -> bool>>> = const { RefCell::new(None) };
 }
 
 struct RestoreContext(Option<DetContext>);
@@ -50,6 +52,7 @@ impl Drop for RestoreContext {
 
 thread_local! {
     static SQL_V2: std::cell::Cell<Option<(u64, u16)>> = const { std::cell::Cell::new(None) };
+    static SQL_V3: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub const RAFT_TXN_ID_BASE: u64 = 1 << 48;
@@ -66,6 +69,15 @@ pub fn raft_sql_v2_scope<R>(index: u64, f: impl FnOnce() -> R) -> R {
 pub fn is_raft_sql_v2() -> bool {
     SQL_V2.get().is_some()
 }
+
+pub fn raft_sql_v3_scope<R>(index: u64, f: impl FnOnce() -> R) -> R {
+    struct RestoreVersion(bool);
+    impl Drop for RestoreVersion { fn drop(&mut self) { SQL_V3.set(self.0); } }
+    let _restore = RestoreVersion(SQL_V3.replace(true));
+    raft_sql_v2_scope(index, f)
+}
+
+pub fn is_raft_sql_v3() -> bool { SQL_V3.get() }
 
 pub fn raft_transaction_id() -> Option<u64> {
     if !is_active() { return None; }
@@ -86,8 +98,8 @@ pub fn current() -> Option<DetContext> {
 }
 
 pub fn scope<R>(seed: DetSeed, f: impl FnOnce() -> R) -> R {
-    let read_only = CONTEXT.with_borrow(|ctx| ctx.as_ref().is_some_and(|ctx| ctx.read_only));
-    enter(Some(DetContext { seed: Some(seed), counter: Arc::default(), read_only }), f)
+    let (read_only, local_query) = CONTEXT.with_borrow(|ctx| ctx.as_ref().map_or((false, false), |ctx| (ctx.read_only, ctx.local_query)));
+    enter(Some(DetContext { seed: Some(seed), counter: Arc::default(), read_only, local_query }), f)
 }
 
 pub fn read_only_scope<R>(f: impl FnOnce() -> R) -> R {
@@ -95,6 +107,7 @@ pub fn read_only_scope<R>(f: impl FnOnce() -> R) -> R {
         seed: None,
         counter: Arc::default(),
         read_only: true,
+        local_query: false,
     });
     ctx.read_only = true;
     enter(Some(ctx), f)
@@ -106,6 +119,30 @@ fn current_seed() -> Option<DetSeed> {
 
 pub fn is_active() -> bool {
     current_seed().is_some()
+}
+
+pub fn local_query_scope<R>(interrupted: impl Fn() -> bool + 'static, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Box<dyn Fn() -> bool>>);
+    impl Drop for Restore {
+        fn drop(&mut self) { QUERY_INTERRUPTED.replace(self.0.take()); }
+    }
+    let _restore = Restore(QUERY_INTERRUPTED.replace(Some(Box::new(interrupted))));
+    read_only_scope(|| {
+        let mut ctx = current().expect("escopo somente leitura");
+        ctx.local_query = true;
+        enter(Some(ctx), f)
+    })
+}
+
+pub fn is_local_query() -> bool {
+    CONTEXT.with_borrow(|ctx| ctx.as_ref().is_some_and(|ctx| ctx.local_query))
+}
+
+pub fn check_local_query() -> CasResult<()> {
+    if QUERY_INTERRUPTED.with_borrow(|check| check.as_ref().is_some_and(|check| check())) {
+        return Err(CasError::Sql { number: 976, message: "Leitura Raft interrompida para liberar a instalação de cópia ou o encerramento.".into() });
+    }
+    Ok(())
 }
 
 pub fn now_utc() -> DateTime<Utc> {

@@ -242,7 +242,7 @@ impl StorageManager {
         let indexes_path = data_dir.join("indexes.json");
         let index_store: IndexStore = if indexes_path.try_exists()? {
             let parsed = serde_json::from_slice(&std::fs::read(&indexes_path)?);
-            if read_only { parsed? } else { parsed.unwrap_or_else(|e| {
+            if read_only || catalog_format == cassql_core::version::RAFT_SQL_V3_CATALOG_FORMAT { parsed? } else { parsed.unwrap_or_else(|e| {
                 tracing::warn!(error = %e, "indexes.json ilegível: os índices serão refeitos a partir das linhas");
                 IndexStore::default()
             }) }
@@ -251,6 +251,9 @@ impl StorageManager {
         };
         // Indices gravados no formato antigo sao refeitos do heap uma unica vez.
         let old_keys = !index_store.indexes.is_empty() && index_store.format < INDEX_KEY_FORMAT;
+        if old_keys && catalog_format == cassql_core::version::RAFT_SQL_V3_CATALOG_FORMAT {
+            return Err(CasError::Storage("Índices SQL Raft V3 em formato legado.".into()));
+        }
         let dirty = data_dir.join("indexes.dirty").try_exists()?;
         let mut sm = Self {
             recovery_required: read_only,
@@ -290,6 +293,17 @@ impl StorageManager {
     pub fn flush_verification_snapshot(&mut self) -> CasResult<()> {
         self.commit_flush()?;
         if self.indexes_dirty { self.save_indexes()?; }
+        Ok(())
+    }
+
+    /// Os índices em memória estão à frente do `indexes.json`.
+    pub fn indexes_pending(&self) -> bool { self.indexes_dirty }
+
+    /// Grava em `writer` os índices em memória, sem tocar nos arquivos do motor.
+    pub fn write_indexes(&self, writer: impl Write) -> CasResult<()> {
+        let mut writer = BufWriter::with_capacity(1024 * 1024, writer);
+        serde_json::to_writer(&mut writer, &IndexStoreRef { format: INDEX_KEY_FORMAT, indexes: &self.indexes })?;
+        writer.flush()?;
         Ok(())
     }
 
@@ -371,20 +385,24 @@ impl StorageManager {
             if complete {
                 self.unreadable.remove(&t);
             } else {
+                if cassql_core::det::is_raft_sql_v3() { return Err(CasError::Storage(format!("Heap ilegível ao recriar índices Raft de '{t}'."))); }
                 // Fica vazio, e não com linhas a menos: a leitura por ele dá erro, e a próxima abertura tenta de novo.
                 self.unreadable.insert(t.clone());
                 self.heap_indexes.remove(&t);
                 continue;
             }
             for (rid, raw) in rows {
-                let Ok(vals) = serde_json::from_slice::<Vec<SqlValue>>(&raw) else {
-                    continue;
+                let vals = match serde_json::from_slice::<Vec<SqlValue>>(&raw) {
+                    Ok(values) => values,
+                    Err(error) if cassql_core::det::is_raft_sql_v3() => return Err(error.into()),
+                    Err(_) => continue,
                 };
                 for idx in self.indexes.values_mut() {
                     if idx.meta.table != t {
                         continue;
                     }
-                    let _ = idx.insert_unchecked(&Self::extract_index_key(&idx.meta, &vals), rid);
+                    let inserted = idx.insert_unchecked(&Self::extract_index_key(&idx.meta, &vals), rid);
+                    if cassql_core::det::is_raft_sql_v3() { inserted?; }
                 }
             }
         }
@@ -429,6 +447,18 @@ impl StorageManager {
 
     pub fn is_new_format(&self) -> bool {
         self.catalog_format != 0
+    }
+
+    pub fn raft_sql_v3_enabled(&self) -> bool {
+        self.catalog_format == cassql_core::version::RAFT_SQL_V3_CATALOG_FORMAT
+    }
+
+    pub fn enable_raft_sql_v3(&mut self) -> CasResult<()> {
+        self.ensure_writable()?;
+        if !self.raft_sql_v3_enabled() {
+            self.save_catalog_format(cassql_core::version::RAFT_SQL_V3_CATALOG_FORMAT)?;
+        }
+        Ok(())
     }
 
     pub fn set_page_reuse(&mut self, enabled: bool) {
@@ -624,7 +654,7 @@ impl StorageManager {
     /// Somente após checkpoint e o corte completo do WAL, sem transação aberta.
     pub fn clear_new_format_after_full_cut(&mut self) -> CasResult<()> {
         self.ensure_writable()?;
-        if self.is_new_format() {
+        if self.is_new_format() && !self.raft_sql_v3_enabled() {
             self.save_catalog_format(0)?;
             self.freed_lob_pages.clear();
             self.empty_pages.clear();
@@ -740,6 +770,15 @@ impl StorageManager {
             }
         }
         Ok(())
+    }
+
+    pub fn scan_table_page(&self, table: &str, page: u64) -> CasResult<Vec<(RowId, Vec<u8>)>> {
+        let mut bp = self.bp.lock().unwrap();
+        let image = bp.get(page).map_err(|error| Self::unreadable_table(table, error))?;
+        image.iter_records_with_slots_and_flags().into_iter().map(|(slot, raw, flags)| {
+            let value = Self::decode_payload(&mut bp, raw, flags).map_err(|error| Self::unreadable_table(table, error))?;
+            Ok((RowId::new(page, slot), value))
+        }).collect()
     }
 
     /// PERF: grava a lista de paginas das tabelas se cresceu desde a ultima gravacao (no maximo 1 fsync por commit).
@@ -1734,6 +1773,11 @@ impl StorageManager {
             valid_pages,
             corrupt_pages,
         })
+    }
+
+    pub fn begin_heap_snapshot(&self) -> std::io::Result<crate::HeapSnapshot> {
+        self.bp.lock().map_err(|_| std::io::Error::other("Heap Raft indisponível."))?
+            .begin_snapshot(&self.data_dir.join("casdata.db"))
     }
 
     pub fn buffer_pool_stats(&self) -> BufferPoolStats {

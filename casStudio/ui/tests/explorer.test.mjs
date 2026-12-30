@@ -79,6 +79,18 @@ export function nodeTree() {
   assert.equal(M.dbSecurityChildren()[0].label, 'Usuários');
 }
 
+export function alwaysOnNoPesquisador() {
+  const ha = M.serverChildren().find((n) => n.label === 'Always On Alta Disponibilidade');
+  assert.equal(ha.folder, 'availability');
+  const outside = M.availabilityChildren([], { enabled: 0, allowed: 0 });
+  assert.deepEqual(outside.map((n) => n.kind), ['ha-dashboard', 'info']);
+  assert.match(outside[1].label, /cluster\.mode/);
+  assert.match(M.availabilityChildren([], { enabled: '1', allowed: 0 })[1].label, /VIEW SERVER STATE/);
+  assert.deepEqual(M.availabilityChildren([{ name: '10.0.0.1:1433', role_desc: 'PRIMARY', connected_state_desc: 'CONNECTED', is_local: 1 },
+    { name: '10.0.0.2:1433', role_desc: 'SECONDARY', connected_state_desc: 'DISCONNECTED', is_local: 0 }], { enabled: '1', allowed: true }).slice(1).map((n) => n.label),
+  ['10.0.0.1:1433 (Primária, Nó local)', '10.0.0.2:1433 (Secundária, Desconectada)']);
+}
+
 export function dragTexts() {
   assert.equal(M.dragText({ kind: 'table', schema: 'dbo', name: 'T]x' }), '[dbo].[T]]x]');
   assert.equal(M.dragText({ kind: 'column', name: 'Id' }), '[Id]');

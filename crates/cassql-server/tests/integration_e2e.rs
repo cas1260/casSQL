@@ -1283,11 +1283,11 @@ async fn e2e_cluster_tds_substitui_no_sem_disco() {
     let root = TempDirGuard::new("raft_reposicao");
     let root_path = root.path();
     let identities = certificados_raft(&root_path, 4);
-    let (base, sockets) = (17600..=17688).find_map(|base| {
+    let (base, sockets) = (17760..=17788).find_map(|base| {
         let listeners = (base..base+12).map(|port| std::net::TcpListener::bind(("127.0.0.1", port)))
             .collect::<Result<Vec<_>, _>>().ok()?;
         Some((base, listeners))
-    }).expect("portas 176xx disponíveis");
+    }).expect("portas 17760–17799 disponíveis");
     let addr = |node: u16, offset: u16| SocketAddr::from(([127, 0, 0, 1], base + 3 * (node - 1) + offset));
     let peers: Vec<_> = (1..=3u16).map(|id| cassql_core::ClusterPeer {
         id: id.into(), raft_addr: addr(id, 0).to_string(), tds_addr: addr(id, 1).to_string(),
@@ -1358,6 +1358,12 @@ async fn e2e_cluster_tds_substitui_no_sem_disco() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }).await.unwrap();
+    for sql in ["CREATE DATABASE prova_reposicao", "USE prova_reposicao", "CREATE TABLE pais(id int)",
+        "ALTER TABLE pais ADD CONSTRAINT pk_pais PRIMARY KEY(id)", "INSERT pais VALUES(1)",
+        "CREATE TABLE filhas(id int PRIMARY KEY, pai int NOT NULL REFERENCES pais(id))",
+        "CREATE INDEX ix_pai ON filhas(pai DESC) INCLUDE (id)", "INSERT filhas VALUES(17,1),(42,1)", "USE master"] {
+        client.batch(sql).await.assert_no_errors(sql);
+    }
     let retired = (1..=3).find(|id| *id != leader).unwrap();
     nodes.remove(&retired).unwrap().kill().await.unwrap();
     let intent = serde_json::json!({"request": uuid::Uuid::new_v4(), "retired_id": retired, "new_id": 4,
@@ -1381,6 +1387,25 @@ async fn e2e_cluster_tds_substitui_no_sem_disco() {
     result.assert_no_errors("leitura autorizada no nó novo");
     assert_eq!(result.result_sets[0].rows, vec![vec!["17".to_owned()], vec!["42".to_owned()]]);
     assert_eq!(reader.batch("SELECT v FROM restrita").await.errors.first().map(|error| error.number), Some(229));
+    let mut promoted = login(addr(4, 2), "sa".into(), password.clone()).await.unwrap();
+    promoted.batch("USE prova_reposicao").await.assert_no_errors("banco de usuário no aprendiz");
+    let rows = promoted.batch("SELECT id,pai FROM filhas ORDER BY id").await;
+    rows.assert_no_errors("linhas replicadas no aprendiz");
+    assert_eq!(rows.last_rows(), [vec!["17".to_owned(), "1".to_owned()], vec!["42".to_owned(), "1".to_owned()]]);
+    let indexes = promoted.batch("SELECT name FROM sys.indexes WHERE object_id=OBJECT_ID('dbo.filhas') ORDER BY name").await;
+    indexes.assert_no_errors("catálogo de índices no aprendiz");
+    let names: std::collections::BTreeSet<_> = indexes.last_rows().iter().map(|row| row[0].as_str()).collect();
+    assert_eq!(names, ["ix_pai", "PK_filhas"].into_iter().collect());
+    let data = root_path.join("data-4");
+    let selector: serde_json::Value = serde_json::from_slice(&std::fs::read(data.join("engine-current.raft")).unwrap()).unwrap();
+    let generation = data.join(format!("engine-{}", selector["generation"].as_str().unwrap()));
+    let indexes: serde_json::Value = serde_json::from_slice(&std::fs::read(generation.join("indexes.json")).unwrap()).unwrap();
+    for name in ["PK_filhas", "ix_pai"] {
+        let (key, index) = indexes["indexes"].as_object().unwrap().iter().find(|(key, _)|
+            key.starts_with("prova_reposicao.dbo.filhas#") && key.ends_with(&format!("::{name}"))).unwrap();
+        assert_eq!(index["entry_count"].as_u64(), Some(2), "{key}");
+    }
+    drop(promoted);
     let repeated = client.batch(&sql).await;
     repeated.assert_no_errors("repetição do pedido confirmado");
     assert!(repeated.infos.iter().any(|info| info.message.contains("confirmada")));

@@ -610,6 +610,16 @@ mod tests {
 
     #[test]
     fn test_typed_colmetadata_and_row_all_types_and_nulls() {
+        let tiny = [ColumnSpec::new("cluster_type", SqlType::TinyInt, true)];
+        assert_eq!(&encode_typed_colmetadata(&tiny)[9..11], &[TYPE_INTN, 1]);
+        assert_eq!(encode_typed_row(&tiny, &[SqlValue::I8(2)]), [TOKEN_ROW, 1, 2]);
+        assert_eq!(encode_typed_row(&tiny, &[SqlValue::I8(u8::MAX as i8)]), [TOKEN_ROW, 1, u8::MAX]);
+        let numeric = [ColumnSpec::new("last_hardened_lsn", SqlType::Numeric { precision: 25, scale: 0 }, true)];
+        assert_eq!(&encode_typed_colmetadata(&numeric)[9..13], &[TYPE_NUMERICN, 13, 25, 0]);
+        assert_eq!(encode_typed_row(&numeric, &[SqlValue::Null]), [TOKEN_ROW, 0]);
+        let lsn = encode_typed_row(&numeric, &[SqlValue::Decimal { value: i128::from(u64::MAX), scale: 0 }]);
+        assert_eq!(lsn, [TOKEN_ROW, 13, 1, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0]);
+
         let guid = [
             0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E,
             0x0F, 0x10,

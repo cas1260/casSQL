@@ -33,6 +33,7 @@ pub const DEFAULT_COMPATIBILITY_LEVEL: u8 = 170;
 pub const LEGACY_COMPATIBILITY_LEVEL: u8 = 160;
 
 pub const CATALOG_FORMAT: u8 = 1;
+pub const RAFT_SQL_V3_CATALOG_FORMAT: u8 = 2;
 
 /// Abre `catalog.json` com o leitor posicionado no JSON, após o cabeçalho opcional.
 pub fn open_catalog_json(data_dir: &Path) -> CasResult<Option<(u8, BufReader<std::fs::File>)>> {
@@ -50,7 +51,7 @@ pub fn open_catalog_json(data_dir: &Path) -> CasResult<Option<(u8, BufReader<std
             return Err(error.into());
         }
     }
-    if !(1..=CATALOG_FORMAT).contains(&header[1]) {
+    if !(1..=RAFT_SQL_V3_CATALOG_FORMAT).contains(&header[1]) {
         return Err(CasError::Storage(
             "A pasta de dados foi gravada por uma versão mais nova do casSQL: abra-a com essa versão. Nada foi alterado; não restaure nem apague arquivos.".into(),
         ));

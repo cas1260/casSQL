@@ -1,4 +1,4 @@
-use cassql_sql_parser::{AssignOp, BrokerStmt, ConversationEnd, DeclareItem, ExecTarget, QueueActivation, ReceiveFilter, RelatedConversation, TableConstraint};
+use cassql_sql_parser::{AlterTableAction, AssignOp, BrokerStmt, ConversationEnd, DeclareItem, ExecTarget, QueueActivation, ReceiveFilter, ReferentialAction, RelatedConversation, TableConstraint};
 
 use super::*;
 
@@ -33,6 +33,123 @@ pub(super) fn ledger_procedure(stmt: &Statement) -> Option<LedgerProcedure> {
 pub(super) fn qualified_table(name: &ObjectName) -> bool {
     let [database, schema, object] = name.parts.as_slice() else { return false; };
     identifier(database) && table(&ObjectName { parts: vec![schema.clone(), object.clone()] })
+}
+
+pub(super) fn database_v3(stmt: &Statement, sql: &str) -> bool {
+    match stmt {
+        Statement::DropDatabase { names, .. } => matches!(names.as_slice(), [name] if identifier(name)),
+        Statement::AlterDatabase { name, query_store: None, .. } => identifier(name)
+            && cassql_sql_lexer::tokenize(sql).is_ok_and(|mut tokens| {
+                while matches!(tokens.last(), Some(Token::Eof | Token::Semicolon)) { tokens.pop(); }
+                let [Token::Alter, Token::Database, _, Token::Set, option, tail @ ..] = tokens.as_slice() else { return false; };
+                match (security_option(option).map(str::to_ascii_uppercase).as_deref(), tail) {
+                    (Some("READ_ONLY" | "READ_WRITE" | "ONLINE" | "OFFLINE"), []) => true,
+                    (Some("RECOVERY"), [model]) => security_option(model).is_some_and(|model|
+                        matches!(model.to_ascii_uppercase().as_str(), "FULL" | "SIMPLE" | "BULK_LOGGED")),
+                    (Some("COMPATIBILITY_LEVEL"), [Token::Eq, Token::Number(level)]) => level.parse::<i64>().is_ok(),
+                    _ => false,
+                }
+            }),
+        _ => false,
+    }
+}
+
+pub(super) fn login_v3(stmt: &Statement) -> bool {
+    matches!(stmt, Statement::CreateLogin { options, .. } | Statement::AlterLogin { options, .. }
+        if options.iter().any(|(key, value)| key.eq_ignore_ascii_case("DEFAULT_DATABASE") && !value.eq_ignore_ascii_case("master")))
+}
+
+pub(super) fn table_ddl_v3(stmt: &Statement) -> bool {
+    matches!(stmt, Statement::CreateTable { .. } | Statement::AlterTable { .. } | Statement::DropTable { .. }
+        | Statement::CreateIndex { .. } | Statement::DropIndex { .. })
+}
+
+pub(super) fn table_v3(stmt: &Statement, sql: &str) -> bool {
+    match stmt {
+        Statement::CreateTable { name, columns: definitions, constraints, ledger: None } => table(name)
+            && cassql_sql_lexer::tokenize(sql).is_ok_and(|tokens| !tokens.contains(&Token::With))
+            && !definitions.is_empty() && definitions.iter().all(column_v3) && constraints.iter().all(constraint_v3),
+        Statement::AlterTable { name, actions } => table(name) && !actions.is_empty() && actions.iter().all(|action| match action {
+            AlterTableAction::AddColumn { column, .. } => column_v3(column) && column.constraints.iter().all(|constraint|
+                matches!(constraint, ColumnConstraint::Null | ColumnConstraint::NotNull | ColumnConstraint::Default(_) | ColumnConstraint::Identity { .. })),
+            AlterTableAction::AddConstraint { constraint, validate } => *validate && constraint_v3(constraint),
+            AlterTableAction::AlterColumn { name, data_type, collation: None, .. } => identifier(name) && table_type(data_type),
+            AlterTableAction::DropColumn(names) | AlterTableAction::DropColumnIfExists(names)
+            | AlterTableAction::DropConstraint(names) | AlterTableAction::DropConstraintIfExists(names) => names.iter().all(|name| identifier(name)),
+            _ => false,
+        }),
+        Statement::CreateIndex { name, table: target, columns: keys, include, drop_existing: false, where_clause: None, .. } =>
+            table(target) && index_v3(name, keys.len(), keys.iter().map(|key| match &key.expr {
+                Expr::Identifier(name) => Some(name.as_str()), _ => None,
+            }), include)
+            && cassql_sql_lexer::tokenize(sql).is_ok_and(|tokens| !tokens.contains(&Token::With)),
+        Statement::DropIndex { name, table: Some(target), .. } => table(target) && identifier(name)
+            && cassql_sql_lexer::tokenize(sql).is_ok_and(|tokens| !tokens.contains(&Token::With)),
+        _ => false,
+    }
+}
+
+pub(super) fn index_v3<'a>(name: &str, count: usize, mut keys: impl Iterator<Item = Option<&'a str>>, include: &[String]) -> bool {
+    identifier(name) && (1..=32).contains(&count) && keys.all(|key| key.is_some_and(identifier))
+        && include.iter().all(|name| identifier(name))
+}
+
+fn table_type(ty: &DataType) -> bool {
+    matches!(ty, DataType::Int | DataType::BigInt | DataType::SmallInt | DataType::TinyInt | DataType::Bit
+        | DataType::Decimal(..) | DataType::Numeric(..) | DataType::Money | DataType::SmallMoney
+        | DataType::Real | DataType::Float(None | Some(1..=53))
+        | DataType::Char(_) | DataType::NChar(_) | DataType::Varchar(_) | DataType::NVarchar(_)
+        | DataType::Binary(_) | DataType::VarBinary(_) | DataType::Date | DataType::Time(_) | DataType::DateTime
+        | DataType::DateTime2(_) | DataType::SmallDateTime | DataType::DateTimeOffset(_) | DataType::UniqueIdentifier)
+}
+
+pub(super) fn column_v3(column: &cassql_sql_parser::ColumnDef) -> bool {
+    fn allowed(constraint: &ColumnConstraint) -> bool {
+        match constraint {
+            ColumnConstraint::Null | ColumnConstraint::NotNull | ColumnConstraint::PrimaryKey { .. } | ColumnConstraint::Unique { .. }
+            | ColumnConstraint::Identity { .. } => true,
+            ColumnConstraint::Default(value) => constant(value, &HashSet::new()),
+            ColumnConstraint::Check(value) => check_expr(value),
+            ColumnConstraint::ForeignKey { ref_table, ref_columns, on_delete, on_update } =>
+                fk(ref_table, ref_columns, *on_delete, *on_update),
+            ColumnConstraint::Named { name, constraint } => identifier(name) && allowed(constraint),
+            ColumnConstraint::Collate(_) => false,
+        }
+    }
+    identifier(&column.name) && column.computed.is_none() && column.generated.is_none()
+        && column.data_type.as_ref().is_some_and(table_type) && column.constraints.iter().all(allowed)
+}
+
+pub(super) fn constraint_v3(constraint: &TableConstraint) -> bool {
+    match constraint {
+        TableConstraint::PrimaryKey { name, columns, .. } | TableConstraint::Unique { name, columns, .. } =>
+            name.as_deref().is_none_or(identifier) && !columns.is_empty() && columns.len() <= 32
+            && columns.iter().all(|column| matches!(&column.expr, Expr::Identifier(name) if identifier(name))),
+        TableConstraint::Default { name, expr, for_column } => name.as_deref().is_none_or(identifier)
+            && identifier(for_column) && constant(expr, &HashSet::new()),
+        TableConstraint::Check { name, expr } => name.as_deref().is_none_or(identifier) && check_expr(expr),
+        TableConstraint::ForeignKey { name, columns, ref_table, ref_columns, on_delete, on_update } =>
+            name.as_deref().is_none_or(identifier) && !columns.is_empty() && columns.iter().all(|name| identifier(name))
+            && fk(ref_table, ref_columns, *on_delete, *on_update),
+    }
+}
+
+fn fk(target: &ObjectName, columns: &[String], delete: Option<ReferentialAction>, update: Option<ReferentialAction>) -> bool {
+    table(target) && columns.iter().all(|name| identifier(name))
+        && [delete, update].into_iter().flatten().all(|action| action == ReferentialAction::NoAction)
+}
+
+fn check_expr(value: &Expr) -> bool {
+    match value {
+        Expr::Literal(_) => true,
+        Expr::Identifier(name) => identifier(name),
+        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } => check_expr(expr),
+        Expr::Binary { left, right, .. } | Expr::IsDistinctFrom { left, right, .. } => check_expr(left) && check_expr(right),
+        Expr::InList { expr, list, .. } => check_expr(expr) && list.iter().all(check_expr),
+        Expr::Between { expr, low, high, .. } => check_expr(expr) && check_expr(low) && check_expr(high),
+        Expr::Like { expr, pattern, escape, .. } => check_expr(expr) && check_expr(pattern) && escape.as_deref().is_none_or(check_expr),
+        _ => false,
+    }
 }
 
 fn qualified_query(stmt: &Statement) -> bool {

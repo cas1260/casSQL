@@ -583,7 +583,7 @@ impl BTreeIndex {
         self.root.for_each(f);
     }
 
-    pub(crate) fn try_for_each(&self, mut f: impl FnMut(&[u8], RowId) -> CasResult<()>) -> CasResult<()> {
+    pub fn try_for_each(&self, mut f: impl FnMut(&[u8], RowId) -> CasResult<()>) -> CasResult<()> {
         self.root.try_for_each(None, None, &mut f)
     }
 

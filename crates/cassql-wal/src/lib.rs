@@ -95,6 +95,13 @@ fn write_frame(writer: &mut impl Write, bytes: &[u8]) -> std::io::Result<()> {
     writer.write_all(bytes)
 }
 
+/// WAL mínimo de uma imagem cujo checkpoint já inclui todas as transações confirmadas.
+pub fn checkpoint_image() -> CasResult<Vec<u8>> {
+    let mut bytes = Vec::new();
+    write_frame(&mut bytes, &serde_json::to_vec(&WalRecord { lsn: 1, txn_id: 0, rtype: WalRecordType::Checkpoint })?)?;
+    Ok(bytes)
+}
+
 pub struct WalManager {
     path: PathBuf,
     next_lsn: u64,

@@ -232,9 +232,10 @@ fn exec_statement_with_collation(
                         let mut data_type = data_type;
                         let alias_dt;
                         if let cassql_sql_parser::DataType::Custom(o) = data_type {
+                            let builtin_sysname = cassql_core::det::is_local_query() && o.parts.len() == 1 && o.name().eq_ignore_ascii_case("sysname");
                             let found = {
                                 let cat = engine.catalog.lock().unwrap();
-                                cat.find_user_type(&session.current_db, o.schema(), o.name()).cloned()
+                                if builtin_sysname { None } else { cat.find_user_type(&session.current_db, o.schema(), o.name()).cloned() }
                             };
                             if let Some(ut) = found {
                                 if let Some(ty) = ut.clr_type() {
@@ -649,7 +650,8 @@ fn exec_statement_with_collation(
             Ok(FlowControl::Normal)
         }
         Statement::DropDatabase { names, .. } => {
-            for n in names {
+            // Sessões e SPIDs são locais. O aplicador confere as transações replicadas.
+            for n in names.iter().filter(|_| !cassql_core::det::is_raft_sql_v3()) {
                 wait_killed_sessions(engine, n);
                 if db_in_use_by_others(engine, session, n) {
                     return Err(CasError::Sql {
@@ -1921,6 +1923,16 @@ fn exec_exec_stmt(
                 return Ok(());
             }
             let dyn_sql = sql_val.to_string_repr();
+            if cassql_core::det::is_local_query() {
+                // O chamador Raft já conferiu o literal. Evite o encerramento de lote de SQL dinâmico,
+                // que pode tentar desfazer uma transação do motor.
+                let statements = parse_sql(&dyn_sql)?;
+                let [statement @ Statement::Query(_)] = statements.as_slice() else {
+                    return Err(CasError::Sql { number: 40510, message: "SQL dinâmico fora do subconjunto de leitura Raft.".into() });
+                };
+                exec_single_statement(engine, session, statement, None, out)?;
+                return Ok(());
+            }
             // SEC: SQL dinamico dentro de procedure quebra a cadeia de propriedade
             let db = session.current_db.clone();
             let set_scope = session.set_scope_save(); // RT2
@@ -3323,6 +3335,53 @@ pub fn execute_raft_statement(engine: &Engine, session: &mut SessionState, stmt:
     Ok(result)
 }
 
+pub fn execute_raft_read(engine: &Engine, session: &mut SessionState, batch: &[Statement]) -> CasResult<ExecResult> {
+    if let Some(name) = crate::find_dup_declare(batch, &mut Default::default()) {
+        return Err(CasError::Sql { number: 134, message: format!("Variável '{name}' declarada mais de uma vez no lote.") });
+    }
+    session.partial_out = None;
+    session.results = 0;
+    cassql_types::datetime::set_session_dateformat(&session.date_format);
+    let mut out = ExecResult::default();
+    for (position, stmt) in batch.iter().enumerate() {
+        let executed = (|| {
+            crate::ensure_not_interrupted(engine, session)?;
+            match stmt {
+                Statement::Use { database } if session.current_txn.is_none() => {
+                    let canonical = use_raft_database(engine, session, database)?;
+                    engine.diag.update_session_database(i32::from(session.session_id), &canonical);
+                    session.current_db = canonical.clone();
+                    out.db_changed_to = Some(canonical);
+                }
+                Statement::Use { .. } => {
+                    return Err(CasError::Sql { number: 40510, message: "Opção de sessão incompatível com transação Raft aberta.".into() });
+                }
+                Statement::SetOption(SetOption::OnOff { option, .. }) if session.current_txn.is_some() && option.eq_ignore_ascii_case("XACT_ABORT") => {
+                    return Err(CasError::Sql { number: 40510, message: "SET XACT_ABORT é incompatível com transação Raft aberta.".into() });
+                }
+                Statement::SetOption(SetOption::TransactionIsolationLevel(_)) => {}
+                _ => {
+                    authorize_raft_database(engine, session, &session.current_db)?;
+                    exec_single_statement(engine, session, stmt, None, &mut out)?;
+                }
+            }
+            crate::ensure_not_interrupted(engine, session)
+        })();
+        if let Err(error) = executed {
+            session.last_error = crate::classify_error(&error).0;
+            if position + 1 < batch.len() && !matches!(error, CasError::Sql { number: 976, .. }) && crate::statement_error_continues(session, &error) {
+                crate::record_stmt_error(session, &mut out, &error, false);
+            } else {
+                session.partial_out = Some(out);
+                return Err(error);
+            }
+        } else {
+            session.last_error = 0;
+        }
+    }
+    Ok(out)
+}
+
 /// Restringe DML Raft a tabelas base, sem lógica implícita fora do subconjunto.
 pub fn validate_raft_dml(engine: &Engine, stmt: &Statement) -> CasResult<()> {
     validate_raft_dml_in_database(engine, stmt, "master")
@@ -3334,6 +3393,18 @@ pub fn use_raft_database(engine: &Engine, session: &mut SessionState, database: 
     crate::check_database_open(engine, session, database, false)?;
     engine.catalog.lock().unwrap().get_database(database).map(|db| db.name.clone())
         .ok_or_else(|| CasError::Sql { number: 911, message: "Banco Raft não encontrado.".into() })
+}
+
+pub fn authorize_raft_database(engine: &Engine, session: &SessionState, database: &str) -> CasResult<()> {
+    crate::check_database_open(engine, session, database, false)?;
+    if !engine.catalog.lock().unwrap().database_exists(database) {
+        return Err(CasError::Sql { number: 911, message: "Banco Raft não encontrado.".into() });
+    }
+    engine.auth.check_db_access(&crate::sec::caller(engine, session), database)
+}
+
+pub fn authorize_raft_database_ddl(engine: &Engine, session: &SessionState, stmt: &Statement) -> CasResult<()> {
+    crate::sec::check_stmt(engine, session, stmt)
 }
 
 pub fn validate_raft_dml_in_database(engine: &Engine, stmt: &Statement, database: &str) -> CasResult<()> {
@@ -3350,6 +3421,18 @@ pub fn validate_raft_dml_in_database(engine: &Engine, stmt: &Statement, database
     };
     if meta.queue.is_some() || meta.internal {
         return Err(CasError::Sql { number: 40510, message: "DML direto em armazenamento interno do Raft não é permitido.".into() });
+    }
+    if cassql_core::det::is_raft_sql_v3() && meta.ledger.is_none() {
+        if meta.partition_map.is_some() || !cat.list_triggers_for_table(database, "dbo", name).is_empty()
+            || meta.columns.iter().any(|column| column.computed_expr.is_some() || column.user_type.is_some() || column.clr_type.is_some()
+                || !matches!(parse_sql_type_str(&column.type_name), SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::BigInt | SqlType::Bit
+                    | SqlType::Decimal { .. } | SqlType::Numeric { .. } | SqlType::Money | SqlType::SmallMoney | SqlType::Float { .. } | SqlType::Real | SqlType::Char { .. } | SqlType::VarChar { .. }
+                    | SqlType::NChar { .. } | SqlType::NVarChar { .. } | SqlType::Binary { .. } | SqlType::VarBinary { .. }
+                    | SqlType::Date | SqlType::Time { .. } | SqlType::DateTime | SqlType::DateTime2 { .. } | SqlType::SmallDateTime
+                    | SqlType::DateTimeOffset { .. } | SqlType::UniqueIdentifier)) {
+            return Err(CasError::Sql { number: 40510, message: "Tabela fora do subconjunto DML Raft V3.".into() });
+        }
+        return Ok(());
     }
     let ledger = cassql_core::det::is_raft_sql_v2() && meta.ledger.is_some();
     let type_allowed = |column: &cassql_catalog::ColumnMeta| matches!(parse_sql_type_str(&column.type_name),

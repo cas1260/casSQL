@@ -16,12 +16,13 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::disk::{covers, invalid, read_metadata, replace_file, write_metadata, DirectoryLock, LogStore};
-use crate::{storage_error, Applier, Entry, LeaderEpoch, LogId, Payload, RecordedReplacement, Types};
+use crate::{storage_error, Applier, Entry, LeaderEpoch, LogId, Payload, RecordedReplacement, SnapshotCapture, Types};
 
 const STATE_AAD: &[u8] = b"casSQL raft applied state v1";
 pub(crate) const STATE_FILE: &str = "state.raft";
 pub(crate) const SNAPSHOT_CHUNK: usize = 256 * 1024;
-pub(crate) const MAX_SNAPSHOT_BYTES: u64 = 1024 * 1024 * 1024;
+pub(crate) const LEGACY_SNAPSHOT_BYTES: u64 = 1 << 30;
+pub const MAX_SNAPSHOT_BYTES: u64 = 1 << 40;
 
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct SnapshotManifest {
@@ -29,6 +30,8 @@ pub(crate) struct SnapshotManifest {
     pub(crate) len: u64,
     pub(crate) digest: [u8; 32],
     pub(crate) format: u8,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) sql_v3: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) replacements: Vec<RecordedReplacement>,
     #[serde(default, skip_serializing_if = "ShardRecords::is_empty")]
@@ -79,6 +82,35 @@ impl SnapshotFile {
         Ok(Self { file, path, temporary: true, manifest: None, prepared: None, receipt_slot: None })
     }
 
+    pub(crate) fn resume(dir: &Path, identity: [u8; 32], len: u64, check_space: impl FnOnce(u64) -> io::Result<()>) -> io::Result<(Self, u64)> {
+        let name = format!("snapshot-{}.part", identity.iter().map(|byte| format!("{byte:02x}")).collect::<String>());
+        let path = dir.join(&name);
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let other = entry.file_name();
+            let obsolete = other != *name && other.to_str().and_then(|name| name.strip_prefix("snapshot-")?.strip_suffix(".part"))
+                .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()));
+            if obsolete && entry.file_type()?.is_file() { std::fs::remove_file(entry.path())?; }
+        }
+        let received = match path.symlink_metadata() {
+            Ok(meta) if meta.is_file() => meta.len(),
+            Ok(_) => return Err(invalid("arquivo de retomada Raft inválido")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+            Err(error) => return Err(error),
+        };
+        let offset = if received == len { len } else if received < len { received - received % SNAPSHOT_CHUNK as u64 } else { 0 };
+        check_space(offset)?;
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let file = opts.open(&path)?;
+        if received != offset { file.set_len(offset)?; }
+        Ok((Self { file, path, temporary: false, manifest: None, prepared: None, receipt_slot: None }, offset))
+    }
+
+    pub(crate) fn discard_on_drop(&mut self) { self.temporary = true; }
+
     fn open(dir: &Path, published: &PublishedSnapshot) -> io::Result<Self> {
         let path = snapshot_path(dir, published.generation);
         Ok(Self { file: File::open(&path)?, path, temporary: false, manifest: Some(published.manifest.clone()), prepared: None, receipt_slot: None })
@@ -96,6 +128,10 @@ impl SnapshotFile {
     fn publish(&mut self, dir: &Path, manifest: SnapshotManifest) -> io::Result<PublishedSnapshot> {
         let generation = Uuid::new_v4();
         self.file.sync_all()?;
+        self.publish_synced(dir, manifest, generation)
+    }
+
+    fn publish_synced(&mut self, dir: &Path, manifest: SnapshotManifest, generation: Uuid) -> io::Result<PublishedSnapshot> {
         replace_file(&self.path, &snapshot_path(dir, generation))?;
         self.temporary = false;
         Ok(PublishedSnapshot { generation, manifest })
@@ -112,6 +148,29 @@ impl Drop for SnapshotFile {
 
 fn snapshot_path(dir: &Path, generation: Uuid) -> PathBuf {
     dir.join(format!("snapshot-{generation}.raft"))
+}
+
+fn remove_capture_stages(dir: &Path) -> io::Result<()> {
+    // O estado só referencia snapshot-<uuid>.raft. .stage nunca é selecionado, e .part permite retomada.
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let is_stage = name.to_str().and_then(|name| name.strip_prefix("snapshot-")?.strip_suffix(".stage"))
+            .is_some_and(|name| Uuid::parse_str(name).is_ok_and(|uuid| uuid.to_string() == name));
+        if !is_stage { continue; }
+        let path = entry.path();
+        let meta = path.symlink_metadata()?;
+        if !meta.is_file() { continue; }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 { continue; }
+        }
+        if let Err(error) = std::fs::remove_file(&path) {
+            tracing::warn!(%error, "Imagem temporária da captura Raft ainda retida");
+        }
+    }
+    Ok(())
 }
 
 fn hash(file: &mut File, len: u64) -> io::Result<[u8; 32]> {
@@ -136,7 +195,7 @@ struct BoundedSnapshotWriter<'a> {
 
 impl Write for BoundedSnapshotWriter<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() as u64 > self.remaining { return Err(invalid("snapshot Raft excede 1 GiB")); }
+        if bytes.len() as u64 > self.remaining { return Err(invalid("snapshot Raft excede 1 TiB")); }
         let written = self.file.write(bytes)?;
         self.remaining -= written as u64;
         Ok(written)
@@ -309,6 +368,7 @@ impl StateMachine {
                 return Err(invalid("snapshot não corresponde aos membros fixos do Raft"));
             }
             let logs = LogStore::open_for_recovery(directory.clone(), cipher.clone(), applied)?;
+            remove_capture_stages(&directory.path)?;
             // Revalida o sufixo antes de criar o candidato; nunca abre o heap original.
             let mut restored_membership = manifest.meta.last_membership.clone();
             let mut replacements = manifest.replacements.clone();
@@ -355,6 +415,7 @@ impl StateMachine {
                     match &entry.payload {
                         EntryPayload::Normal(Payload::Sql(payload)) => candidate.apply(index, epoch, Some(payload)),
                         EntryPayload::Normal(Payload::SqlV2 { sql_v2 }) => candidate.apply_sql_v2(index, epoch, sql_v2)?,
+                        EntryPayload::Normal(Payload::SqlV3 { sql_v3 }) => candidate.apply_sql_v3(index, epoch, sql_v3)?,
                         _ => candidate.apply(index, epoch, None),
                     }
                     match entry.payload {
@@ -405,6 +466,24 @@ impl StateMachine {
         write_metadata(&directory.path.join(STATE_FILE), cipher, STATE_AAD, &Progress::default())
     }
 
+    pub(crate) fn seed(directory: &DirectoryLock, cipher: &Aes256GcmCipher, applier: &dyn Applier,
+        vote: crate::Vote, members: std::collections::BTreeMap<u64, openraft::BasicNode>,
+    ) -> io::Result<LogId> {
+        use openraft::vote::RaftLeaderId;
+        let boundary = LogId::new(vote.leader_id().to_committed(), 0);
+        let membership = openraft::Membership::new(vec![members.keys().copied().collect()], members).map_err(io::Error::other)?;
+        let mut progress = Progress { last_applied: Some(boundary), membership: StoredMembershipOf::<Types>::new(Some(boundary), membership),
+            ..Default::default() };
+        let mut image = SnapshotFile::stage(&directory.path)?;
+        if !applier.capture_snapshot(&mut BoundedSnapshotWriter { file: &mut image.file, remaining: MAX_SNAPSHOT_BYTES })? {
+            return Err(snapshot_unsupported());
+        }
+        let manifest = Self::image_manifest(&progress, &mut image, applier.sql_v3_enabled())?;
+        let published = image.publish(&directory.path, manifest)?;
+        Self::persist_snapshot(directory, cipher, &mut progress, published)?;
+        Ok(boundary)
+    }
+
     pub(crate) fn open(
         directory: Arc<DirectoryLock>,
         cipher: Arc<Aes256GcmCipher>,
@@ -427,6 +506,7 @@ impl StateMachine {
             let leader = last.committed_leader_id();
             (last.index, LeaderEpoch { term: leader.term, node_id: leader.node_id })
         })).map_err(storage_error)?;
+        remove_capture_stages(&directory.path).map_err(storage_error)?;
         Ok(Self { directory, cipher, applier, progress, snapshot_publication_failed: false })
     }
 
@@ -438,12 +518,19 @@ impl StateMachine {
     }
 
     pub(crate) fn verified_snapshot_boundary(directory: &DirectoryLock, cipher: &Aes256GcmCipher) -> io::Result<Option<LogId>> {
-        let _snapshot = directory.snapshots.lock().map_err(|_| io::Error::other("snapshot Raft indisponível"))?;
+        let mut verified = directory.snapshots.lock().map_err(|_| io::Error::other("snapshot Raft indisponível"))?;
         let path = &directory.path;
         let progress: Progress = read_metadata(&path.join(STATE_FILE), cipher, STATE_AAD)?;
         // A escrita pode coincidir com apply de uma entrada posterior. A imagem selecionada
         // é imutável e já durável; o marcador de aplicação não invalida esse prefixo.
-        progress.snapshot.map(|snapshot| SnapshotFile::open(path, &snapshot)?.verify()?.validate()).transpose()
+        let Some(snapshot) = progress.snapshot else { return Ok(None); };
+        let mut image = SnapshotFile::open(path, &snapshot)?;
+        if *verified == Some(snapshot.generation) && image.file.metadata()?.len() == snapshot.manifest.len {
+            return snapshot.manifest.validate().map(Some);
+        }
+        let boundary = image.verify()?.validate()?;
+        *verified = Some(snapshot.generation);
+        Ok(Some(boundary))
     }
 
     pub(crate) fn verify_installed_snapshot(directory: &DirectoryLock, cipher: &Aes256GcmCipher, applied: LogId) -> io::Result<()> {
@@ -504,10 +591,24 @@ impl StateMachine {
     }
 
     fn persist_snapshot(directory: &DirectoryLock, cipher: &Aes256GcmCipher, progress: &mut Progress, snapshot: PublishedSnapshot) -> io::Result<()> {
-        let _snapshot = directory.snapshots.lock().map_err(|_| io::Error::other("snapshot Raft indisponível"))?;
+        let mut verified = directory.snapshots.lock().map_err(|_| io::Error::other("snapshot Raft indisponível"))?;
+        Self::refresh_image(directory, cipher, progress, *verified)?;
+        Self::persist_snapshot_locked(directory, cipher, progress, snapshot, &mut verified)
+    }
+
+    fn persist_snapshot_locked(directory: &DirectoryLock, cipher: &Aes256GcmCipher, progress: &mut Progress,
+        snapshot: PublishedSnapshot, verified: &mut Option<Uuid>,
+    ) -> io::Result<()> {
         let dir = &directory.path;
+        let generation = snapshot.generation;
         let retired = progress.snapshot.replace(snapshot);
-        write_metadata(&dir.join(STATE_FILE), cipher, STATE_AAD, progress)?;
+        let result = write_metadata(&dir.join(STATE_FILE), cipher, STATE_AAD, progress);
+        if result.is_err() {
+            // A troca pode ter ficado visível antes de o fsync falhar. O apply deve reler o seletor.
+            *verified = Some(generation);
+            return result;
+        }
+        *verified = Some(generation);
         if let Some(retired) = retired {
             if let Err(error) = std::fs::remove_file(snapshot_path(dir, retired.generation)) {
                 tracing::warn!(%error, "imagem Raft anterior ainda retida");
@@ -516,53 +617,98 @@ impl StateMachine {
         Ok(())
     }
 
+    fn write_progress(directory: &DirectoryLock, cipher: &Aes256GcmCipher, progress: &mut Progress) -> io::Result<()> {
+        let verified = directory.snapshots.lock().map_err(|_| io::Error::other("snapshot Raft indisponível"))?;
+        // O builder pode ter publicado entre duas entradas ou durante a execução SQL.
+        Self::refresh_image(directory, cipher, progress, *verified)?;
+        write_metadata(&directory.path.join(STATE_FILE), cipher, STATE_AAD, progress)
+    }
+
+    fn refresh_image(directory: &DirectoryLock, cipher: &Aes256GcmCipher, progress: &mut Progress, verified: Option<Uuid>) -> io::Result<()> {
+        if verified.is_some() && progress.snapshot.as_ref().map(|image| image.generation) != verified {
+            progress.snapshot = read_metadata::<Progress>(&directory.path.join(STATE_FILE), cipher, STATE_AAD)?.snapshot;
+        }
+        Ok(())
+    }
+
     async fn capture(&mut self) -> io::Result<Option<SnapshotBuilder>> {
-        if !self.applier.snapshots_enabled() || self.progress.last_applied.is_none() || self.progress.membership.log_id().is_none()
-            || self.progress.snapshot.as_ref().is_some_and(|snapshot| snapshot.manifest.meta.last_log_id == self.progress.last_applied)
-        {
+        if !self.applier.snapshots_enabled() || self.progress.last_applied.is_none() || self.progress.membership.log_id().is_none() {
             return Ok(None);
         }
         let directory = self.directory.clone();
         let cipher = self.cipher.clone();
         let applier = self.applier.clone();
         let mut progress = self.progress.clone();
-        let discard_recovery = progress.recovery.is_some();
+        if progress.recovery.take().is_some() {
+            let (directory, cipher, mut cleared) = (directory.clone(), cipher.clone(), progress.clone());
+            self.progress = tokio::task::spawn_blocking(move || {
+                Self::write_progress(&directory, &cipher, &mut cleared).map(|()| cleared)
+            }).await.map_err(io::Error::other)??;
+        }
         let captured = tokio::task::spawn_blocking(move || -> io::Result<_> {
             let dir = &directory.path;
-            if progress.recovery.take().is_some() {
-                // O checkpoint do motor pode gravar WAL/catálogo mesmo sem novo apply.
-                write_metadata(&dir.join(STATE_FILE), &cipher, STATE_AAD, &progress)?;
+            {
+                let verified = directory.snapshots.lock().map_err(|_| io::Error::other("snapshot Raft indisponível"))?;
+                Self::refresh_image(&directory, &cipher, &mut progress, *verified)?;
+                if progress.snapshot.as_ref().is_some_and(|snapshot| snapshot.manifest.meta.last_log_id == progress.last_applied) {
+                    return Ok(None);
+                }
             }
+            let capture = applier.begin_snapshot()?;
+            if matches!(capture, SnapshotCapture::Deferred) { return Ok(None); }
+            let sql_v3 = applier.sql_v3_enabled();
             let mut image = SnapshotFile::stage(dir)?;
+            if let SnapshotCapture::Background(write) = capture {
+                return Ok(Some(SnapshotBuilder::Background(Box::new(BackgroundCapture { directory, cipher, progress, image, write, force: false, sql_v3 }))));
+            }
             if !applier.capture_snapshot(&mut BoundedSnapshotWriter { file: &mut image.file, remaining: MAX_SNAPSHOT_BYTES })? {
                 return Ok(None);
             }
-            let len = image.file.metadata()?.len();
-            let manifest = SnapshotManifest {
-                meta: SnapshotMeta { last_log_id: progress.last_applied, last_membership: progress.membership.clone() },
-                len, digest: hash(&mut image.file, len)?, format: 1,
-                replacements: progress.replacements.clone(),
-                shard_records: progress.shard_records.clone(),
-            };
-            manifest.validate()?;
-            let published = image.publish(dir, manifest)?;
-            let snapshot = SnapshotFile::open(dir, &published)?;
-            let persisted = Self::persist_snapshot(&directory, &cipher, &mut progress, published);
-            // Após a tentativa de trocar o seletor, não voltar a gravar progresso com a
-            // geração anterior: a troca pode ter sido visível antes de um erro de sync.
-            Ok(Some((progress, persisted.map(|()| snapshot))))
+            let manifest = Self::seal_capture(&progress, &mut image, sql_v3)?;
+            let mut publishing_state = false;
+            match Self::finish_capture(&directory, &cipher, manifest, &mut image, &mut publishing_state) {
+                Err(error) if !publishing_state => Err(error),
+                result => Ok(Some(SnapshotBuilder::Ready(result.map(Box::new)))),
+            }
         }).await.map_err(io::Error::other)?;
-        if discard_recovery {
-            self.progress.recovery = None;
-        }
-        let captured = captured?;
-        let Some((progress, snapshot)) = captured else { return Ok(None); };
-        if snapshot.is_ok() {
-            self.progress = progress;
-        } else {
+        if matches!(captured, Ok(Some(SnapshotBuilder::Ready(Err(_))))) {
             self.snapshot_publication_failed = true;
         }
-        Ok(Some(SnapshotBuilder(snapshot)))
+        captured
+    }
+
+    fn image_manifest(progress: &Progress, image: &mut SnapshotFile, sql_v3: bool) -> io::Result<SnapshotManifest> {
+        let len = image.file.metadata()?.len();
+        let manifest = SnapshotManifest {
+            meta: SnapshotMeta { last_log_id: progress.last_applied, last_membership: progress.membership.clone() },
+            len, digest: hash(&mut image.file, len)?, format: 1, sql_v3,
+            replacements: progress.replacements.clone(),
+            shard_records: progress.shard_records.clone(),
+        };
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    fn seal_capture(boundary: &Progress, image: &mut SnapshotFile, sql_v3: bool) -> io::Result<SnapshotManifest> {
+        let manifest = Self::image_manifest(boundary, image, sql_v3)?;
+        image.file.sync_all()?;
+        Ok(manifest)
+    }
+
+    fn finish_capture(directory: &DirectoryLock, cipher: &Aes256GcmCipher, manifest: SnapshotManifest, image: &mut SnapshotFile,
+        publishing_state: &mut bool,
+    ) -> io::Result<SnapshotFile> {
+        let mut verified = directory.snapshots.lock().map_err(|_| io::Error::other("snapshot Raft indisponível"))?;
+        let mut current: Progress = read_metadata(&directory.path.join(STATE_FILE), cipher, STATE_AAD)?;
+        // Uma instalação concorrente pode ter avançado a fronteira durante a captura.
+        if let Some(newer) = current.snapshot.as_ref().filter(|snapshot| snapshot.manifest.meta.last_log_id >= manifest.meta.last_log_id) {
+            return SnapshotFile::open(&directory.path, newer);
+        }
+        let published = image.publish_synced(&directory.path, manifest, Uuid::new_v4())?;
+        let snapshot = SnapshotFile::open(&directory.path, &published)?;
+        *publishing_state = true;
+        Self::persist_snapshot_locked(directory, cipher, &mut current, published, &mut verified)?;
+        Ok(snapshot)
     }
 
     async fn apply_entry(&mut self, entry: Entry) -> io::Result<()> {
@@ -577,15 +723,15 @@ impl StateMachine {
         let applier = self.applier.clone();
         let mut next = self.progress.clone();
         self.progress = tokio::task::spawn_blocking(move || {
-            let path = directory.path.join(STATE_FILE);
             let leader = entry.log_id.committed_leader_id();
             let epoch = LeaderEpoch { term: leader.term, node_id: leader.node_id };
             next.recovery = None;
             next.applying = Some(index);
-            write_metadata(&path, &cipher, STATE_AAD, &next)?;
+            Self::write_progress(&directory, &cipher, &mut next)?;
             match entry.payload {
                 EntryPayload::Normal(Payload::Sql(payload)) => applier.apply_committed(index, epoch, Some(&payload)),
                 EntryPayload::Normal(Payload::SqlV2 { sql_v2 }) => applier.apply_sql_v2(index, epoch, &sql_v2),
+                EntryPayload::Normal(Payload::SqlV3 { sql_v3 }) => applier.apply_sql_v3(index, epoch, &sql_v3),
                 EntryPayload::Normal(Payload::ReplaceNode(record)) => {
                     applier.apply_committed(index, epoch, None);
                     if applier.authorize_replacement(&record.operator) {
@@ -605,7 +751,7 @@ impl StateMachine {
             }
             next.applying = None;
             next.last_applied = Some(entry.log_id);
-            write_metadata(&path, &cipher, STATE_AAD, &next)?;
+            Self::write_progress(&directory, &cipher, &mut next)?;
             Ok::<_, io::Error>(next)
         }).await.map_err(|_| io::Error::other("aplicação Raft interrompida"))??;
         Ok(())
@@ -634,8 +780,12 @@ impl RaftStateMachine<Types> for StateMachine {
     }
 
     async fn try_create_snapshot_builder(&mut self, force: bool) -> Option<Self::SnapshotBuilder> {
-        if let Err(error) = self.ensure_snapshot_publication() { return Some(SnapshotBuilder(Err(error))); }
+        if let Err(error) = self.ensure_snapshot_publication() { return Some(SnapshotBuilder::Ready(Err(error))); }
         match self.capture().await {
+            Ok(Some(SnapshotBuilder::Background(mut capture))) => {
+                capture.force = force;
+                Some(SnapshotBuilder::Background(capture))
+            }
             Ok(Some(builder)) => Some(builder),
             Ok(None) if force => Some(self.get_snapshot_builder().await),
             Ok(None) => None,
@@ -647,9 +797,8 @@ impl RaftStateMachine<Types> for StateMachine {
     }
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
-        SnapshotBuilder(self.ensure_snapshot_publication().and_then(|()| {
-            self.progress.snapshot.as_ref().ok_or_else(snapshot_unsupported)
-                .and_then(|published| SnapshotFile::open(&self.directory.path, published))
+        SnapshotBuilder::Ready(self.get_current_snapshot().await.and_then(|snapshot| {
+            snapshot.map(|snapshot| Box::new(snapshot.snapshot)).ok_or_else(snapshot_unsupported)
         }))
     }
 
@@ -676,7 +825,7 @@ impl RaftStateMachine<Types> for StateMachine {
             // Sem marca de aplicação: o motor novo fica em outra pasta e entra por uma troca só. Até `persist_snapshot`, valem o
             // estado, a imagem e o log anteriores, e depois de uma queda a recuperação refaz o motor inteiro por eles.
             progress.recovery = None;
-            write_metadata(&dir.join(STATE_FILE), &cipher, STATE_AAD, &progress)?;
+            Self::write_progress(&directory, &cipher, &mut progress)?;
             let leader = last.committed_leader_id();
             let epoch = LeaderEpoch { term: leader.term, node_id: leader.node_id };
             if let Some(prepared) = snapshot.prepared.as_mut() {
@@ -700,22 +849,69 @@ impl RaftStateMachine<Types> for StateMachine {
 
     async fn get_current_snapshot(&mut self) -> io::Result<Option<SnapshotOf<Types, SnapshotFile>>> {
         self.ensure_snapshot_publication()?;
-        self.progress.snapshot.as_ref().map(|published| {
-            let snapshot = SnapshotFile::open(&self.directory.path, published)?;
-            Ok(Snapshot { meta: published.manifest.meta.clone(), snapshot })
-        }).transpose()
+        let (directory, cipher) = (self.directory.clone(), self.cipher.clone());
+        tokio::task::spawn_blocking(move || {
+            let _snapshot = directory.snapshots.lock().map_err(|_| io::Error::other("snapshot Raft indisponível"))?;
+            let progress: Progress = read_metadata(&directory.path.join(STATE_FILE), &cipher, STATE_AAD)?;
+            progress.snapshot.map(|published| {
+                let snapshot = SnapshotFile::open(&directory.path, &published)?;
+                Ok(Snapshot { meta: published.manifest.meta, snapshot })
+            }).transpose()
+        }).await.map_err(io::Error::other)?
     }
 }
 
-pub(crate) struct SnapshotBuilder(io::Result<SnapshotFile>);
+pub(crate) enum SnapshotBuilder {
+    Ready(io::Result<Box<SnapshotFile>>),
+    Background(Box<BackgroundCapture>),
+}
+
+pub(crate) struct BackgroundCapture {
+    directory: Arc<DirectoryLock>,
+    cipher: Arc<Aes256GcmCipher>,
+    progress: Progress,
+    image: SnapshotFile,
+    write: crate::SnapshotWriter,
+    force: bool,
+    sql_v3: bool,
+}
+
+fn complete_background_capture(capture: BackgroundCapture) -> io::Result<SnapshotOf<Types, SnapshotFile>> {
+    let BackgroundCapture { directory, cipher, progress, mut image, write, force, sql_v3 } = capture;
+    let mut publishing_state = false;
+    let result = write(&mut BoundedSnapshotWriter { file: &mut image.file, remaining: MAX_SNAPSHOT_BYTES })
+        .and_then(|()| StateMachine::seal_capture(&progress, &mut image, sql_v3))
+        .and_then(|manifest| StateMachine::finish_capture(&directory, &cipher, manifest, &mut image, &mut publishing_state));
+    match result {
+        Ok(snapshot) => built_snapshot(snapshot),
+        Err(error) if !force && !publishing_state => {
+            if error.kind() == io::ErrorKind::InvalidData {
+                tracing::error!(%error, "Captura de snapshot Raft recusada por dados inválidos");
+            } else {
+                tracing::warn!(%error, "Captura de snapshot Raft adiada");
+            }
+            // OpenRaft 0.10.2 não aceita Option aqui; ignora meta sem fronteira.
+            // Sem manifesto não há imagem disponível nem liberação de log.
+            Ok(Snapshot { meta: SnapshotMeta::default(), snapshot: image })
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn built_snapshot(snapshot: SnapshotFile) -> io::Result<SnapshotOf<Types, SnapshotFile>> {
+    let meta = snapshot.manifest.as_ref().ok_or_else(snapshot_unsupported)?.meta.clone();
+    Ok(Snapshot { meta, snapshot })
+}
 
 impl RaftSnapshotBuilder<Types> for SnapshotBuilder {
     type SnapshotData = SnapshotFile;
 
     async fn build_snapshot(&mut self) -> io::Result<SnapshotOf<Types, SnapshotFile>> {
-        let snapshot = std::mem::replace(&mut self.0, Err(snapshot_unsupported()))?;
-        let meta = snapshot.manifest.as_ref().ok_or_else(snapshot_unsupported)?.meta.clone();
-        Ok(Snapshot { meta, snapshot })
+        match std::mem::replace(self, Self::Ready(Err(snapshot_unsupported()))) {
+            Self::Ready(result) => built_snapshot(*result?),
+            Self::Background(capture) => tokio::task::spawn_blocking(move || complete_background_capture(*capture))
+                .await.map_err(io::Error::other)?,
+        }
     }
 }
 
@@ -840,7 +1036,7 @@ mod tests {
         let mut snapshot = SnapshotFile::stage(&dir).unwrap();
         let bytes = b"checkpoint";
         snapshot.file.write_all(bytes).unwrap();
-        snapshot.manifest = Some(SnapshotManifest { meta: meta.clone(), len: bytes.len() as u64, digest: Sha256::digest(bytes).into(), format: 1, replacements: Vec::new(), shard_records: Default::default() });
+        snapshot.manifest = Some(SnapshotManifest { meta: meta.clone(), len: bytes.len() as u64, digest: Sha256::digest(bytes).into(), format: 1, sql_v3: false, replacements: Vec::new(), shard_records: Default::default() });
         state.install_snapshot(&meta, snapshot).await.unwrap();
         // A nova geração pode chegar ao disco, mas a troca de hard.raft falha.
         let selector_stage = dir.join("hard.tmp");
@@ -1042,7 +1238,7 @@ mod tests {
             let mut snapshot = SnapshotFile::stage(dir).unwrap();
             let bytes = b"imagem do lider";
             snapshot.file.write_all(bytes).unwrap();
-            snapshot.manifest = Some(SnapshotManifest { meta: meta.clone(), len: bytes.len() as u64, digest: Sha256::digest(bytes).into(), format: 1,
+            snapshot.manifest = Some(SnapshotManifest { meta: meta.clone(), len: bytes.len() as u64, digest: Sha256::digest(bytes).into(), format: 1, sql_v3: false,
                 replacements: Vec::new(), shard_records: Default::default() });
             snapshot
         };
@@ -1228,5 +1424,46 @@ mod tests {
         let mut image = Vec::new();
         previous.snapshot.file.read_to_end(&mut image).unwrap();
         assert_eq!(image, b"checkpoint");
+    }
+
+    #[tokio::test]
+    async fn falha_em_segundo_plano_nao_publica_nem_impede_proximo_apply() {
+        struct Fixture;
+        impl Applier for Fixture {
+            fn apply(&self, _: u64, _: &[u8]) {}
+            fn snapshots_enabled(&self) -> bool { true }
+            fn begin_snapshot(&self) -> io::Result<SnapshotCapture> {
+                Ok(SnapshotCapture::Background(Box::new(|output| {
+                    output.write_all(b"captura incompleta")?;
+                    Err(io::ErrorKind::StorageFull.into())
+                })))
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("cassql_snapshot_background_{}", Uuid::new_v4()));
+        let (release, _) = tokio::sync::oneshot::channel();
+        let directory = Arc::new(DirectoryLock::open(&dir, release).unwrap());
+        let cipher = Arc::new(Aes256GcmCipher::generate());
+        directory.bootstrap(1, &cipher).unwrap();
+        let leftover = dir.join(format!("snapshot-{}.stage", Uuid::new_v4()));
+        let unrelated = dir.join("snapshot-preservar.stage");
+        File::create(&leftover).unwrap();
+        File::create(&unrelated).unwrap();
+        let mut state = StateMachine::open(directory.clone(), cipher.clone(), Arc::new(Fixture)).unwrap();
+        assert!(!leftover.exists());
+        assert!(unrelated.exists());
+        let leader = Vote::new_committed(1, 1).leader_id().to_committed();
+        let first = LogId::new(leader, 0);
+        let members = Membership::new(vec![[1].into_iter().collect()],
+            std::collections::BTreeMap::from([(1, BasicNode::default())])).unwrap();
+        state.apply_entry(Entry::new_membership(first, members)).await.unwrap();
+        let snapshot = state.try_create_snapshot_builder(false).await.unwrap().build_snapshot().await.unwrap();
+        assert_eq!(snapshot.meta.last_log_id, None);
+        assert!(snapshot.snapshot.manifest.is_none());
+        drop(snapshot);
+        assert!(state.get_current_snapshot().await.unwrap().is_none());
+        assert!(StateMachine::verified_snapshot_boundary(&directory, &cipher).unwrap().is_none());
+        state.apply_entry(Entry::new_blank(LogId::new(leader, 1))).await.unwrap();
+        drop((state, directory));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -3,7 +3,7 @@ use crate::{
     BrokerSender, BrokerValidation, CatalogManager, ConstraintKind,
     TriggerEvent, TriggerTiming, DEFAULT_COLLATION,
 };
-use cassql_types::SqlValue;
+use cassql_types::{SqlType, SqlValue};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SystemTypeInfo {
@@ -155,6 +155,7 @@ const SUPPORTED_VIEWS: &[(&str, &str)] = &[
     ("sys", "availability_groups"),
     ("sys", "availability_replicas"),
     ("sys", "dm_hadr_availability_group_states"),
+    ("sys", "dm_hadr_availability_replica_states"),
     ("sys", "dm_hadr_database_replica_states"),
     ("sys", "dm_hadr_cluster"),
     ("sys", "dm_hadr_cluster_members"),
@@ -961,12 +962,9 @@ fn query_system_view_raw(
         ])),
         ("sys", "servers") => Some(sys_servers()),
         ("sys", "linked_logins") => Some(empty_view(&["server_id", "local_principal_id", "uses_self_credential", "remote_name", "modify_date"])),
-        ("sys", "availability_groups") => Some(empty_view(&["group_id", "name", "resource_id", "resource_group_id", "failure_condition_level", "health_check_timeout", "automated_backup_preference", "automated_backup_preference_desc", "version", "basic_features", "dtc_support", "db_failover", "is_distributed", "cluster_type", "cluster_type_desc"])),
-        ("sys", "availability_replicas") => Some(empty_view(&["replica_id", "group_id", "replica_metadata_id", "replica_server_name", "owner_sid", "endpoint_url", "availability_mode", "availability_mode_desc", "failover_mode", "failover_mode_desc"])),
-        ("sys", "dm_hadr_availability_group_states") => Some(empty_view(&["group_id", "primary_replica", "primary_recovery_health", "primary_recovery_health_desc", "secondary_recovery_health", "secondary_recovery_health_desc", "synchronization_health", "synchronization_health_desc"])),
-        ("sys", "dm_hadr_database_replica_states") => Some(empty_view(&["database_id", "group_id", "replica_id", "group_database_id", "is_local", "is_primary_replica", "synchronization_state", "synchronization_state_desc", "synchronization_health", "synchronization_health_desc"])),
-        ("sys", "dm_hadr_cluster") => Some(empty_view(&["cluster_name", "quorum_type", "quorum_type_desc", "quorum_state", "quorum_state_desc"])),
-        ("sys", "dm_hadr_cluster_members") => Some(empty_view(&["member_name", "member_type", "member_type_desc", "member_state", "member_state_desc", "number_of_quorum_votes"])),
+        ("sys", "availability_groups" | "availability_replicas" | "dm_hadr_availability_group_states" | "dm_hadr_availability_replica_states"
+            | "dm_hadr_database_replica_states" | "dm_hadr_cluster" | "dm_hadr_cluster_members") =>
+            hadr_columns(&vw).map(|columns| (columns.iter().map(|(name, _)| (*name).into()).collect(), Vec::new())),
         ("sys", "dm_hadr_cluster_networks") => Some(empty_view(&["member_name", "network_subnet_ip", "network_subnet_ipv4_mask", "network_subnet_prefix_length", "is_public", "is_ipv4"])),
         ("sys", "dm_os_cluster_nodes") => Some(empty_view(&["NodeName", "status", "status_description", "is_current_owner"])),
         ("sys", "dm_server_services") => Some(empty_view(&["servicename", "startup_type", "startup_type_desc", "status", "status_desc", "process_id", "last_startup_time", "service_account", "filename", "is_clustered", "cluster_nodename"])),
@@ -3636,6 +3634,166 @@ fn empty_view(col_names: &[&str]) -> (Vec<String>, Vec<Vec<SqlValue>>) {
     (cols(col_names), Vec::new())
 }
 
+/// Amostra local, mantida fora do catálogo persistido e do log Raft.
+pub struct HaStatus {
+    pub group_id: [u8; 16],
+    pub node_id: u64,
+    pub leader: Option<u64>,
+    pub term: u64,
+    pub committed: Option<u64>,
+    pub quorum_committed: Option<u64>,
+    pub applied: Option<u64>,
+    pub quorum_recent: Option<bool>,
+    pub replicas: Vec<HaReplica>,
+}
+
+pub struct HaReplica {
+    pub id: u64,
+    pub server_name: Option<String>,
+    pub raft_addr: String,
+    pub voter: bool,
+    pub connected: Option<bool>,
+    pub replicated: Option<u64>,
+    pub entries_behind: Option<u64>,
+    pub log_lost: Option<bool>,
+}
+
+pub fn hadr_columns(view: &str) -> Option<&'static [(&'static str, SqlType)]> {
+    use SqlType::{BigInt, Bit, DateTime, Int, NVarChar, SmallInt, TinyInt, UniqueIdentifier, VarBinary, VarChar};
+    const DESC: SqlType = NVarChar { max: Some(60) };
+    const QUORUM_DESC: SqlType = VarChar { max: Some(50) };
+    const REPLICA_NAME: SqlType = NVarChar { max: Some(256) };
+    const LSN: SqlType = SqlType::Numeric { precision: 25, scale: 0 };
+    Some(match view {
+        "availability_groups" => &[
+            ("group_id", UniqueIdentifier), ("name", NVarChar { max: Some(128) }), ("resource_id", NVarChar { max: Some(40) }),
+            ("resource_group_id", NVarChar { max: Some(40) }), ("failure_condition_level", Int), ("health_check_timeout", Int),
+            ("automated_backup_preference", TinyInt), ("automated_backup_preference_desc", DESC), ("version", SmallInt),
+            ("basic_features", Bit), ("dtc_support", Bit), ("db_failover", Bit), ("is_distributed", Bit),
+            ("cluster_type", TinyInt), ("cluster_type_desc", DESC),
+        ],
+        "availability_replicas" => &[
+            ("replica_id", UniqueIdentifier), ("group_id", UniqueIdentifier), ("replica_metadata_id", Int),
+            ("replica_server_name", REPLICA_NAME), ("owner_sid", VarBinary { max: Some(85) }), ("endpoint_url", REPLICA_NAME),
+            ("availability_mode", TinyInt), ("availability_mode_desc", DESC), ("failover_mode", TinyInt), ("failover_mode_desc", DESC),
+        ],
+        "dm_hadr_availability_group_states" => &[
+            ("group_id", UniqueIdentifier), ("primary_replica", VarChar { max: Some(128) }), ("primary_recovery_health", TinyInt),
+            ("primary_recovery_health_desc", DESC), ("secondary_recovery_health", TinyInt), ("secondary_recovery_health_desc", DESC),
+            ("synchronization_health", TinyInt), ("synchronization_health_desc", DESC),
+        ],
+        "dm_hadr_availability_replica_states" => &[
+            ("replica_id", UniqueIdentifier), ("group_id", UniqueIdentifier), ("is_local", Bit), ("role", TinyInt), ("role_desc", DESC),
+            ("operational_state", TinyInt), ("operational_state_desc", DESC), ("connected_state", TinyInt), ("connected_state_desc", DESC),
+            ("recovery_health", TinyInt), ("recovery_health_desc", DESC), ("synchronization_health", TinyInt), ("synchronization_health_desc", DESC),
+            ("current_configuration_commit_start_time_utc", DateTime), ("raft_node_id", BigInt), ("raft_term", BigInt),
+            ("raft_is_voter", Bit), ("raft_committed_index", BigInt), ("raft_applied_index", BigInt), ("raft_log_lost", Bit),
+        ],
+        "dm_hadr_database_replica_states" => &[
+            ("database_id", Int), ("group_id", UniqueIdentifier), ("replica_id", UniqueIdentifier), ("group_database_id", UniqueIdentifier),
+            ("is_local", Bit), ("is_primary_replica", Bit), ("synchronization_state", TinyInt), ("synchronization_state_desc", DESC),
+            ("is_commit_participant", Bit), ("synchronization_health", TinyInt), ("synchronization_health_desc", DESC),
+            ("database_state", TinyInt), ("database_state_desc", DESC), ("is_suspended", Bit), ("last_hardened_lsn", LSN),
+            ("last_redone_lsn", LSN), ("quorum_commit_lsn", LSN), ("log_send_queue_size", BigInt), ("redo_queue_size", BigInt),
+            ("secondary_lag_seconds", BigInt), ("raft_entries_behind", BigInt),
+        ],
+        "dm_hadr_cluster" => &[
+            ("cluster_name", NVarChar { max: Some(128) }), ("quorum_type", TinyInt), ("quorum_type_desc", QUORUM_DESC),
+            ("quorum_state", TinyInt), ("quorum_state_desc", QUORUM_DESC),
+        ],
+        "dm_hadr_cluster_members" => &[
+            ("member_name", REPLICA_NAME), ("member_type", TinyInt), ("member_type_desc", DESC),
+            ("member_state", TinyInt), ("member_state_desc", DESC), ("number_of_quorum_votes", Int),
+        ],
+        _ => return None,
+    })
+}
+
+/// As colunas `*_lsn` expõem índices Raft quando existe uma fronteira correspondente.
+pub fn hadr_rows(catalog: &CatalogManager, view: &str, ha: &HaStatus) -> Vec<Vec<SqlValue>> {
+    let null = || SqlValue::Null;
+    let coded = |value: Option<(u8, &str)>| value.map_or([SqlValue::Null, SqlValue::Null], |(code, desc)| [SqlValue::I8(code as i8), s(desc)]);
+    let index = |value: Option<u64>| value.and_then(|value| i64::try_from(value).ok()).map_or(SqlValue::Null, SqlValue::I64);
+    let lsn = |value: Option<u64>| value.map_or(SqlValue::Null, |value| SqlValue::Decimal { value: i128::from(value), scale: 0 });
+    let group = SqlValue::Guid(ha.group_id);
+    let derived = |tag, id: u64| {
+        let mut guid = ha.group_id;
+        guid[0] ^= tag;
+        for (byte, id_byte) in guid[8..].iter_mut().zip(id.to_be_bytes()) { *byte ^= id_byte; }
+        SqlValue::Guid(guid)
+    };
+    let server_name = |replica: &HaReplica| replica.server_name.as_deref().map_or(SqlValue::Null, s);
+    let health = |replica: &HaReplica| match (replica.log_lost, replica.connected, replica.entries_behind) {
+        (Some(true), _, _) | (_, Some(false), _) => Some((0, "NOT_HEALTHY")),
+        (_, Some(true), Some(0)) => Some((2, "HEALTHY")),
+        (_, Some(true), Some(_)) => Some((1, "PARTIALLY_HEALTHY")),
+        _ => None,
+    };
+    match view {
+        "availability_groups" => vec![vec![
+            group, s("casSQL Raft"), null(), null(), null(), null(), null(), null(), null(),
+            SqlValue::Bool(false), SqlValue::Bool(false), SqlValue::Bool(false), SqlValue::Bool(false), SqlValue::I8(2), s("EXTERNAL"),
+        ]],
+        "availability_replicas" => ha.replicas.iter().map(|replica| {
+            let mut row = vec![derived(1, replica.id), group.clone(), i32::try_from(replica.id).ok().map_or(SqlValue::Null, SqlValue::I32), server_name(replica), null(), s(format!("TCP://{}", replica.raft_addr))];
+            row.extend(coded(Some(if replica.voter { (1, "SYNCHRONOUS_COMMIT") } else { (0, "ASYNCHRONOUS_COMMIT") })));
+            row.extend(coded(Some(if replica.voter { (0, "AUTOMATIC") } else { (1, "MANUAL") })));
+            row
+        }).collect(),
+        "dm_hadr_availability_group_states" => {
+            let primary = ha.replicas.iter().find(|replica| Some(replica.id) == ha.leader);
+            let worst = ha.replicas.iter().map(health).min_by_key(|state| state.map(|(code, _)| code)).flatten();
+            let mut row = vec![group, primary.map_or(SqlValue::Null, server_name), null(), null(), null(), null()];
+            row.extend(coded(worst));
+            vec![row]
+        }
+        "dm_hadr_availability_replica_states" => ha.replicas.iter().map(|replica| {
+            let local = replica.id == ha.node_id;
+            let mut row = vec![derived(1, replica.id), group.clone(), SqlValue::Bool(local)];
+            row.extend(coded(Some(if ha.leader.is_none() { (0, "RESOLVING") } else if ha.leader == Some(replica.id) { (1, "PRIMARY") } else { (2, "SECONDARY") })));
+            row.extend(coded(local.then_some((2, "ONLINE"))));
+            row.extend(coded(replica.connected.map(|up| if up { (1, "CONNECTED") } else { (0, "DISCONNECTED") })));
+            row.extend(coded(None));
+            row.extend(coded(health(replica)));
+            row.extend([null(), index(Some(replica.id)), index(Some(ha.term)), SqlValue::Bool(replica.voter),
+                index(ha.committed.filter(|_| local)), index(ha.applied.filter(|_| local)), replica.log_lost.map_or(SqlValue::Null, SqlValue::Bool)]);
+            row
+        }).collect(),
+        "dm_hadr_database_replica_states" => catalog.list_databases().iter()
+            .filter(|db| db.database_id == 1 || db.database_id > 4)
+            .flat_map(|db| ha.replicas.iter().map(|replica| {
+                let local = replica.id == ha.node_id;
+                let state = match (replica.log_lost, replica.connected, replica.entries_behind) {
+                    (Some(true), _, _) | (_, Some(false), _) => Some((0, "NOT SYNCHRONIZING")),
+                    (_, Some(true), Some(0)) if replica.voter => Some((2, "SYNCHRONIZED")),
+                    (_, Some(true), Some(_)) => Some((1, "SYNCHRONIZING")),
+                    _ => None,
+                };
+                let mut row = vec![SqlValue::I32(db.database_id), group.clone(), derived(1, replica.id), derived(2, db.database_id as u64),
+                    SqlValue::Bool(local), ha.leader.map_or(SqlValue::Null, |id| SqlValue::Bool(id == replica.id))];
+                row.extend(coded(state));
+                row.push(null());
+                row.extend(coded(health(replica)));
+                row.extend(coded(local.then_some((db.state.code(), db.state.desc()))));
+                row.extend([SqlValue::Bool(false), lsn(replica.replicated), lsn(ha.applied.filter(|_| local)), lsn(ha.quorum_committed),
+                    null(), null(), null(), index(replica.entries_behind)]);
+                row
+            })).collect(),
+        "dm_hadr_cluster" => {
+            let mut row = vec![s("casSQL Raft"), SqlValue::I8(0), s("NODE_MAJORITY")];
+            row.extend(coded(ha.quorum_recent.filter(|recent| *recent).map(|_| (1, "NORMAL_QUORUM"))));
+            vec![row]
+        }
+        "dm_hadr_cluster_members" => ha.replicas.iter().map(|replica| {
+            let mut row = vec![server_name(replica), SqlValue::I8(0), s("CLUSTER_NODE")];
+            row.extend(coded(replica.connected.map(|up| if up { (1, "UP") } else { (0, "DOWN") })));
+            row.push(SqlValue::I32(i32::from(replica.voter)));
+            row
+        }).collect(),
+        _ => Vec::new(),
+    }
+}
+
 fn sys_endpoints(catalog: &CatalogManager) -> (Vec<String>, Vec<Vec<SqlValue>>) {
     let columns = cols(&[
         "name",
@@ -4420,6 +4578,69 @@ mod driver_compat_tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn hadr_mostra_nos_lider_e_atraso_e_nao_inventa_o_que_nao_sabe() {
+        let dir = tmp_dir("hadr");
+        let cat = CatalogManager::open(dir.clone()).unwrap();
+        let cell = |status: &HaStatus, view: &str, row: usize, column: &str| {
+            let columns = hadr_columns(view).unwrap();
+            let rows = hadr_rows(&cat, view, status);
+            assert!(rows.iter().all(|row| row.len() == columns.len()), "{view}");
+            rows[row][columns.iter().position(|(name, _)| *name == column).unwrap()].clone()
+        };
+        let views = ["availability_groups", "availability_replicas", "dm_hadr_availability_group_states", "dm_hadr_availability_replica_states",
+            "dm_hadr_database_replica_states", "dm_hadr_cluster", "dm_hadr_cluster_members"];
+        for view in views {
+            let (names, rows) = query_system_view(&cat, "master", "sys", view).unwrap();
+            assert!(rows.is_empty(), "{view} fora do cluster");
+            assert!(names.iter().map(String::as_str).eq(hadr_columns(view).unwrap().iter().map(|(name, _)| *name)));
+        }
+        let replica = |id, connected, replicated, entries_behind| HaReplica { id, server_name: Some(format!("no-{id}")),
+            raft_addr: format!("127.0.0.1:{id}"), voter: id != 3, connected, replicated, entries_behind, log_lost: None };
+        let mut status = HaStatus { group_id: [7; 16], node_id: 1, leader: Some(1), term: 4, committed: Some(90),
+            quorum_committed: Some(90), applied: Some(90), quorum_recent: Some(true), replicas: vec![
+                replica(1, Some(true), None, Some(0)), replica(2, Some(true), Some(83), Some(7)), replica(3, Some(false), Some(80), None),
+            ] };
+        for view in views { cell(&status, view, 0, hadr_columns(view).unwrap()[0].0); }
+        let replicas = "dm_hadr_availability_replica_states";
+        let databases = "dm_hadr_database_replica_states";
+        assert_eq!(cell(&status, "availability_groups", 0, "cluster_type"), SqlValue::I8(2));
+        assert_eq!(cell(&status, "availability_groups", 0, "cluster_type_desc"), s("EXTERNAL"));
+        assert_eq!(cell(&status, "dm_hadr_availability_group_states", 0, "primary_replica"), s("no-1"));
+        assert_eq!(cell(&status, replicas, 0, "raft_term"), SqlValue::I64(4));
+        assert_eq!(cell(&status, replicas, 0, "raft_committed_index"), SqlValue::I64(90));
+        assert_eq!(cell(&status, replicas, 1, "raft_applied_index"), SqlValue::Null);
+        assert_eq!(cell(&status, replicas, 1, "role_desc"), s("SECONDARY"));
+        assert_eq!(cell(&status, replicas, 2, "connected_state_desc"), s("DISCONNECTED"));
+        assert_eq!(cell(&status, replicas, 2, "raft_is_voter"), SqlValue::Bool(false));
+        assert_eq!(cell(&status, databases, 0, "synchronization_state_desc"), s("SYNCHRONIZED"));
+        assert_eq!(cell(&status, databases, 1, "raft_entries_behind"), SqlValue::I64(7));
+        assert_eq!(cell(&status, databases, 1, "last_hardened_lsn"), SqlValue::Decimal { value: 83, scale: 0 });
+        assert_eq!(cell(&status, databases, 2, "raft_entries_behind"), SqlValue::Null);
+        assert_eq!(cell(&status, replicas, 1, "raft_log_lost"), SqlValue::Null);
+        status.replicas[1].log_lost = Some(true);
+        assert_eq!(cell(&status, replicas, 1, "raft_log_lost"), SqlValue::Bool(true));
+        assert_eq!(cell(&status, replicas, 1, "synchronization_health_desc"), s("NOT_HEALTHY"));
+        assert_eq!(cell(&status, databases, 1, "synchronization_state_desc"), s("NOT SYNCHRONIZING"));
+
+        // Visto do seguidor depois da troca de líder: o papel acompanha e o progresso alheio fica NULL.
+        (status.node_id, status.leader, status.term, status.quorum_recent) = (3, Some(2), 5, None);
+        status.quorum_committed = Some(u64::MAX);
+        status.replicas = vec![replica(1, None, None, None), replica(2, Some(true), None, None), replica(3, Some(true), None, Some(0))];
+        assert_eq!(cell(&status, "dm_hadr_availability_group_states", 0, "primary_replica"), s("no-2"));
+        assert_eq!(cell(&status, "dm_hadr_cluster", 0, "quorum_state"), SqlValue::Null);
+        assert_eq!(cell(&status, replicas, 0, "connected_state_desc"), SqlValue::Null);
+        assert_eq!(cell(&status, replicas, 1, "synchronization_health_desc"), SqlValue::Null);
+        assert_eq!(cell(&status, replicas, 2, "is_local"), SqlValue::Bool(true));
+        assert_eq!(cell(&status, databases, 1, "synchronization_state_desc"), SqlValue::Null);
+        assert_eq!(cell(&status, databases, 1, "raft_entries_behind"), SqlValue::Null);
+        assert_eq!(cell(&status, databases, 2, "raft_entries_behind"), SqlValue::I64(0));
+        assert_eq!(cell(&status, databases, 0, "last_hardened_lsn"), SqlValue::Null);
+        assert_eq!(cell(&status, databases, 0, "quorum_commit_lsn"), SqlValue::Decimal { value: i128::from(u64::MAX), scale: 0 });
+        drop(cat);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

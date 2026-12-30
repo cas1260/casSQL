@@ -50,7 +50,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 pub type CteMap = HashMap<String, ResultSet>;
@@ -676,6 +676,7 @@ pub(crate) fn ensure_not_killed(engine: &Engine, session: &SessionState) -> CasR
             message: "Cannot continue the execution because the session is in the kill state.".into(),
         });
     }
+    if cassql_core::det::is_local_query() { cassql_core::det::check_local_query()?; }
     clr::check_deadline(session.clr_deadline)
 }
 
@@ -805,6 +806,7 @@ fn scan_with_index_access(engine: &Engine, session: &SessionState, storage_key: 
 fn scan_checked(engine: &Engine, session: &SessionState, storage_key: &str, isolation: IsolationLevel,
     check: &impl Fn(&TableMeta) -> CasResult<()>,
 ) -> CasResult<Vec<Vec<u8>>> {
+    if cassql_core::det::is_local_query() { return scan_raft_committed(engine, session, storage_key, check); }
     let cat = engine.catalog.lock().unwrap();
     if !cat.storage_ref().has_table(storage_key) {
         return Err(missing_table(&cat, storage_key));
@@ -829,6 +831,63 @@ fn scan_checked(engine: &Engine, session: &SessionState, storage_key: &str, isol
         return scan_checked(engine, session, storage_key, isolation, check);
     }
     Ok(confirmed_rows(rows, &others, storage_key))
+}
+
+fn scan_raft_committed(engine: &Engine, session: &SessionState, key: &str, check: &impl Fn(&TableMeta) -> CasResult<()>) -> CasResult<Vec<Vec<u8>>> {
+    // Uma página por trava. Se uma gravação intercalar mudar o heap ou a visibilidade, descarte a varredura.
+    let undo = || {
+        let mut entries = Vec::new();
+        engine.txn.lock().unwrap().visit_other_table_undo(session.current_txn, &[key], |_, entry| entries.push(entry.clone()));
+        entries.reverse();
+        entries
+    };
+    let deadline = Instant::now() + std::time::Duration::from_secs(2);
+    let mut optimistic = 0;
+    loop {
+        ensure_not_interrupted(engine, session)?;
+        let (version, pages, before) = {
+            let cat = engine.catalog.lock().unwrap();
+            let meta = cat.find_table_by_storage_key(key).ok_or_else(|| missing_table(&cat, key))?;
+            check(meta)?;
+            let storage = cat.storage_ref();
+            let before = undo();
+            if before.iter().any(|entry| matches!(entry, UndoEntry::DropTable { .. })) {
+                drop(cat);
+                if Instant::now() >= deadline {
+                    return Err(CasError::Sql { number: 1222, message: "ALTER TABLE ainda não confirmado durante a leitura Raft.".into() });
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                continue;
+            }
+            let pages = storage.table_pages(key)?;
+            if optimistic == 2 {
+                let mut rows = Vec::new();
+                for page in pages {
+                    ensure_not_interrupted(engine, session)?;
+                    rows.extend(storage.scan_table_page(key, page)?);
+                }
+                drop(cat);
+                return Ok(confirmed_rows(rows, &before, key));
+            }
+            (storage.table_version(key), pages, before)
+        };
+        optimistic += 1;
+        let mut rows = Vec::new();
+        for page in &pages {
+            ensure_not_interrupted(engine, session)?;
+            let cat = engine.catalog.lock().unwrap();
+            let storage = cat.storage_ref();
+            if storage.table_version(key) != version || !storage.has_table(key) { break; }
+            rows.extend(storage.scan_table_page(key, *page)?);
+        }
+        let cat = engine.catalog.lock().unwrap();
+        let storage = cat.storage_ref();
+        if storage.has_table(key) && storage.table_version(key) == version && storage.table_pages(key)? == pages
+            && undo() == before {
+            drop(cat);
+            return Ok(confirmed_rows(rows, &before, key));
+        }
+    }
 }
 
 /// Tira de `rows` o que as transações abertas mudaram na tabela.
@@ -1473,9 +1532,12 @@ impl SessionState {
     }
 }
 
+pub type HaStatusSource = Arc<dyn Fn() -> Option<cassql_catalog::system_views::HaStatus> + Send + Sync>;
+
 /// Shared, thread-safe casSQL database engine coordinating catalog, storage, WAL recovery,
 /// ACID transactions/locking, auth, admin, SQL Agent, and live diagnostics.
 pub struct Engine {
+    ha_status_source: OnceLock<HaStatusSource>,
     ledger: Mutex<ledger::LedgerState>,
     query_store: query_store::QueryStore,
     pub data_dir: PathBuf,
@@ -1511,6 +1573,15 @@ const SPID_FIRST: u16 = 52;
 const SPID_LAST: u16 = 32767;
 
 impl Engine {
+    pub fn attach_ha_status(&self, source: &HaStatusSource) {
+        self.ha_status_source.get_or_init(|| source.clone());
+    }
+
+    fn ha_status_source(&self) -> Option<&HaStatusSource> {
+        // Entradas antigas também passam pelo executor. Nunca dependem do estado local.
+        self.ha_status_source.get().filter(|_| !cassql_core::det::is_active())
+    }
+
     pub fn configure_clr(&mut self, config: Option<cassql_core::config::ClrConfig>, logs: PathBuf) {
         self.clr = clr::ClrRuntime::configured(config, logs);
     }
@@ -1630,6 +1701,7 @@ impl Engine {
         });
 
         Ok(Self {
+            ha_status_source: OnceLock::new(),
             clr: clr::ClrRuntime::new(data_dir.join("logs")),
             ledger: Mutex::new(ledger),
             query_store,
@@ -2134,10 +2206,9 @@ struct WalDdlPayload {
     security: Option<String>,
 }
 
-/// Guarda as permissões do securável antes de uma mudança: o ROLLBACK e a recuperação as devolvem. No Raft o DDL não entra em
-/// transação.
+/// Guarda as permissões do securável antes de uma mudança: o ROLLBACK e a recuperação as devolvem.
 fn log_permissions(engine: &Engine, tid: Option<TxnId>, db: &str, class: PermClass, object: &str) -> CasResult<()> {
-    let Some(tid) = tid.filter(|_| !cassql_core::det::is_active()) else { return Ok(()) };
+    let Some(tid) = tid.filter(|_| !cassql_core::det::is_active() || cassql_core::det::is_raft_sql_v3()) else { return Ok(()) };
     let image = engine.auth.permission_image(db, class, object)?;
     log_security_image(engine, tid, image, matches!(class, PermClass::Database | PermClass::User | PermClass::Role))
 }
@@ -2535,10 +2606,12 @@ pub(crate) fn with_catalog_undo<T>(
         cat.hold_persist(true)?;
         for snap in snaps.iter().rev() {
             if let Err(error) = cat.ddl_restore(snap).and_then(|restored| restored.table.map_or(Ok(()), |table| sync_indexes(cat, &table))) {
+                if cassql_core::det::is_raft_sql_v3() { return Err(deterministic_dml_error(error)); }
                 tracing::error!(%error, "Falha ao desfazer um DDL recusado: o catálogo em memória pode estar diferente do gravado");
             }
         }
         if let Err(error) = cat.hold_persist(false) {
+            if cassql_core::det::is_raft_sql_v3() { return Err(deterministic_dml_error(error)); }
             tracing::error!(%error, "Falha ao gravar o catálogo depois de desfazer um DDL recusado");
         }
     }
@@ -3336,9 +3409,11 @@ fn exec_statement(
                     engine.query_store.after_drop(id);
                 }
                 engine.admin.lock().unwrap().drop_db_access(name);
-                let _ = engine.auth.drop_database_security(name); // SEC
+                let security = engine.auth.drop_database_security(name); // SEC
+                if cassql_core::det::is_raft_sql_v3() { security.map_err(deterministic_dml_error)?; }
                 // Quem perdeu a chave do serviço de vez ainda precisa poder apagar o banco.
                 if let Err(error) = sec::move_database_keys(engine, None, name, cassql_auth::SecurityRename::Moved) {
+                    if cassql_core::det::is_raft_sql_v3() { return Err(deterministic_dml_error(error)); }
                     tracing::warn!(database = %name, %error, "Banco apagado, mas as chaves dele continuam em keystore.json");
                     out.push_info(format!("Aviso: o banco '{name}' foi apagado, mas não foi possível separar as chaves e os certificados que ele tinha em \
                         keystore.json. Um banco novo com esse nome só poderá ser criado quando as chaves do servidor abrirem. Veja o motivo no log."));
@@ -4038,6 +4113,7 @@ fn transfer_schema(engine: &Engine, session: &SessionState, stmt: &Statement,
 // ============================================================================
 
 fn begin_session_txn(engine: &Engine, session: &SessionState, sql_transaction: bool) -> CasResult<TxnId> {
+    if cassql_core::det::is_local_query() { return Err(raft_read_mutation()); }
     let (isolation, xact_abort) = if sql_transaction {
         (session.isolation_level, session.xact_abort)
     } else {
@@ -4171,6 +4247,7 @@ fn commit_durable(engine: &Engine, session: &SessionState, tid: TxnId) -> CasRes
         // O commit já é definitivo: o que sobrar aqui é apagado na próxima recuperação.
         for key in dropped {
             if let Err(e) = cat.storage().drop_table(&key) {
+                if cassql_core::det::is_raft_sql_v3() { return Err(deterministic_dml_error(e)); }
                 tracing::warn!(error = %e, "Falha ao apagar as linhas antigas depois do ALTER TABLE");
             }
         }
@@ -4365,6 +4442,13 @@ fn deterministic_dml_error(error: CasError) -> CasError {
     error
 }
 
+fn raft_user_dml_error(error: CasError) -> CasError {
+    if cassql_core::det::is_raft_sql_v3() && matches!(error, CasError::Sql { number: 1222 | 1701 | 1702 | 1904 | 1946 | 2601 | 2627 | 2628 | 8152 | 8115, .. }) {
+        return error;
+    }
+    deterministic_dml_error(error)
+}
+
 /// Devolve a linha que excluiu.
 fn undo_insert_strict(cat: &mut CatalogManager, table: &str, rid: RowId) -> CasResult<Vec<u8>> {
     let missing = || CasError::Storage(format!("Linha ausente no undo de INSERT em {table}: {rid:?}"));
@@ -4555,6 +4639,7 @@ fn apply_undo_steps(engine: &Engine, tid: TxnId, cat: &mut CatalogManager, mut e
                     if let Some(key) = &r.replaced {
                         if cat.storage_ref().has_table(key) {
                             if let Err(error) = cat.storage().drop_table(key) {
+                                if cassql_core::det::is_raft_sql_v3() { return Err(deterministic_dml_error(error)); }
                                 // Só a gravação falhou: a memória está certa e o catálogo é gravado depois.
                                 if cat.storage().ensure_writable().is_err() { return Err(error); }
                                 tracing::warn!(%error, table = %key, "Falha ao remover armazenamento no ROLLBACK");
@@ -5647,6 +5732,11 @@ fn check_row_constraint(
                 &catalog_parent
             };
             check_udt_fk(&meta.name, &meta.columns, columns, &parent.name, &parent.columns, ref_columns)?;
+            if cassql_core::det::is_raft_sql_v3() && parent.storage_key != meta.storage_key {
+                if let Some(tid) = session.current_txn {
+                    lock_wait(engine, session, tid, LockResource::Table(parent.storage_key.clone()), LockMode::Shared)?;
+                }
+            }
             let indexes: Vec<_> = if ref_columns.is_empty() {
                 parent.columns.iter().enumerate().filter_map(|(i, c)| c.is_pk.then_some(i)).collect()
             } else { positions(parent, ref_columns) };
@@ -5830,6 +5920,16 @@ fn check_udt_fk(child: &str, child_cols: &[ColumnMeta], columns: &[String], pare
 fn row_keys(engine: &Engine, meta: &TableMeta) -> RowKeys {
     let mut keys = RowKeys { table: meta.storage_key.clone(), ..Default::default() };
     if cassql_core::det::is_active() {
+        if cassql_core::det::is_raft_sql_v3() {
+            let cat = engine.catalog.lock().unwrap();
+            for constraint in &meta.constraints {
+                let ConstraintKind::ForeignKey { columns, ref_schema, ref_table, ref_columns, .. } = &constraint.kind else { continue; };
+                if let Some(parent) = cat.get_table_in_db(&meta.database, ref_schema, ref_table) {
+                    let (columns, parent_columns) = fk_columns(meta, columns, parent, ref_columns);
+                    keys.parents.push((columns, parent.storage_key.clone(), parent_columns));
+                }
+            }
+        }
         return keys;
     }
     let cat = engine.catalog.lock().unwrap();
@@ -5901,8 +6001,12 @@ fn lock_row_keys(
             if cols.iter().any(|&i| value(row, i).is_null()) {
                 continue;
             }
-            lock_wait(engine, session, tid, LockResource::Table(parent.clone()), LockMode::IntentShared)?;
-            lock_wait(engine, session, tid, key_lock_resource(parent, parent_cols, row, cols, session.collation, &[]), LockMode::Shared)?;
+            if cassql_core::det::is_raft_sql_v3() {
+                lock_wait(engine, session, tid, LockResource::Table(parent.clone()), LockMode::Shared)?;
+            } else {
+                lock_wait(engine, session, tid, LockResource::Table(parent.clone()), LockMode::IntentShared)?;
+                lock_wait(engine, session, tid, key_lock_resource(parent, parent_cols, row, cols, session.collation, &[]), LockMode::Shared)?;
+            }
         }
     }
     Ok(())
@@ -5918,9 +6022,9 @@ fn key_lock_resource(table: &str, table_cols: &[usize], row: &[SqlValue], cols: 
 fn insert_indexed_row(engine: &Engine, tid: TxnId, sk: &str, row: &mut Vec<SqlValue>) -> CasResult<()> {
     let mut cat = engine.catalog.lock().unwrap();
     ledger::prepare_insert(engine, &cat, tid, sk, row)?;
-    let row_bytes = serde_json::to_vec(row)?;
+    let row_bytes = encode_storage_row(&cat, sk, row)?;
     let v_before = cat.storage_ref().table_version(sk);
-    let rid = cat.storage().insert_row_returning_id(sk, row_bytes.clone()).map_err(deterministic_dml_error)?;
+    let rid = cat.storage().insert_row_returning_id(sk, row_bytes.clone()).map_err(raft_user_dml_error)?;
     // Registre o undo antes dos índices, do lock da linha e do WAL, e antes de soltar o catálogo: sem ele a
     // linha pareceria confirmada às outras sessões.
     let undo = UndoEntry::Insert { table: sk.to_string(), page_id: rid.page_id, slot_id: rid.slot_id };
@@ -5953,9 +6057,9 @@ fn update_indexed_row(
 ) -> CasResult<()> {
     let mut cat = engine.catalog.lock().unwrap();
     ledger::preserve_version(engine, &mut cat, tid, sk, old_vals, Some(new_vals))?;
-    let new_bytes = serde_json::to_vec(new_vals)?;
+    let new_bytes = encode_storage_row(&cat, sk, new_vals)?;
     let v_before = cat.storage_ref().table_version(sk);
-    let new_rid = cat.storage().update_row(sk, rid, new_bytes.clone()).map_err(deterministic_dml_error)?;
+    let new_rid = cat.storage().update_row(sk, rid, new_bytes.clone()).map_err(raft_user_dml_error)?;
     cat.storage().keep_replaced_lobs(tid);
     // Registrar antes dos índices e do WAL: uma falha em qualquer um exige desfazer a linha.
     let txn = engine.txn.lock().unwrap();
@@ -5981,6 +6085,31 @@ fn update_indexed_row(
     let v_after = cat.storage_ref().table_version(sk);
     drop(cat);
     perf_keys_after_update(engine, sk, v_before, v_after, old_vals, new_vals, rid, new_rid);
+    Ok(())
+}
+
+// O heap guarda linhas maiores que uma página como LOB; limite de admissão antes de gravar heap ou WAL.
+pub const MAX_RAFT_ROW_BYTES: usize = 1024 * 1024;
+const MAX_RAFT_KEY_BYTES: usize = 1700;
+
+fn encode_storage_row(cat: &CatalogManager, table: &str, values: &[SqlValue]) -> CasResult<Vec<u8>> {
+    if !cassql_core::det::is_raft_sql_v3() { return Ok(serde_json::to_vec(values)?); }
+    if values.iter().any(|value| match value {
+        SqlValue::F32(value) => !value.is_finite(), SqlValue::F64(value) => !value.is_finite(), _ => false,
+    }) { return alter_error(8115, "O Raft não grava FLOAT ou REAL não finito.".into()); }
+    let row = serde_json::to_vec(values)?;
+    if row.len() > MAX_RAFT_ROW_BYTES { return alter_error(1701, "Linha serializada excede 1 MiB no Raft.".into()); }
+    for index in cat.storage_ref().list_table_indexes(table) {
+        check_raft_key_size(&index.column_indices, values)?;
+    }
+    Ok(row)
+}
+
+pub fn check_raft_key_size(columns: &[usize], values: &[SqlValue]) -> CasResult<()> {
+    let key: Vec<_> = columns.iter().map(|&pos| values.get(pos).cloned().unwrap_or(SqlValue::Null)).collect();
+    if cassql_storage::encode_key(&key).len() > MAX_RAFT_KEY_BYTES {
+        return alter_error(1946, "Chave de índice serializada excede 1700 bytes no Raft.".into());
+    }
     Ok(())
 }
 
@@ -6532,6 +6661,9 @@ fn exec_delete(
 
 /// Basta a intenção: a chave do pai já está travada, e só TRUNCATE e MERGE travam a filha inteira. No Raft nada espera.
 fn lock_child_table(engine: &Engine, session: &SessionState, tid: TxnId, storage_key: &str) -> CasResult<()> {
+    if cassql_core::det::is_raft_sql_v3() {
+        return lock_wait(engine, session, tid, LockResource::Table(storage_key.to_string()), LockMode::Shared);
+    }
     if cassql_core::det::is_active() {
         return Ok(());
     }
@@ -6925,6 +7057,7 @@ type HeapRows = Vec<(RowId, Vec<u8>)>;
 /// é desfeita. Condenada, não trava mais nada para gravar. Se a permissão mudou enquanto esperava a tabela, o comando recomeça e a
 /// confere de novo; na espera por linha ou chave ele segue, como no SQL Server.
 fn lock_wait(engine: &Engine, session: &SessionState, tid: TxnId, resource: LockResource, mode: LockMode) -> CasResult<()> {
+    if cassql_core::det::is_local_query() { return Err(raft_read_mutation()); }
     if !matches!(mode, LockMode::IntentShared | LockMode::Shared) && engine.is_doomed(session) {
         return Err(uncommittable_txn_error());
     }
@@ -6947,6 +7080,10 @@ fn lock_wait(engine: &Engine, session: &SessionState, tid: TxnId, resource: Lock
         }
     }
     Ok(())
+}
+
+fn raft_read_mutation() -> CasError {
+    CasError::Sql { number: 40510, message: "Leitura local Raft não pode abrir transação nem adquirir trava SQL.".into() }
 }
 
 fn lock_wait_check<'a>(engine: &'a Engine, session: &'a SessionState) -> impl Fn() -> CasResult<()> + 'a {
@@ -6986,6 +7123,7 @@ pub(crate) const STALE_TABLE: i32 = 2801;
 /// receber um erro não pode engolir estes.
 pub(crate) fn is_wait_error(e: &CasError) -> bool {
     matches!(e, CasError::Sql { number: 596 | 1205 | 1222 | 3617 | STALE_TABLE, .. })
+        || matches!(e, CasError::Sql { number: 976, .. }) && cassql_core::det::is_local_query()
 }
 
 /// A tabela foi regravada em outra chave, ou apagada, depois que o comando leu a definição dela: cabe repetir. Se o catálogo
@@ -9518,6 +9656,15 @@ fn exec_create_table(
     for ty in cols.iter().filter_map(|col| col.clr_type.as_ref()) { clr::authorize_type_in(engine, session, &cat, ty)?; }
     validate_udt_keys(raw_name, &cols, &cons)?;
     validate_udt_fks(&cat, (&db, &schema, raw_name), &cols, &cons)?;
+    if cassql_core::det::is_raft_sql_v3() && options.is_some() {
+        return alter_error(40510, "Use a definição própria de tabela Ledger neste banco Raft.".into());
+    }
+    if cassql_core::det::is_raft_sql_v3() {
+        let constraints = cat.prepare_table_constraints(&db, &schema, raw_name, &cols, cons.clone())?;
+        check_raft_definition(&cat, (&db, &schema, raw_name), &cols, &constraints)?;
+        check_raft_clustered_count(constraints.iter().filter(|c| matches!(c.kind, ConstraintKind::PrimaryKey { is_clustered: true, .. }
+            | ConstraintKind::Unique { is_clustered: true, .. })).count())?;
+    }
     let ledger = if let Some(options) = options {
         if cat.get_database(&db).is_some_and(|db| db.is_system) {
             return Err(ledger::error(37378, "Ledger não é permitido em bancos de sistema."));
@@ -9553,6 +9700,11 @@ fn exec_create_table(
 
     // Also create backing B-Tree indexes in StorageManager for any PK / UNIQUE indexes
     for idx in &meta.indexes {
+        if cassql_core::det::is_raft_sql_v3() {
+            let storage = meta.storage_index(idx).ok_or_else(|| CasError::Storage("Índice de restrição Raft inválido".into()))?;
+            cat.storage().create_index(storage).map_err(raft_user_dml_error)?;
+            continue;
+        }
         let col_names: Vec<String> = idx.columns.iter().map(|c| c.name.clone()).collect();
         let col_idxs: Vec<usize> = col_names
             .iter()
@@ -9934,6 +10086,10 @@ fn alter_table(
             }
             let stored = if by_row || validates_rows { cat.storage_ref().scan_rows(&old.storage_key)? } else { Vec::new() };
             let planned = cat.plan_table_change(&old, |cat| plan_alter(cat, &old, actions, !stored.is_empty()))?;
+            if cassql_core::det::is_raft_sql_v3() {
+                check_raft_clustered_count(planned.0.indexes.iter().filter(|index| index.is_clustered).count())?;
+                check_raft_definition(&cat, (db, schema, name), &planned.0.columns, &planned.0.constraints)?;
+            }
             (old, before, stored, planned)
         };
         let (mut meta, steps) = planned;
@@ -10063,6 +10219,11 @@ fn alter_table(
             if meta == old {
                 return Ok(());
             }
+            if cassql_core::det::is_raft_sql_v3() && meta.indexes != old.indexes {
+                for index in meta.indexes.iter().filter(|index| !old.indexes.contains(index)).filter_map(|index| meta.storage_index(index)) {
+                    for row in &rows { check_raft_key_size(&index.column_indices, row)?; }
+                }
+            }
             return with_catalog_undo(engine, Some(tid), &mut cat, |_| vec![before], |cat| {
                 if meta.indexes != old.indexes {
                     sync_indexes(cat, &meta)?;
@@ -10090,7 +10251,10 @@ fn alter_table(
             txn.lock_manager().acquire(tid, LockResource::Table(meta.storage_key.clone()), LockMode::Exclusive, 0)?;
         }
         if let Err(error) = fill_table(&mut cat, &meta, &rows) {
-            let _ = cat.storage().drop_table(&meta.storage_key);
+            let cleanup = cat.storage().drop_table(&meta.storage_key);
+            if cassql_core::det::is_raft_sql_v3() && !matches!(cleanup, Err(CasError::NotFound(_))) {
+                cleanup.map_err(deterministic_dml_error)?;
+            }
             return Err(error);
         }
         let drops = steps.iter().filter_map(|step| match step {
@@ -10098,7 +10262,8 @@ fn alter_table(
             _ => None,
         });
         if let Err(error) = cat.replace_table_with_dropped_columns(meta.clone(), drops) {
-            let _ = cat.storage().drop_table(&meta.storage_key);
+            let cleanup = cat.storage().drop_table(&meta.storage_key);
+            if cassql_core::det::is_raft_sql_v3() { cleanup.map_err(deterministic_dml_error)?; }
             return Err(error);
         }
         if !old.columns.iter().any(|col| col.is_identity) {
@@ -10125,7 +10290,9 @@ fn alter_table(
 pub(crate) fn sync_indexes(cat: &mut CatalogManager, table: &TableMeta) -> CasResult<()> {
     let mut missing: BTreeMap<String, StorageIndexMeta> =
         table.indexes.iter().filter_map(|idx| table.storage_index(idx)).map(|index| (index.name.clone(), index)).collect();
-    for stored in cat.storage_ref().list_table_indexes(&table.storage_key) {
+    let mut stored_indexes = cat.storage_ref().list_table_indexes(&table.storage_key);
+    if cassql_core::det::is_raft_sql_v3() { stored_indexes.sort_by(|left, right| left.name.cmp(&right.name)); }
+    for stored in stored_indexes {
         if missing.get(&stored.name).is_some_and(|index| index.same_definition(&stored)) {
             missing.remove(&stored.name);
         } else {
@@ -10205,6 +10372,91 @@ fn rebuild_disabled_indexes(engine: &Engine, session: &SessionState, cat: &Catal
     check_index_keys(engine, session, cat, table, table.indexes.iter().filter(|index| index.is_disabled
         && name.is_none_or(|name| index.name.eq_ignore_ascii_case(name))).cloned())?;
     set_index_state(table, name, false);
+    Ok(())
+}
+
+pub fn check_raft_definition(cat: &CatalogManager, (db, schema, table): (&str, &str, &str), columns: &[ColumnMeta], constraints: &[ConstraintMeta]) -> CasResult<()> {
+    if columns.len() > 1024 { return alter_error(1702, "Tabela Raft excede o limite de 1024 colunas.".into()); }
+    let column = |name: &str| columns.iter().find(|column| column.name.eq_ignore_ascii_case(name));
+    let identities: Vec<_> = columns.iter().filter(|column| column.is_identity).collect();
+    if identities.len() > 1 { return alter_error(2744, "Uma tabela pode ter apenas uma coluna IDENTITY.".into()); }
+    if let [id] = identities.as_slice() {
+        if id.nullable || id.identity_increment == 0 || !matches!(parse_sql_type_str(&id.type_name),
+            SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::BigInt | SqlType::Decimal { scale: 0, .. } | SqlType::Numeric { scale: 0, .. }) {
+            return alter_error(2749, format!("Definição de IDENTITY inválida na coluna '{}'.", id.name));
+        }
+    }
+    if constraints.iter().filter(|constraint| matches!(constraint.kind, ConstraintKind::PrimaryKey { .. })).count() > 1 {
+        return alter_error(8110, "Uma tabela pode ter apenas uma chave primária.".into());
+    }
+    for constraint in constraints {
+        match &constraint.kind {
+            ConstraintKind::PrimaryKey { columns: keys, .. } | ConstraintKind::Unique { columns: keys, .. } => {
+                let mut seen = HashSet::new();
+                for key in keys {
+                    let key = column(key).ok_or_else(|| CasError::Sql { number: 1911, message: format!("Coluna de chave '{key}' não existe.") })?;
+                    if !seen.insert(key.name.to_ascii_lowercase()) || key.type_name.to_ascii_lowercase().contains("(max)") {
+                        return alter_error(1919, format!("Coluna de chave '{}' inválida ou repetida.", key.name));
+                    }
+                }
+            }
+            ConstraintKind::Default { column: name, .. } if column(name).is_none_or(|col| col.is_identity) => {
+                return alter_error(1752, format!("Coluna '{name}' inválida para DEFAULT."));
+            }
+            ConstraintKind::Check { expr_sql } => {
+                if let Some(expr) = parse_sql(&format!("SELECT {expr_sql}"))?.into_iter().find_map(|stmt| {
+                    let Statement::Query(query) = stmt else { return None; };
+                    let SetExpr::Select(select) = query.body else { return None; };
+                    match select.projection.into_iter().next()? { SelectItem::Expr { expr, .. } => Some(expr), _ => None }
+                }) {
+                    if let Some(missing) = sec::expr_columns(&expr).find(|name| column(name).is_none()) {
+                        return alter_error(207, format!("Coluna inválida '{missing}' no CHECK."));
+                    }
+                }
+            }
+            ConstraintKind::ForeignKey { columns: local, ref_schema, ref_table, ref_columns, on_delete, on_update } => {
+                if *on_delete != CatRefAction::NoAction || *on_update != CatRefAction::NoAction
+                    || ref_schema.eq_ignore_ascii_case(schema) && ref_table.eq_ignore_ascii_case(table) {
+                    return alter_error(40510, "Chave estrangeira autorreferente ou com ação referencial fora do subconjunto Raft.".into());
+                }
+                let parent = cat.get_table_in_db(db, ref_schema, ref_table).filter(|table| !table.internal && table.queue.is_none() && table.ledger.is_none())
+                    .ok_or_else(|| CasError::Sql { number: 1767, message: format!("Tabela referenciada '{ref_schema}.{ref_table}' inválida.") })?;
+                let index = parent.referenced_index(ref_columns).filter(|index| !index.is_disabled)
+                    .ok_or_else(|| CasError::Sql { number: 1776, message: format!("Chave candidata não encontrada em '{ref_schema}.{ref_table}'.") })?;
+                if local.len() != index.columns.len() || ref_columns.is_empty() && index.columns.len() != 1 {
+                    return alter_error(40510, "Informe as colunas das chaves compostas referenciadas no Raft.".into());
+                }
+                let names: Vec<_> = if ref_columns.is_empty() { index.columns.iter().map(|column| column.name.as_str()).collect() }
+                    else { ref_columns.iter().map(String::as_str).collect() };
+                for (left, right) in local.iter().zip(names) {
+                    let left = column(left).ok_or_else(|| CasError::Sql { number: 1769, message: format!("Coluna referenciadora '{left}' inválida.") })?;
+                    if parent.columns.iter().find(|col| col.name.eq_ignore_ascii_case(right)).is_none_or(|right|
+                        !left.type_name.eq_ignore_ascii_case(&right.type_name) || !matches!(parse_sql_type_str(&left.type_name),
+                            SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::BigInt | SqlType::UniqueIdentifier)) {
+                        return alter_error(40510, "FK Raft exige tipos iguais de inteiro ou uniqueidentifier.".into());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub fn check_raft_clustered_count(count: usize) -> CasResult<()> {
+    if count > 1 { return alter_error(1902, "Uma tabela pode ter apenas um índice clusterizado.".into()); }
+    Ok(())
+}
+
+pub fn check_raft_index_columns<'a>(columns: &[ColumnMeta], keys: impl Iterator<Item = &'a str>, include: &[String]) -> CasResult<()> {
+    let mut seen = HashSet::new();
+    for (name, key) in keys.map(|name| (name, true)).chain(include.iter().map(|name| (name.as_str(), false))) {
+        let found = columns.iter().find(|col| col.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| CasError::Sql { number: 1911, message: format!("Coluna de índice '{name}' não existe.") })?;
+        if !seen.insert(name.to_ascii_lowercase()) || key && found.type_name.to_ascii_lowercase().contains("(max)") {
+            return alter_error(1919, format!("Coluna de índice '{name}' inválida ou repetida."));
+        }
+    }
     Ok(())
 }
 
@@ -10343,6 +10595,10 @@ fn check_new_keys(before: &TableMeta, after: &TableMeta, rows: &[Vec<SqlValue>],
         }
         let mut seen = HashSet::new();
         let collations = index_collations(after, &cols);
+        if cassql_core::det::is_raft_sql_v3() && matches!(c.kind, ConstraintKind::PrimaryKey { .. })
+            && rows.iter().any(|row| cols.iter().any(|&pos| row.get(pos).is_none_or(SqlValue::is_null))) {
+            return alter_error(8111, format!("A chave primária '{}' tem coluna com valor NULL.", c.name));
+        }
         if !rows.iter().all(|row| seen.insert(perf_key_bytes_collated(row, &cols, collation, &collations))) {
             return duplicate_key_error(after, &c.name);
         }
@@ -10362,11 +10618,13 @@ fn referencing_foreign_keys<'a>(cat: &'a CatalogManager, (db, schema, name): (&'
     })
 }
 
-fn check_drop_key<'a>(constraint: &ConstraintMeta, mut references: impl Iterator<Item = (&'a TableMeta, &'a ConstraintMeta, &'a [String])>) -> CasResult<()> {
+fn check_drop_key<'a>(constraint: &ConstraintMeta, references: impl Iterator<Item = (&'a TableMeta, &'a ConstraintMeta, &'a [String])>) -> CasResult<()> {
     let (ConstraintKind::PrimaryKey { columns, .. } | ConstraintKind::Unique { columns, .. }) = &constraint.kind else { return Ok(()) };
     let primary = matches!(constraint.kind, ConstraintKind::PrimaryKey { .. });
-    if let Some((table, fk, _)) = references.find(|(_, _, ref_columns)| primary && ref_columns.is_empty()
-        || ref_columns.len() == columns.len() && ref_columns.iter().all(|a| columns.iter().any(|b| a.eq_ignore_ascii_case(b)))) {
+    let mut matches = references.filter(|(_, _, ref_columns)| primary && ref_columns.is_empty()
+        || ref_columns.len() == columns.len() && ref_columns.iter().all(|a| columns.iter().any(|b| a.eq_ignore_ascii_case(b))));
+    let first = if cassql_core::det::is_raft_sql_v3() { matches.min_by_key(|(table, fk, _)| (table.object_id, fk.object_id)) } else { matches.next() };
+    if let Some((table, fk, _)) = first {
         return alter_error(3725, format!("The constraint '{}' is being referenced by table '{}', foreign key constraint '{}'.", constraint.name, table.name, fk.name));
     }
     Ok(())
@@ -10662,7 +10920,8 @@ fn fill_table(cat: &mut CatalogManager, meta: &TableMeta, rows: &[Vec<SqlValue>]
         cat.storage().create_index(index)?;
     }
     for row in rows {
-        let rid = cat.storage().insert_row_returning_id(key, serde_json::to_vec(row)?)?;
+        let bytes = encode_storage_row(cat, key, row)?;
+        let rid = cat.storage().insert_row_returning_id(key, bytes)?;
         cat.storage().maintain_indexes_on_insert(key, row, rid).map_err(|error| match error {
             // A chave nova ainda não está no catálogo: o nome da tabela entra aqui.
             CasError::Sql { number: 2601, message } => CasError::Sql {
@@ -10734,7 +10993,11 @@ fn exec_drop_table(
                 wal.flush()?;
             }
         }
-        cat.drop_table_in_db(&db, &schema, raw_name)?;
+        cat.drop_table_in_db(&db, &schema, raw_name).map_err(|error| {
+            if cassql_core::det::is_raft_sql_v3() && !matches!(error, CasError::Sql { .. } | CasError::Invalid(_)) {
+                deterministic_dml_error(error)
+            } else { error }
+        })?;
     }
     out.message = "Table(s) dropped.".into();
     Ok(())
@@ -10850,6 +11113,15 @@ fn exec_create_index(
     };
 
     let col_names: Vec<String> = idx_cols.iter().map(|c| c.name.clone()).collect();
+    if cassql_core::det::is_raft_sql_v3() {
+        if tbl_meta.ledger.is_some() || tbl_meta.partition_map.is_some() || tbl_meta.internal || tbl_meta.queue.is_some() {
+            return alter_error(40510, "Índice fora de tabela base Raft V3.".into());
+        }
+        if clustered == Some(true) {
+            check_raft_clustered_count(1 + tbl_meta.indexes.iter().filter(|index| index.is_clustered).count())?;
+        }
+        check_raft_index_columns(&tbl_meta.columns, col_names.iter().map(String::as_str), include)?;
+    }
     let col_idxs: Vec<usize> = col_names
         .iter()
         .map(|cn| {
@@ -10864,6 +11136,12 @@ fn exec_create_index(
         })
         .collect::<CasResult<_>>()?;
     for &index in &col_idxs { check_udt_key(tbl_name, &tbl_meta.columns[index])?; }
+    if cassql_core::det::is_raft_sql_v3() {
+        cat.storage_ref().for_each_row(&tbl_meta.storage_key, |_, row| {
+            let values = serde_json::from_slice::<Vec<SqlValue>>(row)?;
+            check_raft_key_size(&col_idxs, &values)
+        })?;
+    }
 
     let filter = where_clause.map(|expr| IndexFilter::compile(&tbl_meta, expr)).transpose()?.unwrap_or_default();
     if unique {
@@ -11008,8 +11286,12 @@ fn exec_drop_index(
     let tbl_name = tbl_obj.name();
 
     if let Some(tbl_meta) = cat.get_table_in_db(&db, &schema, tbl_name).cloned() {
-        if tbl_meta.ledger.is_some() && tbl_meta.indexes.iter().any(|i| i.name.eq_ignore_ascii_case(name) && (i.is_primary_key || i.is_unique_constraint)) {
+        if (tbl_meta.ledger.is_some() || cassql_core::det::is_raft_sql_v3()) && tbl_meta.indexes.iter().any(|i| i.name.eq_ignore_ascii_case(name) && (i.is_primary_key || i.is_unique_constraint)) {
             return Err(CasError::Sql { number: 3723, message: format!("An explicit DROP INDEX is not allowed on index '{name}'. It is being used for constraint enforcement.") });
+        }
+        if cassql_core::det::is_raft_sql_v3() && referencing_foreign_keys(&cat, (&db, &schema, tbl_name))
+            .any(|(_, constraint, _)| foreign_key_index(&tbl_meta, constraint).is_some_and(|index| index.name.eq_ignore_ascii_case(name))) {
+            return alter_error(3723, format!("O índice '{name}' é usado por uma chave estrangeira."));
         }
         // O nome não diferencia maiúsculas, mas a chave do índice no armazenamento sim: o que sobrasse lá seguiria recusando
         // duplicatas. Alcança também a sobra de versões anteriores, que o catálogo já não lista.

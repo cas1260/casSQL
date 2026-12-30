@@ -382,6 +382,12 @@ fn expr_refs<'a>(e: &'a Expr, r: &mut Refs<'a>) {
     }
 }
 
+pub(super) fn expr_columns(expr: &Expr) -> impl Iterator<Item = String> {
+    let mut refs = Refs::default();
+    expr_refs(expr, &mut refs);
+    refs.cols.into_iter().map(|(_, name)| name)
+}
+
 pub(crate) fn check_ledger_constraint_expr(table: &TableMeta, expr: &Expr, default: bool) -> CasResult<()> {
     let mut refs = Refs::default();
     expr_refs(expr, &mut refs);
@@ -3109,6 +3115,7 @@ fn has_perms_by_name(engine: &Engine, session: &SessionState, c: &Caller, a: &[S
     let sub = a.get(3).filter(|v| !v.is_null()).map(|v| s(v).to_ascii_lowercase());
     let cur_db = session.current_db.as_str();
     let ok = match class.as_deref() {
+        None | Some("SERVER") if perm == Permission::ViewServerState && engine.ha_status_source().is_some() => view_server_state(engine, c),
         None | Some("SERVER") => engine.auth.has_server_permission(c, perm),
         Some("DATABASE") => {
             let d = secur.as_deref().map(clean).unwrap_or_else(|| cur_db.to_string());

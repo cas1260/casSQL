@@ -396,6 +396,7 @@ fn fn_serverproperty(args: &[SqlValue], ctx: &FuncContext) -> CasResult<SqlValue
         "resourcelastupdatedatetime" => SqlValue::datetime_micros(1_665_187_200_000_000),
         "pathseparator" => SqlValue::String("/".to_string()),
         "hadrmanagerstatus" => SqlValue::I32(0),
+        "ishadrenabled" => SqlValue::I32(i32::from(ctx.hadr_enabled)),
         "edition" => SqlValue::String(cassql_core::version::EDITION.to_string()),
         "editionid" => SqlValue::I64(-2117995310),
         "engineedition" => SqlValue::I32(3),
@@ -413,7 +414,6 @@ fn fn_serverproperty(args: &[SqlValue], ctx: &FuncContext) -> CasResult<SqlValue
         | "isexternalauthenticationonly"
         | "isfulltextinstalled"
         | "isclustered"
-        | "ishadrenabled"
         | "issingleuser"
         | "islocaldb"
         | "ispolybaseinstalled"

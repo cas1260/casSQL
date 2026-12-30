@@ -705,6 +705,17 @@ fn default_user_access() -> String {
 }
 
 impl DatabaseMeta {
+    pub fn builtin_schema(&self, schema: &SchemaMeta) -> bool {
+        default_schemas(&self.name).contains(schema)
+            || FIXED_ROLE_SCHEMAS.iter().any(|&(id, name)| {
+                schema.schema_id == id && schema.principal_id == id && schema.name.eq_ignore_ascii_case(name)
+            })
+    }
+
+    pub fn dropped_builtin_schemas(&self) -> impl Iterator<Item = &'static str> + '_ {
+        FIXED_ROLE_SCHEMAS.iter().filter(|(id, _)| self.dropped_fixed_schemas.contains(id)).map(|(_, name)| *name)
+    }
+
     fn remember_ledger_name(&mut self, target: &str) {
         if !self.name.eq_ignore_ascii_case(target) {
             if let Some(ledger) = &mut self.ledger {
@@ -2360,6 +2371,7 @@ impl CatalogManager {
     pub fn alloc_object_id(&mut self) -> i32 {
         let id = self.next_object_id;
         self.next_object_id += 1;
+        if cassql_core::det::is_raft_sql_v3() { self.catalog_dirty = true; }
         id
     }
 
@@ -2576,6 +2588,7 @@ impl CatalogManager {
         }
         let db_id = self.next_database_id;
         self.next_database_id += 1;
+        if cassql_core::det::is_raft_sql_v3() { self.catalog_dirty = true; }
         let mut meta = DatabaseMeta::new(
             db_id,
             trimmed,
@@ -2660,6 +2673,9 @@ impl CatalogManager {
             return Err(error);
         }
         self.finish_storage_drops();
+        if cassql_core::det::is_raft_sql_v3() && !self.pending_storage_drops.is_empty() {
+            return Err(CasError::Storage("Remoção de armazenamento incompleta no DROP DATABASE Raft.".into()));
+        }
         Ok(())
     }
 
@@ -2678,7 +2694,9 @@ impl CatalogManager {
                     return;
                 }
             }
-            for index in self.storage.list_table_indexes(key) {
+            let mut indexes = self.storage.list_table_indexes(key);
+            if cassql_core::det::is_raft_sql_v3() { indexes.sort_by(|left, right| left.name.cmp(&right.name)); }
+            for index in indexes {
                 if let Err(error) = self.storage.drop_index_or_keep(&index.name) {
                     tracing::warn!(%error, "Limpeza de índices de banco adiada");
                     return;
@@ -3426,7 +3444,7 @@ impl CatalogManager {
                 return Err(error);
             }
             if let Err(error) = self.storage.drop_table(&removed.storage_key) {
-                if removed.queue.is_some() && (!undo || self.storage.ensure_writable().is_err()) {
+                if cassql_core::det::is_raft_sql_v3() || removed.queue.is_some() && (!undo || self.storage.ensure_writable().is_err()) {
                     return Err(error);
                 }
                 tracing::warn!(%error, table = %removed.storage_key, "Falha ao remover armazenamento de tabela excluída");
@@ -4013,11 +4031,12 @@ impl CatalogManager {
         change: impl FnOnce(&mut Self) -> CasResult<T>,
     ) -> CasResult<T> {
         let catalog_dirty = self.catalog_dirty;
+        let next_object_id = self.next_object_id;
         let properties = self.extended_properties.clone();
         self.planning = true;
         let planned = change(self);
         self.planning = false;
-        self.catalog_dirty = catalog_dirty;
+        self.catalog_dirty = catalog_dirty || cassql_core::det::is_raft_sql_v3() && self.next_object_id != next_object_id;
         self.extended_properties = properties;
         self.tables.insert(Self::obj_key(&table.database, &table.schema, &table.name), table.clone());
         planned
@@ -6595,7 +6614,12 @@ impl CatalogManager {
         self.storage.ensure_writable()?;
         let saved = (|| {
             let (staged, target) = self.stage_catalog(&self.catalog_file())?;
-            cassql_core::replace::replace_file(&staged, &target)?;
+            if self.storage.raft_sql_v3_enabled() {
+                cassql_core::replace::replace_file_durable(&staged, &target)?;
+                sync_restore_dir(&self.data_dir)?;
+            } else {
+                cassql_core::replace::replace_file(&staged, &target)?;
+            }
             Ok(())
         })();
         self.catalog_dirty = saved.is_err();

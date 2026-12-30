@@ -1,10 +1,11 @@
 // Testes das partes puras de admin/server*.js (sem DOM): node casStudio/ui/tests/run.mjs
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
   csv, fmtLogDate, isoToMs, perSecond, pushRolling, chartScale, waitCategory, aggregateWaits, waitDeltas, sortRows,
   distinctValues, filterRows, headBlockers, parseLogText, filterLog, statEvents, requestChanges, attributeEvents,
   fnvHex, handleHash, textForHandle, pieSlices, arcPath, fmtNum, batchRate, cpuEstimate,
-  parseConnList, addConn, removeConn, staleConns,
+  parseConnList, addConn, removeConn, staleConns, haRows, haSummary,
   logFiles, logFileLabel, fmtLogSize, agentLevel, logErrorText,
 } from '../js/admin/server-pure.js';
 import { configMap, diffConfig, buildConfigSql, splitGo, userOptionsSet, userOptionsValue, pendingRestart, permissionSql } from '../js/admin/server-config.js';
@@ -364,4 +365,28 @@ export function mensagemDePermissaoDoLog() {
   assert.equal(logErrorText({ number: 229 }), 'Sem permissão no log de erros do SQL Server.');
   assert.equal(logErrorText({ response: { messages: [{ kind: 'error', number: 27219 }] } }, 2), 'Sem permissão no log de erros do SQL Server Agent.');
   assert.equal(logErrorText(new Error('conexão perdida')), 'conexão perdida');
+}
+
+export function painelDoClusterListaOsLimitesDaVersao() {
+  const source = readFileSync(new URL('../js/admin/ha.js', import.meta.url), 'utf8');
+  const limits = source.slice(source.indexOf('const LIMITS'), source.indexOf('const SETUP'));
+  for (const limit of ['experimental', '0.2.7', 'OUTPUT', 'MERGE', '1222', '64 KiB', 'CREATE AVAILABILITY GROUP']) assert.ok(limits.includes(limit), limit);
+  for (const old of ['1 GiB', 'Uma instrução por lote', 'só o banco master']) assert.ok(!limits.includes(old), old);
+}
+
+export function painelDoClusterAcompanhaTrocaDeLider() {
+  const replica = (id, role, link, lag = null, sync = null) => ({ raft_node_id: id, replica_server_name: `no${id}`,
+    role_desc: role, connected_state_desc: link, is_local: id === 1 ? 1 : 0, raft_entries_behind: lag, synchronization_state_desc: sync });
+  const before = haRows([replica(1, 'PRIMARY', 'CONNECTED', '0', 'SYNCHRONIZED'), replica(2, 'SECONDARY', 'CONNECTED', '7'),
+    replica(3, 'SECONDARY', 'DISCONNECTED', null, 'NOT SYNCHRONIZING')]);
+  assert.deepEqual(before.map((r) => r.behind), ['0', '7', 'Desconhecido (nó desconectado)']);
+  assert.equal(before[0].sync, 'Sincronizada');
+  const first = haSummary(before, 4, null);
+  assert.equal(first.text, 'Líder: no1 · mandato 4 · 3 nó(s), 1 desconectado(s)');
+  assert.equal(first.change, null);
+  const after = haRows([replica(1, 'SECONDARY', null), replica(2, 'PRIMARY', 'CONNECTED')]);
+  assert.equal(after[0].link, 'Desconhecido');
+  assert.equal(after[1].behind, 'Desconhecido');
+  assert.equal(haSummary(after, 5, first.leader).change, 'Troca de líder: no1 para no2');
+  assert.match(haSummary(haRows([replica(1, 'RESOLVING', null)]), 5, 'no2').text, /^Sem líder confirmado/);
 }

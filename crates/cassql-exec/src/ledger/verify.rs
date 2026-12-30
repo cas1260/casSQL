@@ -174,6 +174,12 @@ impl DiskSnapshot {
         for name in SNAPSHOT_FILES {
             use std::io::{Read, Write};
             let file = engine.data_dir.join(name);
+            // No Raft a leitura não grava nos arquivos do motor, e o `indexes.json` pode estar atrás do heap.
+            if name == "indexes.json" && session.cluster_principal_id.is_some() && cat.storage_ref().indexes_pending() {
+                let mut target = cassql_core::private_fs::create_secret(&snapshot.0.join(name))?;
+                cat.storage_ref().write_indexes(&mut target)?;
+                continue;
+            }
             if name == "indexes.json" && !file.try_exists()? { continue; }
             let mut source = std::fs::File::open(file)?;
             let mut target = cassql_core::private_fs::create_secret(&snapshot.0.join(name))?;

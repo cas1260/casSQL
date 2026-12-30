@@ -373,7 +373,8 @@ fn safe_text(sql: &str, stmt: &Statement) -> Option<String> {
 impl QueryStore {
     pub(crate) fn begin(&self, engine: &Engine, session: &SessionState, stmt: &Statement, sql: Option<&str>) -> Option<Sample> {
         if !self.active.load(Ordering::Relaxed) || session.clr_context_depth != 0 || session.function_depth != 0 || session.trigger_depth != 0
-            || cassql_core::det::is_active() || !matches!(stmt, Statement::Query(_) | Statement::Insert { .. } | Statement::Update { .. } | Statement::Delete { .. } | Statement::Merge { .. }) {
+            || cassql_core::det::is_active() || cassql_core::det::is_local_query()
+            || !matches!(stmt, Statement::Query(_) | Statement::Insert { .. } | Statement::Update { .. } | Statement::Delete { .. } | Statement::Merge { .. }) {
             return None;
         }
         let sql = sql?;

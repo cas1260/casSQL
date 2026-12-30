@@ -3,10 +3,10 @@ use cassql_core::{CasError, CasResult};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 /// Entrega o log antes de uma página suja ir ao arquivo de dados; com erro, a página não é gravada.
 pub type PreWriteHook = Arc<dyn Fn() -> CasResult<()> + Send + Sync>;
@@ -41,6 +41,63 @@ pub struct BufferPool {
     pre_write_hook: Option<PreWriteHook>,
     // Ligado pela primeira falha do log e nunca desligado: nenhuma página suja vai ao disco até reabrir.
     log_failed: Arc<AtomicBool>,
+    snapshot: Weak<Mutex<SnapshotPages>>,
+}
+
+struct SnapshotPages {
+    delta: File,
+    pages: HashMap<u64, u64>,
+    next_offset: u64,
+    next_page: u64,
+    end: u64,
+    failure: Option<io::Error>,
+}
+
+impl SnapshotPages {
+    fn check(&self) -> io::Result<()> {
+        match &self.failure {
+            Some(error) => Err(io::Error::new(error.kind(), format!("Captura Raft abandonada ao guardar página: {error}"))),
+            None => Ok(()),
+        }
+    }
+}
+
+pub struct HeapSnapshot {
+    source: File,
+    pages: Arc<Mutex<SnapshotPages>>,
+    len: u64,
+}
+
+impl HeapSnapshot {
+    pub fn len_bytes(&self) -> u64 { self.len }
+
+    pub fn write_to(self, output: &mut dyn Write) -> io::Result<()> {
+        let mut source = self.source;
+        let mut bytes = [0; PAGE_SIZE];
+        for id in 0..self.len / PAGE_SIZE as u64 {
+            {
+                let mut pages = self.pages.lock().map_err(|_| io::Error::other("Captura de páginas indisponível."))?;
+                pages.check()?;
+                if let Some(offset) = pages.pages.remove(&id) {
+                    pages.delta.seek(SeekFrom::Start(offset))?;
+                    pages.delta.read_exact(&mut bytes)?;
+                } else {
+                    source.seek(SeekFrom::Start(id * PAGE_SIZE as u64))?;
+                    source.read_exact(&mut bytes)?;
+                }
+                pages.next_page = id + 1;
+            }
+            let page = Page::from_bytes(&bytes, id);
+            let result = if page.header.flags & crate::page::PAGE_FLAG_LOB != 0 {
+                crate::LobManager::verify_lob_page(&page).map(|_| ())
+            } else {
+                page.validate_slots()
+            };
+            result.map_err(|reason| io::Error::new(io::ErrorKind::InvalidData, format!("Heap Raft inválido na página {id}: {reason}")))?;
+            output.write_all(&bytes)?;
+        }
+        self.pages.lock().map_err(|_| io::Error::other("Captura de páginas indisponível."))?.check()
+    }
 }
 
 impl BufferPool {
@@ -72,7 +129,56 @@ impl BufferPool {
             unsynced: false,
             pre_write_hook: None,
             log_failed: Arc::default(),
+            snapshot: Weak::new(),
         })
+    }
+
+    pub(crate) fn begin_snapshot(&mut self, path: &Path) -> io::Result<HeapSnapshot> {
+        if self.snapshot.strong_count() != 0 || !self.dirty.is_empty() || self.unsynced {
+            return Err(io::Error::other("O heap Raft exige checkpoint e uma única captura por vez."));
+        }
+        let source = File::open(path)?;
+        let len = source.metadata()?.len();
+        if !len.is_multiple_of(PAGE_SIZE as u64) || len / PAGE_SIZE as u64 != self.file_len_pages {
+            return Err(io::Error::other("Tamanho do heap Raft inválido."));
+        }
+        let temporary = path.with_file_name(format!("snapshot-pages-{}.tmp", uuid::Uuid::new_v4()));
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).read(true).write(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            opts.access_mode(0xc001_0000).custom_flags(0x0400_0000); // GENERIC_READ | GENERIC_WRITE | DELETE; DELETE_ON_CLOSE.
+        }
+        let delta = opts.open(&temporary)?;
+        #[cfg(unix)]
+        std::fs::remove_file(temporary)?;
+        let pages = Arc::new(Mutex::new(SnapshotPages { delta, pages: HashMap::new(), next_offset: 0, next_page: 0,
+            end: self.file_len_pages, failure: None }));
+        self.snapshot = Arc::downgrade(&pages);
+        Ok(HeapSnapshot { source, pages, len })
+    }
+
+    fn preserve_snapshot_page(&self, id: u64) {
+        let Some(snapshot) = self.snapshot.upgrade() else { return; };
+        // Trava envenenada também invalida a leitura, sem interromper a escrita do banco.
+        let Ok(mut pages) = snapshot.lock() else { return; };
+        if pages.failure.is_some() || id < pages.next_page || id >= pages.end || pages.pages.contains_key(&id) { return; }
+        let saved = (|| -> io::Result<()> {
+            let mut source = &self.file;
+            let mut bytes = [0; PAGE_SIZE];
+            source.seek(SeekFrom::Start(id * PAGE_SIZE as u64))?;
+            source.read_exact(&mut bytes)?;
+            let offset = pages.next_offset;
+            pages.delta.seek(SeekFrom::Start(offset))?;
+            pages.delta.write_all(&bytes)?;
+            pages.pages.insert(id, offset);
+            pages.next_offset += PAGE_SIZE as u64;
+            Ok(())
+        })();
+        if let Err(error) = saved { pages.failure = Some(error); }
     }
 
     pub fn set_pre_write_hook(&mut self, hook: PreWriteHook, log_failed: Arc<AtomicBool>) {
@@ -256,6 +362,7 @@ impl BufferPool {
     }
 
     fn write_page_to_disk(&self, page_id: u64, page: &Page) -> CasResult<()> {
+        self.preserve_snapshot_page(page_id);
         let mut f = &self.file;
         f.seek(SeekFrom::Start(page_id.saturating_mul(PAGE_SIZE as u64)))?;
         f.write_all(&page.data)?;
@@ -276,6 +383,7 @@ impl BufferPool {
         let mut f = &self.file;
         for &id in &ids {
             if let Some(p) = self.cache.get(&id) {
+                self.preserve_snapshot_page(id);
                 f.seek(SeekFrom::Start(id.saturating_mul(PAGE_SIZE as u64)))?;
                 f.write_all(&p.data)?;
             }
@@ -310,7 +418,9 @@ impl BufferPool {
     pub fn extend(&mut self, pages: u64) -> CasResult<()> {
         let missing = self.file_len_pages;
         if pages > missing {
-            self.file.set_len(pages.saturating_mul(PAGE_SIZE as u64))?;
+            let len = pages.checked_mul(PAGE_SIZE as u64).ok_or_else(|| io::Error::other("Tamanho do heap inválido."))?;
+            // O arquivo pode conter uma cauda incompleta, mesmo se o contador de páginas for menor.
+            if self.snapshot.strong_count() == 0 || len > self.file.metadata()?.len() { self.file.set_len(len)?; }
             self.file_len_pages = pages;
             self.cache.retain(|id, _| *id < missing);
             self.order.retain(|id| *id < missing);
@@ -350,6 +460,24 @@ mod tests {
 
     fn cleanup(p: &Path) {
         let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn falha_ao_guardar_pagina_abandona_captura_e_preserva_gravacao() {
+        let path = temp_db("snapshot_delta");
+        let mut bp = BufferPool::open(path.clone(), 1).unwrap();
+        let id = bp.allocate_page().unwrap();
+        let snapshot = bp.begin_snapshot(&path).unwrap();
+        // Um arquivo somente leitura faz a escrita auxiliar falhar no SO, sem interferir no heap.
+        snapshot.pages.lock().unwrap().delta = File::open(&path).unwrap();
+        assert!(bp.insert_record_in_page(id, b"confirmada", 0).unwrap().is_some());
+        bp.flush().unwrap();
+        assert!(snapshot.write_to(&mut io::sink()).unwrap_err().to_string().contains("Captura Raft abandonada"));
+        drop(bp);
+        let mut reopened = BufferPool::open(path.clone(), 1).unwrap();
+        assert_eq!(reopened.get(id).unwrap().iter_records(), vec![b"confirmada".to_vec()]);
+        drop(reopened);
+        cleanup(&path);
     }
 
     #[test]

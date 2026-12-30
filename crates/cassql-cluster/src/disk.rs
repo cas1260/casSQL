@@ -36,7 +36,7 @@ struct Bootstrap {
 
 pub(crate) struct DirectoryLock {
     pub(crate) path: PathBuf,
-    pub(crate) snapshots: Mutex<()>,
+    pub(crate) snapshots: Mutex<Option<uuid::Uuid>>,
     synced_bytes: Arc<AtomicU64>,
     _lock: File,
     _release: Release,
@@ -132,7 +132,15 @@ impl Bootstrap {
 }
 
 fn lock_directory(lock: &File) -> io::Result<()> {
-    lock.try_lock().map_err(|_| io::Error::other("diretório Raft já está em uso ou não pode ser bloqueado"))
+    // No Unix, um processo filho recém-criado (como o `df`) segura a trava herdada até o exec: espere um pouco antes de recusar.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    while let Err(error) = lock.try_lock() {
+        if !matches!(error, fs::TryLockError::WouldBlock) || std::time::Instant::now() >= deadline {
+            return Err(io::Error::other("diretório Raft já está em uso ou não pode ser bloqueado"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    Ok(())
 }
 
 pub(crate) fn invalid(message: &'static str) -> io::Error {
@@ -490,6 +498,13 @@ pub(crate) fn covers(boundary: Option<LogId>, id: LogId) -> bool {
 pub(crate) struct LogStore(Arc<Mutex<LogDisk>>);
 
 impl LogStore {
+    pub(crate) fn seed(directory: Arc<DirectoryLock>, cipher: Arc<Aes256GcmCipher>, vote: Vote, boundary: LogId) -> io::Result<()> {
+        let hard_state = HardState { vote: Some(vote), synced_len: Some(0), ..HardState::default() };
+        write_metadata(&directory.path.join(HARD_STATE_FILE), &cipher, HARD_STATE_AAD, &hard_state)?;
+        // A mesma verificação e purga usadas ao retomar a instalação de uma imagem.
+        Self::open(directory, cipher, Some(boundary)).map(|_| ())
+    }
+
     pub(crate) fn open(
         directory: Arc<DirectoryLock>,
         cipher: Arc<Aes256GcmCipher>,

@@ -15,6 +15,7 @@
 ## Sumário
 
 - [Situação atual](#situação-atual)
+- [O que mudou na 0.2.6](#o-que-mudou-na-026)
 - [O que mudou da 0.2.4 para a 0.2.5](#o-que-mudou-da-024-para-a-025)
 - [O que mudou da 0.2.3 para a 0.2.4](#o-que-mudou-da-023-para-a-024)
 - [O que mudou da 0.2.2 para a 0.2.3](#o-que-mudou-da-022-para-a-023)
@@ -46,9 +47,8 @@
 
 | | |
 | :--- | :--- |
-| **Versão publicada** | [`v0.2.5`](https://github.com/cas1260/casSQL/releases/tag/v0.2.5), de 2026-12-29. Anterior: [`v0.2.4`](https://github.com/cas1260/casSQL/releases/tag/v0.2.4), de 2026-12-28 |
-| **Novo na `0.2.5`** | Instalador só do casStudio, para Windows, macOS e Linux; Repositório de Consultas (Query Store); logs de erros reais do servidor e do Agent; divisão de `decimal` com a precisão do SQL Server; e correções em funções T-SQL e na cláusula `OUTPUT`. Veja o que mudou e o que conferir antes de atualizar no [resumo da 0.2.5](#o-que-mudou-da-024-para-a-025) e no [`CHANGELOG.md`](CHANGELOG.md#025---2026-12-29). |
-| **Testes da `0.2.5`** | Rust: 1.345 testes aprovados no Windows, 1.293 no Ubuntu e 1.293 no macOS, 0 falhas. Interface do casStudio: 334, 0 falhas. Clippy sem avisos nos três. SqlClient 8.0.0, ODBC 17 e 18, JDBC 13.6.3, SMO 181.48.0 e `sqlcmd` sem falhas. Atualização a partir da `0.2.0` até a `0.2.4`: 138 conferências, 0 falhas. Pacotes Linux: 95 conferências, 0 falhas. Medido em 2026-12-29. |
+| **Versão** | [`v0.2.6`](https://github.com/cas1260/casSQL/releases/tag/v0.2.6), de 2026-12-29. Anterior: [`v0.2.5`](https://github.com/cas1260/casSQL/releases/tag/v0.2.5). |
+| **Novo na `0.2.6`** | Consultas, bancos de usuário e mais opções de tabela no cluster Raft. Painel Always On no casStudio, cópia inicial retomável e entrada de servidor existente. Veja o [resumo](#o-que-mudou-na-026) e o [CHANGELOG](CHANGELOG.md#026---2026-12-29). |
 | **Novo na `0.2.4`** | Service Broker, CLR (C#) e Ledger (blockchain), e correções em tabelas temporárias, colunas calculadas, conversões e permissões. Veja o que mudou, o que conferir antes de atualizar e os limites no [`CHANGELOG.md`](CHANGELOG.md#024---2026-12-28). |
 | **Novo na `0.2.3`** | Versão de correções: `MERGE` e restrições, travas e índices únicos, TDS e reset do pool, DDL interrompido, permissões e pacote RPM. Veja [o que mudou e os limites](#o-que-mudou-da-022-para-a-023). |
 | **Testes da `0.2.3`** | Windows: 1.091 testes Rust aprovados, 0 falhas e 16 ignorados. Ubuntu 24.04: 1.041 aprovados, 0 falhas e 14 ignorados. macOS 27.3.1 (M1 Pro): 1.041 aprovados, 0 falhas e 14 ignorados, em 2026-12-27. 313 da interface; os três testes de cluster que exigem OpenSSL passaram à parte; Clippy sem erros nos dois; 400 cenários de queda sorteados no Ubuntu; SqlClient 8.0.0, ODBC 17 e 18, JDBC 13.6.3 e SMO 181.48.0 no Windows; pastas e backups da `0.2.0`, `0.2.1` e `0.2.2` conferidos com `DBCC CHECKDB`. Medido em 2026-12-27. |
@@ -70,6 +70,13 @@
 > **Não volte da `v0.1.1` para a `v0.1.0` com os mesmos dados.** O formato em disco de datas e de `vector` mudou, e a `v0.1.0` não recusa o formato novo: ela abre a pasta de dados sem erro e devolve `NULL` no lugar das linhas, e restaura um `.bak` novo sem avisar. No sentido contrário funciona: a `v0.1.1` lê pastas de dados e `.bak` da `v0.1.0` (os valores que ela gravou continuam com 6 casas decimais). Faça backup antes de atualizar.
 
 ---
+
+## O que mudou na 0.2.6
+
+- O [cluster Raft experimental](#cluster-raft-experimental) aceita consultas mais completas, conexão direta em bancos de usuário, chaves, restrições e índices em tabelas `dbo`.
+- O casStudio mostra o painel Always On. A cópia inicial aceita mais de 1 GiB e pode ser retomada. Um servidor casSQL existente pode entrar no cluster sem alterar a pasta original.
+- Cada nó sem sharding cria sua primeira imagem de recuperação logo ao entrar no grupo. O log do líder e o painel avisam quando um nó volta vazio com o mesmo ID.
+- A recusa de um comando do formato novo informa a causa conhecida e orienta a repetir quando a recusa for temporária. No casStudio em inglês, a descrição de “Verificar existência do objeto” foi traduzida.
 
 ## O que mudou da 0.2.4 para a 0.2.5
 
@@ -346,14 +353,14 @@ Mudanças de 13/12/2026 no código da `0.2.0`, mais as de autenticação e login
 **1. Suba o servidor** com o Docker:
 
 ```bash
-docker run -d --name cassql --restart unless-stopped -p 127.0.0.1:1433:1433 -e CASSQL_SA_PASSWORD='MinhaSenhaForte!2026' -v cassql_data:/var/lib/cassql webfinan/cassql:0.2.5
+docker run -d --name cassql --restart unless-stopped -p 127.0.0.1:1433:1433 -e CASSQL_SA_PASSWORD='MinhaSenhaForte!2026' -v cassql_data:/var/lib/cassql webfinan/cassql:0.2.6
 ```
 
 Ou com o [pacote portável](#downloads):
 
 ```bash
 # Linux
-tar -xzf cassql-0.2.5-amd64-linux.tar.gz && cd cassql-0.2.5-amd64
+tar -xzf cassql-0.2.6-amd64-linux.tar.gz && cd cassql-0.2.6-amd64
 export CASSQL_SA_PASSWORD='MinhaSenhaForte!2026'
 ./cassql --data-dir ./data --log-dir ./logs
 ```
@@ -416,39 +423,39 @@ Os outros 21 crates em `crates/` são as bibliotecas do motor. Veja a [Estrutura
 
 ## Downloads
 
-Pacotes da **`0.2.5`** (página do release: [`v0.2.5`](https://github.com/cas1260/casSQL/releases/tag/v0.2.5)):
+Pacotes da **`0.2.6`** (página do release: [`v0.2.6`](https://github.com/cas1260/casSQL/releases/tag/v0.2.6)):
 
 | Sistema | Arquivo | Conteúdo |
 | :--- | :--- | :--- |
-| Windows x64 | [`casSQL-0.2.5-x86_64-setup.exe`](https://github.com/cas1260/casSQL/releases/download/v0.2.5/casSQL-0.2.5-x86_64-setup.exe) | Instalador gráfico: servidor, serviço e ferramentas, com o casStudio opcional |
-| Windows x64 | [`casSQL-0.2.5-x86_64.zip`](https://github.com/cas1260/casSQL/releases/download/v0.2.5/casSQL-0.2.5-x86_64.zip) | Pacote portátil, sem instalação (executáveis em `bin\`) |
-| macOS (Intel + Apple Silicon) | [`casSQL-0.2.5-universal.dmg`](https://github.com/cas1260/casSQL/releases/download/v0.2.5/casSQL-0.2.5-universal.dmg) | `casSQL Setup.app`, `cas Management Studio.app` e os binários |
-| macOS (Intel + Apple Silicon) | [`casSQL-0.2.5-universal.pkg`](https://github.com/cas1260/casSQL/releases/download/v0.2.5/casSQL-0.2.5-universal.pkg) | Instalador nativo da Apple (instala em `/usr/local/bin`) |
-| Debian / Ubuntu | [`cassql_0.2.5_amd64.deb`](https://github.com/cas1260/casSQL/releases/download/v0.2.5/cassql_0.2.5_amd64.deb) | Pacote `.deb` com unit systemd e usuário `cassql` |
-| Fedora / RHEL / openSUSE | [`cassql-0.2.5-1.x86_64.rpm`](https://github.com/cas1260/casSQL/releases/download/v0.2.5/cassql-0.2.5-1.x86_64.rpm) | Pacote `.rpm` com unit systemd e usuário `cassql` |
-| Linux x86-64 (glibc 2.39 ou mais nova) | [`cassql-0.2.5-amd64-linux.tar.gz`](https://github.com/cas1260/casSQL/releases/download/v0.2.5/cassql-0.2.5-amd64-linux.tar.gz) | Pacote portátil (pasta `cassql-0.2.5-amd64`) |
-| Windows x64 | [`casStudio-0.2.5-x86_64-setup.exe`](https://github.com/cas1260/casSQL/releases/download/v0.2.5/casStudio-0.2.5-x86_64-setup.exe) | Só o casStudio |
-| macOS (Intel + Apple Silicon) | [`casStudio-0.2.5-universal.dmg`](https://github.com/cas1260/casSQL/releases/download/v0.2.5/casStudio-0.2.5-universal.dmg) | Só o casStudio |
-| Debian / Ubuntu | [`casstudio_0.2.5_amd64.deb`](https://github.com/cas1260/casSQL/releases/download/v0.2.5/casstudio_0.2.5_amd64.deb) | Só o casStudio |
-| Fedora / RHEL / openSUSE | [`casstudio-0.2.5-1.x86_64.rpm`](https://github.com/cas1260/casSQL/releases/download/v0.2.5/casstudio-0.2.5-1.x86_64.rpm) | Só o casStudio |
+| Windows x64 | [`casSQL-0.2.6-x86_64-setup.exe`](https://github.com/cas1260/casSQL/releases/download/v0.2.6/casSQL-0.2.6-x86_64-setup.exe) | Instalador gráfico: servidor, serviço e ferramentas, com o casStudio opcional |
+| Windows x64 | [`casSQL-0.2.6-x86_64.zip`](https://github.com/cas1260/casSQL/releases/download/v0.2.6/casSQL-0.2.6-x86_64.zip) | Pacote portátil, sem instalação (executáveis em `bin\`) |
+| macOS (Intel + Apple Silicon) | [`casSQL-0.2.6-universal.dmg`](https://github.com/cas1260/casSQL/releases/download/v0.2.6/casSQL-0.2.6-universal.dmg) | `casSQL Setup.app`, `cas Management Studio.app` e os binários |
+| macOS (Intel + Apple Silicon) | [`casSQL-0.2.6-universal.pkg`](https://github.com/cas1260/casSQL/releases/download/v0.2.6/casSQL-0.2.6-universal.pkg) | Instalador nativo da Apple (instala em `/usr/local/bin`) |
+| Debian / Ubuntu | [`cassql_0.2.6_amd64.deb`](https://github.com/cas1260/casSQL/releases/download/v0.2.6/cassql_0.2.6_amd64.deb) | Pacote `.deb` com unit systemd e usuário `cassql` |
+| Fedora / RHEL / openSUSE | [`cassql-0.2.6-1.x86_64.rpm`](https://github.com/cas1260/casSQL/releases/download/v0.2.6/cassql-0.2.6-1.x86_64.rpm) | Pacote `.rpm` com unit systemd e usuário `cassql` |
+| Linux x86-64 (glibc 2.39 ou mais nova) | [`cassql-0.2.6-amd64-linux.tar.gz`](https://github.com/cas1260/casSQL/releases/download/v0.2.6/cassql-0.2.6-amd64-linux.tar.gz) | Pacote portátil (pasta `cassql-0.2.6-amd64`) |
+| Windows x64 | [`casStudio-0.2.6-x86_64-setup.exe`](https://github.com/cas1260/casSQL/releases/download/v0.2.6/casStudio-0.2.6-x86_64-setup.exe) | Só o casStudio |
+| macOS (Intel + Apple Silicon) | [`casStudio-0.2.6-universal.dmg`](https://github.com/cas1260/casSQL/releases/download/v0.2.6/casStudio-0.2.6-universal.dmg) | Só o casStudio |
+| Debian / Ubuntu | [`casstudio_0.2.6_amd64.deb`](https://github.com/cas1260/casSQL/releases/download/v0.2.6/casstudio_0.2.6_amd64.deb) | Só o casStudio |
+| Fedora / RHEL / openSUSE | [`casstudio-0.2.6-1.x86_64.rpm`](https://github.com/cas1260/casSQL/releases/download/v0.2.6/casstudio-0.2.6-1.x86_64.rpm) | Só o casStudio |
 
-Os binários Linux da `0.2.5` (`.deb`, `.rpm` e `.tar.gz`) exigem glibc 2.39 ou mais nova, como no Ubuntu 24.04. Os pacotes macOS não são assinados nem notarizados (veja [macOS](#macos)). O auxiliar do Microsoft Entra não vem nos pacotes (veja [Microsoft Entra (experimental)](#microsoft-entra-experimental)).
+Os binários Linux da `0.2.6` (`.deb`, `.rpm` e `.tar.gz`) exigem glibc 2.39 ou mais nova, como no Ubuntu 24.04. Os pacotes macOS não são assinados nem notarizados (veja [macOS](#macos)). O auxiliar do Microsoft Entra não vem nos pacotes (veja [Microsoft Entra (experimental)](#microsoft-entra-experimental)).
 
 Pacotes das versões anteriores: [Releases](https://github.com/cas1260/casSQL/releases).
 
 Os pacotes portáveis trazem `cassql`, `cassql-cli`, `cassql-installer`, `casstudio`, `LICENSE`, `config.example.json` e este README (como `README-casSQL.md`).
 
-**Verificar a integridade.** Toda release traz um `.sha256` por arquivo e o consolidado [`SHA256SUMS.txt`](https://github.com/cas1260/casSQL/releases/download/v0.2.5/SHA256SUMS.txt):
+**Verificar a integridade.** Toda release traz um `.sha256` por arquivo e o consolidado [`SHA256SUMS.txt`](https://github.com/cas1260/casSQL/releases/download/v0.2.6/SHA256SUMS.txt):
 
 ```bash
 sha256sum -c SHA256SUMS.txt --ignore-missing                # Linux
-shasum -a 256 -c casSQL-0.2.5-universal.dmg.sha256          # macOS
+shasum -a 256 -c casSQL-0.2.6-universal.dmg.sha256          # macOS
 ```
 
 ```powershell
 # Windows: compare com o conteúdo do .sha256
-(Get-FileHash .\casSQL-0.2.5-x86_64-setup.exe -Algorithm SHA256).Hash
-Get-Content .\casSQL-0.2.5-x86_64-setup.exe.sha256
+(Get-FileHash .\casSQL-0.2.6-x86_64-setup.exe -Algorithm SHA256).Hash
+Get-Content .\casSQL-0.2.6-x86_64-setup.exe.sha256
 ```
 
 ---
@@ -472,16 +479,16 @@ Pasta padrão: `C:\Program Files\casSQL`. A desinstalação para e remove o serv
 Instalação silenciosa:
 
 ```bat
-casSQL-0.2.5-x86_64-setup.exe /VERYSILENT /SAPASSWORD="SuaSenhaForte!2026"
-casSQL-0.2.5-x86_64-setup.exe /VERYSILENT /GENERATEPASSWORD
-casSQL-0.2.5-x86_64-setup.exe /VERYSILENT /SAPASSWORD="..." /PORT=1433 /LISTEN=127.0.0.1 ^
+casSQL-0.2.6-x86_64-setup.exe /VERYSILENT /SAPASSWORD="SuaSenhaForte!2026"
+casSQL-0.2.6-x86_64-setup.exe /VERYSILENT /GENERATEPASSWORD
+casSQL-0.2.6-x86_64-setup.exe /VERYSILENT /SAPASSWORD="..." /PORT=1433 /LISTEN=127.0.0.1 ^
     /DATADIR="D:\casSQL\data" /LOGDIR="D:\casSQL\logs"
 
 rem Aceitar também "localhost" nos drivers do Windows (só a partir da 0.2.2; veja "localhost no Windows"):
-casSQL-0.2.5-x86_64-setup.exe /VERYSILENT /SAPASSWORD="..." /MERGETASKS="localips"
+casSQL-0.2.6-x86_64-setup.exe /VERYSILENT /SAPASSWORD="..." /MERGETASKS="localips"
 
 rem Somente casStudio e ferramentas, sem serviço:
-casSQL-0.2.5-x86_64-setup.exe /VERYSILENT /TYPE=tools
+casSQL-0.2.6-x86_64-setup.exe /VERYSILENT /TYPE=tools
 ```
 
 Com `/GENERATEPASSWORD` em modo silencioso, a senha gerada fica em `<destino>\sa-password.txt`. **Guarde-a e apague o arquivo.**
@@ -497,7 +504,7 @@ Em modo silencioso, `/LANG=english` ou `/LANG=brazilianportuguese` define o idio
 **Opção B, `.pkg`:**
 
 ```bash
-sudo installer -pkg casSQL-0.2.5-universal.pkg -target /
+sudo installer -pkg casSQL-0.2.6-universal.pkg -target /
 sudo cassql-installer install --generate-password --system-wide
 ```
 
@@ -509,9 +516,9 @@ O instalador grava o `plist` do launchd e imprime os comandos `launchctl` para v
 
 ```bash
 # Debian / Ubuntu
-sudo apt install ./cassql_0.2.5_amd64.deb
+sudo apt install ./cassql_0.2.6_amd64.deb
 # Fedora / RHEL / openSUSE
-sudo dnf install ./cassql-0.2.5-1.x86_64.rpm
+sudo dnf install ./cassql-0.2.6-1.x86_64.rpm
 # Quem tem o RPM da 0.2.2: o comando acima falha; use o comando de atualização que está no CHANGELOG.md.
 
 sudo cassql-installer install --generate-password   # ou --sa-password '<senha>'
@@ -572,7 +579,7 @@ docker compose logs -f cassql
 ```bash
 docker run -d --name cassql --restart unless-stopped \
   -p 127.0.0.1:1433:1433 -e CASSQL_SA_PASSWORD='UmaSenhaForteSua' \
-  -v cassql_data:/var/lib/cassql webfinan/cassql:0.2.5
+  -v cassql_data:/var/lib/cassql webfinan/cassql:0.2.6
 ```
 
 Conecte em `127.0.0.1,1433` com o login `sa`. Sem a senha, o contêiner recusa iniciar. A variável só vale na primeira vez; depois, troque com `ALTER LOGIN sa WITH PASSWORD = '...'`.
@@ -581,7 +588,7 @@ Conecte em `127.0.0.1,1433` com o login `sa`. Sem a senha, o contêiner recusa i
 
 | Para | Comando |
 | :--- | :--- |
-| Baixar a imagem | `docker pull webfinan/cassql:0.2.5` |
+| Baixar a imagem | `docker pull webfinan/cassql:0.2.6` |
 | Ver se está no ar e saudável | `docker ps --filter name=cassql` |
 | Ver o log | `docker logs --tail 50 cassql` |
 | Parar | `docker stop cassql` |
@@ -604,7 +611,7 @@ services:
 
 Depois ponha `CASSQL_BIND=0.0.0.0` no `.env` e rode `docker compose up -d`. Libere a porta no firewall só para os endereços que precisam dela: o Docker publica portas sem passar pelas regras do `ufw`.
 
-**Gerar a imagem a partir do código:** `docker build -t webfinan/cassql:0.2.5 .`
+**Gerar a imagem a partir do código:** `docker build -t webfinan/cassql:0.2.6 .`
 
 Detalhes do instalador: [`install/README.md`](install/README.md). Operação completa: [`docs/OPERACAO_E_RESTORE.md`](docs/OPERACAO_E_RESTORE.md).
 
@@ -707,7 +714,9 @@ Para desligar, retire o argumento e reinicie. O `cassql.log` diz em que IP a por
 
 ### Cluster Raft experimental
 
-O padrão continua `standalone`. Para um cluster novo, use `cassql --config <arquivo.json>` em cada nó. No bootstrap, use diretórios `data_dir` **novos, vazios e distintos**, `log_dir` fora do diretório de dados e a mesma versão do casSQL. Configure em todos os nós a mesma senha forte de bootstrap por `CASSQL_SA_PASSWORD` e o mesmo segredo aleatório com pelo menos 32 bytes via `cluster.secret_file` (bytes do arquivo) ou `CASSQL_CLUSTER_SECRET` (alternativa, se o arquivo não foi configurado). Prefira um arquivo protegido pelas permissões do sistema. `--no-auth` e `--sa-password` são rejeitados nesse modo.
+O padrão continua `standalone`. Para um cluster novo, use `cassql --bootstrap-raft --config <arquivo.json>` em cada nó na primeira partida. Nas seguintes, omita `--bootstrap-raft`. Use diretórios `data_dir` **novos, vazios e distintos**, `log_dir` fora da pasta de dados e a mesma versão do casSQL. Configure em todos os nós a mesma senha forte de bootstrap em `CASSQL_SA_PASSWORD` e o mesmo segredo aleatório de pelo menos 32 bytes em `cluster.secret_file` ou `CASSQL_CLUSTER_SECRET`. Prefira um arquivo protegido pelas permissões do sistema. `--no-auth` e `--sa-password` são recusados no cluster. A maioria dos nós votantes precisa estar ativa.
+
+**Antes de atualizar:** faça backup das pastas de dados com os nós parados. Atualize todos os nós antes de usar comandos novos. Com um nó na 0.2.5, comandos que exigem o formato novo retornam 40510. Após o primeiro comando que ativa esse formato, a volta à 0.2.5 exige o backup anterior. Um nó convertido já começa no formato novo.
 
 Exemplo do bloco `cluster` do nó 1 em laboratório local (`listen_addr: "127.0.0.1"`, `port: 17601`):
 
@@ -728,21 +737,25 @@ Exemplo do bloco `cluster` do nó 1 em laboratório local (`listen_addr: "127.0.
 
 Nos demais nós, ajuste `node_id`, `raft_listen` e a porta TDS local. Mantenha a lista completa e idêntica. Reserve também `tds_addr + 1` de cada nó para TDS somente leitura. Os anúncios devem ser IPs concretos com portas distintas. Omita os listeners do gateway onde não forem necessários; para tolerar a queda do host do gateway, configure outro endpoint e permita reconexão do cliente. Um gateway fora de loopback exige ao menos um backend TDS anunciado fora de loopback. Se houver um backend anunciado fora de loopback, todos os nós exigem `--tls-cert` e `--tls-key`. O gateway não termina TLS; os certificados dos backends devem ser válidos para o nome que o cliente usa.
 
-- **`rw`:** o gateway usa o líder conhecido. `SELECT` também passa pelo Raft nessa porta. A resposta só é enviada após confirmação por quórum e aplicação local. Depois de failover, reconecte. Erro 40511 indica resultado indeterminado; confira o estado antes de reenviar. Cancelar no cliente não cancela uma proposta já enviada.
-- **`ro`:** distribui novas conexões entre seguidores, com fallback para a porta TDS somente leitura do líder. A conexão permanece somente leitura após promoção; operações de escrita retornam 3906. O logon Raft e cada leitura `ro` exigem prova fresca de quórum (`ReadIndex`) e aplicação local do `LogId` completo. Sem líder, quórum ou aplicação no prazo, o servidor recusa com 976, sem retornar dados.
+- **`rw`:** o gateway usa o líder conhecido. A gravação só é confirmada depois do quórum e da aplicação local. Depois de failover, reconecte. Erro 40511 indica resultado indeterminado; confira o estado antes de reenviar. Cancelar no cliente não cancela uma proposta já enviada.
+- **`ro`:** distribui novas conexões entre seguidores, com fallback para a porta somente leitura do líder. A conexão permanece somente leitura após promoção; operações de escrita retornam 3906.
+- **Leitura em `rw` e `ro`:** roda no nó depois de confirmar quórum e esperar a aplicação local, sem gravar a consulta no log Raft. Sem essa confirmação, retorna 976 sem dados. Aceita junções, agrupamento, `TOP`, CTEs, funções de janela, views de sistema, lotes só de leitura e opções `SET` de sessão, como `SET NOCOUNT ON`. `NOLOCK`, `READUNCOMMITTED` e `READCOMMITTED` leem dados confirmados de outras sessões. Em uma transação, a sessão também vê suas próprias alterações. Uma consulta na porta `rw` de um seguidor retorna 976.
 - **Routing TDS opcional:** para clientes compatíveis com `ENVCHANGE` tipo 20, configure `cluster.routing` com `rw_listen` e/ou `ro_listen`, `ca_file` e `server_names` (`ID do nó` → `nome TLS`). Use `--tls-cert` e `--tls-key`; os nomes anunciados devem resolver para o IP do endpoint direto e constar no certificado. Reserve portas diferentes das entradas TCP e dos endpoints diretos. O cliente abre uma segunda conexão, com TLS e logon próprios. O `rw` aponta para o líder; o `ro` prefere seguidores e, se necessário, usa a porta somente leitura do líder. Para clientes sem suporte, use `gateway_rw_listen` ou `gateway_ro_listen`. Consulte os [modos verificados](docs/MATRIZ_COMPATIBILIDADE.md#54-protocolo-ms-tds-7480-tls-e-drivers-externos).
 - **Sharding experimental:** `cluster.sharding` configura grupos Raft separados, com comunicação interna mTLS e entrada SQL no líder coordenador. O recorte usa chave primária `INT`, `SELECT` por igualdade e `INSERT ... VALUES` por chave; `BEGIN`, `COMMIT` e `ROLLBACK` abrangem inserções em grupos diferentes, sem expor confirmações parciais.
-- **SQL aceito:** uma instrução por requisição no `master`, para tabelas simples de `dbo`: `CREATE TABLE` fora de transação, `SELECT` simples, `INSERT ... VALUES`/`DEFAULT VALUES`, `UPDATE` e `DELETE`. `UPDATE`/`DELETE` não admitem `FROM`, junções, `TOP` ou `OUTPUT`; DML transacional exige tabela base, sem triggers, colunas computadas ou `IDENTITY`. Datas e `NEWID()` usam hora/semente do líder em `rw`. I/O externo, funções de criptografia, DMVs, procedimentos do usuário e `SET` não fazem parte do subconjunto.
-- **Transações:** `BEGIN`, `SAVE`, `ROLLBACK` (total ou para savepoint) e `COMMIT` em SQL Batch ou TDS Transaction Manager, em `READ COMMITTED`. Envie em `ALL_HEADERS` o descritor recebido no `ENVCHANGE` de início; ele fica vinculado à conexão. A sessão vê suas próprias alterações; outras sessões leem a versão confirmada. Conflito de escrita retorna 1222 sem esperar. A transação não migra de líder: a nova época desfaz o trabalho não confirmado e a continuação na época errada falha com 40512. DDL transacional, MARS e DTC ficam indisponíveis.
-- **RPC parametrizado e preparados:** `sp_executesql` (ID 10 ou nome `sp_executesql` / `sys.sp_executesql`) aceita `SELECT`, `INSERT`, `UPDATE` e `DELETE` do subconjunto. SQL (`@stmt` ou `@statement`) e declaração não vazia (`@params`) são os dois primeiros argumentos, em `nvarchar` não nulo. Até 2.098 argumentos escalares seguem em ordem posicional antes dos nomeados. Os valores são vinculados por tipo, sem interpolação; `NULL` precisa de tipo compatível. `sp_prepare`, `sp_execute`, `sp_prepexec` e `sp_unprepare` são aceitos, com até **64 handles ativos por conexão**. Só `@handle` pode ser de saída em `sp_prepare`/`sp_prepexec`; TVP e outros parâmetros de saída não são suportados. O reset invalida todos os handles sem reutilizar seus IDs: `RESETCONNECTION` desfaz a transação, enquanto `RESETCONNECTIONSKIPTRAN` preserva a transação e o descritor válidos. Handle ausente ou obsoleto retorna 8179. O contrato foi testado pelo TDS do projeto, sem homologação de drivers externos.
+- **Bancos de usuário:** conecte diretamente no banco ou use o banco padrão do login. `USE`, `CREATE DATABASE`, `DROP DATABASE` e parte de `ALTER DATABASE` são aceitos. As opções de alteração são `ONLINE`, `OFFLINE`, `READ_ONLY`, `READ_WRITE`, `RECOVERY` e `COMPATIBILITY_LEVEL`. A permissão por banco é reavaliada a cada comando, inclusive em conexões e comandos preparados já abertos.
+- **Tabelas e índices:** em tabelas `dbo`, use inteiros, `bit`, `char`, `varchar`, `nchar`, `nvarchar`, `decimal`, `numeric`, `money`, `smallmoney`, `real`, `float`, `binary`, `varbinary`, tipos de data e hora e `uniqueidentifier`. São aceitos `PRIMARY KEY`, `UNIQUE`, `FOREIGN KEY`, `CHECK`, `DEFAULT`, `IDENTITY` e `SCOPE_IDENTITY()`. Use `CREATE TABLE`, `DROP TABLE`, `ALTER TABLE` para as operações de coluna e restrição aceitas, `CREATE INDEX` e `DROP INDEX`. A chave estrangeira exige `NO ACTION`, tabelas distintas e colunas de tipos iguais de inteiro ou `uniqueidentifier`. Índices aceitam `INCLUDE` e `DESC`, mas não filtro nem `ALTER INDEX`.
+- **Limites de SQL:** até 64 KiB de texto por comando comum, 1 MiB por linha serializada e 1.700 bytes por chave de índice. `CREATE ASSEMBLY` e `ALTER ASSEMBLY` têm limite próprio para transportar o binário. Gravações com `SELECT`, junção, `OUTPUT` ou `MERGE` e lotes com várias gravações não são aceitos. Não se criam procedures, views, gatilhos ou funções T-SQL de usuário. `CREATE AVAILABILITY GROUP` e failover manual não estão disponíveis. Na recusa por formato novo, a mensagem indica o motivo conhecido e diz quando basta repetir sem risco de duplicar a gravação.
+- **Transações:** `BEGIN`, `SAVE`, `ROLLBACK` (total ou para savepoint) e `COMMIT` em SQL Batch ou TDS Transaction Manager, em `READ COMMITTED`. Envie em `ALL_HEADERS` o descritor recebido no `ENVCHANGE` de início; ele fica vinculado à conexão. A sessão vê suas próprias alterações; outras sessões leem a versão confirmada. Conflito de escrita retorna 1222 sem esperar. A transação não migra de líder: a nova época desfaz o trabalho não confirmado e a continuação na época errada falha com 40512. DDL transacional, MARS e DTC ficam indisponíveis. No JDBC, `setAutoCommit(false)` ativa `IMPLICIT_TRANSACTIONS`, e a gravação retorna 40510; use `BEGIN TRANSACTION` e `COMMIT` em T-SQL. A porta `ro` não abre transações e retorna 3906.
+- **RPC parametrizado e preparados:** `sp_executesql` (ID 10 ou nome `sp_executesql` / `sys.sp_executesql`) aceita `SELECT`, `INSERT`, `UPDATE` e `DELETE` do subconjunto. SQL (`@stmt` ou `@statement`) e declaração não vazia (`@params`) são os dois primeiros argumentos, em `nvarchar` não nulo. Até 2.098 argumentos escalares seguem em ordem posicional antes dos nomeados. Os valores são vinculados por tipo, sem interpolação; `NULL` precisa de tipo compatível. `sp_prepare`, `sp_execute`, `sp_prepexec` e `sp_unprepare` são aceitos, com até **64 handles ativos por conexão**. Só `@handle` pode ser de saída em `sp_prepare`/`sp_prepexec`; TVP e outros parâmetros de saída não são suportados. O reset invalida todos os handles sem reutilizar seus IDs: `RESETCONNECTION` desfaz a transação, enquanto `RESETCONNECTIONSKIPTRAN` preserva a transação e o descritor válidos. Handle ausente ou obsoleto retorna 8179. Testado pelos gateways com SqlClient 8.0.0, ODBC 17 e 18 e JDBC 13.6.3, no Windows.
   - **Tipos:** `bit`, `tinyint`, `smallint`, `int` (`integer`), `bigint`, `uniqueidentifier`, `real` e `float`/`float(53)`; valores de ponto flutuante devem ser finitos. `decimal` (`dec`) e `numeric` aceitam precisão 1–38 e escala 0–precisão (padrões 18 e 0), com a mesma escala no fio e na declaração; o valor deve caber em ambas as precisões. `datetime2` e `datetimeoffset` aceitam escala 0–7 (padrão 7), igual no fio e na declaração, e datas de 0001 a 9999. Para `datetimeoffset`, o deslocamento deve ser em minutos inteiros até ±14h, com horário UTC e local dentro da faixa.
   - **Texto:** `varchar(1–8000|max)` e `nvarchar(1–4000|max)` exigem tamanho explícito; o valor deve caber nos limites do fio e da declaração. `varchar` usa CP1252 e só aceita os bytes de collation `09 04 D0 00 34` no TDS. `nvarchar` exige UTF-16LE válido, mede o tamanho em unidades UTF-16 e não restringe os bytes de collation.
   - **Limites e respostas:** o listener encerra a conexão se a remontagem de uma mensagem autenticada exceder **132 KiB agregados**, incluindo cabeçalhos e argumentos, antes do processamento de RPC e sem erro SQL 40510. Dentro desse teto, `ALL_HEADERS` tem limite de 4 KiB, e o SQL e `@params` têm limite individual de 64 KiB decodificados. RPC fora do contrato retorna 40510; `INSERT` em `ro` retorna 3906. O erro 976 indica recusa pelo nó antes de anexar a proposta; 40511 indica resultado indeterminado e não autoriza reenvio automático.
   - **Tokens de conclusão:** no sucesso, quando há resultado ou contagem de linhas, `DONEINPROC` informa a contagem com `DONE_MORE | DONE_COUNT`. Seguem `RETURNSTATUS = 0`, o handle de saída quando aplicável e `DONEPROC` final. Erros retornam `ERROR` e `DONEPROC` com `DONE_ERROR`, sem `RETURNSTATUS`; quando o RPC já passou da decodificação, há também `DONEINPROC` com `DONE_MORE | DONE_ERROR`. Durante transação ativa, os tokens `DONE` carregam `DONE_INXACT`.
-- **Segurança replicada:** criação, alteração e remoção admitidas de logins SQL, usuários e papéis, mais `GRANT`, `DENY` e `REVOKE`, em SQL Batch fora de transação explícita. Novos comandos com `WITH GRANT OPTION` ou `REVOKE ... CASCADE` são recusados com 40510. A autorização usa nome e ID de principal autenticados e a política vigente; conexão ou handle já aberto não conserva permissões revogadas. LOGIN7 aceita apenas logins SQL aptos a entrar no `master`, sem troca de senha no logon, política de bloqueio/expiração ativa ou provedor externo. A negação de `CONNECT` também vale para conexões que dependem de `guest`. Credenciais de DDL trafegam no log Raft cifrado e ficam fora dos diagnósticos SQL.
+- **Segurança replicada:** criação, alteração e remoção admitidas de logins SQL, usuários e papéis, mais `GRANT`, `DENY` e `REVOKE`, em SQL Batch fora de transação explícita. Novos comandos com `WITH GRANT OPTION` ou `REVOKE ... CASCADE` são recusados com 40510. LOGIN7 aceita apenas logins SQL autorizados no banco solicitado, sem troca de senha no logon, política de bloqueio/expiração ativa ou provedor externo. A negação de `CONNECT` também vale para conexões que dependem de `guest`. Credenciais de DDL trafegam no log Raft cifrado e ficam fora dos diagnósticos SQL.
 - **Agent Raft:** use `EXEC msdb.dbo.sp_*` com argumentos nomeados para criar/alterar jobs, passos e agendas UTC, disparar e consultar histórico. Exige `sysadmin`; cada passo revalida o proprietário pelo nome e ID de principal. `sp_start_job` confirma o registro do disparo; consulte `sp_help_jobhistory` para saber se terminou. Passos são apenas `SELECT`, `INSERT`, `UPDATE` e `DELETE` autocommit do subconjunto em `master`, sem retry ou outros subsistemas. Use `@on_success_action = 3` para seguir ao próximo passo. Só o líder agenda; o progresso confirmado fica em `msdb_agent.json`, de modo que o novo líder não repete um passo confirmado.
-- **Snapshots e compactação:** o Raft captura uma fronteira aplicada sem transações abertas, incluindo dados, catálogos, segurança e progresso do Agent. Um seguidor atrasado pode instalar a imagem verificada e aplicar o log restante. O prefixo só é purgado depois de publicar um snapshot íntegro. A política tenta capturar após 1.024 entradas desde o último snapshot e reage à pressão em bytes. No limite de 4 GiB de log não compactado, novos lotes avulsos podem ser recusados; isso não é uma cota física do diretório.
-  - **Instalação no seguidor:** a transferência autenticada aceita imagens de até 1 GiB, em blocos de 256 KiB, com uma recepção por nó. Uma transferência interrompida começa do zero. O nó encerra as sessões da geração antiga e aceita novas conexões no mesmo listener após instalar o motor. Sessões, transações e comandos preparados precisam ser estabelecidos novamente pelo cliente.
+- **Painel Always On:** no casStudio, conecte pelo gateway com `VIEW SERVER STATE` e abra o painel no Pesquisador de Objetos. As views `sys.availability_*` e `sys.dm_hadr_*` mostram os nós, o líder e o atraso conhecido. Se o cluster avisar que um nó voltou vazio com o mesmo ID, siga [Repor um nó perdido](#repor-um-nó-perdido). Não reinicie um votante com a pasta vazia e o ID antigo.
+- **Snapshots e compactação:** cada nó sem sharding cria sua primeira imagem de recuperação logo depois de entrar no grupo. Até ela ser gravada, uma queda pode impedir a reabertura do nó. A captura é adiada com transações abertas e pede espaço livre de cerca de duas vezes o tamanho dos dados. Depois da primeira imagem, a política tenta capturar após 1.024 entradas desde o último snapshot e reage ao volume do log. No limite de 4 GiB de log não compactado, novos lotes avulsos podem ser recusados.
+  - **Instalação no seguidor:** a transferência autenticada aceita imagens acima de 1 GiB, em blocos de 256 KiB. A cópia interrompida pode ser retomada para a mesma imagem e o mesmo remetente. O seguidor confere o espaço antes de receber e verifica a imagem inteira por SHA-256 antes de instalar. Com um nó antigo, só uma imagem de formato compatível pode ser enviada, até 1 GiB e sem retomada. Após a instalação, reconecte e refaça sessões, transações e comandos preparados.
   - **Retenção e auditoria:** cada nó admite até três diretórios `engine-<uuid>`, incluindo a geração ativa e sobras de tentativas. A raiz legada e a imagem em recepção não entram nessa contagem. Instalar um snapshot gasta uma geração, e voltar de uma queda com gravação nova também. Não há remoção automática. Com três, o nó em execução recusa instalar outro snapshot e preserva o motor atual; se cair depois de novas gravações, não abre e informa `Limite de gerações SQL Raft atingido`. A auditoria original está em `<data_dir>/security_audit.log`; as seguintes, em `<data_dir>/engine-<uuid>/security_audit.log`.
   - **Liberar gerações:** com o nó parado, inclusive depois de uma queda.
     1. Pare o nó e confirme que o processo terminou.
@@ -752,8 +765,70 @@ Nos demais nós, ajuste `node_id`, `raft_listen` e a porta TDS local. Mantenha a
     5. Inicie o nó e espere que ele alcance o grupo.
     6. Guarde as pastas movidas: cada uma tem a sua auditoria.
 - **Persistência e reabertura:** o log Raft é cifrado. Após encerramento limpo, o mesmo membro pode reabrir seu diretório com a mesma identidade, endereços iniciais e segredo Raft. A senha persistida é preservada; `CASSQL_SA_PASSWORD` só é necessária no bootstrap. O selo de encerramento exige leitura integral dos arquivos do motor e do Raft no desligamento e na reabertura. A abertura invalida o selo antes de iniciar. Após queda com disco preservado, a recuperação exige snapshot local publicado e log confirmado íntegro; o nó recompõe o estado numa geração separada e só libera TDS após a barreira de quórum. Marcador inválido, lacuna no sufixo ou falta de snapshot impedem esse caminho. Versões sem suporte a snapshots não reabrem um nó que já publicou um. Não remova o marcador `cluster-v1` nem abra a pasta do cluster em modo standalone.
-  - **Perda de disco:** a reposição opcional exige identidade nova, TLS mútuo por nó e autorização do quórum. O candidato inicia com `replacement_learner: true`, sem `--bootstrap-raft`. Só atende TDS depois de aplicar a promoção e confirmar quórum. Em caso de resposta pendente, repetir o mesmo pedido.
+  - **Perda de disco:** a reposição opcional exige identidade nova, TLS mútuo por nó e autorização do quórum. O candidato inicia com `replacement_learner: true`, sem `--bootstrap-raft`. Só atende TDS depois de aplicar a promoção e confirmar quórum. Em caso de resposta pendente, repetir o mesmo pedido. Veja [Repor um nó perdido](#repor-um-nó-perdido).
   - **Parada planejada:** o nó aguarda até 10 segundos pela drenagem das transações mantendo a replicação ativa. Se um pedido recusável expirar, o nó continua atendendo. No serviço nativo do Windows, o SCM já aceitou o `STOP`; se a drenagem não for confirmada, o serviço encerra com erro e sem selo. Antes de parar um seguidor por esse meio, interrompa novos `BEGIN` no líder e conclua as transações abertas.
+
+#### Repor um nó perdido
+
+Use quando um nó perdeu o disco ou voltou vazio com o mesmo ID. A maioria dos votantes precisa estar ativa, e o líder não pode ser o nó retirado.
+
+1. **Prepare o TLS por nó antes de precisar dele.** Em cada nó, inclua `replacement_transport` no bloco `cluster`, com a CA, o certificado e a chave daquele nó. Em `peers`, liste os nós atuais, inclusive o próprio, e o ID reservado para a reposição, com um certificado diferente para cada um. Caminhos relativos partem da pasta em que o processo foi iniciado; em serviço, use caminhos absolutos. Depois de ligado, a pasta do nó não abre mais sem esse TLS.
+
+```json
+"replacement_transport": {
+  "ca_file": "raft-ca.pem",
+  "cert_file": "node1.pem",
+  "key_file": "node1.key",
+  "peers": {
+    "1": { "server_name": "node1.example", "cert_file": "node1.pem" },
+    "2": { "server_name": "node2.example", "cert_file": "node2.pem" },
+    "3": { "server_name": "node3.example", "cert_file": "node3.pem" },
+    "4": { "server_name": "node4.example", "cert_file": "node4.pem" }
+  }
+}
+```
+
+   Para gerar os certificados no PowerShell, com OpenSSL 3. O nome no certificado precisa ser igual ao `server_name`:
+
+```powershell
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 3650 -subj '/CN=casSQL Raft CA' -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' -keyout raft-ca.key -out raft-ca.pem
+
+foreach ($i in 1..4) {
+    $n = "node$i"
+    openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -subj "/CN=$n.example" -addext "subjectAltName=DNS:$n.example" -addext 'extendedKeyUsage=serverAuth,clientAuth' -addext 'keyUsage=critical,digitalSignature' -keyout "$n.key" -out "$n.csr"
+    openssl x509 -req -in "$n.csr" -CA raft-ca.pem -CAkey raft-ca.key -set_serial $i -copy_extensions copy -days 3650 -out "$n.pem"
+}
+```
+
+   Guarde `raft-ca.key` fora dos nós. Cada nó recebe a própria chave, a CA e os certificados `.pem` da lista. Neste exemplo, a CA e os certificados valem 3.650 dias.
+
+   **Em um cluster que já existe, ligue o TLS com todos os nós parados.** Um nó com TLS não forma maioria com outro sem TLS, então a troca nó a nó não funciona. Suspenda as gravações, encerre as transações e peça a parada de todos os nós enquanto ainda há maioria. Confirme que todos pararam, altere a configuração de todos e inicie-os sem `--bootstrap-raft`. Se algum recusar a parada, inicie de novo os que já pararam, com a configuração anterior, e repita.
+
+2. Pare o nó perdido e preserve a pasta dele. Não o inicie de novo com o ID antigo.
+3. Configure o nó novo com o ID reservado, `"replacement_learner": true`, uma pasta vazia, endereços IP concretos e o mesmo segredo do cluster, em `secret_file` ou `CASSQL_CLUSTER_SECRET`. Reserve também a porta seguinte à do TDS. Em `cluster.peers`, mantenha a lista original, sem o nó novo. Inicie com `cassql --config NO4.json`, sem `--bootstrap-raft`.
+4. Pela porta `rw`, com um login que tenha `CONTROL SERVER`, envie o pedido em um lote só, fora de transação. Gere um UUID novo para `request`:
+
+```sql
+EXEC cassql_replace_raft_node {"request":"fdb05c9e-37cb-4ab8-bfa6-7fc1b2421d24","retired_id":3,"new_id":4,"raft_addr":"192.0.2.14:17600","tds_addr":"192.0.2.14:1433"}
+```
+
+5. Se a resposta for “Resultado pendente”, repita o mesmo pedido, com o mesmo UUID, até receber “Substituição Raft confirmada.” O nó novo passa a votar, e o aviso sai do painel.
+
+**Limite:** o nó novo só reconhece como líder os nós da lista original. Se o líder for um nó que entrou por reposição, o pedido retorna 40510.
+
+**Validade dos certificados.** Certificado vencido impede novas conexões entre os nós. Troque antes do vencimento:
+
+- **Nós originais:** pare todos, troque o certificado e a chave deles, emitidos pela mesma CA, atualize a lista em todos os nós e inicie.
+- **Nó que entrou por reposição:** não troque o certificado mantendo o mesmo ID. O cluster guarda a identificação desse certificado, e os nós deixam de abrir. Inclua um ID e um certificado novos na lista de todos os nós, reiniciando um por vez e esperando cada um voltar. Depois, reponha o nó pelo ID novo. Isso também funciona se o certificado já venceu, desde que a maioria esteja ativa.
+- **Não retire da lista** o certificado `.pem` de um nó que entrou por reposição, mesmo aposentado ou vencido. Sem ele, os nós não abrem.
+
+#### Entrada de um servidor casSQL existente
+
+1. Pare o servidor de origem e faça backup. Confira a pasta com `cassql --check-convert-from ORIGEM`. A conferência usa uma cópia temporária e lista os impedimentos sem alterar a origem.
+2. Em `NO1.json`, configure o nó de menor ID e um `data_dir` vazio, separado da origem. Rode `cassql --config NO1.json --convert-from ORIGEM`. A origem continua intacta.
+3. Inicie esse nó sem `--bootstrap-raft`. Inicie os outros nós com pastas vazias e `--bootstrap-raft`. Eles recebem a imagem do grupo.
+
+O teste no Windows converteu 5 GiB e enviou a cópia aos outros nós.
 
 ## Trazer um banco do SQL Server
 
@@ -919,7 +994,7 @@ Antes de cadastrar o primeiro login Windows, preserve uma cópia da pasta de dad
 1. **Estágio Alpha / Beta:** não substitui o Microsoft SQL Server em produção crítica. Valide seu workload e mantenha backups fora do casSQL.
 2. **Escalabilidade:** os índices persistidos em `indexes.json` operam em memória e o catálogo usa um `Mutex` global. O foco hoje são cargas leves e médias.
 3. **`.bak` do Microsoft SQL Server (suporte parcial, desde a `v0.1.1`):** só backups completos, em um arquivo, sem compressão nem criptografia; importa tabelas, colunas, linhas e `IDENTITY`, e nada mais. Lista completa em [Trazer um banco do SQL Server](#trazer-um-banco-do-sql-server). Na `v0.1.0` não há suporte.
-4. **Não suportado:** Always On, Replication, Mirroring, Log Shipping, Linked Servers, MSDTC, In-Memory OLTP, Columnstore, Full-Text Search, `GEOGRAPHY`/`GEOMETRY`, `HIERARCHYID`, MARS, Bulk Load (`0x07`), autenticação Windows em servidores Linux/macOS, grupos do Windows como login, TDE, Always Encrypted, RLS e Dynamic Data Masking. SQL CLR, Service Broker e Ledger existem desde a `0.2.4`, com os limites descritos em cada guia.
+4. **Não suportado:** `CREATE AVAILABILITY GROUP`, failover manual, Replication, Mirroring, Log Shipping, Linked Servers, MSDTC, In-Memory OLTP, Columnstore, Full-Text Search, `GEOGRAPHY`/`GEOMETRY`, `HIERARCHYID`, MARS, Bulk Load (`0x07`), autenticação Windows em servidores Linux/macOS, grupos do Windows como login, TDE, Always Encrypted, RLS e Dynamic Data Masking. Para monitoramento Always On, veja o [cluster Raft experimental](#cluster-raft-experimental). SQL CLR, Service Broker e Ledger existem desde a `0.2.4`, com os limites descritos em cada guia.
 5. **Autenticação do Windows (`0.2.0`):** validada só com conta local (NTLM) e com o casStudio. Kerberos em domínio, com SPN `MSSQLSvc/<FQDN>:<porta>` registrado, ainda não foi homologado.
    **Microsoft Entra (`0.2.0`):** experimental, testado só com emissor OIDC de teste. Veja [Microsoft Entra (experimental)](#microsoft-entra-experimental).
    **SSMS 21/22 e login comum (`0.2.0`):** só a biblioteca SMO 181.48.0 foi testada; a interface gráfica e um login sem `sysadmin` numa cópia de dados real não foram homologados.
@@ -1054,9 +1129,9 @@ Cada script compila os quatro binários, monta a árvore de instalação e grava
 
 | Sistema | Comando | Requisitos | Saída |
 | :--- | :--- | :--- | :--- |
-| Windows | `.\install\packaging\build-windows.ps1 -Version 0.2.5` | [Inno Setup 6](https://jrsoftware.org/isdl.php) (`winget install -e JRSoftware.InnoSetup`). Sem ele, gera um self-extractor simples. | `.exe`, `.zip` |
-| Linux | `install/packaging/build-linux.sh --version 0.2.5 --arch amd64` | `dpkg-deb`; `rpmbuild` opcional | `.deb`, `.rpm`, `.tar.gz` |
-| macOS | `install/packaging/build-macos.sh --version 0.2.5 --arch universal` | Xcode Command Line Tools (`hdiutil`, `pkgbuild`, `lipo`) | `.dmg`, `.pkg` |
+| Windows | `.\install\packaging\build-windows.ps1 -Version 0.2.6` | [Inno Setup 6](https://jrsoftware.org/isdl.php) (`winget install -e JRSoftware.InnoSetup`). Sem ele, gera um self-extractor simples. | `.exe`, `.zip` |
+| Linux | `install/packaging/build-linux.sh --version 0.2.6 --arch amd64` | `dpkg-deb`; `rpmbuild` opcional | `.deb`, `.rpm`, `.tar.gz` |
+| macOS | `install/packaging/build-macos.sh --version 0.2.6 --arch universal` | Xcode Command Line Tools (`hdiutil`, `pkgbuild`, `lipo`) | `.dmg`, `.pkg` |
 | `.dmg` fora do macOS | `install/packaging/build-dmg.sh --payload <pasta-com-binários-darwin>` | `xorriso` | `.dmg` (sem assinatura) |
 
 Detalhes, assinatura e notarização no macOS: [`install/packaging/README.md`](install/packaging/README.md).

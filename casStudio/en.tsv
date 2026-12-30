@@ -2310,6 +2310,56 @@ Acesso Restrito	Restricted Access
 Bancos de Dados	Databases
 Objetos de Servidor	Server Objects
 Always On Alta Disponibilidade	Always On High Availability
+Painel do Cluster	Cluster Dashboard
+Abrir Painel do Cluster	Open Cluster Dashboard
+Painel do Cluster - {0}	Cluster Dashboard - {0}
+Para configurar o Always On, defina cluster.mode como raft no arquivo de configuração do casSQL.	To set up Always On, set cluster.mode to raft in the casSQL configuration file.
+É necessária a permissão VIEW SERVER STATE para ver o cluster.	VIEW SERVER STATE permission is required to view the cluster.
+Always On não configurado neste servidor	Always On is not configured on this server
+O cluster Raft é experimental. A maioria dos nós votantes precisa estar ativa.	The Raft cluster is experimental. A majority of voting nodes must be active.
+Procedimentos, exibições, gatilhos e funções de usuário não são aceitos no cluster até a versão 0.2.7. A conferência de entrada de um servidor existente lista esses objetos.	User procedures, views, triggers, and functions are not supported in the cluster until version 0.2.7. The check for joining an existing server lists these objects.
+Gravações com SELECT, junção, OUTPUT ou MERGE e lotes com várias gravações ficam para a versão 0.2.7.	Writes using SELECT, JOIN, OUTPUT, or MERGE and batches with multiple writes are deferred to version 0.2.7.
+Conflitos de escrita retornam 1222 imediatamente. O limite de texto SQL é de 64 KiB por comando.	Write conflicts return error 1222 immediately. SQL text is limited to 64 KiB per command.
+CREATE AVAILABILITY GROUP e failover manual ainda não estão disponíveis; a troca de líder é automática, por maioria.	CREATE AVAILABILITY GROUP and manual failover are not available yet; a majority elects the new leader automatically.
+Para iniciar um cluster novo, use de preferência 3 nós, cada um com pasta de dados vazia e a mesma versão do casSQL.	When starting a new cluster, use 3 nodes if possible, each with an empty data directory and the same casSQL version.
+No arquivo de configuração de cada nó, preencha o bloco "cluster": mode "raft", node_id próprio, raft_listen e a mesma lista peers (id, raft_addr, tds_addr) em todos.	In each node's configuration file, fill in the "cluster" block: mode "raft", a unique node_id, raft_listen, and the same peers list (id, raft_addr, tds_addr) on all nodes.
+Defina em todos o mesmo segredo de pelo menos 32 bytes (cluster.secret_file) e a mesma senha inicial na variável CASSQL_SA_PASSWORD.	Use the same secret of at least 32 bytes (cluster.secret_file) and the same initial password in CASSQL_SA_PASSWORD on all nodes.
+Na primeira vez, inicie cada nó com: cassql --bootstrap-raft --config <arquivo.json>. Nas seguintes, sem --bootstrap-raft.	On first start, run cassql --bootstrap-raft --config <file.json> on each node. On later starts, omit --bootstrap-raft.
+Fora do loopback, informe --tls-cert e --tls-key. O README ("Cluster Raft experimental") traz o exemplo completo.	For non-loopback addresses, supply --tls-cert and --tls-key. See the experimental Raft cluster example in the README.
+Nó	Node
+Nós	Nodes
+Nó {0}	Node {0}
+Nó local	Local node
+Réplica de Disponibilidade	Availability Replica
+{0} (Nó local)	{0} (Local node)
+{0} ({1})	{0} ({1})
+Papel	Role
+Primária	Primary
+Secundária	Secondary
+Resolvendo	Resolving
+Conectada	Connected
+Desconectada	Disconnected
+Sincronização	Synchronization
+Sincronizada	Synchronized
+Sincronizando	Synchronizing
+Sem sincronização	Not Synchronizing
+Desconhecido (nó desconectado)	Unknown (node disconnected)
+Atraso (entradas do log)	Lag (log entries)
+Ponto de extremidade Raft	Raft Endpoint
+Nenhum nó para mostrar.	No nodes to display.
+O nó voltou vazio com o mesmo ID. Reponha com identidade nova, TLS mútuo e replacement_learner.	The node returned empty with the same ID. Replace it with a new identity using mutual TLS and replacement_learner.
+Nenhuma troca de líder desde a abertura do painel.	No leader changes since the dashboard opened.
+Como configurar o cluster	How to Set Up the Cluster
+Trocas de líder	Leader Changes
+Limites atuais do cluster	Current Cluster Limits
+Líder: {0}	Leader: {0}
+Sem líder confirmado	No confirmed leader
+, {0} desconectado(s)	, {0} disconnected
+{0} · mandato {1} · {2} nó(s){3}	{0} · term {1} · {2} node(s){3}
+Troca de líder: {0} para {1}	Leader changed from {0} to {1}
+{0} - {1}	{0} - {1}
+Estado atual do cluster desconhecido; a tabela mostra a última leitura.	Current cluster state unknown; the table shows the last reading.
+Estado atual do cluster desconhecido.	Current cluster state unknown.
 Gerenciamento	Management
 Logons	Logins
 Credenciais	Credentials
@@ -2793,6 +2843,7 @@ Inclui USE [banco] no início do script.	Includes USE [database] at the beginnin
 Incluir cabeçalhos descritivos	Include descriptive headers
 Inclui o comentário "Object: ... Script Date: ..." antes de cada objeto.	Includes the comment "Object: ... Script Date: ..." before each object.
 Verificar existência do objeto	Check for object existence
+CREATE só se o objeto não existir (IF NOT EXISTS) e DROP IF EXISTS.	CREATE only if the object does not exist (IF NOT EXISTS) and DROP IF EXISTS.
 Usar CREATE OR ALTER	Use CREATE OR ALTER
 Em exibições, procedimentos, funções e gatilhos, escreve CREATE OR ALTER.	Uses CREATE OR ALTER for views, procedures, functions, and triggers.
 Script para a versão do servidor	Script for server version

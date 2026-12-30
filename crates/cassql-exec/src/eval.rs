@@ -45,6 +45,7 @@ struct SubqEntry {
 struct SubqCache {
     depth: usize,
     map: HashMap<usize, SubqEntry>,
+    ha: Option<Arc<cassql_catalog::system_views::HaStatus>>,
 }
 
 thread_local! {
@@ -208,9 +209,19 @@ impl Drop for SubqScope {
             c.depth = c.depth.saturating_sub(1);
             if c.depth == 0 {
                 c.map.clear();
+                c.ha = None;
             }
         });
     }
+}
+
+/// As views consultadas pela mesma instrução partilham uma amostra, inclusive em junções.
+pub(crate) fn ha_sample(source: &crate::HaStatusSource) -> Option<Arc<cassql_catalog::system_views::HaStatus>> {
+    SUBQ_CACHE.with_borrow_mut(|cache| {
+        if cache.depth == 0 { return source().map(Arc::new); }
+        if cache.ha.is_none() { cache.ha = source().map(Arc::new); }
+        cache.ha.clone()
+    })
 }
 
 /// Cache à parte durante a chamada de uma função: o resultado de uma subconsulta do corpo depende
@@ -1572,6 +1583,7 @@ pub fn build_func_context_for(engine: &Engine, session: &SessionState, func: &st
         date_format: session.date_format.clone(), // TYP:
         data_dir: engine.data_dir.display().to_string(),
         compat_level,
+        hadr_enabled: func.eq_ignore_ascii_case("SERVERPROPERTY") && engine.ha_status_source().is_some(),
     }
 }
 
@@ -2764,7 +2776,21 @@ fn eval_variable(engine: &Engine, session: &SessionState, name: &str) -> CasResu
                     "@@NESTLEVEL" => Ok(SqlValue::I32(session.proc_stack.len() as i32)),
                     "@@MAX_CONNECTIONS" => Ok(SqlValue::I32(32767)),
                     "@@LOCK_TIMEOUT" => Ok(SqlValue::I32(session.lock_timeout as i32)),
+                    "@@OPTIONS" if cassql_core::det::is_local_query() => {
+                        let mut value = 5496;
+                        for (name, bit) in [("ansi_warnings", 8), ("ansi_padding", 16), ("ansi_nulls", 32), ("arithabort", 64),
+                            ("arithignore", 128), ("quoted_identifier", 256), ("ansi_null_dflt_on", 1024), ("ansi_null_dflt_off", 2048),
+                            ("concat_null_yields_null", 4096), ("numeric_roundabort", 8192)] {
+                            if let Some(SqlValue::Bool(on)) = session.variables.get(&format!("set:{name}")) {
+                                if *on { value |= bit; } else { value &= !bit; }
+                            }
+                        }
+                        value |= (i32::from(session.implicit_transactions) * 2) | (i32::from(session.nocount) * 512) | (i32::from(session.xact_abort) * 16384);
+                        Ok(SqlValue::I32(value))
+                    }
                     "@@OPTIONS" => Ok(SqlValue::I32(5496)),
+                    "@@LANGUAGE" if cassql_core::det::is_local_query() => Ok(SqlValue::String(session.variables.get("set:language")
+                        .map_or_else(|| "us_english".into(), SqlValue::to_string_repr))),
                     "@@LANGUAGE" => Ok(SqlValue::String("us_english".into())),
                     "@@DATEFIRST" => Ok(SqlValue::I8(session.date_first as i8)),
                     "@@DBTS" => Ok(SqlValue::Bytes(vec![0, 0, 0, 0, 0, 0, 0, 1])),
@@ -3663,7 +3689,7 @@ fn eval_function_expr(
             "CONNECTIONPROPERTY" if name.parts.len() == 1 => {
                 let eval_args = eval_func_args(engine, session, args, row, ctes, overrides)?;
                 if let [value] = eval_args.as_slice() {
-                    if crate::replica_read(session) {
+                    if crate::replica_read(session) && !cassql_core::det::is_local_query() {
                         return Ok(SqlValue::Null);
                     }
                     let property = value.to_string_repr().trim().to_ascii_lowercase();
@@ -3839,6 +3865,9 @@ fn eval_function_expr(
             cat.get_function_in_db(&db, &schema, fname).cloned()
         };
         if let Some(udf) = udf_opt {
+            if cassql_core::det::is_local_query() {
+                return Err(CasError::Sql { number: 40510, message: "Função de usuário fora da leitura local Raft.".into() });
+            }
             // RT2: argumento DEFAULT em funcao escalar de usuario => default declarado do parametro.
             let mut eval_args = eval_args;
             for (i, a) in args.iter().enumerate() {

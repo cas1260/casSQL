@@ -22,6 +22,8 @@ Quem só quer a ferramenta, para conectar a um servidor em outra máquina, tem u
 serviço: `casStudio-<versão>-x86_64-setup.exe`, `casStudio-<versão>-universal.dmg`, `casstudio_<versão>_amd64.deb` e
 `casstudio-<versão>-1.x86_64.rpm` (desde a `0.2.5`).
 
+Antes de atualizar, pare o servidor e faça backup da pasta de dados. Se usar o cluster Raft, atualize todos os nós antes de usar comandos novos. A entrada de um servidor existente usa o binário `cassql`, com a origem parada. Veja [Entrada de um servidor casSQL existente](../README.md#entrada-de-um-servidor-cassql-existente).
+
 ---
 
 ## Interface gráfica

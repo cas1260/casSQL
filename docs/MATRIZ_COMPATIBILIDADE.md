@@ -1,6 +1,6 @@
 # Matriz de Compatibilidade — casSQL vs. Microsoft SQL Server
 
-Este documento estabelece a matriz oficial de compatibilidade técnica do **casSQL (`v0.1.1` e a `0.2.0`, SQL Server 2025; última revisão na `0.2.0`)** frente às versões do **Microsoft SQL Server (2008 / 2008 R2 até 2025)**, aos drivers clientes reais e às plataformas-alvo (**Windows x64**, **macOS** e **Linux / Docker**).
+Este documento reúne a compatibilidade técnica do casSQL com o Microsoft SQL Server 2008 a 2025. Os resultados são identificados pela versão em que foram medidos. O [cluster Raft experimental](#57-cluster-raft-experimental-026) tem limites próprios na `0.2.6`.
 
 > **Declaração de Transparência Técnica:** O casSQL **NÃO** declara 100% de compatibilidade com o Microsoft SQL Server enquanto existirem recursos classificados como `PARCIAL`, `NÃO SUPORTADO`, `NÃO VALIDADO` ou `BLOQUEADO`. Nenhuma linha desta matriz utiliza suposições ou resultados simulados: todas as classificações refletem evidências objetivas medidas em **2026-11-30** (`v0.1.0`) — suíte automatizada de **336 testes (336 passed, 0 failed, 1 ignored, 0 warnings de compilação, 0 warnings de Clippy)**; na `0.2.0` (SQL Server 2025), **703 passed, 0 failed, 13 ignored** e 313 testes JavaScript, com Clippy `--workspace --all-targets -D warnings` sem erros no Windows, Linux e macOS (2026-12-21; referência histórica de 2026-12-12: 590/0/7) -, testes ao vivo com **5 drivers externos reais** e a **auditoria completa de 462 comandos T-SQL** (**247 PASS, 76 PARTIAL, 0 FAIL, 131 UNSUPPORTED, 8 DEPRECATED, 0 BLOCKED**).
 
@@ -25,7 +25,7 @@ Este documento estabelece a matriz oficial de compatibilidade técnica do **casS
 | :--- | :--- |
 | **`COMPATÍVEL`** | Funcionalidade implementada de forma real no código-fonte e comprovada por testes automatizados, drivers reais e/ou auditoria T-SQL ao vivo no escopo descrito. |
 | **`PARCIAL`** | Subconjunto funcional implementado e testado, com lacunas conhecidas em relação à totalidade do recurso no Microsoft SQL Server. |
-| **`NÃO SUPORTADO`** | Recurso não implementado na versão atual (`v0.1.1`). |
+| **`NÃO SUPORTADO`** | Recurso não implementado no escopo descrito. |
 | **`NÃO VALIDADO`** | Interface/protocolo implementado conforme especificação pública, porém ainda não executado em runtime contra o alvo/cliente específico. |
 | **`BLOQUEADO`** | Validação impedida por ausência de insumo ou ambiente externo autorizado (ex.: arquivo `.bak` oficial produzido por instância licenciada do Microsoft SQL Server). |
 
@@ -205,9 +205,21 @@ Em **2026-11-30**, o inventário normalizado de **462 comandos T-SQL** do Micros
 | Otimizações internas do motor do SQL Server 2025 (bloqueio otimizado de fato, ADR no `tempdb`) | **`NÃO SUPORTADO`** | Fora do escopo; apenas a coluna de catálogo existe. |
 | `DBCC CHECKDB`, `DBCC USEROPTIONS`, `sp_configure`, `sp_who`/`sp_who2`, `sp_help*`, `sp_spaceused`, `sp_rename` atômico, `sp_getapplock`/`sp_releaseapplock` | **`COMPATÍVEL`** | Validado em `cassql-admin` (6 testes), `cassql-exec` e `cassql-cli` (outros `DBCC` auxiliares atuam como delegados/stub parciais). |
 | SQL Agent (`AgentManager` + despacho T-SQL `msdb.dbo.sp_*` e views `sysjobs*`) | **`COMPATÍVEL`** | Validado em `cassql-agent` (8 testes) e integrado ao loop de 5 s em `cassql-server`. |
-| TDE transparente de páginas em disco, Always Encrypted, RLS, Dynamic Data Masking, Availability Groups, Database Mirroring, Log Shipping, Replication, Linked Servers, MSDTC, Filestream | **`NÃO SUPORTADO`** | Fora do escopo implementado na `v0.1.1`. |
+| TDE transparente de páginas em disco, Always Encrypted, RLS, Dynamic Data Masking, `CREATE AVAILABILITY GROUP`, failover manual, Database Mirroring, Log Shipping, Replication, Linked Servers, MSDTC, Filestream | **`NÃO SUPORTADO`** | As views e o painel Always On monitoram o cluster Raft. Não criam grupos do SQL Server nem permitem failover manual. |
 | Service Broker | **`PARCIAL`** | Previsto para a `0.2.4`. Mesmo banco, entre bancos e entre servidores casSQL; não conversa com o SQL Server da Microsoft. Sem `BROKER PRIORITY`, `EVENT NOTIFICATION` e `VALID_XML` (40517). No cluster Raft, só dentro do banco e com lista restrita de comandos. Guia: [`SERVICE_BROKER.md`](SERVICE_BROKER.md). |
 | SQL CLR | **`PARCIAL`** | Previsto para a `0.2.4`. Exige o .NET 10 Runtime. Funções, procedures, agregados, gatilhos e tipos, sem acesso a arquivo nem a rede. Guarda o resultado de função de tabela na memória. No cluster Raft, funções e procedures rodam só no líder; tipo, agregado e gatilho em C# são recusados. Guia: [`CLR.md`](CLR.md). |
 | Ledger (Livro-Razão) | **`PARCIAL`** | Previsto para a `0.2.4`. Mostra adulteração, não impede; não importa a cadeia do SQL Server da Microsoft. No cluster Raft, a lista de comandos é restrita. Guia: [`LEDGER.md`](LEDGER.md). |
 | Repositório de Consultas (Query Store) | **`PARCIAL`** | Desde a `0.2.5`. Vem desligado. Opções, cinco views e seis procedures; duração, linhas e execuções por intervalo. CPU, leituras, memória e esperas não são medidas (`NULL` ou zero). Força só varredura e busca por índice em consulta de uma tabela. Até 32 MB para todos os bancos; fora do backup. No cluster Raft, 40510. |
 | Logs de erros (`sp_readerrorlog`, `xp_readerrorlog`, `sp_enumerrorlogs`, `sp_cycle_errorlog`, `sp_cycle_agent_errorlog`) | **`PARCIAL`** | Desde a `0.2.5`. Lê e arquiva os arquivos reais do servidor e do Agent; as mensagens são as do casSQL, não as do SQL Server. No cluster Raft, 40510. |
+
+### 5.7. Cluster Raft experimental (0.2.6)
+
+| Recurso | Status | Escopo |
+| :--- | :--- | :--- |
+| Consultas nas portas `rw` e `ro` | **`PARCIAL`** | Junções, agrupamento, `TOP`, CTEs, funções de janela, views de sistema e opções `SET` de sessão após confirmação do quórum. `NOLOCK`, `READUNCOMMITTED` e `READCOMMITTED` não expõem alterações não confirmadas de outras sessões. |
+| Bancos de usuário | **`PARCIAL`** | Conexão direta, banco padrão do login, `DROP DATABASE` e `ALTER DATABASE` com `ONLINE`, `OFFLINE`, `READ_ONLY`, `READ_WRITE`, `RECOVERY` e `COMPATIBILITY_LEVEL`. Permissões reavaliadas a cada comando. |
+| Tabelas `dbo` | **`PARCIAL`** | Inteiros, `bit`, texto, decimal, dinheiro, ponto flutuante, binário, data e hora e `uniqueidentifier`. `PRIMARY KEY`, `UNIQUE`, `FOREIGN KEY`, `CHECK`, `DEFAULT`, `IDENTITY`, `SCOPE_IDENTITY()`, parte de `ALTER TABLE`, `CREATE INDEX` e `DROP INDEX`. FK só `NO ACTION`, em tabelas distintas e com tipos iguais de inteiro ou `uniqueidentifier`. Sem índice filtrado ou `ALTER INDEX`. |
+| Monitoramento Always On | **`PARCIAL`** | Views `sys.availability_*` e `sys.dm_hadr_*` e painel no casStudio. Conecte pelo gateway com `VIEW SERVER STATE`. O painel e o log avisam quando um nó volta vazio com o mesmo ID. |
+| Cópia e conversão Raft | **`EXPERIMENTAL`** | Imagens acima de 1 GiB, em blocos, com retomada e SHA-256. Conversão de servidor casSQL parado sem alterar a origem. Conversão e cópia para os outros nós testadas com 5 GiB no Windows. |
+
+Sem procedures, views, gatilhos ou funções T-SQL de usuário. Sem gravação com `SELECT`, junção, `OUTPUT` ou `MERGE`, nem lote com várias gravações. Até 64 KiB de texto por comando comum, 1 MiB por linha serializada e 1.700 bytes por chave de índice. Conflito de escrita retorna 1222 imediatamente. Consulte o [guia do cluster](../README.md#cluster-raft-experimental) antes de atualizar ou converter.

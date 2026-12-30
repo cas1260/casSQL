@@ -1531,6 +1531,14 @@ impl<'a> Binder<'a> {
     }
 
     fn system_view_columns(&self, db: &str, schema: &str, view: &str) -> Vec<BoundColumn> {
+        if schema.eq_ignore_ascii_case("sys") {
+            if let Some(columns) = cassql_catalog::system_views::hadr_columns(&view.to_ascii_lowercase()) {
+                return columns.iter().enumerate().map(|(ordinal, (name, data_type))| BoundColumn {
+                    name: (*name).into(), table_alias: Some(view.to_string()), data_type: data_type.clone(), nullable: true,
+                    is_pk: false, is_identity: false, is_computed: false, has_default: false, ordinal,
+                }).collect();
+            }
+        }
         let Some((col_names, rows)) = query_system_view(self.catalog, db, schema, view) else {
             return Vec::new();
         };
@@ -2955,6 +2963,11 @@ mod tests {
             panic!("expected query");
         };
         assert_eq!(q2.output_columns[0].name, "TABLE_NAME");
+
+        let bound = bind_one(&cat, "SELECT cluster_type, version FROM sys.AVAILABILITY_GROUPS").unwrap();
+        let BoundStatement::Query(hadr) = bound else { panic!("esperado SELECT") };
+        assert_eq!(hadr.output_columns[0].data_type, SqlType::TinyInt);
+        assert_eq!(hadr.output_columns[1].data_type, SqlType::SmallInt);
 
         // Invalid column on system view -> error 207
         let err = bind_one(&cat, "SELECT bogus_col FROM sys.tables").unwrap_err();

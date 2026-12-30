@@ -108,6 +108,14 @@ struct Cli {
     /// Autoriza usar um diretório vazio na criação inicial de um cluster Raft.
     #[arg(long)]
     bootstrap_raft: bool,
+
+    /// Confere uma pasta standalone parada em cópia temporária. Não altera a origem nem cria um nó.
+    #[arg(long, value_name = "PASTA", conflicts_with_all = ["convert_from", "bootstrap_raft"])]
+    check_convert_from: Option<PathBuf>,
+
+    /// Converte uma pasta standalone parada para um destino novo, no nó de menor ID.
+    #[arg(long, value_name = "PASTA", conflicts_with = "bootstrap_raft")]
+    convert_from: Option<PathBuf>,
 }
 
 fn level_rank(level: LevelFilter) -> u8 {
@@ -506,6 +514,12 @@ fn install_raft_panic_hook() {
 }
 
 fn run_server(cli: &Cli, server_cfg: &ServerConfig) -> CasResult<()> {
+    if let Some(source) = &cli.check_convert_from {
+        return cluster::check_standalone(source, server_cfg.buffer_pool_pages);
+    }
+    if cli.convert_from.is_some() && server_cfg.cluster.mode != cassql_core::ClusterMode::Raft {
+        return Err(CasError::Invalid("--convert-from exige a configuração do destino em modo Raft.".into()));
+    }
     if cli.bootstrap_raft && server_cfg.cluster.mode != cassql_core::ClusterMode::Raft {
         return Err(CasError::Invalid("--bootstrap-raft exige modo Raft".into()));
     }
@@ -523,6 +537,11 @@ fn run_server(cli: &Cli, server_cfg: &ServerConfig) -> CasResult<()> {
     cluster::ensure_sharding_available(&server_cfg.cluster)?;
     // Antes da trava, que criaria um arquivo na pasta. No Raft o motor em uso pode estar na pasta de uma geração.
     let data_dir = &server_cfg.data_dir;
+    if let Some(source) = &cli.convert_from {
+        cluster::check_conversion_paths(source, data_dir)?;
+    } else {
+        cluster::refuse_partial_conversion(data_dir)?;
+    }
     let newer = cassql_core::version::refuse_newer_format(data_dir)
         .and_then(|()| cluster::active_engine_dir(data_dir).map_or(Ok(()), |dir| cassql_core::version::refuse_newer_format(&dir)));
     if let Err(error) = newer {
@@ -532,6 +551,7 @@ fn run_server(cli: &Cli, server_cfg: &ServerConfig) -> CasResult<()> {
     }
     // A trava sobrevive ao runtime, inclusive a tarefas bloqueantes ainda em execução.
     let directory = DataDirectory::lock(&server_cfg.data_dir)?;
+    if cli.convert_from.is_none() { cluster::refuse_partial_conversion(&directory.path)?; }
     let rt = server_runtime(server_cfg)?;
     let result = rt.block_on(async_main(cli, server_cfg, &directory));
     if result.is_err() && server_cfg.cluster.mode == cassql_core::ClusterMode::Standalone {
@@ -839,9 +859,9 @@ mod tests {
     async fn parada_toma_a_posse_do_motor_ou_vence_o_prazo() {
         let dir = std::env::temp_dir().join(format!("cassql_srv_parada_{}", Uuid::new_v4()));
         let engine = Arc::new(Engine::open(dir.clone()).unwrap());
-        engine.execute_in_session_strict(&mut engine.new_session(), "CREATE TABLE t(v int); INSERT t VALUES (0)").unwrap();
-        // O cancelamento vale para o processo inteiro, pelo spid: aqui um que nenhum outro teste alcança.
+        // O cancelamento vale para o processo inteiro, pelo spid: aqui só os que nenhum outro teste alcança, inclusive na preparação.
         for _ in 0..1000 { engine.close_session(&mut engine.new_session()); }
+        engine.execute_in_session_strict(&mut engine.new_session(), "CREATE TABLE t(v int); INSERT t VALUES (0)").unwrap();
         let em_uso = engine.clone();
         let comando = tokio::task::spawn_blocking(move || {
             let mut sess = em_uso.new_session();

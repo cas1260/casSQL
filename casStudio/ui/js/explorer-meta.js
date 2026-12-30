@@ -197,6 +197,9 @@ export const sqlJobs = (filter) => 'SELECT j.name, j.enabled, j.date_created FRO
   + `${filterWhere(filter, { name: 'j.name', created: 'j.date_created' })} ORDER BY j.name`;
 export const sqlAgentRunning = () => "SELECT CAST(value_in_use AS int) AS v FROM sys.configurations WHERE name = N'Agent XPs'";
 export const sqlErrorLogs = () => 'EXEC sp_enumerrorlogs';
+export const sqlHaAccess = () => "SELECT CAST(SERVERPROPERTY('IsHadrEnabled') AS INT) AS enabled, HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER STATE') AS allowed";
+export const sqlReplicas = () => 'SELECT r.replica_server_name AS name, s.raft_node_id, s.role_desc, s.connected_state_desc, s.is_local FROM sys.availability_replicas r '
+  + 'JOIN sys.dm_hadr_availability_replica_states s ON s.replica_id = r.replica_id ORDER BY s.raft_node_id';
 
 /** Pastas do Service Broker; cada uma tem a subpasta "<pasta>-system". */
 export const BROKER_FOLDERS = {
@@ -276,7 +279,7 @@ export const infoNode = (label, error = false) => ({ kind: error ? 'error' : 'in
 
 export const serverChildren = () => [
   F('databases', 'Bancos de Dados'), F('security', 'Segurança'), F('server-objects', 'Objetos de Servidor'),
-  WARN('Replicação'), WARN('Always On Alta Disponibilidade'), F('management', 'Gerenciamento'),
+  WARN('Replicação'), F('availability', 'Always On Alta Disponibilidade'), F('management', 'Gerenciamento'),
   WARN('Integration Services Catalogs'), { kind: 'agent', label: 'SQL Server Agent', icon: 'agent', expandable: true },
 ];
 export const securityChildren = () => [F('logins', 'Logons'), F('server-roles', 'Funções de Servidor'), F('credentials', 'Credenciais'),
@@ -286,6 +289,19 @@ export const serverObjectsChildren = () => [F('backup-devices', 'Dispositivos de
 export const managementChildren = () => [WARN('Políticas'), WARN('Gerenciamento de Dados'), F('error-logs', 'Logs do SQL Server'), WARN('Coleta de Dados')];
 export const agentChildren = () => [F('jobs', 'Trabalhos'), { kind: 'job-activity', label: 'Monitor de Atividade de Trabalho', icon: 'activity', expandable: false },
   F('alerts', 'Alertas'), F('operators', 'Operadores'), F('proxies', 'Proxies'), WARN('Logs de Erros')];
+
+export const availabilityChildren = (rows, { enabled, allowed }) => [
+  { kind: 'ha-dashboard', label: 'Painel do Cluster', icon: 'activity', expandable: false },
+  ...(!bool(enabled) ? [infoNode('Para configurar o Always On, defina cluster.mode como raft no arquivo de configuração do casSQL.')]
+    : !bool(allowed) ? [infoNode('É necessária a permissão VIEW SERVER STATE para ver o cluster.')]
+    : rows.map((r) => {
+      const name = r.name ?? `Nó ${r.raft_node_id}`;
+      const role = { PRIMARY: 'Primária', SECONDARY: 'Secundária', RESOLVING: 'Resolvendo' }[r.role_desc] ?? 'Desconhecido';
+      const down = r.connected_state_desc === 'DISCONNECTED';
+      const details = [role, down ? 'Desconectada' : '', bool(r.is_local) ? 'Nó local' : ''].filter(Boolean).join(', ');
+      return { kind: 'ha-replica', name, icon: down ? 'serverOff' : 'server', expandable: false, label: `${name} (${details})` };
+    })),
+];
 export const databasesChildren = () => [F('databases-system', 'Bancos de Dados do Sistema'), F('snapshots', 'Instantâneos de Banco de Dados')];
 
 export const queryStoreChildren = () => [['top', 'Maior consumo'], ['regressed', 'Consultas em regressão']]

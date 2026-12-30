@@ -13,6 +13,8 @@ casstudio [ARQUIVOS.sql...] [-S host[,porta]] [-U login] [-d banco] [--port N] [
 Instalação: vem no instalador completo do casSQL e, desde a `0.2.5`, num instalador só dele (veja
 [`install/packaging/README.md`](../install/packaging/README.md)).
 
+Desde a `0.2.6`, o painel Always On mostra o líder, a conexão e o atraso de cada nó do cluster Raft. Conecte pelo gateway e abra o painel no Pesquisador de Objetos. O login precisa de `VIEW SERVER STATE`. Se um nó voltar vazio com o mesmo ID, o painel orienta a reposição com identidade nova, TLS mútuo e `replacement_learner`. A descrição da opção “Verificar existência do objeto” também aparece em inglês quando esse idioma está selecionado.
+
 Desenvolvimento: `CASSTUDIO_UI_DIR=casStudio/ui cargo run -p casstudio` serve a UI direto do disco.
 
 **Idioma:** português ou inglês, nesta ordem: variável `CASSTUDIO_LANG`, `language.txt` na pasta de configuração e

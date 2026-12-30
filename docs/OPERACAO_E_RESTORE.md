@@ -1,6 +1,6 @@
 # Guia de Operação, Segurança, Monitoramento e Backup/Restore — casSQL
 
-Este manual reúne os procedimentos operacionais reais do **casSQL** (`0.2.5`), cobrindo compilação multiplataforma (**Windows x64 MSVC**, **macOS** e **Linux**), execução via **Docker / Docker Compose**, configuração segura do servidor `cassql`, uso completo do `cassql-cli` (incluindo TLS 8.0, `--file` e `CASSQL_PASSWORD`), instalação como serviço nativo (**macOS `launchd`**, **Linux `systemd`** e **Windows via WinSW/NSSM**), operações de Backup e Restore (`.bak` / MTF 1.0), segurança, monitoramento via DMVs/`DBCC CHECKDB` e resolução de problemas.
+Este manual cobre a operação do **casSQL** (`0.2.6`): instalação, configuração do servidor, Docker, linha de comando, backup e restauração, monitoramento e resolução de problemas.
 
 A última verificação completa dos comandos, flags, arquivos e comportamentos deste manual, no código-fonte e em testes ao vivo, foi em **2026-11-30**, na `v0.1.0`.
 
@@ -113,6 +113,9 @@ cassql [OPÇÕES]
 | `--tls-key <PATH>` | Caminho | Chave privada TLS em PEM. |
 | `--sa-password <STRING>` | String | Define/atualiza a senha do login `sa` na inicialização (prefira `CASSQL_SA_PASSWORD` em produção). |
 | `--no-auth` | Booleano | Desativa autenticação no `LOGIN7` (**somente desenvolvimento/testes locais isolados**; autenticação vem **ativada por padrão**). |
+| `--bootstrap-raft` | Booleano | Inicia um nó com pasta vazia ao criar um grupo. Omita ao reabrir o nó. |
+| `--check-convert-from <PASTA>` | Caminho | Confere uma cópia temporária da origem parada e lista os impedimentos para entrar no cluster. Não altera a origem. |
+| `--convert-from <PASTA>` | Caminho | Converte a origem parada no primeiro nó Raft. Exige um destino vazio e separado, configurado com o menor ID do grupo. |
 
 ### 3.2. Exemplos de Inicialização Recomendada
 
@@ -171,6 +174,16 @@ docker compose logs -f cassql
   3. Executa `cat.storage().checkpoint()`, grava `WalRecordType::Checkpoint` e chama `wal.flush()` (`sync_all()`).
 
 ---
+
+### 3.5. Atualizar ou trazer um servidor para o cluster Raft
+
+**Atualização:** faça backup das pastas de dados com os nós parados. Atualize todos os nós antes de usar comandos novos. Enquanto houver nó na 0.2.5, comandos que exigem o formato novo retornam 40510. Após o primeiro uso do formato novo, voltar à 0.2.5 exige a cópia de segurança anterior.
+
+**Conversão:** pare o servidor standalone de origem e mantenha uma cópia de segurança. Rode `cassql --check-convert-from ORIGEM`. O comando informa o espaço necessário no volume temporário e lista os impedimentos encontrados, como procedures, views, gatilhos, funções, colunas computadas, logins incompatíveis e Repositório de Consultas ativo. A origem não é alterada.
+
+Se a conferência passar, configure em `NO1.json` o nó de menor ID, com um `data_dir` vazio e separado da origem. Rode `cassql --config NO1.json --convert-from ORIGEM`. Use o mesmo segredo Raft em todos os nós. Inicie o primeiro nó sem `--bootstrap-raft` e os demais vazios, com `--bootstrap-raft`. A conversão preserva o `sa` e as permissões. Os nós vazios recebem a imagem. A conversão e a cópia aos outros nós foram testadas com 5 GiB no Windows.
+
+**Espaço e recuperação:** a captura exige espaço livre de cerca de duas vezes os dados. A recepção também precisa de espaço para criar uma nova geração do motor. A cópia de uma imagem acima de 1 GiB pode ser retomada e é conferida por SHA-256. Não remova gerações do motor com o nó em execução. Veja a [operação do cluster](../README.md#cluster-raft-experimental).
 
 ## 4. Referência Completa do `cassql-cli`
 
@@ -449,3 +462,6 @@ Os dados ficam em `<data_dir>/query_store`, um arquivo por banco, fora do catál
 | `CRC32 mismatch` ou falha de descriptografia no `.bak` | Arquivo corrompido/truncado ou `--key` ausente/incorreta. | Valide com `cassql-cli verify-backup` e confirme a chave exata (`0x...` para hex). |
 | `both tls_cert_path and tls_key_path must be specified` | Apenas uma das flags TLS foi informada. | Informe ambos os arquivos PEM válidos ou omita ambos em loopback local. |
 | `Address already in use` | Outra instância já ocupa a porta `1433`. | Altere `--port` ou encerre o processo conflitante. |
+| Raft: 40510 ao usar um comando do formato novo | Um nó não confirmou suporte, ou a preparação não terminou a tempo. | Siga a mensagem. Confira a versão e a conexão dos nós. Se a mensagem disser que nada foi gravado e pedir para repetir, reenvie o comando. |
+| Raft: falta a primeira imagem local após uma queda | O nó já tinha aplicado entradas, mas ainda não publicou a primeira imagem de recuperação. | Preserve a pasta. Use o procedimento de reposição do [cluster Raft](../README.md#cluster-raft-experimental) com um nó íntegro. |
+| Raft: o log ou o painel diz que o nó voltou vazio com o mesmo ID | O nó perdeu um log que o líder já havia confirmado. | Siga [Repor um nó perdido](../README.md#repor-um-nó-perdido). Não use `--bootstrap-raft` com o ID antigo. |

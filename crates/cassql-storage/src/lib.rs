@@ -6,7 +6,7 @@ pub mod manager;
 pub mod page;
 
 pub use btree::{encode_key, encode_sql_value, BTreeIndex, IndexKind, IndexMeta};
-pub use buffer_pool::{BufferPool, BufferPoolStats};
+pub use buffer_pool::{BufferPool, BufferPoolStats, HeapSnapshot};
 pub use heap::HeapTable;
 pub use lob::{LobManager, LobPointer, MAX_INLINE_RECORD_SIZE};
 pub use manager::{readable, HeapIndex, IntegrityReport, PageCorruption, StorageManager};

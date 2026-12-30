@@ -41,6 +41,8 @@ pub struct FuncContext {
     pub data_dir: String,
     /// Nível de compatibilidade do banco corrente (`sys.databases.compatibility_level`); `REGEXP_LIKE` exige 170.
     pub compat_level: u8,
+    /// O motor roda dentro do cluster Raft (SERVERPROPERTY('IsHadrEnabled')).
+    pub hadr_enabled: bool,
 }
 
 impl Default for FuncContext {
@@ -66,6 +68,7 @@ impl Default for FuncContext {
             date_format: String::new(),
             data_dir: "./casdata".to_string(),
             compat_level: cassql_core::version::DEFAULT_COMPATIBILITY_LEVEL,
+            hadr_enabled: false,
         }
     }
 }

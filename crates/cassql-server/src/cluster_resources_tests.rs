@@ -19,7 +19,7 @@ fn resultado_clr_com_largura_incorreta_e_erro_sql() {
         Err(CasError::Sql { number: 213, .. })));
 }
 
-struct Group {
+pub(super) struct Group {
     root: PathBuf,
     options: Vec<ClusterOptions>,
     password: String,
@@ -33,19 +33,19 @@ impl Applier for Legacy {
 }
 
 impl Group {
-    fn new() -> (Self, Vec<std::net::TcpListener>) {
+    pub(super) fn new() -> (Self, Vec<std::net::TcpListener>) {
         let root = std::env::temp_dir().join(format!("cassql-recursos-{}", Uuid::new_v4()));
         let listeners: Vec<_> = (0..3).map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap()).collect();
         let peers: Vec<_> = listeners.iter().enumerate().map(|(index, listener)| PeerAddr { id: index as u64 + 1,
             raft_addr: listener.local_addr().unwrap().to_string() }).collect();
         let secret = DetSeed::fresh().seed.to_vec();
         let options = peers.iter().map(|peer| ClusterOptions { node_id: peer.id, listen: peer.raft_addr.clone(), peers: peers.clone(),
-            dir: root.join(peer.id.to_string()).join("raft"), secret: secret.clone(), heartbeat_ms: 80,
-            election_min_ms: 450, election_max_ms: 900 }).collect();
+            dir: root.join(peer.id.to_string()).join("raft"), secret: secret.clone(), heartbeat_ms: 250,
+            election_min_ms: 1500, election_max_ms: 3000 }).collect();
         (Self { root, options, password: cassql_auth::generate_random_sa_password() }, listeners)
     }
 
-    fn machine(&self, index: usize) -> Arc<Machine> {
+    pub(super) fn machine(&self, index: usize) -> Arc<Machine> {
         let path = self.options[index].dir.parent().unwrap().to_owned();
         cassql_auth::AuthManager::open_with_sa_password(&path, Some(&self.password)).unwrap();
         let logs = self.root.join("logs");
@@ -53,19 +53,28 @@ impl Group {
         Arc::new(Machine { clr: Some((None, logs)), ..Machine::for_raft(path, 16) })
     }
 
-    async fn start(&self, index: usize, listener: std::net::TcpListener) -> Backend {
+    pub(super) async fn start(&self, index: usize, listener: std::net::TcpListener) -> Backend {
         let machine = self.machine(index);
         listener.set_nonblocking(true).unwrap();
         let node = ClusterNode::start_with_listener(self.options[index].clone(), machine.clone(), tokio::net::TcpListener::from_std(listener).unwrap()).await.unwrap();
         Backend { node: Arc::new(node), machine, routing: None, sharding: None }
     }
 
-    fn listen(&self, index: usize) -> std::net::TcpListener {
+    pub(super) fn listen(&self, index: usize) -> std::net::TcpListener {
         std::net::TcpListener::bind(&self.options[index].listen).unwrap()
     }
+
+    pub(super) async fn start_applier(&self, index: usize, listener: std::net::TcpListener, applier: Arc<dyn Applier>) -> ClusterNode {
+        listener.set_nonblocking(true).unwrap();
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        let options = self.options[index].clone();
+        ClusterNode::start_with_listener(options, applier, listener).await.unwrap()
+    }
+
+    pub(super) fn options(&self, index: usize) -> &ClusterOptions { &self.options[index] }
 }
 
-async fn leader(nodes: &[Option<Backend>]) -> usize {
+pub(super) async fn leader(nodes: &[Option<Backend>]) -> usize {
     tokio::time::timeout(WAIT, async {
         loop {
             for (index, node) in nodes.iter().enumerate().filter_map(|(index, node)| Some((index, node.as_ref()?))) {
@@ -76,12 +85,12 @@ async fn leader(nodes: &[Option<Backend>]) -> usize {
     }).await.unwrap()
 }
 
-fn session(node: &Backend, db: &str) -> SessionState {
+pub(super) fn session(node: &Backend, db: &str) -> SessionState {
     let principal_id = node.machine.engine().unwrap().auth.get_login("sa").unwrap().principal_id;
     SessionState { cluster_principal_id: Some(principal_id), current_db: db.into(), ..Default::default() }
 }
 
-async fn run(node: &Backend, life: &Arc<Uuid>, session: &mut SessionState, sql: &str) -> ExecResult {
+pub(super) async fn run(node: &Backend, life: &Arc<Uuid>, session: &mut SessionState, sql: &str) -> ExecResult {
     node.batch(life, session, sql.into(), false).await.unwrap_or_else(|error| panic!("{:.90}: {error}", sql))
 }
 
@@ -91,15 +100,30 @@ async fn observe(node: &Backend, db: &str, sql: &str) -> Vec<Vec<SqlValue>> {
     node.batch(&life, &mut session, sql.into(), true).await.unwrap().typed_rows
 }
 
-async fn stop(node: Backend) {
+pub(super) async fn stop(node: Backend) {
     Arc::try_unwrap(node.node).ok().unwrap().shutdown().await.unwrap();
 }
 
-async fn fresh_via_snapshot(group: &Group, nodes: &mut [Option<Backend>], old: usize, writer: usize) {
+/// Tira do lugar a pasta de um nó parado. No Windows, antivírus e indexação seguram por pouco tempo um arquivo recém-fechado (erros 5 e
+/// 32), e a pasta não muda de nome. O limite é curto: arquivo preso pelo próprio nó ainda falha.
+pub(super) async fn retire(path: &Path, extension: &str) {
+    let start = std::time::Instant::now();
+    loop {
+        match fs::rename(path, path.with_extension(extension)) {
+            Ok(()) => break,
+            Err(error) if cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32)) && start.elapsed() < Duration::from_secs(5) =>
+                tokio::time::sleep(Duration::from_millis(50)).await,
+            Err(error) => panic!("pasta do nó parado ainda presa depois de {:?}: {error}", start.elapsed()),
+        }
+    }
+    if start.elapsed() >= Duration::from_millis(50) { eprintln!("PASTA PRESA por {:?}: {}", start.elapsed(), path.display()); }
+}
+
+pub(super) async fn fresh_via_snapshot(group: &Group, nodes: &mut [Option<Backend>], old: usize, writer: usize) {
     let node = nodes[writer].as_ref().unwrap();
     node.node.request_snapshot().await.unwrap();
     let path = group.options[old].dir.parent().unwrap();
-    fs::rename(path, path.with_extension("retirado")).unwrap();
+    retire(path, "retirado").await;
     let principal = session(node, "master").cluster_principal_id;
     for _ in 0..70 {
         let command = Command { id: Uuid::new_v4(), login: "sa".into(), principal_id: principal, sql: "SELECT 1".into(), seed: DetSeed::fresh(),
@@ -160,6 +184,14 @@ async fn ledger_raft_recupera_snapshot_e_reverte_transacao_da_epoca_anterior() {
     let SqlValue::String(digest) = &digest.typed_rows[0][0] else { panic!("digest ausente"); };
     let verify = format!("DECLARE @digest nvarchar(max) = N'{}'; EXEC sys.sp_verify_database_ledger @digest", digest.replace('\'', "''"));
     let engine = writer.machine.engine().unwrap();
+    // Índice mudado depois do checkpoint: o `indexes.json` fica para trás, e a verificação não pode acusar o livro.
+    {
+        let _gate = writer.machine.gate.lock().unwrap();
+        assert!(checkpoint_snapshot(&engine).unwrap());
+    }
+    run(writer, &life, &mut current, "INSERT dbo.contas VALUES (4, 10)").await;
+    run(writer, &life, &mut current, &verify).await;
+    run(writer, &life, &mut current, "DELETE dbo.contas WHERE id=4").await;
     let verification = {
         let _gate = writer.machine.gate.lock().unwrap();
         let statements = cassql_sql_parser::parse_sql(&verify).unwrap();
@@ -488,16 +520,15 @@ async fn no_com_pagina_ilegivel_para_no_recolhimento_e_se_recupera_igual_aos_out
     for _ in 0..4 { run(writer, &life, &mut current, &send).await; }
     for _ in 0..4 { run(writer, &life, &mut current, "RECEIVE TOP (1) message_body FROM dbo.destino").await; }
 
-    // O nó doente publica a própria imagem antes do estrago: é dela que ele se refaz.
+    // O nó doente publica antes do estrago uma imagem que já tem os dados: é dela que ele se refaz. A primeira, publicada ao entrar
+    // no grupo, não serve: a reabertura reaplicaria o WAL e consertaria a página.
     let sick = (elected + 1) % nodes.len();
     let dir = group.options[sick].dir.parent().unwrap().to_owned();
-    let raft_dir = dir.join("raft");
     let node = nodes[sick].as_ref().unwrap();
     node.node.authorize_read(WAIT).await.unwrap();
+    let applied = node.node.status().applied;
     tokio::time::timeout(WAIT, async {
-        while !fs::read_dir(&raft_dir).unwrap().flatten().any(|entry| {
-            entry.file_name().to_str().is_some_and(|name| name.starts_with("snapshot-") && name.ends_with(".raft"))
-        }) {
+        while node.node.snapshot_index() < applied {
             node.node.request_snapshot().await.unwrap();
             tokio::time::sleep(Duration::from_millis(100)).await;
         }

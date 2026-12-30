@@ -109,6 +109,11 @@ export async function childrenOf(n, filter) {
     case 'security': return M.securityChildren();
     case 'server-objects': return M.serverObjectsChildren();
     case 'management': return M.managementChildren();
+    case 'availability': {
+      const [access = {}] = await studio.query(S, M.sqlHaAccess());
+      const rows = rowBool(access.enabled) && rowBool(access.allowed) ? await studio.query(S, M.sqlReplicas()) : [];
+      return M.availabilityChildren(rows, access);
+    }
     case 'programmability': return M.programmabilityChildren();
     case 'functions': return M.functionsChildren();
     case 'types': return M.typesChildren();

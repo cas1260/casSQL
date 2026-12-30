@@ -399,7 +399,7 @@ pub fn encode_type_info(buf: &mut Vec<u8>, sql_type: &SqlType) {
         SqlType::Decimal { precision, scale } | SqlType::Numeric { precision, scale } => {
             let p = (*precision).clamp(1, 38);
             let s = (*scale).min(p);
-            buf.push(TYPE_DECIMALN);
+            buf.push(if matches!(sql_type, SqlType::Numeric { .. }) { TYPE_NUMERICN } else { TYPE_DECIMALN });
             buf.push(tds_decimal_byte_len(p));
             buf.push(p);
             buf.push(s);

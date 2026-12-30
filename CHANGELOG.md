@@ -6,6 +6,43 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o 
 
 ---
 
+## [0.2.6] - 2026-12-29
+
+### Adicionado
+
+- Cluster Raft: consultas com junções, agrupamento, `TOP`, CTEs, funções de janela, views de sistema e opções `SET` de sessão nas portas `rw` e `ro`. A leitura roda no nó após confirmar quórum. `NOLOCK`, `READUNCOMMITTED` e `READCOMMITTED` não mostram alterações pendentes de outras sessões.
+- Bancos de usuário no cluster: conexão direta, banco padrão do login, `DROP DATABASE` e `ALTER DATABASE` com `ONLINE`, `OFFLINE`, `READ_ONLY`, `READ_WRITE`, `RECOVERY` e `COMPATIBILITY_LEVEL`. A permissão por banco é reavaliada a cada comando.
+- Tabelas `dbo` no cluster: inteiros, `bit`, texto, decimal, dinheiro, ponto flutuante, binário, data e hora e `uniqueidentifier`. Suporte a `PRIMARY KEY`, `UNIQUE`, `FOREIGN KEY`, `CHECK`, `DEFAULT`, `IDENTITY`, `SCOPE_IDENTITY()`, parte de `ALTER TABLE` e `CREATE INDEX` e `DROP INDEX`.
+- Painel do Always On no casStudio e views `sys.availability_*` e `sys.dm_hadr_*`. Conecte pelo gateway com um login que tenha `VIEW SERVER STATE`.
+- Cópia inicial Raft acima de 1 GiB, em blocos, com retomada da mesma imagem e conferência por SHA-256 antes de instalar.
+- Entrada de um servidor casSQL existente no cluster, sem alterar a origem. Com a origem parada, confira com `cassql --check-convert-from ORIGEM`. Converta no nó de menor ID com `cassql --config NO1.json --convert-from ORIGEM`. Inicie esse nó sem `--bootstrap-raft` e os demais vazios, com `--bootstrap-raft`. A conversão e a cópia aos outros nós foram testadas com 5 GiB no Windows.
+
+### Corrigido
+
+- Cada nó sem sharding cria a primeira imagem local de recuperação logo após entrar no grupo, sem esperar acumular gravações. Uma queda antes de a imagem ser publicada ainda pode impedir a reabertura.
+- O log do líder e o painel avisam quando um nó volta vazio com o mesmo ID. Reponha-o com identidade nova, TLS mútuo e `replacement_learner`.
+- Quando o cluster ainda não pode aceitar um comando do formato novo, a mensagem informa o motivo conhecido e orienta a repetir quando a recusa for temporária.
+- casStudio em inglês: a descrição de “Verificar existência do objeto” agora também é traduzida.
+- Cluster Raft: comandos preparados do SqlClient, transações do ODBC, volta ao banco inicial quando o pool reutiliza a conexão e listagem de bancos, tabelas e colunas pelo SMO.
+- Cluster Raft: cada gravação deixou de regravar o catálogo e os índices inteiros. A gravação ficou mais rápida, e o nó reabre em menos tempo.
+- Cluster Raft no Linux e no macOS: fechar e reabrir um nó em seguida podia falhar com “diretório Raft já está em uso”.
+- Cluster Raft: a reposição de um nó por outro com ID novo era recusada com 40510 depois que o cluster usava recursos da 0.2.4 ou posteriores.
+
+### Atenção ao atualizar
+
+- Faça backup das pastas de dados com os nós parados antes de atualizar. Atualize todos os nós antes de usar comandos novos. Com um nó na 0.2.5, os comandos que exigem o formato novo retornam 40510. Após o primeiro comando que ativa esse formato, a volta à 0.2.5 exige a cópia de segurança anterior. Um nó convertido já nasce com o formato novo.
+
+### Limites
+
+- O cluster Raft continua experimental. A maioria dos votantes precisa estar ativa. `CREATE AVAILABILITY GROUP` e failover manual não estão disponíveis.
+- O cluster não cria procedures, views, gatilhos ou funções T-SQL de usuário. A conferência de conversão lista esses objetos quando já existem na origem.
+- Sem gravação com `SELECT`, junção, `OUTPUT` ou `MERGE`, nem lotes com várias gravações. O limite de texto SQL é de 64 KiB por comando comum; conflito de escrita retorna 1222 imediatamente.
+- No JDBC, `setAutoCommit(false)` não grava no cluster (40510); use `BEGIN TRANSACTION` e `COMMIT` em T-SQL. A porta `ro` não abre transações (3906).
+- A reposição de nó exige que o líder seja um dos nós da lista original do cluster.
+- Não troque o certificado de um nó que entrou por reposição mantendo o mesmo ID: os nós deixam de abrir. Reponha-o por outro ID.
+- Chaves estrangeiras aceitam apenas `NO ACTION`, entre tabelas distintas, com tipos iguais de inteiro ou `uniqueidentifier`. Sem índices filtrados nem `ALTER INDEX`. Até 1 MiB por linha serializada e 1.700 bytes por chave de índice.
+- A captura pede espaço livre de cerca de duas vezes o tamanho dos dados. A instalação mantém o limite de três gerações do motor por nó.
+
 ## [0.2.5] - 2026-12-29
 
 ### Adicionado

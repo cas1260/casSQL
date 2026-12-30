@@ -262,6 +262,37 @@ export function attributeEvents(events, finished) {
   return events;
 }
 
+// --- Always On (cluster Raft) -------------------------------------------------------------------
+const HA_ROLE = { PRIMARY: 'Primária', SECONDARY: 'Secundária', RESOLVING: 'Resolvendo' };
+const HA_SYNC = { SYNCHRONIZED: 'Sincronizada', SYNCHRONIZING: 'Sincronizando', 'NOT SYNCHRONIZING': 'Sem sincronização' };
+const HA_LINK = { CONNECTED: 'Conectada', DISCONNECTED: 'Desconectada' };
+const HA_UNKNOWN = 'Desconhecido';
+
+export function haRows(replicas) {
+  return replicas.map((r) => ({
+    id: r.raft_node_id, name: r.replica_server_name ?? `Nó ${r.raft_node_id}`, endpoint: r.endpoint_url,
+    primary: r.role_desc === 'PRIMARY', role: HA_ROLE[r.role_desc] ?? HA_UNKNOWN,
+    link: HA_LINK[r.connected_state_desc] ?? HA_UNKNOWN, sync: HA_SYNC[r.synchronization_state_desc] ?? HA_UNKNOWN,
+    behind: r.connected_state_desc === 'DISCONNECTED' ? 'Desconhecido (nó desconectado)'
+      : r.raft_entries_behind == null || r.raft_entries_behind === '' ? HA_UNKNOWN : fmtNum(r.raft_entries_behind),
+    local: r.is_local === true || String(r.is_local) === '1', down: r.connected_state_desc === 'DISCONNECTED',
+    logLost: r.raft_log_lost === true || String(r.raft_log_lost) === '1',
+  }));
+}
+
+/** Resumo do painel; `last` é o líder da amostra anterior, para avisar a troca. */
+export function haSummary(rows, term, last) {
+  const leader = rows.find((r) => r.primary)?.name ?? null;
+  const down = rows.filter((r) => r.down).length;
+  const leaderText = leader ? `Líder: ${leader}` : 'Sem líder confirmado';
+  const downText = down ? `, ${down} desconectado(s)` : '';
+  return {
+    leader,
+    text: `${leaderText} · mandato ${term ?? '-'} · ${rows.length} nó(s)${downText}`,
+    change: last && leader && last !== leader ? `Troca de líder: ${last} para ${leader}` : null,
+  };
+}
+
 // --- gráfico de pizza (SVG) ---------------------------------------------------------------------
 /** Fatias de pizza: valores → [{start, end, frac}] em radianos a partir das 12h. Valores ≤ 0 somem. */
 export function pieSlices(values) {

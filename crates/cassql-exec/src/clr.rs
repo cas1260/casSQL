@@ -111,6 +111,7 @@ pub(super) fn udt_value_unavailable() -> CasError {
 }
 
 pub(super) fn find_udt(engine: &Engine, db: &str, name: &ObjectName) -> Option<cassql_types::ClrUdtType> {
+    if cassql_core::det::is_local_query() && name.parts.len() == 1 && name.name().eq_ignore_ascii_case("sysname") { return None; }
     engine.catalog.lock().unwrap().find_user_type(name.database().unwrap_or(db), name.schema(), name.name())?.clr_type()
 }
 

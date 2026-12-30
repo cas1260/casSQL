@@ -2330,7 +2330,7 @@ impl AuthManager {
         self.cluster_failures.lock().unwrap_or_else(|error| error.into_inner()).remove(&key);
         Ok(AuthSession {
             login_name: login.name.clone(), principal_id: login.principal_id,
-            default_database: "master".into(), server_roles: login.server_roles.iter().cloned().collect(),
+            default_database: login.default_database.clone(), server_roles: login.server_roles.iter().cloned().collect(),
             is_sysadmin: login.server_roles.contains("sysadmin"), authenticated_at: det::now_utc(),
         })
     }
@@ -3442,7 +3442,6 @@ impl AuthState {
             principal_id.is_none_or(|id| id == login.principal_id) && !login.is_disabled
                 && !login.windows_login && login.entra.is_none() && !login.check_policy && !login.check_expiration
                 && !login.must_change && login.failed_attempts == 0 && login.locked_until.is_none()
-                && login.default_database.eq_ignore_ascii_case("master")
                 && self.server_perm(key, Permission::ConnectSql, None)
                 && self.resolve_ctx_with_guest_policy(key, None, "master", true).is_some()
         }).ok_or_else(|| sql_err(18456, "A identidade SQL não está autorizada neste cluster."))
