@@ -38,7 +38,7 @@ if(c?c==='en':!(navigator.languages||[navigator.language]).some(l=>/^pt/i.test(l
 <meta name="twitter:card" content="summary_large_image">
 <script type="application/ld+json">
 {"@context":"https://schema.org","@graph":[
-{"@type":"SoftwareApplication","name":"casSQL","url":"https://cassql.pages.dev/en/","image":"https://cassql.pages.dev/og.png","description":"Open source relational database written in Rust, compatible with the MS-TDS protocol and the T-SQL language of Microsoft SQL Server.","applicationCategory":"DeveloperApplication","applicationSubCategory":"Database","operatingSystem":"Windows, macOS, Linux","softwareVersion":"0.2.5","license":"https://opensource.org/licenses/MIT","downloadUrl":"https://github.com/cas1260/casSQL/releases/latest","offers":{"@type":"Offer","price":"0","priceCurrency":"BRL"},"author":{"@id":"#autor"},"sameAs":["https://github.com/cas1260/casSQL"]},
+{"@type":"SoftwareApplication","name":"casSQL","url":"https://cassql.pages.dev/en/","image":"https://cassql.pages.dev/og.png","description":"Open source relational database written in Rust, compatible with the MS-TDS protocol and the T-SQL language of Microsoft SQL Server.","applicationCategory":"DeveloperApplication","applicationSubCategory":"Database","operatingSystem":"Windows, macOS, Linux","softwareVersion":"0.2.6","license":"https://opensource.org/licenses/MIT","downloadUrl":"https://github.com/cas1260/casSQL/releases/latest","offers":{"@type":"Offer","price":"0","priceCurrency":"BRL"},"author":{"@id":"#autor"},"sameAs":["https://github.com/cas1260/casSQL"]},
 {"@type":"Person","@id":"#autor","name":"Cleber Almeida Soares","email":"mailto:cas1260@gmail.com","url":"https://github.com/cas1260"},
 {"@type":"FAQPage","inLanguage":"en","mainEntity":[
 {"@type":"Question","name":"What is casSQL?","acceptedAnswer":{"@type":"Answer","text":"An open source relational database, written in Rust, that implements the MS-TDS protocol and the T-SQL language of Microsoft SQL Server. To tools and drivers, it presents itself as SQL Server 2025."}},
@@ -323,6 +323,8 @@ footer a:hover{text-decoration:underline;color:#262626}
 @media (max-width:600px){.float span{display:none}.float{padding:13px;border-radius:50%}}
 @media (max-height:480px) and (orientation:landscape){.float{display:none}}
 @media (max-width:600px){.news{font-size:.88rem}}
+#novidades .release-notes{max-width:68ch;margin-top:26px;padding:0 clamp(42px,8vw,90px) 0 0}
+#novidades .release-notes p+p{margin-top:12px}
 </style>
 </head>
 <body>
@@ -389,7 +391,7 @@ footer a:hover{text-decoration:underline;color:#262626}
     </details>
   </div>
 </header>
-<p class="news"><strong>casSQL 0.2.5 is out.</strong> Query Store, real error logs and a casStudio-only installer. <a href="#novidades">See what changed</a></p>
+<p class="news"><strong>casSQL 0.2.6 is out.</strong> The experimental Raft cluster adds more queries, user databases and an Always On dashboard. <a href="#novidades">See what changed</a></p>
 
 <main id="conteudo">
 <section class="hero" aria-labelledby="titulo">
@@ -398,7 +400,7 @@ footer a:hover{text-decoration:underline;color:#262626}
     <h1 id="titulo">casSQL</h1>
     <p class="lead">The open source relational database, written in Rust, that speaks SQL Server's MS-TDS protocol and T-SQL language. Your tools, drivers and scripts connect to it with no changes.</p>
     <div class="ctas">
-      <a class="btn pri" href="#download"><svg aria-hidden="true"><use href="#down"/></svg>Download v0.2.5</a>
+      <a class="btn pri" href="#download"><svg aria-hidden="true"><use href="#down"/></svg>Download v0.2.6</a>
       <a class="btn sec" href="https://github.com/cas1260/casSQL" rel="noopener"><svg aria-hidden="true"><use href="#gh"/></svg>View on GitHub</a>
     </div>
     <div class="glass">
@@ -490,7 +492,7 @@ Bruno    <span class="n"> 80.00</span>  <span class="n">2</span>
   <div class="wrap">
     <div class="head">
       <span class="eyebrow">New in 0.2.0 · Experimental</span>
-      <h2 id="t-cluster">High availability with a Raft cluster</h2>
+      <h2 id="t-cluster">High availability with the experimental Raft cluster</h2>
       <p class="lead">Run casSQL on three nodes. Applications keep speaking TDS to a single address, and Raft keeps the replicas in consensus: if one node goes down, another takes over.</p>
     </div>
     <div class="cl">
@@ -530,7 +532,7 @@ Bruno    <span class="n"> 80.00</span>  <span class="n">2</span>
       </article>
       <article class="card">
         <h3>Relational and procedural T-SQL</h3>
-        <p>Window functions, recursive CTEs, <code>PIVOT</code>, <code>MERGE</code>, <code>FOR JSON</code>, procedures, functions, triggers and cursors. 100% of the query and control-flow tests passed.</p>
+        <p>Window functions, recursive CTEs, <code>PIVOT</code>, <code>MERGE</code>, <code>FOR JSON</code>, procedures, functions, triggers and cursors.</p>
         <a class="go" href="https://github.com/cas1260/casSQL/blob/main/docs/MATRIZ_COMPATIBILIDADE.md" rel="noopener"><span class="ic"><svg aria-hidden="true"><use href="#chev"/></svg></span>Learn more<span class="sr"> about the supported T-SQL</span> (in Portuguese)</a>
       </article>
       <article class="card">
@@ -681,10 +683,32 @@ Bruno    <span class="n"> 80.00</span>  <span class="n">2</span>
 <section id="novidades" aria-labelledby="t-nov">
   <div class="wrap">
     <div class="head">
+      <span class="eyebrow">What's new in 0.2.6</span>
+      <h2 id="t-nov">More ways to use the experimental Raft cluster</h2>
+      <p class="lead">Work with user databases, see which node leads, and resume the initial copy if it is interrupted.</p>
+      <nav class="lead" style="margin-top:16px" aria-label="What's new by version">Versions: <a href="#novidades">0.2.6</a> · <a href="#novidades-025">0.2.5</a> · <a href="#novidades-024">0.2.4</a> · <a href="#novidades-023">0.2.3</a> · <a href="#novidades-022">0.2.2</a> · <a href="#novidades-021">0.2.1</a> · <a href="#novidades-020">0.2.0</a> · <a href="#novidades-011">0.1.1</a> · <a href="#novidades-010">0.1.0</a></nav>
+    </div>
+    <div class="nov">
+        <article class="card"><h3>Queries on both gateways</h3><p>Joins, grouping, <code>TOP</code>, CTEs and window functions on <code>rw</code> and <code>ro</code> after quorum confirmation.</p></article>
+        <article class="card"><h3>User databases and indexes</h3><p>Connect directly to a user database. Use primary and foreign keys, constraints, identity columns and indexes in <code>dbo</code> tables.</p></article>
+        <article class="card"><h3>Always On dashboard</h3><p>Connect casStudio through the gateway to see the nodes, the leader and known lag. The dashboard warns if a node returns empty with the same ID.</p></article>
+        <article class="card"><h3>Resumable initial copy</h3><p>For images over 1 GiB, an interrupted copy can resume from the same image. The server checks SHA-256 before installing it.</p></article>
+        <article class="card"><h3>Bring an existing casSQL server</h3><p>Check the source with <code>cassql --check-convert-from SOURCE</code>. Conversion uses a separate destination and leaves the source intact.</p></article>
+        <article class="card"><h3>Writes and recovery</h3><p>Writes no longer rewrite the entire catalog and all indexes. Nodes reopen faster. A lost node can be replaced with a new ID, mutual TLS and <code>replacement_learner</code>.</p></article>
+    </div>
+    <div class="release-notes">
+      <p><strong>Before upgrading:</strong> Stop the nodes and back up their data folders. Upgrade every node before using the new commands. Keep that backup if you need to go back. <a href="https://github.com/cas1260/casSQL/blob/main/CHANGELOG.md#026---2026-12-29">Read the changelog (in Portuguese)</a>.</p>
+      <p>The experimental Raft cluster needs a majority of voters online and does not support manual failover. <a href="https://github.com/cas1260/casSQL/blob/main/README.en.md#experimental-raft-cluster">See the experimental cluster guide</a>.</p>
+    </div>
+  </div>
+</section>
+
+<section id="novidades-025" aria-labelledby="t-nov25">
+  <div class="wrap">
+    <div class="head">
       <span class="eyebrow">What's new in 0.2.5</span>
-      <h2 id="t-nov">Query Store, real error logs and a casStudio-only installer</h2>
+      <h2 id="t-nov25">Query Store, real error logs and a casStudio-only installer</h2>
       <p class="lead">The history of your queries, the server and Agent logs, and the graphical tool in its own installer. Plus fixes to decimal division, functions and <code>OUTPUT</code>.</p>
-      <nav class="lead" style="margin-top:16px" aria-label="What's new by version">Versions: <a href="#novidades">0.2.5</a> · <a href="#novidades-024">0.2.4</a> · <a href="#novidades-023">0.2.3</a> · <a href="#novidades-022">0.2.2</a> · <a href="#novidades-021">0.2.1</a> · <a href="#novidades-020">0.2.0</a> · <a href="#novidades-011">0.1.1</a> · <a href="#novidades-010">0.1.0</a></nav>
     </div>
     <div class="nov">
         <article class="card">
@@ -788,7 +812,7 @@ Bruno    <span class="n"> 80.00</span>  <span class="n">2</span>
         <article class="card">
           <h3>Cluster and casStudio</h3>
           <ul class="ck">
-            <li>Raft cluster with Service Broker, CLR and Ledger commands; in a cluster, C# runs once, on the leader</li>
+            <li>Experimental Raft cluster with Service Broker, CLR and Ledger commands; in a cluster, C# runs once, on the leader</li>
             <li>A node recovered from a crash shuts down normally again</li>
             <li>casStudio with folders for Service Broker and ledger tables</li>
             <li>casStudio with an assembly menu, digest and Ledger verification</li>
@@ -1139,7 +1163,7 @@ Bruno    <span class="n"> 80.00</span>  <span class="n">2</span>
 <section id="download" aria-labelledby="t-dl">
   <div class="wrap">
     <div class="head">
-      <span class="eyebrow">Download · v0.2.5</span>
+      <span class="eyebrow">Download · v0.2.6</span>
       <h2 id="t-dl">Get started with casSQL today</h2>
       <p class="lead">Native installers with a system service, portable packages and SHA-256 checksums in every release.</p>
     </div>
@@ -1147,31 +1171,32 @@ Bruno    <span class="n"> 80.00</span>  <span class="n">2</span>
       <div class="card">
         <h3>Windows x64</h3>
         <p>Graphical installer with a native service and casStudio.</p>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.5/casSQL-0.2.5-x86_64-setup.exe">Installer <small>.exe</small></a>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.5/casSQL-0.2.5-x86_64.zip">Portable <small>.zip</small></a>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.5/casStudio-0.2.5-x86_64-setup.exe">casStudio only <small>.exe</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.6/casSQL-0.2.6-x86_64-setup.exe">Installer <small>.exe</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.6/casSQL-0.2.6-x86_64.zip">Portable <small>.zip</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.6/casStudio-0.2.6-x86_64-setup.exe">casStudio only <small>.exe</small></a>
       </div>
       <div class="card">
         <h3>macOS</h3>
         <p>Universal: Intel and Apple Silicon. Not signed by Apple: open it with right-click → Open.</p>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.5/casSQL-0.2.5-universal.dmg">Disk image <small>.dmg</small></a>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.5/casSQL-0.2.5-universal.pkg">Apple installer <small>.pkg</small></a>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.5/casStudio-0.2.5-universal.dmg">casStudio only <small>.dmg</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.6/casSQL-0.2.6-universal.dmg">Disk image <small>.dmg</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.6/casSQL-0.2.6-universal.pkg">Apple installer <small>.pkg</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.6/casStudio-0.2.6-universal.dmg">casStudio only <small>.dmg</small></a>
       </div>
       <div class="card">
         <h3>Linux</h3>
         <p>x86-64 with glibc 2.39 or newer (Ubuntu 24.04+). systemd unit and a dedicated user.</p>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.5/cassql_0.2.5_amd64.deb">Debian and Ubuntu <small>.deb</small></a>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.5/cassql-0.2.5-1.x86_64.rpm">Fedora, RHEL and openSUSE <small>.rpm</small></a>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.5/cassql-0.2.5-amd64-linux.tar.gz">Portable <small>.tar.gz</small></a>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.5/casstudio_0.2.5_amd64.deb">casStudio only <small>.deb</small></a>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.5/casstudio-0.2.5-1.x86_64.rpm">casStudio only <small>.rpm</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.6/cassql_0.2.6_amd64.deb">Debian and Ubuntu <small>.deb</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.6/cassql-0.2.6-1.x86_64.rpm">Fedora, RHEL and openSUSE <small>.rpm</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.6/cassql-0.2.6-amd64-linux.tar.gz">Portable <small>.tar.gz</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.6/casstudio_0.2.6_amd64.deb">casStudio only <small>.deb</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.6/casstudio-0.2.6-1.x86_64.rpm">casStudio only <small>.rpm</small></a>
       </div>
       <div class="card">
         <h3>Docker</h3>
         <p>Ready-made image on <a href="https://hub.docker.com/r/webfinan/cassql" rel="noopener">Docker Hub</a>, for 64-bit Intel/AMD: only the engine and the command line. Change the password.</p>
-<pre>docker run -d --name cassql -p 127.0.0.1:1433:1433 -e CASSQL_SA_PASSWORD='MyStrongPassword!2026' -v cassql_data:/var/lib/cassql webfinan/cassql:0.2.5</pre>
+<pre>docker run -d --name cassql --restart unless-stopped -p 127.0.0.1:1433:1433 -e CASSQL_SA_PASSWORD='ReplaceThisPassword!2026' -v cassql_data:/var/lib/cassql webfinan/cassql:0.2.6</pre>
         <a class="f" href="https://github.com/cas1260/casSQL/blob/main/README.en.md#docker" rel="noopener">Docker guide <small>Compose and TLS</small></a>
+        <p>Verify the files with <a href="https://github.com/cas1260/casSQL/releases/download/v0.2.6/SHA256SUMS.txt">SHA256SUMS.txt</a>.</p>
       </div>
     </div>
   </div>
