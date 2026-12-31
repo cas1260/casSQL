@@ -3340,6 +3340,11 @@ fn stmt_name(s: &Statement) -> &'static str {
         S::CryptoDdl { .. } => "CRYPTOGRAPHY",
         S::Backup { .. } => "BACKUP",
         S::Restore { .. } => "RESTORE",
+        S::AvailabilityGroup { action, .. } => match **action {
+            cassql_sql_parser::availability::Action::Create { .. } => "CREATE AVAILABILITY GROUP",
+            cassql_sql_parser::availability::Action::Drop => "DROP AVAILABILITY GROUP",
+            _ => "ALTER AVAILABILITY GROUP",
+        },
     }
 }
 

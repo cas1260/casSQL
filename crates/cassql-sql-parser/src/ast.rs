@@ -1132,6 +1132,8 @@ pub enum Statement {
     /// DDL e comandos de conversa do Service Broker.
     Broker(BrokerStmt),
     Clr(ClrStmt),
+    /// CREATE, ALTER ou DROP AVAILABILITY GROUP. Quem executa é o servidor do cluster, nunca o motor.
+    AvailabilityGroup { name: String, action: Box<crate::availability::Action> },
 
     // --- DML ---
     Insert {

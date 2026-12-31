@@ -1,6 +1,6 @@
 # Guia de Operação, Segurança, Monitoramento e Backup/Restore — casSQL
 
-Este manual cobre a operação do **casSQL** (`0.2.6`): instalação, configuração do servidor, Docker, linha de comando, backup e restauração, monitoramento e resolução de problemas.
+Este manual cobre a operação do **casSQL** (`0.2.7`): instalação, configuração do servidor, Docker, linha de comando, backup e restauração, monitoramento e resolução de problemas.
 
 A última verificação completa dos comandos, flags, arquivos e comportamentos deste manual, no código-fonte e em testes ao vivo, foi em **2026-11-30**, na `v0.1.0`.
 
@@ -177,13 +177,13 @@ docker compose logs -f cassql
 
 ### 3.5. Atualizar ou trazer um servidor para o cluster Raft
 
-**Atualização:** faça backup das pastas de dados com os nós parados. Atualize todos os nós antes de usar comandos novos. Enquanto houver nó na 0.2.5, comandos que exigem o formato novo retornam 40510. Após o primeiro uso do formato novo, voltar à 0.2.5 exige a cópia de segurança anterior.
+**Atualização:** faça backup das pastas de dados com os nós parados e atualize todos. O cluster continua com os comandos da 0.2.6 até você executar `EXEC cassql_enable_raft_v4`, na porta `rw`, com `CONTROL SERVER`. Depois disso, voltar à 0.2.6 exige restaurar o backup de todos os nós.
 
-**Conversão:** pare o servidor standalone de origem e mantenha uma cópia de segurança. Rode `cassql --check-convert-from ORIGEM`. O comando informa o espaço necessário no volume temporário e lista os impedimentos encontrados, como procedures, views, gatilhos, funções, colunas computadas, logins incompatíveis e Repositório de Consultas ativo. A origem não é alterada.
+**Conversão:** pare o servidor standalone de origem e mantenha uma cópia de segurança. Rode `cassql --check-convert-from ORIGEM`. O comando informa o espaço necessário no volume temporário e lista os impedimentos encontrados, como módulos com comando recusado no cluster ou com SQL dinâmico montado em variável, colunas computadas, C#, Ledger, logins incompatíveis e Repositório de Consultas ativo. Os demais procedures, views, gatilhos e funções são levados. A origem não é alterada.
 
 Se a conferência passar, configure em `NO1.json` o nó de menor ID, com um `data_dir` vazio e separado da origem. Rode `cassql --config NO1.json --convert-from ORIGEM`. Use o mesmo segredo Raft em todos os nós. Inicie o primeiro nó sem `--bootstrap-raft` e os demais vazios, com `--bootstrap-raft`. A conversão preserva o `sa` e as permissões. Os nós vazios recebem a imagem. A conversão e a cópia aos outros nós foram testadas com 5 GiB no Windows.
 
-**Espaço e recuperação:** a captura exige espaço livre de cerca de duas vezes os dados. A recepção também precisa de espaço para criar uma nova geração do motor. A cópia de uma imagem acima de 1 GiB pode ser retomada e é conferida por SHA-256. Não remova gerações do motor com o nó em execução. Veja a [operação do cluster](../README.md#cluster-raft-experimental).
+**Espaço e recuperação:** a captura exige espaço livre de cerca de duas vezes os dados. A recepção também precisa de espaço para criar uma nova geração do motor. A cópia de uma imagem acima de 1 GiB pode ser retomada e é conferida por SHA-256. O nó remove sozinho as cópias antigas do motor e guarda a auditoria delas em `retired-audit-*`, que pode conter hashes de senha. Veja a [operação do cluster](../README.md#cluster-raft-experimental).
 
 ## 4. Referência Completa do `cassql-cli`
 
@@ -463,5 +463,9 @@ Os dados ficam em `<data_dir>/query_store`, um arquivo por banco, fora do catál
 | `both tls_cert_path and tls_key_path must be specified` | Apenas uma das flags TLS foi informada. | Informe ambos os arquivos PEM válidos ou omita ambos em loopback local. |
 | `Address already in use` | Outra instância já ocupa a porta `1433`. | Altere `--port` ou encerre o processo conflitante. |
 | Raft: 40510 ao usar um comando do formato novo | Um nó não confirmou suporte, ou a preparação não terminou a tempo. | Siga a mensagem. Confira a versão e a conexão dos nós. Se a mensagem disser que nada foi gravado e pedir para repetir, reenvie o comando. |
+| Raft: 40510 pedindo `cassql_enable_raft_v4` | O cluster veio da 0.2.6 e o T-SQL ampliado ainda não foi ativado. | Atualize todos os nós, faça backup e execute `EXEC cassql_enable_raft_v4` com `CONTROL SERVER`. |
+| Grupo de disponibilidade: 1222 no failover | Havia transação aberta no fim da espera. Nada mudou. | Encerre as transações e repita. |
+| Grupo de disponibilidade: 41131 | A troca pode ter começado, mas a nova primária não se confirmou no prazo. | Confira o painel Always On antes de repetir. |
+| Grupo de disponibilidade: 976, 978 ou 979 ao abrir um banco | A regra de leitura do nó recusou a conexão. | Conecte pelo ouvinte ou use `ApplicationIntent=ReadOnly`, conforme a [regra de leitura](../README.md#grupo-de-disponibilidade). |
 | Raft: falta a primeira imagem local após uma queda | O nó já tinha aplicado entradas, mas ainda não publicou a primeira imagem de recuperação. | Preserve a pasta. Use o procedimento de reposição do [cluster Raft](../README.md#cluster-raft-experimental) com um nó íntegro. |
 | Raft: o log ou o painel diz que o nó voltou vazio com o mesmo ID | O nó perdeu um log que o líder já havia confirmado. | Siga [Repor um nó perdido](../README.md#repor-um-nó-perdido). Não use `--bootstrap-raft` com o ID antigo. |

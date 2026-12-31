@@ -6,6 +6,55 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o 
 
 ---
 
+## [0.2.7] - 2026-12-31
+
+### Adicionado
+
+- Cluster Raft: T-SQL ampliado na porta `rw`. Procedures, views, funções, gatilhos, `MERGE`, `OUTPUT`, gravação com `SELECT` e junção, cursores, tabelas temporárias, `TRY`/`CATCH` e lotes com várias gravações. O líder executa, e os outros nós recebem as linhas alteradas.
+- Cluster Raft: chamadas RPC de procedures pelo nome, com parâmetros de saída, e `setAutoCommit(false)` do JDBC.
+- Grupo de disponibilidade: `CREATE`, `ALTER` e `DROP AVAILABILITY GROUP`, com `JOIN`, failover manual, ouvinte e rota de leitura por `ApplicationIntent=ReadOnly`.
+- casStudio: o painel Always On cria e exclui o grupo, adere nós e faz failover.
+- Troca do certificado de um nó que entrou por reposição sem mudar o ID, com `cassql_rotate_raft_leaf`.
+- Reposição de nó com líder que também entrou por reposição, com `replacement_voters`.
+- A conversão de um servidor existente leva procedures, views, gatilhos, funções, sequências, sinônimos, tipos e esquemas.
+
+### Alterado
+
+- Cluster Raft: conflito de escrita espera a trava, conforme `SET LOCK_TIMEOUT`, em vez de retornar 1222 imediatamente.
+- Cluster Raft: o nó remove sozinho as cópias antigas do motor. Não há mais o limite de três gerações.
+
+### Corrigido
+
+- Cluster Raft: ao pedir a parada de todos os nós juntos, o último costumava recusar por falta de maioria e continuava no ar. Sem transação nem gravação pendente, agora ele para e se recupera ao ser religado.
+- Cluster Raft: uma leitura em um seguidor podia esperar até 8 segundos por um líder que caiu e retornar 976, mesmo com outro já eleito.
+- Diagnósticos: `sys.dm_exec_query_stats` guardava a senha escrita em comandos como `CREATE LOGIN`. O texto desses comandos agora é omitido. Em SQL dinâmico, a senha ainda pode aparecer se o comando for montado em variáveis ou com a palavra `PASSWORD` dividida.
+- `READPAST` podia falhar por causa do valor ainda não confirmado de uma linha que ele deveria pular.
+- JDBC: `CallableStatement` com parâmetro de saída falhava com “O fluxo do protocolo TDS não é válido”.
+- `sp_executesql` com parâmetros de saída sem nome podia devolver o valor de um na variável de outro.
+- Uma procedure que chamava outra podia devolver o parâmetro de saída ou o código de retorno da chamada interna.
+- `COMMIT; BEGIN TRANSACTION` no mesmo lote deixava o cliente com a identificação da transação antiga.
+- Um índice criado em tabela temporária dentro de uma transação continuava existindo depois do `ROLLBACK`.
+- Ledger: a verificação podia acusar adulteração (37392) quando transações legítimas se cruzavam. A ordem agora é a de confirmação.
+- Cluster Raft: a conferência de formato entre os nós podia ser recusada por outra operação em andamento, e o comando retornava 40510.
+
+### Atenção ao atualizar
+
+- Faça backup das pastas de dados com os nós parados e atualize todos. Em um cluster vindo da 0.2.6, o T-SQL ampliado e o grupo de disponibilidade só ficam disponíveis depois de `EXEC cassql_enable_raft_v4`, com `CONTROL SERVER`; um cluster novo ou convertido já começa com eles. Depois disso, ou da primeira troca de certificado, voltar à 0.2.6 exige restaurar o backup.
+- As pastas `retired-audit-*` podem conter hashes de senha. Restrinja o acesso a elas.
+- Os pacotes universais do macOS (Intel e Apple Silicon) não são assinados nem notarizados. Atualize também os nós em macOS antes de ativar o T-SQL ampliado e o grupo de disponibilidade.
+
+### Limites
+
+- O cluster Raft continua experimental, e a maioria dos votantes precisa estar ativa.
+- `CREATE`, `ALTER` e `DROP` permanentes não são aceitos dentro de transação, gatilho, procedure ou `EXECUTE AS`, nem com `IMPLICIT_TRANSACTIONS ON`. `SELECT INTO` só cria tabela temporária.
+- Até 32 MiB de alterações por transação e 64 KiB no texto de uma definição.
+- Um só grupo de disponibilidade por cluster, com todos os votantes, no mínimo três, e todos os bancos de usuário. Sem failover forçado com perda de dados. O casSQL não cria IP nem DNS para o ouvinte. O grupo não funciona com `cluster.sharding`, e a rota de leitura exige TLS na conexão.
+- Continuam os limites de tabela da 0.2.6: esquema `dbo`, chave estrangeira só com `NO ACTION`, sem índice filtrado, `ALTER INDEX` nem coluna calculada.
+- A porta `ro` aceita menos comandos que a `rw` e não abre transações.
+- No SQL Agent do cluster, cada passo é um só `SELECT`, `INSERT`, `UPDATE` ou `DELETE` em `master`. Tabela com gatilho ou Ledger, tabela temporária e `sp_add_jobserver` retornam 40510.
+- Cancelar o comando de failover no cliente não interrompe a troca. Confira o painel antes de repetir.
+- `DROP INDEX` não funciona em tabela temporária, e criar ou apagar uma `#procedure` não é desfeito pelo `ROLLBACK`.
+
 ## [0.2.6] - 2026-12-29
 
 ### Adicionado

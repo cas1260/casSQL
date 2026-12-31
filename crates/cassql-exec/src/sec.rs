@@ -2788,6 +2788,56 @@ pub fn exec_security(
     Ok(())
 }
 
+/// Recusa no líder quem a aplicação recusaria. A aplicação confere tudo de novo, na posição do log.
+pub fn precheck_definition(engine: &Engine, session: &SessionState, stmt: &Statement) -> CasResult<()> {
+    let c = caller(engine, session);
+    if unchecked(engine, session, &c) {
+        return Ok(());
+    }
+    let db = session.current_db.as_str();
+    let auth = &engine.auth;
+    let (allowed, refusal) = match stmt {
+        Statement::CreateLogin { .. } => (auth.can_manage_logins(&c), no_perm()),
+        Statement::AlterLogin { name, .. } => (auth.can_manage_logins(&c) || is_own_login(&c, name), sql_err(15151, cannot_find("login", name, "alter"))),
+        Statement::DropLogin { name } => (auth.can_manage_logins(&c), sql_err(15151, cannot_find("login", name, "drop"))),
+        Statement::CreateUser { .. } => (auth.can_manage_principals(&c, db, true), no_perm()),
+        Statement::AlterUser { name, .. } => (auth.can_manage_principals(&c, db, true), sql_err(15151, cannot_find("user", name, "alter"))),
+        Statement::DropUser { name, .. } => (auth.can_manage_principals(&c, db, true), sql_err(15151, cannot_find("user", name, "drop"))),
+        Statement::CreateRole { .. } => (auth.can_manage_principals(&c, db, false), no_perm()),
+        Statement::AlterRole { name, .. } => (auth.can_manage_principals(&c, db, false), sql_err(15151, cannot_find("role", name, "alter"))),
+        Statement::DropRole { name, .. } => (auth.can_manage_principals(&c, db, false), sql_err(15151, cannot_find("role", name, "drop"))),
+        Statement::CreateServerRole { .. } => (auth.can_manage_server_roles(&c), sql_err(262, "CREATE SERVER ROLE permission denied in database 'master'.")),
+        Statement::AlterServerRole { .. } => (auth.has_server_authority(&c), no_perm()),
+        Statement::DropServerRole { name } => (auth.can_manage_server_roles(&c), sql_err(15151, cannot_find("server role", name, "drop"))),
+        Statement::Permission { action, permissions, on_object, class, columns, .. } => {
+            let deny = matches!(action, PermissionAction::Deny);
+            for permission in permissions {
+                let permission = Permission::from_str(permission)?;
+                if matches!(class.as_deref(), Some("LOGIN" | "SERVER")) || on_object.is_none() && permission.is_server_level() {
+                    let object = on_object.as_ref().map(|object| clean(object.name()));
+                    if !auth.may_grant_server(&c, permission, object.as_deref(), deny) { return Err(no_perm()); }
+                } else {
+                    let (class, object) = perm_spec_object(engine, session, class.as_deref(), on_object.as_ref())?;
+                    let spec = PermSpec { class, object, columns: columns.clone(), permission };
+                    if !auth.may_grant_on(&c, db, &spec, permission_owner(engine, db, &spec)) { return Err(cassql_auth::AuthManager::grant_denied(db, &spec)); }
+                }
+            }
+            return Ok(());
+        }
+        Statement::Exec(_) if crate::procedural::raft_agent_call(stmt).is_some() => (false, sql_err(15247, "Agent Raft exige sysadmin.")),
+        Statement::Exec(call) if crate::change_set::ledger_digest(call) => return crate::ledger::check_digest(engine, session, db),
+        Statement::Exec(_) => return require_sysadmin(engine, session, "Configuração CLR no Raft"),
+        Statement::Dbcc { args, .. } => {
+            let Some(Expr::Literal(Literal::String(table) | Literal::NString(table))) = args.first() else { return Ok(()) };
+            let (db, schema, table) = crate::eval::resolve_three_part_str(db, table);
+            return check_dbcc_table(engine, session, "CHECKIDENT", &db, &schema, &table);
+        }
+        Statement::Broker(command) => return crate::broker::authorize_ddl(engine, session, command),
+        _ => return check_stmt(engine, session, stmt),
+    };
+    if allowed { Ok(()) } else { Err(refusal) }
+}
+
 /// Só as permissões e classes novas são conferidas; as combinações que já existiam continuam como estavam.
 fn check_compatible(engine: &Engine, db: &str, spec: &PermSpec) -> CasResult<()> {
     use Permission::*;

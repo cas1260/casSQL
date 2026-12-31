@@ -154,8 +154,13 @@ const SUPPORTED_VIEWS: &[(&str, &str)] = &[
     ("sys", "linked_logins"),
     ("sys", "availability_groups"),
     ("sys", "availability_replicas"),
+    ("sys", "availability_databases_cluster"),
+    ("sys", "availability_group_listeners"),
+    ("sys", "availability_group_listener_ip_addresses"),
+    ("sys", "availability_read_only_routing_lists"),
     ("sys", "dm_hadr_availability_group_states"),
     ("sys", "dm_hadr_availability_replica_states"),
+    ("sys", "dm_hadr_availability_replica_cluster_states"),
     ("sys", "dm_hadr_database_replica_states"),
     ("sys", "dm_hadr_cluster"),
     ("sys", "dm_hadr_cluster_members"),
@@ -341,7 +346,16 @@ pub fn query_system_view(
     schema: &str,
     view: &str,
 ) -> Option<(Vec<String>, Vec<Vec<SqlValue>>)> {
-    let (columns, mut rows) = query_system_view_raw(catalog, db, schema, view)?;
+    query_system_view_with_counts(catalog, db, schema, view, |key| {
+        catalog.storage_ref().scan_rows(key).map_or(0, |rows| rows.len() as i64)
+    })
+}
+
+/// Permite ao executor fornecer a visão confirmada sem expor o gerenciador de transações ao catálogo.
+pub fn query_system_view_with_counts(
+    catalog: &CatalogManager, db: &str, schema: &str, view: &str, count: impl Fn(&str) -> i64,
+) -> Option<(Vec<String>, Vec<Vec<SqlValue>>)> {
+    let (columns, mut rows) = query_system_view_raw(catalog, db, schema, view, &count)?;
     let date_cols: Vec<usize> = columns
         .iter()
         .enumerate()
@@ -828,6 +842,7 @@ fn query_system_view_raw(
     db: &str,
     schema: &str,
     view: &str,
+    count: &dyn Fn(&str) -> i64,
 ) -> Option<(Vec<String>, Vec<Vec<SqlValue>>)> {
     let sc = schema.trim().to_ascii_lowercase();
     let vw = view.trim().to_ascii_lowercase();
@@ -857,7 +872,7 @@ fn query_system_view_raw(
         ("sys", "stats") => Some(sys_stats(catalog, db)),
         ("sys", "stats_columns") => Some(sys_stats_columns(catalog, db)),
         ("sys", "allocation_units") => Some(sys_allocation_units(catalog, db)),
-        ("sys", "sysindexes") => Some(sys_sysindexes(catalog, db)),
+        ("sys", "sysindexes") => Some(sys_sysindexes(catalog, db, count)),
         ("sys", "databases") => Some(sys_databases(catalog)),
         ("sys", "schemas") => Some(sys_schemas(catalog, db)),
         ("sys", "objects") | ("sys", "all_objects") => Some(sys_objects(catalog, db)),
@@ -962,7 +977,9 @@ fn query_system_view_raw(
         ])),
         ("sys", "servers") => Some(sys_servers()),
         ("sys", "linked_logins") => Some(empty_view(&["server_id", "local_principal_id", "uses_self_credential", "remote_name", "modify_date"])),
-        ("sys", "availability_groups" | "availability_replicas" | "dm_hadr_availability_group_states" | "dm_hadr_availability_replica_states"
+        ("sys", "availability_groups" | "availability_replicas" | "availability_databases_cluster" | "availability_group_listeners"
+            | "availability_group_listener_ip_addresses" | "availability_read_only_routing_lists"
+            | "dm_hadr_availability_group_states" | "dm_hadr_availability_replica_states" | "dm_hadr_availability_replica_cluster_states"
             | "dm_hadr_database_replica_states" | "dm_hadr_cluster" | "dm_hadr_cluster_members") =>
             hadr_columns(&vw).map(|columns| (columns.iter().map(|(name, _)| (*name).into()).collect(), Vec::new())),
         ("sys", "dm_hadr_cluster_networks") => Some(empty_view(&["member_name", "network_subnet_ip", "network_subnet_ipv4_mask", "network_subnet_prefix_length", "is_public", "is_ipv4"])),
@@ -970,8 +987,8 @@ fn query_system_view_raw(
         ("sys", "dm_server_services") => Some(empty_view(&["servicename", "startup_type", "startup_type_desc", "status", "status_desc", "process_id", "last_startup_time", "service_account", "filename", "is_clustered", "cluster_nodename"])),
         ("sys", "dm_server_registry") => Some(empty_view(&["registry_key", "value_name", "value_data"])),
         ("sys", "dm_db_persisted_sku_features") => Some(empty_view(&["feature_name", "feature_id"])),
-        ("sys", "dm_db_partition_stats") => Some(sys_dm_db_partition_stats(catalog, db)),
-        ("sys", "partitions") => Some(sys_partitions(catalog, db)),
+        ("sys", "dm_db_partition_stats") => Some(sys_dm_db_partition_stats(catalog, db, count)),
+        ("sys", "partitions") => Some(sys_partitions(catalog, db, count)),
         ("sys", "internal_tables") => Some(empty_view(&["name", "object_id", "principal_id", "schema_id", "parent_object_id", "type", "type_desc", "internal_type", "internal_type_desc", "parent_id", "parent_minor_id"])),
         ("sys", "filetables") => Some(empty_view(&["object_id", "is_enabled", "directory_name", "filename_collation_id", "filename_collation_name"])),
         ("sys", "external_tables") => Some(empty_view(&["name", "object_id", "principal_id", "schema_id", "parent_object_id", "type", "type_desc", "data_source_id", "file_format_id", "location", "reject_type", "reject_value", "reject_sample_value", "sharding_col_id", "distribution_type", "remote_schema_name", "remote_object_name"])),
@@ -3457,7 +3474,7 @@ fn sys_allocation_units(catalog: &CatalogManager, db: &str) -> ViewData {
     (columns, rows)
 }
 
-fn sys_sysindexes(catalog: &CatalogManager, db: &str) -> ViewData {
+fn sys_sysindexes(catalog: &CatalogManager, db: &str, count: &dyn Fn(&str) -> i64) -> ViewData {
     let columns = cols(&[
         "id",
         "status",
@@ -3494,7 +3511,7 @@ fn sys_sysindexes(catalog: &CatalogManager, db: &str) -> ViewData {
         let skey = catalog
             .storage_key_for(db, &t.schema, &t.name)
             .unwrap_or_else(|| t.storage_key.clone());
-        let row_cnt = catalog.storage_ref().scan_rows(&skey).map(|v| v.len() as i64).unwrap_or(0);
+        let row_cnt = count(&skey);
         let pages = catalog.storage_ref().table_pages(&skey).map(|p| p.len() as i32).unwrap_or(1);
         let mk = |indid: i32, name: SqlValue, keycnt: i16| {
             vec![
@@ -3677,6 +3694,23 @@ pub fn hadr_columns(view: &str) -> Option<&'static [(&'static str, SqlType)]> {
             ("replica_server_name", REPLICA_NAME), ("owner_sid", VarBinary { max: Some(85) }), ("endpoint_url", REPLICA_NAME),
             ("availability_mode", TinyInt), ("availability_mode_desc", DESC), ("failover_mode", TinyInt), ("failover_mode_desc", DESC),
         ],
+        "availability_databases_cluster" => &[
+            ("group_id", UniqueIdentifier), ("group_database_id", UniqueIdentifier), ("database_name", NVarChar { max: Some(128) }),
+        ],
+        "availability_group_listeners" => &[
+            ("group_id", UniqueIdentifier), ("listener_id", NVarChar { max: Some(36) }), ("dns_name", NVarChar { max: Some(63) }),
+            ("port", Int), ("is_conformant", Bit), ("ip_configuration_string_from_cluster", NVarChar { max: None }),
+            ("is_distributed_network_name", Bit),
+        ],
+        "availability_group_listener_ip_addresses" => &[
+            ("listener_id", NVarChar { max: Some(36) }), ("ip_address", NVarChar { max: Some(48) }),
+            ("ip_subnet_mask", NVarChar { max: Some(15) }), ("is_dhcp", Bit), ("network_subnet_ip", NVarChar { max: Some(48) }),
+            ("network_subnet_prefix_length", Int), ("network_subnet_ipv4_mask", NVarChar { max: Some(45) }),
+            ("state", TinyInt), ("state_desc", DESC),
+        ],
+        "availability_read_only_routing_lists" => &[
+            ("replica_id", UniqueIdentifier), ("routing_priority", Int), ("read_only_replica_id", UniqueIdentifier),
+        ],
         "dm_hadr_availability_group_states" => &[
             ("group_id", UniqueIdentifier), ("primary_replica", VarChar { max: Some(128) }), ("primary_recovery_health", TinyInt),
             ("primary_recovery_health_desc", DESC), ("secondary_recovery_health", TinyInt), ("secondary_recovery_health_desc", DESC),
@@ -3688,6 +3722,10 @@ pub fn hadr_columns(view: &str) -> Option<&'static [(&'static str, SqlType)]> {
             ("recovery_health", TinyInt), ("recovery_health_desc", DESC), ("synchronization_health", TinyInt), ("synchronization_health_desc", DESC),
             ("current_configuration_commit_start_time_utc", DateTime), ("raft_node_id", BigInt), ("raft_term", BigInt),
             ("raft_is_voter", Bit), ("raft_committed_index", BigInt), ("raft_applied_index", BigInt), ("raft_log_lost", Bit),
+        ],
+        "dm_hadr_availability_replica_cluster_states" => &[
+            ("replica_id", UniqueIdentifier), ("replica_server_name", REPLICA_NAME), ("group_id", UniqueIdentifier),
+            ("join_state", TinyInt), ("join_state_desc", DESC),
         ],
         "dm_hadr_database_replica_states" => &[
             ("database_id", Int), ("group_id", UniqueIdentifier), ("replica_id", UniqueIdentifier), ("group_database_id", UniqueIdentifier),
@@ -3715,14 +3753,17 @@ pub fn hadr_rows(catalog: &CatalogManager, view: &str, ha: &HaStatus) -> Vec<Vec
     let coded = |value: Option<(u8, &str)>| value.map_or([SqlValue::Null, SqlValue::Null], |(code, desc)| [SqlValue::I8(code as i8), s(desc)]);
     let index = |value: Option<u64>| value.and_then(|value| i64::try_from(value).ok()).map_or(SqlValue::Null, SqlValue::I64);
     let lsn = |value: Option<u64>| value.map_or(SqlValue::Null, |value| SqlValue::Decimal { value: i128::from(value), scale: 0 });
-    let group = SqlValue::Guid(ha.group_id);
+    let created = catalog.availability_group();
+    let group_id = created.map_or(ha.group_id, |group| group.id.into_bytes());
+    let group = SqlValue::Guid(group_id);
     let derived = |tag, id: u64| {
-        let mut guid = ha.group_id;
+        let mut guid = group_id;
         guid[0] ^= tag;
         for (byte, id_byte) in guid[8..].iter_mut().zip(id.to_be_bytes()) { *byte ^= id_byte; }
         SqlValue::Guid(guid)
     };
-    let server_name = |replica: &HaReplica| replica.server_name.as_deref().map_or(SqlValue::Null, s);
+    let server_name = |replica: &HaReplica| created.and_then(|group| group.replica(replica.id)).map(|known| known.name.as_str())
+        .or(replica.server_name.as_deref()).map_or(SqlValue::Null, s);
     let health = |replica: &HaReplica| match (replica.log_lost, replica.connected, replica.entries_behind) {
         (Some(true), _, _) | (_, Some(false), _) => Some((0, "NOT_HEALTHY")),
         (_, Some(true), Some(0)) => Some((2, "HEALTHY")),
@@ -3731,7 +3772,7 @@ pub fn hadr_rows(catalog: &CatalogManager, view: &str, ha: &HaStatus) -> Vec<Vec
     };
     match view {
         "availability_groups" => vec![vec![
-            group, s("casSQL Raft"), null(), null(), null(), null(), null(), null(), null(),
+            group, s(created.map_or("casSQL Raft", |group| group.name.as_str())), null(), null(), null(), null(), null(), null(), null(),
             SqlValue::Bool(false), SqlValue::Bool(false), SqlValue::Bool(false), SqlValue::Bool(false), SqlValue::I8(2), s("EXTERNAL"),
         ]],
         "availability_replicas" => ha.replicas.iter().map(|replica| {
@@ -3779,6 +3820,27 @@ pub fn hadr_rows(catalog: &CatalogManager, view: &str, ha: &HaStatus) -> Vec<Vec
                     null(), null(), null(), index(replica.entries_behind)]);
                 row
             })).collect(),
+        "availability_databases_cluster" if created.is_some() => catalog.list_databases().iter().filter(|db| db.database_id > 4)
+            .map(|db| vec![group.clone(), derived(2, db.database_id as u64), s(db.name.clone())]).collect(),
+        "availability_group_listeners" => created.and_then(|group| group.listener.as_ref()).into_iter().map(|listener| vec![
+            group.clone(), s(listener.id.to_string()), s(listener.name.clone()), SqlValue::I32(listener.port.into()), SqlValue::Bool(true), null(), SqlValue::Bool(false),
+        ]).collect(),
+        "availability_group_listener_ip_addresses" => created.and_then(|group| group.listener.as_ref()).into_iter()
+            .flat_map(|listener| listener.ips.iter().map(move |(ip, mask)| {
+                let prefix = mask.map_or(SqlValue::Null, |mask| SqlValue::I32(u32::from(mask).count_ones() as i32));
+                let mask = mask.map_or(SqlValue::Null, |mask| s(mask.to_string()));
+                vec![s(listener.id.to_string()), s(ip.to_string()), mask.clone(), SqlValue::Bool(false), null(), prefix, mask, null(), null()]
+            })).collect(),
+        "availability_read_only_routing_lists" => created.into_iter().flat_map(|group| group.replicas.iter().flat_map(move |replica| {
+            replica.routing_list.iter().enumerate().flat_map(move |(level, names)| names.iter().filter_map(move |name| {
+                Some((replica.node, level as i32 + 1, group.named(name)?.node))
+            }))
+        })).map(|(from, priority, to)| vec![derived(1, from), SqlValue::I32(priority), derived(1, to)]).collect(),
+        "dm_hadr_availability_replica_cluster_states" => created.into_iter().flat_map(|known| &known.replicas).map(|replica| {
+            let mut row = vec![derived(1, replica.node), s(replica.name.clone()), group.clone()];
+            row.extend(coded(Some(if replica.joined { (1, "JOINED_STANDALONE") } else { (0, "NOT_JOINED") })));
+            row
+        }).collect(),
         "dm_hadr_cluster" => {
             let mut row = vec![s("casSQL Raft"), SqlValue::I8(0), s("NODE_MAJORITY")];
             row.extend(coded(ha.quorum_recent.filter(|recent| *recent).map(|_| (1, "NORMAL_QUORUM"))));
@@ -4386,7 +4448,7 @@ fn sys_sysusers() -> (Vec<String>, Vec<Vec<SqlValue>>) {
     (columns, rows)
 }
 
-fn sys_partitions(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec<SqlValue>>) {
+fn sys_partitions(catalog: &CatalogManager, db: &str, count: &dyn Fn(&str) -> i64) -> (Vec<String>, Vec<Vec<SqlValue>>) {
     let columns = cols(&[
         "partition_id",
         "object_id",
@@ -4405,11 +4467,7 @@ fn sys_partitions(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec<S
         let skey = catalog
             .storage_key_for(db, &t.schema, &t.name)
             .unwrap_or_else(|| t.storage_key.clone());
-        let row_cnt = catalog
-            .storage_ref()
-            .scan_rows(&skey)
-            .map(|v| v.len() as i64)
-            .unwrap_or(0);
+        let row_cnt = count(&skey);
         rows.push(vec![
             SqlValue::I64(t.object_id as i64),
             SqlValue::I32(t.object_id),
@@ -4427,7 +4485,7 @@ fn sys_partitions(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec<S
     (columns, rows)
 }
 
-fn sys_dm_db_partition_stats(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec<SqlValue>>) {
+fn sys_dm_db_partition_stats(catalog: &CatalogManager, db: &str, count: &dyn Fn(&str) -> i64) -> (Vec<String>, Vec<Vec<SqlValue>>) {
     let columns = cols(&[
         "partition_id",
         "object_id",
@@ -4449,11 +4507,7 @@ fn sys_dm_db_partition_stats(catalog: &CatalogManager, db: &str) -> (Vec<String>
         let skey = catalog
             .storage_key_for(db, &t.schema, &t.name)
             .unwrap_or_else(|| t.storage_key.clone());
-        let row_cnt = catalog
-            .storage_ref()
-            .scan_rows(&skey)
-            .map(|v| v.len() as i64)
-            .unwrap_or(0);
+        let row_cnt = count(&skey);
         let pages = catalog.storage_ref().table_pages(&skey).map(|p| p.len() as i64).unwrap_or(1);
         rows.push(vec![
             SqlValue::I64(t.object_id as i64),
@@ -4578,6 +4632,49 @@ mod driver_compat_tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn hadr_catalogo_tipado_nao_inventa_grupo_listener_ou_adesao() {
+        let dir = tmp_dir("hadr_metadata");
+        let mut cat = CatalogManager::open(dir.clone()).unwrap();
+        let status = HaStatus { group_id: [7; 16], node_id: 1, leader: Some(1), term: 1, committed: Some(1),
+            quorum_committed: Some(1), applied: Some(1), quorum_recent: Some(true), replicas: vec![HaReplica {
+                id: 1, server_name: Some("no-1".into()), raft_addr: "127.0.0.1:16001".into(), voter: true,
+                connected: Some(true), replicated: Some(1), entries_behind: Some(0), log_lost: None,
+            }] };
+        for (view, key, ty) in [
+            ("availability_databases_cluster", "group_database_id", SqlType::UniqueIdentifier),
+            ("availability_group_listeners", "listener_id", SqlType::NVarChar { max: Some(36) }),
+            ("availability_group_listener_ip_addresses", "ip_subnet_mask", SqlType::NVarChar { max: Some(15) }),
+            ("availability_read_only_routing_lists", "routing_priority", SqlType::Int),
+            ("dm_hadr_availability_replica_cluster_states", "join_state", SqlType::TinyInt),
+        ] {
+            assert!(is_system_view("sys", view));
+            let (names, rows) = query_system_view(&cat, "master", "sys", view).unwrap();
+            let columns = hadr_columns(view).unwrap();
+            assert!(columns.contains(&(key, ty)), "{view}");
+            assert!(names.iter().map(String::as_str).eq(columns.iter().map(|(name, _)| *name)));
+            assert!(rows.is_empty() && hadr_rows(&cat, view, &status).is_empty(), "{view}");
+        }
+        let replica = |node, joined, list: &str| crate::AvailabilityReplicaMeta { node, name: format!("no{node}"), joined,
+            routing_url: Some(format!("TCP://no{node}:1434")), routing_list: vec![vec![list.into()]], ..Default::default() };
+        let group = crate::AvailabilityGroupMeta { id: uuid::Uuid::from_bytes([9; 16]), name: "ag".into(), replicas: vec![replica(1, true, "no2"), replica(2, false, "NO1")],
+            listener: Some(crate::AvailabilityListenerMeta { id: uuid::Uuid::from_bytes([8; 16]), name: "l".into(), port: 1500, restarts: 0,
+                ips: vec![("127.0.0.1".parse().unwrap(), Some("255.0.0.0".parse().unwrap())), ("::1".parse().unwrap(), None)] }) };
+        cat.set_availability_group(Some(group.clone())).unwrap();
+        drop(cat);
+        let cat = CatalogManager::open(dir.clone()).unwrap();
+        assert_eq!(cat.availability_group(), Some(&group), "o grupo sobrevive à reabertura");
+        for (view, count) in [("availability_groups", 1), ("availability_replicas", 1), ("availability_group_listeners", 1), ("availability_group_listener_ip_addresses", 2),
+            ("availability_read_only_routing_lists", 2), ("dm_hadr_availability_replica_cluster_states", 2)] {
+            let rows = hadr_rows(&cat, view, &status);
+            assert_eq!(rows.len(), count, "{view}");
+            assert!(rows.iter().all(|row| row.len() == hadr_columns(view).unwrap().len()), "{view}");
+        }
+        assert_eq!(hadr_rows(&cat, "availability_groups", &status)[0][..2], [SqlValue::Guid([9; 16]), s("ag")]);
+        drop(cat);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

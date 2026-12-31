@@ -161,6 +161,8 @@ pub struct ClusterConfig {
     pub gateway_ro_listen: Option<String>,
     pub replacement_transport: Option<RaftPeerTlsConfig>,
     pub replacement_learner: bool,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub replacement_voters: BTreeMap<u64, SocketAddr>,
     pub routing: Option<TdsRoutingConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sharding: Option<ShardingConfig>,
@@ -252,9 +254,16 @@ impl ClusterConfig {
         if self.replacement_learner && self.replacement_transport.is_none() {
             return Err(CasError::Invalid("aprendiz de reposição exige transporte TLS Raft por identidade".into()));
         }
+        if !self.replacement_voters.is_empty() && (self.replacement_transport.is_none()
+            || self.replacement_voters.len() > 16
+            || self.replacement_voters.iter().any(|(&id, addr)| id == 0 || addr.ip().is_unspecified() || addr.port() == 0
+                || !self.replacement_transport.as_ref().is_some_and(|tls| tls.peers.contains_key(&id)))
+            || self.replacement_voters.values().collect::<HashSet<_>>().len() != self.replacement_voters.len()) {
+            return Err(CasError::Invalid("Lista de votantes para admissão Raft inválida".into()));
+        }
         if let Some(tls) = &self.replacement_transport {
             if [&tls.ca_file, &tls.cert_file, &tls.key_file].iter().any(|path| path.as_os_str().is_empty())
-                || ids.iter().chain(std::iter::once(&self.node_id)).any(|id| !tls.peers.contains_key(id))
+                || !tls.peers.contains_key(&self.node_id)
                 || tls.peers.iter().any(|(&id, peer)| id == 0 || peer.server_name.trim().is_empty() || peer.cert_file.as_os_str().is_empty())
             {
                 return Err(CasError::Invalid("transporte TLS Raft exige CA, identidade local e folha por peer".into()));

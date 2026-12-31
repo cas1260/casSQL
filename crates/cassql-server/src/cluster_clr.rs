@@ -63,6 +63,9 @@ pub(super) fn classify(stmt: &Statement) -> Option<CasResult<ClrRequest>> {
     Some(allowed.then_some(ClrRequest::Ddl).ok_or_else(refusal))
 }
 
+/// Definição ou configuração do C# que cada nó aplica com os metadados lidos no líder.
+pub(super) fn definition(stmt: &Statement) -> bool { matches!(classify(stmt), Some(Ok(ClrRequest::Ddl))) }
+
 fn module_name(name: &ObjectName) -> bool {
     name.parts.len() == 2 && name.parts.iter().all(|part| identifier(part))
         && name.schema().is_some_and(|schema| !schema.eq_ignore_ascii_case("sys"))

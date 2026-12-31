@@ -4425,12 +4425,13 @@ impl AuthManager {
         })?)
     }
 
-    /// Quem não tem papel nem permissão no servidor não muda membros nem permissões dele.
+    /// Quem não tem papel, permissão nem papel próprio no servidor não muda membros nem permissões dele.
     pub fn has_server_authority(&self, caller: &Caller) -> bool {
         let key = normalize_ident(&caller.login);
         self.rd().is_ok_and(|g| g.logins.get(&key).is_some_and(|l| l.server_roles.iter().any(|r| r != "public"))
             || g.server_permissions.iter().any(|p| (p.grantee == key || p.grantee == "public") && p.state != PermissionState::Deny
-                && (p.permission != Permission::ConnectSql || p.state == PermissionState::GrantWithGrantOption)))
+                && (p.permission != Permission::ConnectSql || p.state == PermissionState::GrantWithGrantOption))
+            || g.server_roles.values().any(|r| normalize_ident(&r.owner_login) == key))
     }
 
     /// Tentativas de senha e bloqueio mudam fora da transação e não voltam. O contador de IDs também não.

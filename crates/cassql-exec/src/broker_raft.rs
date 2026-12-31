@@ -100,8 +100,7 @@ pub fn next_work(engine: &Engine, now_ticks: i64, after: Option<&Work>, eligible
     Ok(next.or(first))
 }
 
-pub fn apply_work(engine: &Engine, work: &Work, validate: impl Fn(&[Statement]) -> bool) -> CasResult<()> {
-    let mut session = SessionState { lock_timeout: 0, ..Default::default() };
+pub fn apply_work(engine: &Engine, session: &mut SessionState, work: &Work, validate: impl Fn(&[Statement]) -> bool) -> CasResult<()> {
     match work {
         Work::ReclaimPages => {
             let mut cat = engine.catalog.lock().unwrap();
@@ -122,7 +121,7 @@ pub fn apply_work(engine: &Engine, work: &Work, validate: impl Fn(&[Statement]) 
             Ok(())
         }
         Work::DisablePoison { queue: key } => {
-            let result = with_dml_txn(engine, &mut session, |tid, _| {
+            let result = with_dml_txn(engine, session, |tid, _| {
                 let mut cat = engine.catalog.lock().unwrap();
                 let Some(mut table) = cat.find_table_by_storage_key(key).cloned() else { return Ok(()); };
                 let Some(queue) = table.queue.as_mut().filter(|options| options.enabled && options.poison_message_handling) else { return Ok(()); };
@@ -137,7 +136,7 @@ pub fn apply_work(engine: &Engine, work: &Work, validate: impl Fn(&[Statement]) 
         Work::Conversation { database, handle } => {
             if !databases(engine).contains(database) { return Ok(()); }
             session.current_db.clone_from(database);
-            if maintain_endpoint(engine, &mut session, database, *handle)? {
+            if maintain_endpoint(engine, session, database, *handle)? {
                 return Err(error(1222, "Entrega do Broker Raft ainda pendente."));
             }
             Ok(())
@@ -153,13 +152,13 @@ pub fn apply_work(engine: &Engine, work: &Work, validate: impl Fn(&[Statement]) 
                     .filter(|proc| proc.external.is_none() && proc.params.is_empty()) else { return Ok(()); };
                 (table.clone(), meta.clone(), proc.clone())
             };
-            if !activated_queue(engine, &session, &table)? { return Ok(()); }
+            if !activated_queue(engine, session, &table)? { return Ok(()); }
             let body = cassql_sql_parser::parse_sql(&proc.body_sql).map_err(|_| error(40510, "Procedure de ativação inválida."))?;
             if !validate(&body) { return Err(error(40510, "Procedure de ativação fora do subconjunto Raft.")); }
             let body = match body.as_slice() { [Statement::Block(body)] => body.as_slice(), body => body };
             let identity = ActivationIdentity { database: database.clone(), user: meta.execute_as, principal_id: meta.principal_id };
             engine.auth.authorize_object(&identity.caller(), database, &proc.schema, &proc.name, Permission::Execute, &[])?;
-            sec::in_broker_activation(engine, &mut session, identity, |session| with_dml_txn(engine, session, |tid, session| {
+            sec::in_broker_activation(engine, session, identity, |session| with_dml_txn(engine, session, |tid, session| {
                 let mut result = ExecResult::default();
                 let (receive, effects) = body.split_first().expect("corpo de ativação validado");
                 let Statement::Broker(BrokerStmt::Receive { queue: name, .. }) = receive else { unreachable!() };

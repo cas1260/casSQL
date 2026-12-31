@@ -23,8 +23,8 @@ use cassql_core::sha256;
 pub mod verify;
 pub(super) use verify::{clean_snapshots, system_proc};
 
-const TRANSACTIONS: &str = "database_ledger_transactions";
-const BLOCKS: &str = "database_ledger_blocks";
+pub(super) const TRANSACTIONS: &str = "database_ledger_transactions";
+pub(super) const BLOCKS: &str = "database_ledger_blocks";
 const TABLE_HISTORY: &str = "ledger_table_history";
 const COLUMN_HISTORY: &str = "ledger_column_history";
 const BLOCK_SIZE: usize = 100_000;
@@ -47,6 +47,16 @@ pub(super) struct Commit {
     transaction: [u8; 32],
     closed: Option<[u8; 32]>,
     time: i64,
+}
+
+/// Transação de um conjunto replicado e o lugar dela no livro.
+pub(super) struct Placed { block: i64, ordinal: i64, commit: Commit }
+
+pub(super) fn place(database_id: i32, row: &[SqlValue], header: Option<&[SqlValue]>) -> CasResult<Placed> {
+    let [_, block, ordinal, SqlValue::DateTime(time), ..] = row else { return Err(error(37337, "Transação Ledger incompleta.")); };
+    Ok(Placed { block: block.to_i64()?, ordinal: ordinal.to_i64()?, commit: Commit {
+        database_id, transaction: hash_transaction(row)?, closed: header.map(hash_block).transpose()?, time: *time,
+    } })
 }
 
 fn now_ticks() -> i64 {
@@ -130,6 +140,15 @@ pub fn hash_block(row: &[SqlValue]) -> CasResult<[u8; 32]> {
     hash_catalog_row(3, row)
 }
 
+/// O ID local pode repetir entre líderes; no líder Raft, a identidade vem da posição do log e vale até o fim da transação.
+fn transaction_id(txn: &TxnManager, tid: TxnId) -> CasResult<i64> {
+    let Some(leader) = crate::change_set::leader() else { return Ok(tid.0 as i64) };
+    if let Some(id) = txn.ledger_id(tid) { return Ok(id as i64); }
+    let id = leader.ledger_transaction()?;
+    txn.set_ledger_id(tid, id);
+    Ok(id as i64)
+}
+
 fn position(value: usize) -> CasResult<i64> {
     i64::try_from(value).map_err(|_| error(37338, "Sequência Ledger excede bigint."))
 }
@@ -205,6 +224,10 @@ pub(super) fn local_only() -> CasResult<()> {
 
 pub(super) fn check_enable(engine: &Engine, session: &SessionState, db: &str) -> CasResult<()> {
     authorize(engine, session, db, Permission::EnableLedger)
+}
+
+pub(super) fn check_digest(engine: &Engine, session: &SessionState, db: &str) -> CasResult<()> {
+    authorize(engine, session, db, Permission::GenerateLedgerDigest)
 }
 
 pub(super) fn check_alter(engine: &Engine, session: &SessionState, db: &str) -> CasResult<()> {
@@ -835,11 +858,12 @@ pub(super) fn prepare_insert(engine: &Engine, cat: &CatalogManager, tid: TxnId, 
     row.resize(table.columns.len(), SqlValue::Null);
     let txn = engine.txn.lock().unwrap();
     let sequence = position(txn.undo_mark(tid))?;
+    let id = transaction_id(&txn, tid)?;
     for (idx, col) in table.columns.iter().enumerate() {
         if !row[idx].is_null() { writable_column(table, &col.name)?; }
         if let Some(generated) = table.ledger_generated(&col.name) {
             row[idx] = match generated.kind {
-                Generated::TransactionIdStart => SqlValue::I64(tid.0 as i64),
+                Generated::TransactionIdStart => SqlValue::I64(id),
                 Generated::SequenceNumberStart => SqlValue::I64(sequence),
                 _ => SqlValue::Null,
             };
@@ -858,6 +882,7 @@ pub(super) fn preserve_version(engine: &Engine, cat: &mut CatalogManager, tid: T
     previous.resize(table.columns.len(), SqlValue::Null);
     let txn = engine.txn.lock().unwrap();
     let mark = position(txn.undo_mark(tid))?;
+    let id = transaction_id(&txn, tid)?;
     if let Some(row) = &mut next { row.resize(table.columns.len(), SqlValue::Null); }
     for (i, col) in table.columns.iter().enumerate() {
         if table.ledger_column_dropped(&col.name) {
@@ -869,13 +894,13 @@ pub(super) fn preserve_version(engine: &Engine, cat: &mut CatalogManager, tid: T
         if let Some(next) = &mut next {
             if next[i] != previous[i] { writable_column(&table, &col.name)?; }
             next[i] = match generated.kind {
-                Generated::TransactionIdStart => SqlValue::I64(tid.0 as i64),
+                Generated::TransactionIdStart => SqlValue::I64(id),
                 Generated::SequenceNumberStart => SqlValue::I64(mark + 1),
                 _ => SqlValue::Null,
             };
         }
         match generated.kind {
-            Generated::TransactionIdEnd => previous[i] = SqlValue::I64(tid.0 as i64),
+            Generated::TransactionIdEnd => previous[i] = SqlValue::I64(id),
             Generated::SequenceNumberEnd => previous[i] = SqlValue::I64(mark),
             _ => {}
         }
@@ -1728,7 +1753,7 @@ impl LedgerState {
             let (block, previous, leaves) = self.databases.get(&db_id)
                 .map_or((0, [0; 32], &[][..]), |open| (open.id, open.previous, open.leaves.as_slice()));
             if block == i64::MAX { return Err(error(37340, "ID de bloco Ledger excedido.")); }
-            let row = [SqlValue::I64(tid.0 as i64), SqlValue::I64(block), SqlValue::I32(leaves.len() as i32),
+            let row = [SqlValue::I64(transaction_id(txn, tid)?), SqlValue::I64(block), SqlValue::I32(leaves.len() as i32),
                 SqlValue::DateTime(time), SqlValue::String(login.clone()), SqlValue::Bytes(hashes)];
             let transaction = hash_transaction(&row)?;
             let key = internal_key(cat, db, TRANSACTIONS)?;
@@ -1744,6 +1769,14 @@ impl LedgerState {
         }
         Ok(commits)
     }
+
+    /// Igual em todos os nós: o estado só avança por entradas aplicadas.
+    pub(super) fn follows(&self, placed: &[Placed]) -> bool {
+        placed.iter().all(|item| self.databases.get(&item.commit.database_id).map_or((0, 0), |open| (open.id, open.leaves.len() as i64))
+            == (item.block, item.ordinal))
+    }
+
+    pub(super) fn confirm_placed(&mut self, placed: Vec<Placed>) { self.confirm(placed.into_iter().map(|item| item.commit).collect()); }
 
     pub(super) fn confirm(&mut self, commits: Vec<Commit>) {
         for commit in commits {

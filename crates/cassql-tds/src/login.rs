@@ -18,6 +18,7 @@ const LOGIN7_MIN_HEADER_LEN: usize = 86;
 /// Extended LOGIN7 header length for TDS 7.2+ (adds `ibChangePassword`/`cchChangePassword` + `cbSSPILong`).
 const LOGIN7_EXT_HEADER_LEN: usize = 94;
 pub const LOGIN7_MAX_LEN: usize = (128 * 1024) - 1;
+const LOGIN7_READ_ONLY_INTENT: u8 = 0x20;
 
 /// ENVCHANGE token type byte (`0xE3`).
 pub const TOKEN_ENVCHANGE: u8 = 0xE3;
@@ -82,6 +83,14 @@ pub struct Login7Request {
     pub attach_db_file: String,
     pub change_password: String,
     pub extension: Vec<u8>,
+}
+
+impl Login7Request {
+    /// `fReadOnlyIntent` em TypeFlags do LOGIN7 (TDS 7.4 e 8.0).
+    pub fn read_only_intent(&self) -> bool {
+        matches!(negotiate_tds_version(self.tds_version), Ok(TDS_7_4 | TDS_8_0))
+            && self.type_flags & LOGIN7_READ_ONLY_INTENT != 0
+    }
 }
 
 impl std::fmt::Debug for Login7Request {

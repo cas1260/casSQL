@@ -607,6 +607,36 @@ fn digest_anterior_continua_valendo_depois_de_novas_gravacoes() {
     b.verificar(&format!("[{primeiro},{segundo}]"));
 }
 
+/// A transação mais antiga confirma por último e altera o que a mais nova já confirmou.
+#[test]
+fn transacoes_cruzadas_passam_na_verificacao() {
+    let b = Banco::novo("cruzadas", ATUALIZAVEL);
+    b.sql("INSERT dbo.contas VALUES (1, 10), (2, 20)");
+    let antes = b.digest();
+    let mut antiga = b.sessao();
+    b.run(&mut antiga, "BEGIN TRAN; UPDATE dbo.contas SET saldo = 11 WHERE id = 1");
+    b.sql("UPDATE dbo.contas SET saldo = 21 WHERE id = 2");
+    b.run(&mut antiga, "UPDATE dbo.contas SET saldo = 22 WHERE id = 2; COMMIT");
+    assert_eq!(b.ver(TABELA), "1,11;2,22");
+    assert_eq!(b.ver("SELECT COUNT(*) FROM dbo.contas_hist WHERE ledger_end_transaction_id < ledger_start_transaction_id"), "1");
+    b.confere();
+    reabre_e_restaura(&b, &[antes, b.digest()]);
+}
+
+#[test]
+fn ddl_em_transacoes_cruzadas_passa_na_verificacao() {
+    let b = Banco::novo("ddl_cruzado", ATUALIZAVEL);
+    b.sql("INSERT dbo.contas VALUES (1, 10)");
+    let mut antiga = b.sessao();
+    b.run(&mut antiga, "BEGIN TRAN; UPDATE dbo.contas SET saldo = 11 WHERE id = 1");
+    b.sql(INCLUSAO);
+    b.run(&mut antiga, "EXEC sp_rename 'dbo.eventos.v', 'valor', 'COLUMN'");
+    b.run(&mut antiga, "EXEC sp_rename 'dbo.eventos', 'fatos'; COMMIT");
+    b.sql("INSERT dbo.fatos (id, valor) VALUES (1, 5)");
+    b.confere();
+    reabre_e_restaura(&b, &[b.digest()]);
+}
+
 #[test]
 fn rollback_e_savepoint_nao_deixam_rastro() {
     let b = Banco::novo("rollback", ATUALIZAVEL);

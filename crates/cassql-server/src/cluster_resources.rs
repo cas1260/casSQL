@@ -245,6 +245,11 @@ pub(super) fn broker_ddl(stmt: &Statement) -> bool {
     }
 }
 
+/// Definição do Broker que cada nó executa sozinho.
+pub(super) fn broker_definition(stmt: &Statement) -> bool {
+    matches!(stmt, Statement::Broker(_) | Statement::AlterDatabase { .. }) && broker_ddl(stmt) && broker_statement(stmt)
+}
+
 fn broker_db_option(action: &str) -> bool {
     let words: Vec<_> = action.split_whitespace().map(str::to_ascii_uppercase).collect();
     matches!(words.as_slice(), [set, option] if set == "SET" && matches!(option.as_str(), "ENABLE_BROKER" | "DISABLE_BROKER"))
@@ -369,7 +374,7 @@ pub(super) fn broker_wait(stmt: &Statement) -> Option<Option<Duration>> {
 pub(super) struct BrokerSchedule {
     epoch: Option<LeaderEpoch>,
     cursor: Option<cassql_exec::broker_raft::Work>,
-    failures: BTreeMap<cassql_exec::broker_raft::Work, (u32, tokio::time::Instant)>,
+    pub(super) failures: BTreeMap<cassql_exec::broker_raft::Work, (u32, tokio::time::Instant)>,
 }
 
 impl Backend {
@@ -406,12 +411,13 @@ impl Backend {
             selected
         };
         let Some(work) = work else { return Ok(false); };
-        let command = Command { id: Uuid::new_v4(), login: String::new(), principal_id: None, sql: String::new(), seed,
-            rpc: None, txn: None, agent: None, shard: None };
-        let id = command.id;
-        let payload = serde_json::to_vec(&VersionedCommand { command, database: String::new(), broker: Some(work.clone()), inspections: Vec::new(), clr: None })?;
-        let result = self.propose_payload(id, payload, Some(epoch), true).await
-            .and_then(|(_, (result, _))| result);
+        let result = if self.node.sql_v4_enabled() { self.broker_work_v4(epoch, work.clone()).await } else {
+            let command = Command { id: Uuid::new_v4(), login: String::new(), principal_id: None, sql: String::new(), seed,
+                rpc: None, txn: None, agent: None, shard: None };
+            let id = command.id;
+            let payload = serde_json::to_vec(&VersionedCommand { command, database: String::new(), broker: Some(work.clone()), inspections: Vec::new(), clr: None })?;
+            self.propose_payload(id, payload, Some(epoch), true).await.and_then(|(_, (result, _))| result)
+        };
         let mut schedule = self.machine.broker_schedule.lock().unwrap();
         if result.is_ok() {
             schedule.failures.remove(&work);

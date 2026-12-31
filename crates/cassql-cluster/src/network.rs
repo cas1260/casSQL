@@ -11,7 +11,7 @@ use cassql_crypto::Aes256GcmCipher;
 use openraft::async_runtime::WatchReceiver;
 use openraft::errors::{RPCError, ReplicationClosed, StreamingError, Timeout, Unreachable};
 use openraft::network::RPCOption;
-use openraft::raft::{AppendEntriesRequest, AppendError, AppendResult, ConflictHint, SnapshotResponse, VoteRequest, VoteResponse};
+use openraft::raft::{AppendEntriesRequest, AppendError, AppendResult, ConflictHint, SnapshotResponse, TransferLeaderRequest, TransferLeaderResponse, VoteRequest, VoteResponse};
 use openraft::metrics::RaftMetrics;
 use openraft::type_config::alias::{SnapshotOf, WatchReceiverOf};
 use openraft::vote::RaftLeaderId;
@@ -20,7 +20,7 @@ use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, ServerConfig};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use sha2::Digest;
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, RwLock, Semaphore};
@@ -33,8 +33,13 @@ use crate::disk::{decode, decrypt, encode, encrypt, invalid};
 use crate::state::{SnapshotFile, SnapshotManifest, LEGACY_SNAPSHOT_BYTES, SNAPSHOT_CHUNK};
 use crate::{Applier, ClusterRaft, LogId, Types, Vote, AEAD_OVERHEAD, MAX_FRAME};
 
+mod admission;
+pub(crate) mod rotation;
+
 const MAX_CONNECTIONS: usize = 256;
 const HANDSHAKE_LIMIT: Duration = Duration::from_secs(5);
+/// Uma pergunta ao líder. Quem lê repete até o próprio prazo, com conexão nova.
+const READ_INDEX_LIMIT: Duration = Duration::from_secs(3);
 const IDLE_LIMIT: Duration = Duration::from_secs(30);
 const SNAPSHOT_LIMIT: Duration = Duration::from_secs(300);
 const SNAPSHOT_MIN_RATE: u64 = 2 * 1024 * 1024;
@@ -119,6 +124,8 @@ pub struct PeerTls {
     client: Arc<ClientConfig>,
     server: Arc<ServerConfig>,
     peers: Arc<BTreeMap<u64, (ServerName<'static>, CertificateDer<'static>)>>,
+    voters: Arc<BTreeMap<u64, SocketAddr>>,
+    local_leaf: Option<[u8; 32]>,
 }
 
 impl PeerTls {
@@ -133,7 +140,7 @@ impl PeerTls {
         if peers.values().any(|(_, leaf)| leaf.is_empty() || !leaves.insert(leaf.as_ref())) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "folha TLS Raft ausente ou repetida"));
         }
-        Ok(Self { client, server, peers: Arc::new(peers) })
+        Ok(Self { client, server, peers: Arc::new(peers), voters: Arc::default(), local_leaf: None })
     }
 
     /// Carrega CAs e certificados PEM. O primeiro certificado de cada peer é a folha esperada.
@@ -144,11 +151,13 @@ impl PeerTls {
         key_file: &Path,
         peers: BTreeMap<u64, (String, PathBuf)>,
     ) -> io::Result<Self> {
-        let (client, server) = mutual_tls(ca_file, cert_file, key_file)?;
+        let (client, server, local_leaf) = mutual_tls_identity(ca_file, cert_file, key_file)?;
         let peers = peers.into_iter().map(|(id, (name, path))| {
             Ok((id, tls_peer(name, &path)?))
         }).collect::<io::Result<_>>()?;
-        Self::new(Arc::new(client), Arc::new(server), peers)
+        let mut tls = Self::new(Arc::new(client), Arc::new(server), peers)?;
+        tls.local_leaf = Some(local_leaf);
+        Ok(tls)
     }
 
     fn peer(&self, id: u64) -> io::Result<&(ServerName<'static>, CertificateDer<'static>)> {
@@ -157,6 +166,11 @@ impl PeerTls {
 
     pub(crate) fn has_identity(&self, id: u64) -> bool {
         self.peers.contains_key(&id)
+    }
+
+    pub fn with_replacement_voters(mut self, voters: BTreeMap<u64, SocketAddr>) -> Self {
+        self.voters = Arc::new(voters);
+        self
     }
 }
 
@@ -172,11 +186,16 @@ fn tls_peer(name: String, path: &Path) -> io::Result<(ServerName<'static>, Certi
 }
 
 fn mutual_tls(ca_file: &Path, cert_file: &Path, key_file: &Path) -> io::Result<(ClientConfig, ServerConfig)> {
+    mutual_tls_identity(ca_file, cert_file, key_file).map(|(client, server, _)| (client, server))
+}
+
+fn mutual_tls_identity(ca_file: &Path, cert_file: &Path, key_file: &Path) -> io::Result<(ClientConfig, ServerConfig, [u8; 32])> {
     let mut roots = rustls::RootCertStore::empty();
     for ca in load_chain(ca_file)? {
         roots.add(ca).map_err(|_| invalid("CA TLS inválida"))?;
     }
     let chain = load_chain(cert_file)?;
+    let leaf = Sha256::digest(chain.first().ok_or_else(auth_error)?.as_ref()).into();
     let key = cassql_crypto::load_private_key_from_pem(&std::fs::read_to_string(key_file)?)
         .map_err(|_| invalid("chave PEM inválida"))?;
     let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots.clone())).build()
@@ -187,7 +206,7 @@ fn mutual_tls(ca_file: &Path, cert_file: &Path, key_file: &Path) -> io::Result<(
     let server = ServerConfig::builder().with_client_cert_verifier(verifier)
         .with_single_cert(chain, key)
         .map_err(|_| invalid("identidade TLS servidora inválida"))?;
-    Ok((client, server))
+    Ok((client, server, leaf))
 }
 
 /// Transporte do Broker: reutiliza a validação de CA, nome e folha, com ALPN separado do Raft.
@@ -405,10 +424,14 @@ pub(crate) struct Network {
     cipher: Arc<Aes256GcmCipher>,
     tls: Option<PeerTls>,
     learner: bool,
+    original: Arc<BTreeMap<u64, BasicNode>>,
+    rotation: Arc<rotation::IdentityPolicy>,
     pub(crate) sql_v2: bool,
     pub(crate) sql_v3: bool,
+    pub(crate) sql_v4: bool,
     pub(crate) metrics: Arc<OnceLock<WatchReceiverOf<Types, RaftMetrics<Types>>>>,
     pub(crate) empty_logs: Arc<Mutex<EmptyLogs>>,
+    pub(crate) handler: Arc<OnceLock<crate::PeerHandler>>,
 }
 
 #[derive(Default)]
@@ -429,8 +452,8 @@ const EMPTY_LOG_GUIDANCE: &str = "O nó voltou vazio com o mesmo ID; reponha com
 
 impl Network {
     pub(crate) fn new(id: u64, cipher: Arc<Aes256GcmCipher>) -> Self {
-        Self { id, cipher, tls: None, learner: false, sql_v2: false, sql_v3: false,
-            metrics: Arc::default(), empty_logs: Arc::default() }
+        Self { id, cipher, tls: None, learner: false, sql_v2: false, sql_v3: false, sql_v4: false,
+            original: Arc::default(), rotation: Arc::default(), metrics: Arc::default(), empty_logs: Arc::default(), handler: Arc::default() }
     }
 
     pub(crate) fn with_peer_tls(mut self, tls: PeerTls) -> Self {
@@ -440,6 +463,11 @@ impl Network {
 
     pub(crate) fn with_replacement_learner(mut self) -> Self {
         self.learner = true;
+        self
+    }
+
+    pub(crate) fn with_original_members(mut self, members: BTreeMap<u64, BasicNode>) -> Self {
+        self.original = Arc::new(members);
         self
     }
 
@@ -472,10 +500,18 @@ impl Network {
     }
 
     pub(crate) async fn read_index(&self, leader: u64, addr: &str) -> io::Result<LogId> {
-        let mut session = Session::connect(addr, self, leader, Rpc::ReadIndex).await?;
-        session.write(&self.cipher, REQUEST, &[]).await?;
-        let bytes = session.read(&self.cipher, RESPONSE).await?;
-        decode::<Result<LogId, String>>(&bytes)?.map_err(|_| invalid("líder não confirmou a leitura Raft"))
+        timeout(READ_INDEX_LIMIT, async {
+            let mut session = Session::connect(addr, self, leader, Rpc::ReadIndex).await?;
+            session.write(&self.cipher, REQUEST, &[]).await?;
+            let bytes = session.read(&self.cipher, RESPONSE).await?;
+            decode::<Result<LogId, String>>(&bytes)?.map_err(|_| invalid("líder não confirmou a leitura Raft"))
+        }).await?
+    }
+
+    pub(crate) async fn group_request(&self, leader: u64, addr: &str, frame: &[u8]) -> io::Result<Vec<u8>> {
+        let mut session = timeout(HANDSHAKE_LIMIT, Session::connect(addr, self, leader, Rpc::GroupRequest)).await??;
+        session.write(&self.cipher, REQUEST, frame).await?;
+        session.read(&self.cipher, RESPONSE).await
     }
 
     pub(crate) async fn supports_sql_v2(&self, target: u64, addr: &str) -> bool {
@@ -484,6 +520,10 @@ impl Network {
 
     pub(crate) async fn supports_sql_v3(&self, target: u64, addr: &str) -> bool {
         self.supports_sql(target, addr, Rpc::SqlV3).await
+    }
+
+    pub(crate) async fn supports_sql_v4(&self, target: u64, addr: &str) -> bool {
+        self.supports_sql(target, addr, Rpc::SqlV4).await
     }
 
     async fn supports_sql(&self, target: u64, addr: &str, rpc: Rpc) -> bool {
@@ -547,6 +587,9 @@ impl Network {
             // Mantém a guarda até a resposta, inclusive se o remetente desligar o socket.
             self.authorize_peer(&raft, &peers, &session)?;
             let permit = admission.try_write().map_err(|_| io::Error::other("instalação de snapshot Raft em pausa"))?;
+            if self.uses_admission_proof() && raft.metrics().borrow_watched().snapshot.is_none() {
+                self.confirm_learner_leader(session.from, Some((&vote, &manifest))).await?;
+            }
             let valid = raft.with_raft_state(move |state| match state.local_committed() {
                 Some(committed) if last <= *committed => true,
                 Some(committed) if last.index <= committed.index => false,
@@ -565,7 +608,9 @@ impl Network {
                 let bytes = session.read(&self.cipher, REQUEST).await?;
                 let exclusive = (session.rpc == Rpc::PeerLog).then(|| admission.try_write()).transpose()
                     .map_err(|_| io::Error::other("sondagem de log Raft ocupada"))?;
-                let permit = exclusive.is_none().then(|| admission.try_read()).transpose()
+                // A sondagem de formato não altera o nó: não concorre com `PeerLog`, que faria o nó parecer sem suporte.
+                let shared = !matches!(session.rpc, Rpc::PeerLog | Rpc::GroupRequest) && !session.rpc.is_sql_probe();
+                let permit = shared.then(|| admission.try_read()).transpose()
                     .map_err(|_| io::Error::other("recepção Raft pausada para encerramento"))?;
                 self.authorize_peer(&raft, &peers, &session)?;
                 let response = match session.rpc {
@@ -595,12 +640,29 @@ impl Network {
                         if self.empty_log_local() { return Err(invalid(EMPTY_LOG_GUIDANCE)); }
                         reply(raft.pre_vote(rpc).await)
                     }
+                    Rpc::TransferLeader => {
+                        let rpc: TransferLeaderRequest<Types> = decode(&bytes)?;
+                        session.verify_sender(rpc.from_leader())?;
+                        if self.empty_log_local() { return Err(invalid(EMPTY_LOG_GUIDANCE)); }
+                        reply(raft.handle_transfer_leader(rpc).await)
+                    }
+                    // O tratador faz as próprias propostas: não retém a admissão enquanto espera.
+                    Rpc::GroupRequest => Ok(self.handler.get().ok_or_else(auth_error)?(session.from, bytes).await),
                     Rpc::Snapshot | Rpc::SnapshotResume => unreachable!("snapshot tem sessão própria"),
                     Rpc::ReadIndex if bytes.is_empty() => reply(crate::read_index(&raft).await),
                     Rpc::ReadIndex => return Err(invalid("solicitação de leitura Raft inválida")),
-                    Rpc::SqlV2 if bytes.is_empty() => encode(&self.sql_v2),
-                    Rpc::SqlV3 if bytes.is_empty() => encode(&self.sql_v3),
-                    Rpc::SqlV2 | Rpc::SqlV3 => return Err(invalid("sondagem do formato SQL Raft inválida")),
+                    rpc if rpc.is_sql_probe() && bytes.is_empty() => {
+                        if self.uses_admission_proof() && raft.metrics().borrow_watched().snapshot.is_none() {
+                            self.confirm_learner_leader(session.from, None).await?;
+                        }
+                        let supported = match rpc {
+                            Rpc::SqlV2 => self.sql_v2,
+                            Rpc::SqlV3 => self.sql_v3,
+                            _ => self.sql_v4,
+                        };
+                        encode(&supported)
+                    }
+                    Rpc::SqlV2 | Rpc::SqlV3 | Rpc::SqlV4 => return Err(invalid("sondagem do formato SQL Raft inválida")),
                     Rpc::PeerLog => {
                         let (vote, matched): (Vote, Option<LogId>) = decode(&bytes)?;
                         session.verify_sender(&vote)?;
@@ -644,6 +706,17 @@ impl Network {
                             && crate::disk::covers(metrics.last_applied, boundary)
                             && recorded.iter().any(|record| record.replacement.request == request && record.replacement.new_id == self.id)))
                     }
+                    Rpc::LearnerProof => {
+                        let receiver = snapshots.as_ref().ok_or_else(auth_error)?;
+                        self.witness(&raft, &session, &receiver.dir, decode(&bytes)?).await
+                    }
+                    Rpc::LeafRotation if bytes.is_empty() => {
+                        encode(&self.tls.as_ref().and_then(|tls| tls.local_leaf).ok_or_else(auth_error)?)
+                    }
+                    Rpc::LeafRotation => {
+                        let intent: rotation::LeafRotation = decode(&bytes)?;
+                        encode(&self.rotation.applied(&intent)?)
+                    }
                 }?;
                 drop(permit);
                 drop(exclusive);
@@ -655,14 +728,20 @@ impl Network {
 
     fn authorize_peer(&self, raft: &ClusterRaft, peers: &BTreeMap<u64, BasicNode>, session: &Session) -> io::Result<()> {
         if self.tls.is_none() { return Ok(()); }
+        if session.remote_leaf.is_none_or(|leaf| !self.permits_leaf(session.from, leaf)) { return Err(auth_error()); }
         let metrics = raft.metrics();
         let metrics = metrics.borrow_watched();
         let membership = &metrics.committed_membership_config;
         let allowed = match session.rpc {
-            Rpc::Append | Rpc::Snapshot | Rpc::SnapshotResume | Rpc::SqlV2 | Rpc::SqlV3 | Rpc::PeerLog if membership.log_id().is_none() => peers.contains_key(&session.from),
-            Rpc::SqlV2 | Rpc::SqlV3 if self.learner && metrics.snapshot.is_none() => peers.contains_key(&session.from),
+            Rpc::LearnerProof => true, // Só consulta; witness confere filiação, época e admissão.
+            Rpc::Snapshot | Rpc::SnapshotResume | Rpc::SqlV2 | Rpc::SqlV3 | Rpc::SqlV4 if self.uses_admission_proof() && metrics.snapshot.is_none() => {
+                self.tls.as_ref().is_some_and(|tls| tls.voters.contains_key(&session.from))
+            }
+            Rpc::Append | Rpc::Vote | Rpc::PreVote | Rpc::PeerLog if self.uses_admission_proof() && metrics.snapshot.is_none() => false,
+            Rpc::Append | Rpc::Snapshot | Rpc::SnapshotResume | Rpc::SqlV2 | Rpc::SqlV3 | Rpc::SqlV4 | Rpc::PeerLog if membership.log_id().is_none() => peers.contains_key(&session.from),
+            rpc if rpc.is_sql_probe() && self.learner && metrics.snapshot.is_none() => peers.contains_key(&session.from),
             Rpc::Vote | Rpc::PreVote if membership.log_id().is_none() && !self.learner => peers.contains_key(&session.from),
-            Rpc::Vote | Rpc::PreVote => membership.voter_ids().any(|id| id == self.id)
+            Rpc::Vote | Rpc::PreVote | Rpc::TransferLeader => membership.voter_ids().any(|id| id == self.id)
                 && membership.voter_ids().any(|id| id == session.from),
             Rpc::ReadIndex => membership.membership().get_node(&session.from).is_some(),
             _ => membership.voter_ids().any(|id| id == session.from),
@@ -681,16 +760,22 @@ impl Network {
         if !vote.is_committed() || last.committed_leader_id() > &vote.leader_id().to_committed() {
             return Err(invalid("fronteira de snapshot incompatível com voto Raft"));
         }
+        let needs_proof = self.uses_admission_proof() && self.metrics.get().is_none_or(|metrics| metrics.borrow_watched().snapshot.is_none());
+        if !manifest.rotations.is_empty() && self.learner
+            && self.metrics.get().is_none_or(|metrics| metrics.borrow_watched().snapshot.is_none()) && !needs_proof {
+            return Err(invalid("imagem com rotação exige prova de admissão do aprendiz"));
+        }
+        if needs_proof {
+            self.confirm_learner_leader(session.from, Some((&vote, &manifest))).await?;
+        }
         let members = manifest.meta.last_membership.membership();
         let config = members.get_joint_config();
         if let Some(tls) = &self.tls {
+            self.snapshot_compatible(&manifest)?;
             if !members.nodes().all(|(&id, _)| tls.peers.contains_key(&id))
                 || members.get_node(&self.id).is_none() || !members.voter_ids().any(|id| id == session.from)
-                || (self.learner && !manifest.replacements.iter().any(|record| {
-                    record.replacement.new_id == self.id && self.peer_leaf(self.id).is_some_and(|leaf| {
-                        <[u8; 32]>::from(sha2::Sha256::digest(leaf)) == record.leaf_sha256
-                    })
-                }))
+                || (self.learner && (!manifest.replacements.iter().any(|record| record.replacement.new_id == self.id)
+                    || !self.manifest_identity(self.id, &manifest)))
             {
                 return Err(invalid("snapshot incompatível com as identidades Raft autorizadas"));
             }
@@ -699,8 +784,8 @@ impl Network {
         }
         let resumable = session.rpc == Rpc::SnapshotResume;
         if !resumable && manifest.len > LEGACY_SNAPSHOT_BYTES { return Err(invalid("snapshot Raft antigo excede 1 GiB")); }
-        if manifest.sql_v3 && !applier.supports_sql_v3() {
-            let error = v3_snapshot_unsupported();
+        if manifest.sql_v4() && !applier.supports_sql_v4() || manifest.sql_v3 && !applier.supports_sql_v3() {
+            let error = if manifest.sql_v4() { v4_snapshot_unsupported() } else { v3_snapshot_unsupported() };
             if resumable {
                 timeout(IDLE_LIMIT, session.write(&self.cipher, RESPONSE, &encode(&Err::<u64, _>(error.to_string()))?)).await??;
             }
@@ -841,6 +926,12 @@ enum Rpc {
     SqlV3 = 8,
     SnapshotResume = 16,
     PeerLog = 17,
+    LearnerProof = 18,
+    LeafRotation = 19,
+    SqlV4 = 20,
+    TransferLeader = 21,
+    /// Pedido administrativo de um seguidor ao líder.
+    GroupRequest = 22,
 }
 
 impl Rpc {
@@ -856,11 +947,17 @@ impl Rpc {
             8 => Ok(Self::SqlV3),
             16 => Ok(Self::SnapshotResume),
             17 => Ok(Self::PeerLog),
+            18 => Ok(Self::LearnerProof),
+            19 => Ok(Self::LeafRotation),
+            20 => Ok(Self::SqlV4),
+            21 => Ok(Self::TransferLeader),
+            22 => Ok(Self::GroupRequest),
             _ => Err(invalid("tipo de RPC Raft inválido")),
         }
     }
 
     fn is_snapshot(self) -> bool { matches!(self, Self::Snapshot | Self::SnapshotResume) }
+    fn is_sql_probe(self) -> bool { matches!(self, Self::SqlV2 | Self::SqlV3 | Self::SqlV4) }
 
     fn action(self) -> RPCTypes {
         match self {
@@ -868,7 +965,8 @@ impl Rpc {
             Self::Vote => RPCTypes::Vote,
             Self::PreVote => RPCTypes::PreVote,
             Self::Snapshot | Self::SnapshotResume => RPCTypes::InstallSnapshot,
-            Self::ReadIndex | Self::ReplacementApplied | Self::SqlV2 | Self::SqlV3 | Self::PeerLog => unreachable!("RPC auxiliar não é enviado pelo RaftNetwork"),
+            Self::TransferLeader => RPCTypes::TransferLeader,
+            Self::GroupRequest | Self::ReadIndex | Self::ReplacementApplied | Self::SqlV2 | Self::SqlV3 | Self::SqlV4 | Self::PeerLog | Self::LearnerProof | Self::LeafRotation => unreachable!("RPC auxiliar não é enviado pelo RaftNetwork"),
         }
     }
 }
@@ -883,6 +981,7 @@ struct Session {
     rpc: Rpc,
     challenges: [u8; 32],
     sequence: u64,
+    remote_leaf: Option<[u8; 32]>,
 }
 
 impl Session {
@@ -891,13 +990,14 @@ impl Session {
         let from = network.id;
         let stream = TcpStream::connect(addr).await?;
         stream.set_nodelay(true)?;
-        let mut stream: Box<dyn SessionIo> = if let Some(tls) = &network.tls {
-            let (name, leaf) = tls.peer(to)?;
+        let (mut stream, remote_leaf): (Box<dyn SessionIo>, _) = if let Some(tls) = &network.tls {
+            let (name, _) = tls.peer(to)?;
             let stream = TlsConnector::from(tls.client.clone()).connect(name.clone(), stream).await.map_err(|_| auth_error())?;
-            verify_tls_leaf(leaf, stream.get_ref().1.peer_certificates())?;
-            Box::new(stream)
+            let leaf = peer_fingerprint(stream.get_ref().1.peer_certificates())?;
+            if !network.permits_leaf(to, leaf) { return Err(auth_error()); }
+            (Box::new(stream), Some(leaf))
         } else {
-            Box::new(stream)
+            (Box::new(stream), None)
         };
         let mut header = [0; 25];
         header[..8].copy_from_slice(&from.to_le_bytes());
@@ -908,7 +1008,7 @@ impl Session {
         stream.write_all(&header).await?;
         stream.flush().await?;
         stream.read_exact(&mut challenges[16..]).await?;
-        let mut session = Self { stream, from, to, rpc, challenges, sequence: 0 };
+        let mut session = Self { stream, from, to, rpc, challenges, sequence: 0, remote_leaf };
         session.read(&network.cipher, SERVER_PROOF).await?;
         session.write(&network.cipher, CLIENT_PROOF, &[]).await?;
         Ok(session)
@@ -917,25 +1017,25 @@ impl Session {
     async fn accept(mut stream: TcpStream, network: &Network, peers: &BTreeMap<u64, BasicNode>) -> io::Result<Self> {
         let to = network.id;
         stream.set_nodelay(true)?;
-        let (mut stream, from): (Box<dyn SessionIo>, _) = if let Some(tls) = &network.tls {
+        let (mut stream, from, remote_leaf): (Box<dyn SessionIo>, _, _) = if let Some(tls) = &network.tls {
             let mut stream = TlsAcceptor::from(tls.server.clone()).accept(stream).await.map_err(|_| auth_error())?;
             let from = stream.read_u64_le().await?;
-            let (_, leaf) = tls.peer(from)?;
-            verify_tls_leaf(leaf, stream.get_ref().1.peer_certificates())?;
-            (Box::new(stream), from)
+            let leaf = peer_fingerprint(stream.get_ref().1.peer_certificates())?;
+            if !network.permits_leaf(from, leaf) { return Err(auth_error()); }
+            (Box::new(stream), from, Some(leaf))
         } else {
             let from = stream.read_u64_le().await?;
-            (Box::new(stream), from)
+            (Box::new(stream), from, None)
         };
         let rpc = Rpc::parse(stream.read_u8().await?)?;
-        if from == to || (network.tls.is_none() && (!peers.contains_key(&from) || rpc == Rpc::ReplacementApplied)) {
+        if from == to || (network.tls.is_none() && (!peers.contains_key(&from) || matches!(rpc, Rpc::ReplacementApplied | Rpc::LearnerProof | Rpc::LeafRotation))) {
             return Err(auth_error());
         }
         let mut challenges = [0; 32];
         stream.read_exact(&mut challenges[..16]).await?;
         challenges[16..].copy_from_slice(Uuid::new_v4().as_bytes());
         stream.write_all(&challenges[16..]).await?;
-        let mut session = Self { stream, from, to, rpc, challenges, sequence: 0 };
+        let mut session = Self { stream, from, to, rpc, challenges, sequence: 0, remote_leaf };
         // Autentique antes de aceitar um frame de dados de até 64 MiB.
         session.write(&network.cipher, SERVER_PROOF, &[]).await?;
         session.read(&network.cipher, CLIENT_PROOF).await?;
@@ -974,9 +1074,14 @@ impl Session {
     async fn read(&mut self, cipher: &Aes256GcmCipher, kind: u8) -> io::Result<Vec<u8>> {
         let len = self.stream.read_u32_le().await? as usize;
         let max = match (self.rpc, kind) {
-            (_, CLIENT_PROOF | SERVER_PROOF) | (Rpc::ReadIndex | Rpc::SqlV2 | Rpc::SqlV3, REQUEST) => AEAD_OVERHEAD,
+            (_, CLIENT_PROOF | SERVER_PROOF) | (Rpc::ReadIndex | Rpc::SqlV2 | Rpc::SqlV3 | Rpc::SqlV4, REQUEST) => AEAD_OVERHEAD,
             (Rpc::ReadIndex, RESPONSE) => AEAD_OVERHEAD + 256,
-            (Rpc::ReplacementApplied | Rpc::SqlV2 | Rpc::SqlV3 | Rpc::PeerLog, _) => AEAD_OVERHEAD + 256,
+            (Rpc::ReplacementApplied | Rpc::SqlV2 | Rpc::SqlV3 | Rpc::SqlV4 | Rpc::PeerLog, _) => AEAD_OVERHEAD + 256,
+            (Rpc::TransferLeader | Rpc::GroupRequest, _) => AEAD_OVERHEAD + 4096,
+            (Rpc::LearnerProof, REQUEST) => AEAD_OVERHEAD + 16 * 1024,
+            (Rpc::LearnerProof, RESPONSE) => AEAD_OVERHEAD + 256,
+            (Rpc::LeafRotation, REQUEST) => AEAD_OVERHEAD + 2048,
+            (Rpc::LeafRotation, RESPONSE) => AEAD_OVERHEAD + 256,
             (rpc, REQUEST) if rpc.is_snapshot() && self.sequence == 0 => AEAD_OVERHEAD + SNAPSHOT_MANIFEST_LIMIT,
             (rpc, REQUEST) if rpc.is_snapshot() => AEAD_OVERHEAD + SNAPSHOT_CHUNK,
             (rpc, RESPONSE) if rpc.is_snapshot() => AEAD_OVERHEAD + 1024,
@@ -1004,6 +1109,10 @@ impl Session {
     }
 }
 
+fn peer_fingerprint(chain: Option<&[CertificateDer<'_>]>) -> io::Result<[u8; 32]> {
+    Ok(Sha256::digest(chain.and_then(|chain| chain.first()).ok_or_else(auth_error)?.as_ref()).into())
+}
+
 fn verify_tls_leaf(expected: &CertificateDer<'_>, chain: Option<&[CertificateDer<'_>]>) -> io::Result<()> {
     if chain.and_then(|chain| chain.first()).is_some_and(|leaf| leaf == expected) {
         Ok(())
@@ -1019,6 +1128,8 @@ fn auth_error() -> io::Error {
 fn v3_snapshot_unsupported() -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported, "Imagem SQL Raft V3 exige atualizar o nó de destino para 0.2.6 ou posterior.")
 }
+
+fn v4_snapshot_unsupported() -> io::Error { invalid("snapshot exige suporte ao SQL Raft V4") }
 
 fn warn_auth(error: &io::Error) {
     if error.kind() == io::ErrorKind::PermissionDenied {
@@ -1082,7 +1193,8 @@ impl Client {
         limit: Duration,
     ) -> Result<T, RPCError<Types>> {
         // Só devolve a conexão ao pool se a troca terminou; cancelamento descarta o frame parcial.
-        let previous = self.session.take().filter(|s| s.rpc == rpc);
+        let previous = self.session.take().filter(|s| s.rpc == rpc
+            && s.remote_leaf.is_none_or(|leaf| self.network.permits_leaf(self.target, leaf)));
         let encoded = encode(&request);
         let size = encoded.as_ref().map_or(0, Vec::len) as f64;
         let budget = limit + if rpc == Rpc::Append { Duration::from_secs_f64(size / APPEND_MIN_RATE as f64) } else { Duration::ZERO };
@@ -1157,6 +1269,10 @@ impl RaftNetworkV2<Types> for Client {
         self.call(Rpc::PreVote, rpc, option.soft_ttl()).await
     }
 
+    async fn transfer_leader(&mut self, rpc: TransferLeaderRequest<Types>, option: RPCOption) -> Result<TransferLeaderResponse<Types>, RPCError<Types>> {
+        self.call(Rpc::TransferLeader, rpc, option.soft_ttl().max(APPEND_LIMIT)).await
+    }
+
     async fn full_snapshot(
         &mut self,
         vote: Vote,
@@ -1168,6 +1284,9 @@ impl RaftNetworkV2<Types> for Client {
             let manifest = snapshot.snapshot.manifest.as_ref().ok_or_else(|| invalid("snapshot Raft sem manifesto"))?;
             manifest.validate()?;
             if manifest.meta != snapshot.meta { return Err(invalid("metadados divergentes do snapshot Raft")); }
+            if manifest.sql_v4() && !self.network.supports_sql_v4(self.target, &self.addr).await {
+                return Err(v4_snapshot_unsupported());
+            }
             if manifest.sql_v3 && !self.network.supports_sql_v3(self.target, &self.addr).await {
                 return Err(v3_snapshot_unsupported());
             }
@@ -1405,6 +1524,7 @@ mod tests {
             fn authorize_replacement(&self, operator: &ReplacementOperator) -> bool { operator.principal_id == 1 }
             fn supports_sql_v2(&self) -> bool { true }
             fn supports_sql_v3(&self) -> bool { true }
+            fn supports_sql_v4(&self) -> bool { true }
             fn snapshots_enabled(&self) -> bool { true }
             fn capture_snapshot(&self, output: &mut dyn io::Write) -> io::Result<bool> {
                 output.write_all(&self.0.load(Ordering::Relaxed).to_le_bytes())?;
@@ -1419,7 +1539,7 @@ mod tests {
         }
 
         let mut listeners = Vec::new();
-        for port in 17760..=17799 {
+        for port in 17860..=17898 {
             if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await { listeners.push(listener); }
             if listeners.len() == 4 { break; }
         }
@@ -1467,7 +1587,7 @@ mod tests {
         let outside = Network::new(5, primary.cipher.clone()).with_peer_tls(PeerTls::from_files(
             &root.join("ca.pem"), &root.join("outside.test.pem"), &root.join("outside.test.key"), tls_peers.clone(),
         ).unwrap());
-        for (rpc, version) in [(Rpc::SqlV2, "V2"), (Rpc::SqlV3, "V3")] {
+        for (rpc, version) in [(Rpc::SqlV2, "V2"), (Rpc::SqlV3, "V3"), (Rpc::SqlV4, "V4")] {
             assert!(primary.network.supports_sql(4, &address, rpc).await, "sondagem {version} antes da admissão");
             let mut session = Session::connect(&address, &outside, 4, rpc).await.unwrap();
             let _ = session.write(&outside.cipher, REQUEST, &[]).await;
@@ -1475,7 +1595,7 @@ mod tests {
         }
         let intent = NodeReplacement {
             request: Uuid::new_v4(), retired_id, new_id: 4, raft_addr: addresses[3],
-            tds_addr: "127.0.0.1:17799".parse().unwrap(),
+            tds_addr: "127.0.0.1:17899".parse().unwrap(),
         };
         let operator = ReplacementOperator { login: "fixture".into(), principal_id: 1 };
         let denied = ReplacementOperator { login: "fixture".into(), principal_id: 2 };
@@ -1483,6 +1603,9 @@ mod tests {
         assert!(primary.replacements().unwrap().is_empty());
         // Deixa a intenção e o aprendiz confirmados, mas impede a primeira promoção.
         let paused = learner.admission.write().await;
+        for rpc in [Rpc::SqlV2, Rpc::SqlV3, Rpc::SqlV4] {
+            assert!(primary.network.supports_sql(4, &address, rpc).await, "sondagem de formato com a admissão ocupada");
+        }
         assert_eq!(primary.replace_node(intent.clone(), operator.clone(), Duration::from_secs(8)).await.unwrap(), ReplacementStatus::Waiting);
         assert_eq!(primary.replacements().unwrap(), vec![intent.clone()]);
         drop(paused);
@@ -1503,6 +1626,24 @@ mod tests {
         assert!(learner.is_voter(4));
         assert!(!primary.is_voter(retired_id));
         assert_eq!(counter.0.load(Ordering::Relaxed), 1);
+
+        // A folha válida de um aposentado ou de um seguidor não comprova liderança.
+        let next_listener = (17860..=17898).filter(|port| addresses.iter().all(|address| address.port() != *port)).find_map(|port| std::net::TcpListener::bind(("127.0.0.1", port)).ok())
+            .expect("porta Raft para o aprendiz seguinte");
+        next_listener.set_nonblocking(true).unwrap();
+        let next_addr = next_listener.local_addr().unwrap().to_string();
+        let next_options = ClusterOptions { node_id: 5, listen: next_addr.clone(), peers: peers.clone(),
+            dir: root.join("raft-next"), secret: secret.clone(), heartbeat_ms: 150, election_min_ms: 650, election_max_ms: 1300 };
+        let voters = primary.raft.metrics().borrow_watched().committed_membership_config.membership().nodes()
+            .map(|(&id, peer)| (id, peer.addr.parse().unwrap())).collect();
+        let next_tls = PeerTls::from_files(&root.join("ca.pem"), &root.join("outside.test.pem"),
+            &root.join("outside.test.key"), tls_peers.clone()).unwrap().with_replacement_voters(voters);
+        let next = ClusterNode::start_with_peer_tls(next_options, Arc::new(Counter::default()),
+            TcpListener::from_std(next_listener).unwrap(), next_tls, false, true).await.unwrap();
+        assert!(primary.network.supports_sql_v2(5, &next_addr).await);
+        assert!(!learner.network.supports_sql_v2(5, &next_addr).await);
+        assert!(next.snapshot_index().is_none());
+
         let old_listener = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 match TcpListener::bind(addresses[retired_index]).await {
@@ -1518,8 +1659,10 @@ mod tests {
         let old_options = ClusterOptions { node_id: retired_id, listen: addresses[retired_index].to_string(), peers,
             dir: root.join(format!("raft-{retired_index}")), secret, heartbeat_ms: 150, election_min_ms: 650, election_max_ms: 1300 };
         let old = ClusterNode::start_with_peer_tls(old_options, Arc::new(Counter::default()), old_listener, old_tls, false, false).await.unwrap();
+        assert!(!old.network.supports_sql_v2(5, &next_addr).await);
         assert!(old.authorize_read(Duration::from_secs(3)).await.is_err());
         old.shutdown().await.unwrap();
+        next.shutdown().await.unwrap();
         let leader_pos = nodes.iter().position(|(node, _)| node.node_id() == leader).unwrap();
         let (primary, _) = nodes.swap_remove(leader_pos);
         for (node, _) in nodes { node.shutdown().await.unwrap(); }
@@ -1537,7 +1680,7 @@ mod tests {
         let bytes = vec![b'a'; SNAPSHOT_CHUNK + 1];
         let manifest = SnapshotManifest {
             meta: SnapshotMeta::default(), len: bytes.len() as u64,
-            digest: sha2::Sha256::digest(&bytes).into(), format: 1, sql_v3: false, replacements: Vec::new(), shard_records: Default::default(),
+            digest: sha2::Sha256::digest(&bytes).into(), format: 1, sql_v3: false, replacements: Vec::new(), rotations: Default::default(), shard_records: Default::default(), sql_policy_index: None,
         };
         file.write_all(&bytes).await.unwrap();
         verify_snapshot_staging(&mut file, &manifest, None).await.unwrap();
@@ -1564,7 +1707,7 @@ mod tests {
         let bytes = b"checkpoint";
         let manifest = SnapshotManifest {
             meta: SnapshotMeta::default(), len: bytes.len() as u64,
-            digest: sha2::Sha256::digest(bytes).into(), format: 1, sql_v3: false, replacements: Vec::new(), shard_records: Default::default(),
+            digest: sha2::Sha256::digest(bytes).into(), format: 1, sql_v3: false, replacements: Vec::new(), rotations: Default::default(), shard_records: Default::default(), sql_policy_index: None,
         };
         file.write_all(bytes).await.unwrap();
         let error = verify_snapshot_staging(&mut file, &manifest, None).await.unwrap_err();
@@ -1591,7 +1734,7 @@ mod tests {
         let data = vec![b'a'; SNAPSHOT_CHUNK + 1];
         let manifest = SnapshotManifest {
             meta: SnapshotMeta { last_log_id: Some(boundary), last_membership: StoredMembership::new(Some(boundary), members) },
-            len: data.len() as u64, digest: sha2::Sha256::digest(&data).into(), format: 1, sql_v3: false, replacements: Vec::new(), shard_records: Default::default(),
+            len: data.len() as u64, digest: sha2::Sha256::digest(&data).into(), format: 1, sql_v3: false, replacements: Vec::new(), rotations: Default::default(), shard_records: Default::default(), sql_policy_index: None,
         };
         let transfer = |manifest: SnapshotManifest, from, vote, end| {
             let (listener, address, peers, cipher, root, data) = (&listener, &address, &peers, &cipher, &root, &data);
@@ -1696,8 +1839,8 @@ mod tests {
         let members = Membership::new(vec![peers.keys().copied().collect()], peers).unwrap();
         let meta = SnapshotMeta { last_log_id: Some(boundary), last_membership: StoredMembership::new(Some(boundary), members) };
         let mut snapshot = SnapshotFile::stage(&dir).unwrap();
-        snapshot.manifest = Some(SnapshotManifest { meta: meta.clone(), len: 1, digest: [0; 32], format: 1, sql_v3: true,
-            replacements: Vec::new(), shard_records: Default::default() });
+        snapshot.manifest = Some(SnapshotManifest { meta: meta.clone(), len: 1, digest: [0; 32], format: 1, sql_v3: true, sql_policy_index: None,
+            replacements: Vec::new(), rotations: Default::default(), shard_records: Default::default() });
         let old = async {
             let (mut stream, _) = listener.accept().await.unwrap();
             assert_eq!(stream.read_u64_le().await.unwrap(), 1);

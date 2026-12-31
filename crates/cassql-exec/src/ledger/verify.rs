@@ -5,6 +5,8 @@ use chrono::NaiveDateTime;
 use std::path::Path;
 
 type Hash = [u8; 32];
+/// Posição de cada transação na ordem de COMMIT. O ID nasce no início e não segue essa ordem.
+type CommitOrder = BTreeMap<i64, usize>;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -314,6 +316,7 @@ fn verify_copy(engine: &Engine, session: &SessionState, snapshot: &DiskSnapshot,
     let blocks = internal(BLOCKS)?;
     let target = table.map(|name| resolve_target(&catalog, name)).transpose()?;
     let selected = |table: &TableMeta| target.is_none_or(|id| id == table.object_id);
+    let order = commit_order(&storage, tx, check)?;
     let mut leaves = Leaves::new();
     let mut owners = BTreeSet::new();
     let mut view_ids = BTreeSet::new();
@@ -339,8 +342,8 @@ fn verify_copy(engine: &Engine, session: &SessionState, snapshot: &DiskSnapshot,
         { return Err(error(37499, format!("Definição da visão Ledger '{}.{}' diverge.", view.schema, view.name))); }
         actual_schemas.insert(table.object_id, hash_schema(table, history, view)?);
         if !selected(table) { continue; }
-        scan_table(&storage, table, table, false, &mut leaves, check)?;
-        if let Some(history) = history { scan_table(&storage, table, history, true, &mut leaves, check)?; }
+        scan_table(&storage, table, table, false, &order, &mut leaves, check)?;
+        if let Some(history) = history { scan_table(&storage, table, history, true, &order, &mut leaves, check)?; }
     }
     if tables.values().any(|t| t.ledger.as_ref().is_some_and(|l| l.kind == LedgerType::History) && !owners.contains(&t.object_id)) {
         return Err(invalid("Histórico Ledger sem tabela principal."));
@@ -354,7 +357,7 @@ fn verify_copy(engine: &Engine, session: &SessionState, snapshot: &DiskSnapshot,
         verify_heap_columns(&storage, internal)?;
         verify_indexes(&storage, internal, check)?;
     }
-    let mut events = verify_events(&storage, table_history, column_history, &tables, check)?;
+    let mut events = verify_events(&storage, table_history, column_history, &tables, &order, check)?;
     let verified = verify_chain(&storage, tx, blocks, &tables, &mut leaves, target, digests, &catalog.database,
         &mut events, &actual_schemas, check)?;
     // Depois da cadeia: linha adulterada sai com o número do Ledger, não como divergência de índice.
@@ -414,7 +417,20 @@ fn validate_generated(table: &TableMeta) -> CasResult<()> {
     Ok(())
 }
 
-fn scan_table(storage: &StorageManager, table: &TableMeta, source: &TableMeta, history: bool,
+/// `verify_chain` confere depois a ordem, os IDs e os hashes lidos aqui.
+fn commit_order(storage: &StorageManager, tx: &TableMeta, mut check: impl FnMut() -> CasResult<()>) -> CasResult<CommitOrder> {
+    let mut order = CommitOrder::new();
+    storage.for_each_row(&tx.storage_key, |_, raw| {
+        check()?;
+        let row: Vec<SqlValue> = serde_json::from_slice(raw)?;
+        let Some(SqlValue::I64(id)) = row.first() else { return Err(invalid("Linha de transação Ledger inválida.")); };
+        order.insert(*id, order.len());
+        Ok(())
+    })?;
+    Ok(order)
+}
+
+fn scan_table(storage: &StorageManager, table: &TableMeta, source: &TableMeta, history: bool, order: &CommitOrder,
     leaves: &mut Leaves, mut check: impl FnMut() -> CasResult<()>,
 ) -> CasResult<()> {
     verify_heap_columns(storage, source)?;
@@ -428,7 +444,7 @@ fn scan_table(storage: &StorageManager, table: &TableMeta, source: &TableMeta, h
             _ => return Err(invalid("Início de versão Ledger inválido.")),
         };
         let end = match (read(2), read(3), history) {
-            (SqlValue::I64(id), SqlValue::I64(seq), true) if (*id, *seq) > start => Some((*id, *seq)),
+            (SqlValue::I64(id), SqlValue::I64(seq), true) if (order.get(id), *seq) > (order.get(&start.0), start.1) => Some((*id, *seq)),
             (SqlValue::Null, SqlValue::Null, false) => None,
             _ => return Err(invalid("Fim de versão Ledger inválido.")),
         };
@@ -583,7 +599,7 @@ fn recompute_tables(id: i64, input: &[u8], tables: &BTreeMap<i32, &TableMeta>, l
 }
 
 fn verify_events(storage: &StorageManager, table_history: &TableMeta, column_history: &TableMeta, tables: &BTreeMap<i32, &TableMeta>,
-    mut check: impl FnMut() -> CasResult<()>,
+    order: &CommitOrder, mut check: impl FnMut() -> CasResult<()>,
 ) -> CasResult<BTreeMap<i64, BTreeMap<i64, Hash>>> {
     let mut table_operations = BTreeMap::new();
     let mut column_operations = BTreeMap::new();
@@ -608,9 +624,9 @@ fn verify_events(storage: &StorageManager, table_history: &TableMeta, column_his
             }
             if let Some(id) = col {
                 if id < 1 || id as usize > meta.columns.len() { return Err(invalid("Identidade de coluna Ledger inválida.")); }
-                column_operations.entry((table, id)).or_insert_with(BTreeMap::new).insert((txn, seq), (operation, name.clone()));
+                column_operations.entry((table, id)).or_insert_with(BTreeMap::new).insert((order.get(&txn), seq), (operation, name.clone()));
             } else {
-                table_operations.entry(table).or_insert_with(BTreeMap::new).insert((txn, seq), (operation, schema.to_ascii_lowercase(), name.clone()));
+                table_operations.entry(table).or_insert_with(BTreeMap::new).insert((order.get(&txn), seq), (operation, schema.to_ascii_lowercase(), name.clone()));
             }
             Ok(())
         })?;

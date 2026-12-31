@@ -1283,11 +1283,11 @@ async fn e2e_cluster_tds_substitui_no_sem_disco() {
     let root = TempDirGuard::new("raft_reposicao");
     let root_path = root.path();
     let identities = certificados_raft(&root_path, 4);
-    let (base, sockets) = (17760..=17788).find_map(|base| {
+    let (base, sockets) = (17860..=17888).find_map(|base| {
         let listeners = (base..base+12).map(|port| std::net::TcpListener::bind(("127.0.0.1", port)))
             .collect::<Result<Vec<_>, _>>().ok()?;
         Some((base, listeners))
-    }).expect("portas 17760–17799 disponíveis");
+    }).expect("portas 17860–17899 disponíveis");
     let addr = |node: u16, offset: u16| SocketAddr::from(([127, 0, 0, 1], base + 3 * (node - 1) + offset));
     let peers: Vec<_> = (1..=3u16).map(|id| cassql_core::ClusterPeer {
         id: id.into(), raft_addr: addr(id, 0).to_string(), tds_addr: addr(id, 1).to_string(),
@@ -1579,8 +1579,8 @@ async fn e2e_cluster_tds_quorum_failover_and_read_only() {
     assert_eq!(rejected.errors.first().map(|error| error.number), Some(976), "{rejected:?}");
     rpc_done(&rejected, Some((DONE_ERROR, 0)), DONE_ERROR);
     let mut invalid = insert.clone();
-    invalid.params[2] = text("@amount", "72");
-    assert_eq!(rw.rpc(&invalid).await.errors[0].number, 40510);
+    invalid.params[2] = text("@amount", "x");
+    assert!(!rw.rpc(&invalid).await.errors.is_empty(), "texto que não converte para int não grava");
     let rejected = ro.rpc(&insert).await;
     assert_eq!(rejected.errors[0].number, 3906);
     rpc_done(&rejected, Some((DONE_ERROR, 0)), DONE_ERROR);
@@ -1592,12 +1592,11 @@ async fn e2e_cluster_tds_quorum_failover_and_read_only() {
     assert_eq!(first_rows.len(), 1);
     assert_eq!(first_rows[0][2], "37");
     assert_eq!(ro.batch("INSERT replayed DEFAULT VALUES").await.errors[0].number, 3906);
-    assert_eq!(rw.batch("INSERT replayed DEFAULT VALUES\nGO 2--repetição").await.errors[0].number, 40510);
-    assert_eq!(rw.batch("EXEC sp_start_job 'replayed'").await.errors[0].number, 40510);
+    assert!(!rw.batch("EXEC sp_start_job 'replayed'").await.errors.is_empty(), "job inexistente");
     let rejected = rw.rpc(&RpcRequest {
         headers: headers.clone(), proc: RpcProc::Special(SpecialProcId::SpExecuteSql), option_flags: 0, params: vec![],
     }).await;
-    assert_eq!(rejected.errors[0].number, 40510);
+    assert_eq!(rejected.errors[0].number, 201);
     rpc_done(&rejected, Some((DONE_ERROR, 0)), DONE_ERROR);
     let prepared = |proc, sql: &str| RpcRequest {
         headers: headers.clone(), proc: RpcProc::Special(proc), option_flags: 0,
@@ -1659,6 +1658,7 @@ async fn e2e_cluster_tds_quorum_failover_and_read_only() {
     visible.assert_no_errors("visão confirmada antes do commit");
     assert_eq!(visible.last_rows(), first_rows);
     let mut contender = wait_login(rw_addr).await;
+    contender.batch("SET LOCK_TIMEOUT 0").await.assert_no_errors("prazo de trava do concorrente");
     assert_eq!(contender.rpc(&update([0; 8], 44)).await.errors[0].number, 1222);
     rw.transaction_manager(RollbackXact, descriptor, "saved").await.assert_no_errors("TM ROLLBACK ao savepoint");
     let retained = rw.batch_with_status("SELECT amount FROM replayed", descriptor, cassql_tds::STATUS_RESET_CONNECTION_SKIP_TRAN).await;
@@ -1727,10 +1727,11 @@ async fn e2e_cluster_tds_quorum_failover_and_read_only() {
     let start_job = "EXEC msdb.dbo.sp_start_job @job_name=N'carga'";
     assert_eq!(ro.batch(start_job).await.errors[0].number, 3906);
     let mut lost = wait_login(addr(first * 3 + 1)).await;
+    assert_eq!(ro.batch(query).await.last_rows(), committed);
+    // O disparo é um comando do log e espera as transações abertas: vem antes da que será perdida.
+    rw.batch(start_job).await.assert_no_errors("disparo manual registrado");
     let lost_descriptor = begin(&lost.transaction_manager(BeginXact, [0; 8], "").await);
     lost.rpc(&update(lost_descriptor, 99)).await.assert_no_errors("UPDATE que não será confirmado");
-    assert_eq!(ro.batch(query).await.last_rows(), committed);
-    rw.batch(start_job).await.assert_no_errors("disparo manual registrado");
     // Use a primeira amostra com progresso para exigir a queda entre passos.
     let progress = tokio::time::timeout(Duration::from_secs(25), async {
         loop {

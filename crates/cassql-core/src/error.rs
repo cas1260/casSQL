@@ -9,6 +9,10 @@ pub enum CasError {
     Storage(String),
     #[error("sql error {number}: {message}")]
     Sql { number: i32, message: String },
+    #[error("A gravação excedeu o limite do SQL Raft V4. Divida em transações menores.")]
+    RaftV4TooLarge,
+    #[error("A política de segurança mudou; repita a transação.")]
+    RaftV4PolicyChanged,
     #[error("sql error 8114: {0}")]
     ProcedureParameterConversion(String),
     #[error("protocol error: {0}")]

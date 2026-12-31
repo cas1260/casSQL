@@ -1154,6 +1154,19 @@ fn decode_tvp_param(reader: &mut WireReader<'_>) -> CasResult<(SqlType, SqlValue
 
 /// Parse an MS-TDS RPC (`0x03`) packet payload (ALL_HEADERS + proc name/ID + options + typed parameters).
 pub fn parse_rpc(data: &[u8]) -> CasResult<RpcRequest> {
+    parse_first_rpc(data).map(|(request, _)| request)
+}
+
+/// Como `parse_rpc`, mas recusa a mensagem com mais de uma chamada, em vez de executar só a primeira.
+pub fn parse_single_rpc(data: &[u8]) -> CasResult<RpcRequest> {
+    match parse_first_rpc(data)? {
+        (request, 0) => Ok(request),
+        _ => Err(CasError::Protocol("more than one RPC in the same message".into())),
+    }
+}
+
+/// Devolve também quantos bytes sobraram depois da primeira chamada.
+fn parse_first_rpc(data: &[u8]) -> CasResult<(RpcRequest, usize)> {
     let (headers, body) = parse_all_headers(data)?;
     let mut reader = WireReader::new(body);
 
@@ -1196,12 +1209,13 @@ pub fn parse_rpc(data: &[u8]) -> CasResult<RpcRequest> {
         "parsed TDS RPC packet"
     );
 
-    Ok(RpcRequest {
+    let rest = reader.remaining();
+    Ok((RpcRequest {
         headers,
         proc,
         option_flags,
         params,
-    })
+    }, rest))
 }
 
 /// Encode an `RpcRequest` into MS-TDS RPC (`0x03`) wire format (useful for testing and client tooling).

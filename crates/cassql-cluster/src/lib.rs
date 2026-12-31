@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,7 +29,13 @@ use tokio::sync::{oneshot, watch, OwnedRwLockWriteGuard, OwnedSemaphorePermit, R
 use crate::disk::{DirectoryLock, LogStore};
 use crate::network::{Network, Server};
 use crate::state::StateMachine;
+use crate::sql_v4::SqlV4Record;
+mod failover;
+pub use failover::PeerHandler;
+mod sql_v4;
+pub use sql_v4::{SqlV4, SqlV4Body, ENABLE_SQL_V4_COMMAND, MAX_SQL_V4_ENTRY_BYTES};
 pub use crate::network::{BrokerTransport, PeerTls, ShardPeerId, ShardTransport};
+pub use crate::network::rotation::LeafRotation;
 pub use crate::network::check_disk_space;
 pub use crate::state::{ShardDecision, ShardRecord, ShardTransition};
 pub use crate::state::MAX_SNAPSHOT_BYTES;
@@ -53,7 +59,9 @@ enum Payload {
     SqlV2 { sql_v2: Vec<u8> },
     SqlV3 { sql_v3: Vec<u8> },
     ReplaceNode(RecordedReplacement),
+    RotateLeaf(network::rotation::RecordedRotation),
     Shard(ShardTransition),
+    SqlV4(SqlV4Record),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,7 +102,9 @@ impl fmt::Display for Payload {
         match self {
             Self::Sql(bytes) | Self::SqlV2 { sql_v2: bytes } | Self::SqlV3 { sql_v3: bytes } => write!(f, "{} bytes SQL", bytes.len()),
             Self::ReplaceNode(record) => write!(f, "Substituição Raft {}", record.replacement.request),
+            Self::RotateLeaf(record) => write!(f, "Rotação de folha Raft {}", record.rotation.request),
             Self::Shard(change) => write!(f, "Transição de shard {}", change.shard_transaction),
+            Self::SqlV4(record) => write!(f, "SQL V4 {}", record.sql_v4.id()),
         }
     }
 }
@@ -124,6 +134,15 @@ pub trait Applier: Send + Sync + 'static {
     fn sql_v3_enabled(&self) -> bool { false }
     fn apply_sql_v3(&self, _index: u64, _epoch: LeaderEpoch, _payload: &[u8]) {
         panic!("aplicador Raft não suporta SQL V3");
+    }
+    fn supports_sql_v4(&self) -> bool { false }
+    /// Só para a imagem inicial da conversão, antes de haver log SQL.
+    fn seed_sql_v4(&self) -> bool { false }
+    fn validate_sql_v4(&self, _entry: &SqlV4) -> CasResult<()> {
+        Err(CasError::Sql { number: 40510, message: "Desfecho SQL Raft V4 não habilitado neste servidor.".into() })
+    }
+    fn apply_sql_v4(&self, _index: u64, _entry: &SqlV4, _policy_index: u64) -> io::Result<()> {
+        Err(disk::invalid("aplicador Raft não suporta desfecho SQL V4"))
     }
     /// Aplica uma entrada confirmada em ordem de índice, fora do runtime assíncrono.
     /// Deve ser determinística e tornar seus efeitos duráveis antes de retornar.
@@ -160,6 +179,9 @@ pub trait Applier: Send + Sync + 'static {
     /// Confere a geração ativa antes de reabrir a máquina de estados persistida.
     fn verify_snapshot_startup(&self, _boundary: Option<(u64, LeaderEpoch)>) -> io::Result<()> { Ok(()) }
 
+    /// Anota materializações descartáveis após validar o progresso, antes de aceitar instalações.
+    fn mark_generations_on_open(&self, _recovery_generation: Option<uuid::Uuid>) {}
+
     /// Abre uma materialização isolada para reaplicar apenas o sufixo confirmado.
     fn prepare_recovery(&self, _input: std::fs::File, _epoch: LeaderEpoch) -> io::Result<Box<dyn SnapshotRecovery>> {
         Err(state::snapshot_unsupported())
@@ -190,6 +212,9 @@ pub trait SnapshotRecovery {
     }
     fn apply_sql_v3(&mut self, _index: u64, _epoch: LeaderEpoch, _payload: &[u8]) -> io::Result<()> {
         Err(io::Error::other("recuperação Raft não suporta SQL V3"))
+    }
+    fn apply_sql_v4(&mut self, _index: u64, _entry: &SqlV4, _policy_index: u64) -> io::Result<()> {
+        Err(disk::invalid("recuperação Raft não suporta desfecho SQL V4"))
     }
     fn authorize_replacement(&self, _operator: &ReplacementOperator) -> bool { false }
     fn checkpoint(&mut self) -> io::Result<Option<RecoveryProof>>;
@@ -284,6 +309,8 @@ pub struct ClusterNode {
     network: Network,
     peers: BTreeMap<u64, BasicNode>,
     dynamic: bool,
+    sql_v4: Arc<AtomicBool>,
+    sql_policy_index: Arc<AtomicU64>,
     replacement: tokio::sync::Mutex<()>,
     admission: Arc<RwLock<()>>,
     snapshot_log_bytes: Option<Arc<AtomicU64>>,
@@ -417,9 +444,6 @@ impl ClusterNode {
         if members.is_empty() || members.contains_key(&opts.node_id) == learner || opts.secret.is_empty() || (learner && tls.is_none()) {
             return Err(CasError::Invalid("Raft exige peers iniciais e segredo; aprendiz usa ID novo e TLS por nó".into()));
         }
-        if tls.as_ref().is_some_and(|tls| !members.keys().chain(std::iter::once(&opts.node_id)).all(|id| tls.has_identity(*id))) {
-            return Err(CasError::Invalid("Transporte TLS Raft exige identidade para todos os peers iniciais e o nó local".into()));
-        }
         let snapshots = applier.snapshots_enabled();
         let first_snapshot = snapshots && applier.shard_group().is_none();
         let snapshot_applier = applier.clone();
@@ -438,7 +462,7 @@ impl ClusterNode {
         let (released, directory_released) = oneshot::channel();
         let recovery_members = recover.then(|| members.clone());
         let dynamic = tls.is_some();
-        let (cipher, directory_path, logs, machine, pristine) = tokio::task::spawn_blocking(move || {
+        let (cipher, directory_path, logs, mut machine, pristine) = tokio::task::spawn_blocking(move || {
             let directory = Arc::new(DirectoryLock::open(&opts.dir, released).map_err(storage_error)?);
             let directory_path = directory.path.clone();
             let cipher = Arc::new(group_cipher(&opts.secret, applier.shard_group()));
@@ -462,19 +486,20 @@ impl ClusterNode {
         })
         .await
         .map_err(storage_error)??;
+        let sql_v4 = machine.sql_v4_status();
+        let sql_policy_index = machine.sql_policy_status();
 
-        let mut network = Network::new(opts.node_id, cipher.clone());
+        let mut network = Network::new(opts.node_id, cipher.clone()).with_original_members(members.clone());
         if let Some(tls) = tls {
             network = network.with_peer_tls(tls);
         }
         if learner { network = network.with_replacement_learner(); }
+        network.validate_admission_config()?;
         if dynamic {
-            let records = StateMachine::replacements(&directory_path, &cipher).map_err(storage_error)?;
-            if records.iter().any(|record| network.peer_leaf(record.replacement.new_id).is_none_or(|leaf| {
-                <[u8; 32]>::from(sha2::Sha256::digest(leaf)) != record.leaf_sha256
-            })) {
-                return Err(CasError::Invalid("Identidades TLS divergem do histórico de substituição Raft".into()));
-            }
+            let (membership, records, rotations) = StateMachine::peer_configuration(&directory_path, &cipher).map_err(storage_error)?;
+            network.verify_peer_configuration(&membership, &records, &rotations)
+                .map_err(|_| CasError::Invalid("Identidades TLS divergem do histórico de substituição Raft".into()))?;
+            machine.set_identity_policy(network.identities());
         }
         let snapshot_log_bytes = snapshots.then(|| logs.synced_bytes());
         let raft = Raft::new(opts.node_id, Arc::new(config), network.clone(), logs, machine)
@@ -486,6 +511,7 @@ impl ClusterNode {
         let admission = Arc::new(RwLock::new(()));
         network.sql_v2 = snapshot_applier.supports_sql_v2();
         network.sql_v3 = snapshot_applier.supports_sql_v3();
+        network.sql_v4 = snapshot_applier.supports_sql_v4();
         let server = network.clone().serve(listener, raft.clone(), members.clone(), admission.clone(),
             snapshots.then(|| (directory_path.clone(), snapshot_applier.clone())));
         if bootstrap {
@@ -523,7 +549,7 @@ impl ClusterNode {
         }
 
         Ok(Self { node_id: opts.node_id, applier: snapshot_applier, raft, leader, server, directory_released, directory_path, cipher, network, peers: members,
-            dynamic, replacement: tokio::sync::Mutex::new(()),
+             dynamic, sql_v4, sql_policy_index, replacement: tokio::sync::Mutex::new(()),
             admission, snapshot_log_bytes, snapshot_byte_limit, snapshot_tasks })
     }
 
@@ -617,10 +643,11 @@ impl ClusterNode {
     async fn replace_node_inner(&self, intent: NodeReplacement, operator: ReplacementOperator) -> CasResult<ReplacementStatus> {
         let epoch = self.leader_epoch().ok_or_else(not_leader)?;
         self.authorize_read(Duration::from_secs(3)).await?;
-        let recorded = StateMachine::replacements(&self.directory_path, &self.cipher).map_err(storage_error)?;
-        let leaf_sha256 = sha2::Sha256::digest(self.network.peer_leaf(intent.new_id).ok_or_else(not_leader)?).into();
+        let (_, recorded, rotations) = StateMachine::peer_configuration(&self.directory_path, &self.cipher).map_err(storage_error)?;
+        let configured: [u8; 32] = sha2::Sha256::digest(self.network.peer_leaf(intent.new_id).ok_or_else(not_leader)?).into();
         let previous = recorded.iter().find(|record| record.replacement == intent);
-        if previous.is_some_and(|record| record.leaf_sha256 != leaf_sha256) {
+        if previous.is_some_and(|record| rotations.get(&intent.new_id).map_or(record.leaf_sha256 != configured,
+            |rotation| rotation.intent.new_leaf != configured && (rotation.intent.finalize || rotation.intent.old_leaf != configured))) {
             return Err(CasError::Invalid("Certificado do aprendiz diverge do pedido registrado".into()));
         }
         let committed = self.raft.metrics().borrow_watched().committed_membership_config.clone();
@@ -638,6 +665,9 @@ impl ClusterNode {
         if self.applier.sql_v3_enabled() && !self.network.supports_sql_v3(intent.new_id, &intent.raft_addr.to_string()).await {
             return Err(sql_v2::unavailable_v3());
         }
+        if self.sql_v4_enabled() && !self.network.supports_sql_v4(intent.new_id, &intent.raft_addr.to_string()).await {
+            return Err(CasError::Sql { number: 40510, message: "Aprendiz não confirmou suporte ao SQL Raft V4.".into() });
+        }
         if previous.is_none() {
             if self.peers.values().any(|peer| peer.addr == intent.raft_addr.to_string())
                 || recorded.iter().any(|record| record.replacement.raft_addr == intent.raft_addr || record.replacement.tds_addr == intent.tds_addr)
@@ -646,7 +676,7 @@ impl ClusterNode {
             }
             let leader = openraft::impls::leader_id_adv::LeaderId { term: epoch.term, node_id: epoch.node_id };
             let (responder, response) = openraft::impls::ProgressResponder::complete_only();
-            let record = RecordedReplacement { replacement: intent.clone(), operator, leaf_sha256 };
+            let record = RecordedReplacement { replacement: intent.clone(), operator, leaf_sha256: configured };
             self.raft.write(Payload::ReplaceNode(record)).with_leader(leader).responder(responder).await.map_err(storage_error)?;
             response.await.map_err(storage_error)?.map_err(|error| client_write_error(RaftError::APIError(error)))?;
             if !self.replacements()?.contains(&intent) {
@@ -718,28 +748,58 @@ impl ClusterNode {
     /// Confirma uma fronteira com quórum e aguarda sua aplicação, inclusive no seguidor.
     pub async fn authorize_read(&self, limit: Duration) -> CasResult<()> {
         let unavailable = || CasError::Sql { number: 976, message: "Política do cluster indisponível para leitura.".into() };
+        // Etapa em curso, tentativas e última falha: o 976 não diz onde a leitura parou.
+        let progress = std::sync::Mutex::new(("sem líder conhecido", 0_u32, String::new()));
+        let step = |stage| progress.lock().unwrap_or_else(|error| error.into_inner()).0 = stage;
+        let failed = |error: String| { progress.lock().unwrap_or_else(|error| error.into_inner()).2 = error; unavailable() };
         let attempt = || async {
+            step("sem líder conhecido");
+            progress.lock().unwrap_or_else(|error| error.into_inner()).1 += 1;
             let leader = self.current_leader().ok_or_else(unavailable)?;
             let boundary = if leader == self.node_id {
-                read_index(&self.raft).await.map_err(|_| unavailable())?
+                step("confirmação da maioria no líder");
+                read_index(&self.raft).await.map_err(|error| failed(error.to_string()))?
             } else {
                 let peer = self.raft.metrics().borrow_watched().committed_membership_config.membership().get_node(&leader)
                     .or_else(|| self.peers.get(&leader)).cloned().ok_or_else(unavailable)?;
-                self.network.read_index(leader, &peer.addr).await.map_err(|_| unavailable())?
+                step("pergunta ao líder");
+                self.network.read_index(leader, &peer.addr).await.map_err(|error| failed(error.to_string()))?
             };
             if boundary.committed_leader_id().node_id != leader || self.current_leader() != Some(leader) {
-                return Err(unavailable());
+                return Err(failed("o líder mudou".into()));
             }
-            Linearizer::new(leader, boundary, None, None).await_ready(&self.raft).await.map_err(|_| unavailable())?;
-            if self.current_leader() != Some(leader) { return Err(unavailable()); }
+            step("aplicação local");
+            Linearizer::new(leader, boundary, None, None).await_ready(&self.raft).await.map_err(|error| failed(error.to_string()))?;
+            if self.current_leader() != Some(leader) { return Err(failed("o líder mudou".into())); }
             Ok::<(), CasError>(())
         };
-        // Sem líder conhecido ou com eleição em curso, a confirmação é repetida até o prazo.
+        // Sem líder conhecido ou com eleição em curso, a confirmação é repetida até o prazo. A tentativa presa ao mandato anterior é
+        // refeita quando ele muda: a prova dele não serve mais, e o líder antigo pode nunca responder.
+        let mut metrics = self.raft.metrics();
         tokio::time::timeout(limit, async {
-            while attempt().await.is_err() {
+            loop {
+                let vote = metrics.borrow_watched().vote;
+                let changed = async {
+                    while metrics.changed().await.is_ok() {
+                        if metrics.borrow_watched().vote != vote { return; }
+                    }
+                    std::future::pending().await
+                };
+                tokio::select! {
+                    biased;
+                    result = attempt() => if result.is_ok() { return; },
+                    () = changed => {}
+                }
                 tokio::time::sleep(Duration::from_millis(30)).await;
             }
-        }).await.map_err(|_| unavailable())
+        }).await.map_err(|_| {
+            let (stage, attempts, error) = &*progress.lock().unwrap_or_else(|error| error.into_inner());
+            let metrics = self.raft.metrics();
+            let metrics = metrics.borrow_watched();
+            tracing::warn!(node = self.node_id, stage, attempts, last_error = %error, limit_ms = limit.as_millis() as u64, vote = %metrics.vote,
+                applied = ?metrics.last_applied, last_log = ?metrics.last_log_index, "leitura Raft recusada no prazo");
+            unavailable()
+        })
     }
 
     pub fn status(&self) -> ClusterStatus {
@@ -1254,6 +1314,10 @@ mod tests {
         let primary = Arc::try_unwrap(primary).ok().expect("a fonte de status não retém o nó");
         primary.shutdown().await.unwrap();
         assert!(read_status().is_none());
+        // O endereço do líder que caiu aceita a conexão e nunca responde: a leitura não pode ficar presa nele depois da eleição.
+        let silent = std::net::TcpListener::bind(&primary_options.listen).unwrap();
+        follower.authorize_read(Duration::from_secs(8)).await.expect("a leitura segue o novo líder");
+        drop(silent);
         nodes.pop().unwrap().0.shutdown().await.unwrap();
         for _ in 0..3 {
             assert!(follower.wait_for_recovery(Duration::from_millis(200)).await.is_err());

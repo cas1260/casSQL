@@ -1551,12 +1551,9 @@ pub fn build_func_context_for(engine: &Engine, session: &SessionState, func: &st
         }
         if func.eq_ignore_ascii_case("IDENT_CURRENT") {
             for tbl in cat.list_tables_in_db(&session.current_db, None) {
-                if let Some(col) = tbl.columns.iter().find(|c| c.is_identity) {
-                    if col.identity_has_generated {
-                        let full = format!("{}.{}", tbl.schema, tbl.name);
-                        ident_current.insert(full, col.identity_current);
-                        ident_current.insert(tbl.name.clone(), col.identity_current);
-                    }
+                if let Some((current, true)) = crate::identity_state(&cat, session, &tbl) {
+                    ident_current.insert(format!("{}.{}", tbl.schema, tbl.name), current);
+                    ident_current.insert(tbl.name.clone(), current);
                 }
             }
         }
@@ -3557,8 +3554,7 @@ fn eval_function_expr(
                 };
                 let v = match upper.as_str() {
                     "IDENT_SEED" => c.identity_seed,
-                    "IDENT_CURRENT" if c.identity_has_generated => c.identity_current,
-                    "IDENT_CURRENT" => c.identity_seed,
+                    "IDENT_CURRENT" => crate::identity_state(&cat, session, t).filter(|(_, generated)| *generated).map_or(c.identity_seed, |(current, _)| current),
                     _ => c.identity_increment,
                 };
                 return Ok(SqlValue::Decimal { value: v as i128, scale: 0 });

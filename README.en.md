@@ -17,7 +17,8 @@ The linked documents (changelog, compatibility matrix, operations guide) are in 
 ## Table of contents
 
 - [Current status](#current-status)
-- [What's new in 0.2.6](#whats-new-in-026)
+- [What's new in 0.2.7](#whats-new-in-027)
+- [What changed from 0.2.5 to 0.2.6](#what-changed-from-025-to-026)
 - [What changed from 0.2.4 to 0.2.5](#what-changed-from-024-to-025)
 - [What changed from 0.2.3 to 0.2.4](#what-changed-from-023-to-024)
 - [What changed from 0.2.2 to 0.2.3](#what-changed-from-022-to-023)
@@ -49,8 +50,11 @@ The linked documents (changelog, compatibility matrix, operations guide) are in 
 
 | | |
 | :--- | :--- |
-| **Version** | [`v0.2.6`](https://github.com/cas1260/casSQL/releases/tag/v0.2.6), 2026-12-29. Previous: [`v0.2.5`](https://github.com/cas1260/casSQL/releases/tag/v0.2.5). |
-| **New in `0.2.6`** | More queries, user database features and table options in the Raft cluster. Always On dashboard in casStudio, resumable initial copies and conversion of an existing server. See [what's new](#whats-new-in-026) and the [CHANGELOG](CHANGELOG.md#026---2026-12-29) (in Portuguese). |
+| **Version** | [`v0.2.7`](https://github.com/cas1260/casSQL/releases/tag/v0.2.7), 2026-12-31, for Windows, Linux and macOS. Previous: [`v0.2.6`](https://github.com/cas1260/casSQL/releases/tag/v0.2.6). |
+| **New in `0.2.7`** | Procedures, triggers and batches with several writes in the Raft cluster, and an availability group with a listener and manual failover. See [what's new](#whats-new-in-027) and the [CHANGELOG](CHANGELOG.md#027---2026-12-31) (in Portuguese). |
+| **`0.2.7` tests** | Windows: 1,485 Rust tests passed, 0 failures and 72 ignored. Ubuntu 24.04: 1,433 passed, 0 failures and 67 ignored. macOS 27.3.1 (Apple Silicon): 1,433 passed, 0 failures and 69 ignored. Clippy with no errors on all three. On Windows, the C#, mTLS, node replacement and shard tests passed separately. Three-node cluster on a single computer, with crashes, network cuts (Linux) and JDBC 13.6.3. Measured on 2026-12-30 and 2026-12-31. |
+| **Not tested in `0.2.7`** | A cluster on three separate computers, physical power cut, the macOS graphical installers and service, macOS on an Intel Mac, the service on a Linux system with systemd, and the SSMS graphical interface. |
+| **New in `0.2.6`** | More queries, user database features and table options in the Raft cluster. Always On dashboard in casStudio, resumable initial copies and conversion of an existing server. See [what changed](#what-changed-from-025-to-026) and the [CHANGELOG](CHANGELOG.md#026---2026-12-29) (in Portuguese). |
 | **New in `0.2.4`** | Service Broker, CLR (C#) and Ledger (blockchain), and fixes to temporary tables, computed columns, conversions and permissions. See what changed, what to check before upgrading and the limits in the [`CHANGELOG.md`](CHANGELOG.md#024---2026-12-28) (in Portuguese). |
 | **New in `0.2.3`** | Bug-fix release: `MERGE` and constraints, locks and unique indexes, TDS and pool reset, interrupted DDL, permissions and the RPM package. See [what changed and the limits](#what-changed-from-022-to-023). |
 | **`0.2.3` tests** | Windows: 1,091 Rust tests passed, 0 failures and 16 ignored. Ubuntu 24.04: 1,041 passed, 0 failures and 14 ignored. macOS 27.3.1 (M1 Pro): 1,041 passed, 0 failures and 14 ignored, on 2026-12-27. 313 interface tests; the three cluster tests that require OpenSSL passed separately; Clippy with no errors on both; 400 random crash scenarios on Ubuntu; SqlClient 8.0.0, ODBC 17 and 18, JDBC 13.6.3 and SMO 181.48.0 on Windows; data folders and backups from `0.2.0`, `0.2.1` and `0.2.2` checked with `DBCC CHECKDB`. Measured on 2026-12-27. |
@@ -73,7 +77,18 @@ The linked documents (changelog, compatibility matrix, operations guide) are in 
 
 ---
 
-## What's new in 0.2.6
+## What's new in 0.2.7
+
+- **Extended T-SQL in the [experimental Raft cluster](#experimental-raft-cluster):** procedures, views, functions, triggers, `MERGE`, `OUTPUT`, temporary tables and batches with several writes. JDBC `setAutoCommit(false)` works.
+- **Availability group:** creation, joining, manual failover, listener and read-only routing, through T-SQL or the casStudio dashboard.
+- **Cluster maintenance:** certificate change for a replaced node without changing its ID, automatic removal of old engine copies, and stopping all nodes with a single request.
+- **Fixes outside the cluster:** output parameters in JDBC and `sp_executesql`, a password that appeared in `sys.dm_exec_query_stats`, and Ledger verification with overlapping transactions.
+
+**Before upgrading:** in a cluster coming from 0.2.6, the new features require `EXEC cassql_enable_raft_v4`, with every node on 0.2.7. After that, going back requires the backup.
+
+The full list and the limits are in [`CHANGELOG.md`](CHANGELOG.md#027---2026-12-31) (in Portuguese).
+
+## What changed from 0.2.5 to 0.2.6
 
 - The [experimental Raft cluster](#experimental-raft-cluster) supports more queries, direct connections to user databases, and keys, constraints and indexes on `dbo` tables.
 - casStudio has an Always On dashboard. The initial copy can exceed 1 GiB and resume after an interruption. An existing casSQL server can join a cluster without changing the source folder.
@@ -327,7 +342,7 @@ Summary of the changes in `0.2.0` relative to `v0.1.1`. For specific cases and d
 
 ![Conceptual diagram: TDS applications access a casSQL gateway connected to three nodes; the Raft layer coordinates replication and consensus.](docs/cluster-raft-arquitetura.svg)
 
-*Reproduction of the conceptual diagram. In experimental mode, the gateway forwards connections through the `rw` and `ro` ports; it does not inspect or route individual queries. The nodes are replicas. The "Shard / Réplica" label illustrates the design, since sharding was not implemented. The clients at the top are examples from the TDS ecosystem, not a list of clients certified for the cluster.*
+*Reproduction of the conceptual diagram. In experimental mode, the gateway forwards connections through the `rw` and `ro` ports; it does not inspect or route individual queries. The nodes are replicas. The "Shard / Réplica" label illustrates the design; experimental sharding has its own configuration, described in the cluster section. The clients at the top are examples from the TDS ecosystem, not a list of clients certified for the cluster.*
 
 ---
 
@@ -357,14 +372,14 @@ Changes made on 2026-12-13 to the `0.2.0` code, plus the authentication and logi
 **1. Start the server** with Docker:
 
 ```bash
-docker run -d --name cassql --restart unless-stopped -p 127.0.0.1:1433:1433 -e CASSQL_SA_PASSWORD='MyStrongPassword!2026' -v cassql_data:/var/lib/cassql webfinan/cassql:0.2.6
+docker run -d --name cassql --restart unless-stopped -p 127.0.0.1:1433:1433 -e CASSQL_SA_PASSWORD='MyStrongPassword!2026' -v cassql_data:/var/lib/cassql webfinan/cassql:0.2.7
 ```
 
 Or with the [portable package](#downloads):
 
 ```bash
 # Linux
-tar -xzf cassql-0.2.6-amd64-linux.tar.gz && cd cassql-0.2.6-amd64
+tar -xzf cassql-0.2.7-amd64-linux.tar.gz && cd cassql-0.2.7-amd64
 export CASSQL_SA_PASSWORD='MyStrongPassword!2026'
 ./cassql --data-dir ./data --log-dir ./logs
 ```
@@ -427,39 +442,39 @@ The other 21 crates in `crates/` are the engine libraries. See the [Repository l
 
 ## Downloads
 
-Packages for **`0.2.6`** (release page: [`v0.2.6`](https://github.com/cas1260/casSQL/releases/tag/v0.2.6)):
+Packages for **`0.2.7`** (release page: [`v0.2.7`](https://github.com/cas1260/casSQL/releases/tag/v0.2.7)).
 
 | System | File | Contents |
 | :--- | :--- | :--- |
-| Windows x64 | [`casSQL-0.2.6-x86_64-setup.exe`](https://github.com/cas1260/casSQL/releases/download/v0.2.6/casSQL-0.2.6-x86_64-setup.exe) | Graphical installer: server, service and tools, with optional casStudio |
-| Windows x64 | [`casSQL-0.2.6-x86_64.zip`](https://github.com/cas1260/casSQL/releases/download/v0.2.6/casSQL-0.2.6-x86_64.zip) | Portable package, no installation (executables in `bin\`) |
-| macOS (Intel + Apple Silicon) | [`casSQL-0.2.6-universal.dmg`](https://github.com/cas1260/casSQL/releases/download/v0.2.6/casSQL-0.2.6-universal.dmg) | `casSQL Setup.app`, `cas Management Studio.app` and the binaries |
-| macOS (Intel + Apple Silicon) | [`casSQL-0.2.6-universal.pkg`](https://github.com/cas1260/casSQL/releases/download/v0.2.6/casSQL-0.2.6-universal.pkg) | Native Apple installer (installs to `/usr/local/bin`) |
-| Debian / Ubuntu | [`cassql_0.2.6_amd64.deb`](https://github.com/cas1260/casSQL/releases/download/v0.2.6/cassql_0.2.6_amd64.deb) | `.deb` package with a systemd unit and the `cassql` user |
-| Fedora / RHEL / openSUSE | [`cassql-0.2.6-1.x86_64.rpm`](https://github.com/cas1260/casSQL/releases/download/v0.2.6/cassql-0.2.6-1.x86_64.rpm) | `.rpm` package with a systemd unit and the `cassql` user |
-| Linux x86-64 (glibc 2.39 or newer) | [`cassql-0.2.6-amd64-linux.tar.gz`](https://github.com/cas1260/casSQL/releases/download/v0.2.6/cassql-0.2.6-amd64-linux.tar.gz) | Portable package (folder `cassql-0.2.6-amd64`) |
-| Windows x64 | [`casStudio-0.2.6-x86_64-setup.exe`](https://github.com/cas1260/casSQL/releases/download/v0.2.6/casStudio-0.2.6-x86_64-setup.exe) | casStudio only |
-| macOS (Intel + Apple Silicon) | [`casStudio-0.2.6-universal.dmg`](https://github.com/cas1260/casSQL/releases/download/v0.2.6/casStudio-0.2.6-universal.dmg) | casStudio only |
-| Debian / Ubuntu | [`casstudio_0.2.6_amd64.deb`](https://github.com/cas1260/casSQL/releases/download/v0.2.6/casstudio_0.2.6_amd64.deb) | casStudio only |
-| Fedora / RHEL / openSUSE | [`casstudio-0.2.6-1.x86_64.rpm`](https://github.com/cas1260/casSQL/releases/download/v0.2.6/casstudio-0.2.6-1.x86_64.rpm) | casStudio only |
+| Windows x64 | [`casSQL-0.2.7-x86_64-setup.exe`](https://github.com/cas1260/casSQL/releases/download/v0.2.7/casSQL-0.2.7-x86_64-setup.exe) | Graphical installer: server, service and tools, with optional casStudio |
+| Windows x64 | [`casSQL-0.2.7-x86_64.zip`](https://github.com/cas1260/casSQL/releases/download/v0.2.7/casSQL-0.2.7-x86_64.zip) | Portable package, no installation (executables in `bin\`) |
+| macOS (Intel + Apple Silicon) | [`casSQL-0.2.7-universal.dmg`](https://github.com/cas1260/casSQL/releases/download/v0.2.7/casSQL-0.2.7-universal.dmg) | `casSQL Setup.app`, `cas Management Studio.app` and the binaries |
+| macOS (Intel + Apple Silicon) | [`casSQL-0.2.7-universal.pkg`](https://github.com/cas1260/casSQL/releases/download/v0.2.7/casSQL-0.2.7-universal.pkg) | Native Apple installer (installs to `/usr/local/bin`) |
+| Debian / Ubuntu | [`cassql_0.2.7_amd64.deb`](https://github.com/cas1260/casSQL/releases/download/v0.2.7/cassql_0.2.7_amd64.deb) | `.deb` package with a systemd unit and the `cassql` user |
+| Fedora / RHEL / openSUSE | [`cassql-0.2.7-1.x86_64.rpm`](https://github.com/cas1260/casSQL/releases/download/v0.2.7/cassql-0.2.7-1.x86_64.rpm) | `.rpm` package with a systemd unit and the `cassql` user |
+| Linux x86-64 (glibc 2.39 or newer) | [`cassql-0.2.7-amd64-linux.tar.gz`](https://github.com/cas1260/casSQL/releases/download/v0.2.7/cassql-0.2.7-amd64-linux.tar.gz) | Portable package (folder `cassql-0.2.7-amd64`) |
+| Windows x64 | [`casStudio-0.2.7-x86_64-setup.exe`](https://github.com/cas1260/casSQL/releases/download/v0.2.7/casStudio-0.2.7-x86_64-setup.exe) | casStudio only |
+| macOS (Intel + Apple Silicon) | [`casStudio-0.2.7-universal.dmg`](https://github.com/cas1260/casSQL/releases/download/v0.2.7/casStudio-0.2.7-universal.dmg) | casStudio only |
+| Debian / Ubuntu | [`casstudio_0.2.7_amd64.deb`](https://github.com/cas1260/casSQL/releases/download/v0.2.7/casstudio_0.2.7_amd64.deb) | casStudio only |
+| Fedora / RHEL / openSUSE | [`casstudio-0.2.7-1.x86_64.rpm`](https://github.com/cas1260/casSQL/releases/download/v0.2.7/casstudio-0.2.7-1.x86_64.rpm) | casStudio only |
 
-The `0.2.6` Linux binaries (`.deb`, `.rpm` and `.tar.gz`) require glibc 2.39 or newer, as in Ubuntu 24.04. The macOS packages are neither signed nor notarized (see [macOS](#macos)). The Microsoft Entra helper is not included in the packages (see [Microsoft Entra (experimental)](#microsoft-entra-experimental)).
+The `0.2.7` Linux binaries (`.deb`, `.rpm` and `.tar.gz`) require glibc 2.39 or newer, as in Ubuntu 24.04. The `0.2.7` macOS packages are neither signed nor notarized (see [macOS](#macos)). The Microsoft Entra helper is not included in the packages (see [Microsoft Entra (experimental)](#microsoft-entra-experimental)).
 
 Packages of earlier versions: [Releases](https://github.com/cas1260/casSQL/releases).
 
 The portable packages contain `cassql`, `cassql-cli`, `cassql-installer`, `casstudio`, `LICENSE`, `config.example.json` and the Portuguese README (as `README-casSQL.md`).
 
-**Checking integrity.** Every release has one `.sha256` per file and the combined [`SHA256SUMS.txt`](https://github.com/cas1260/casSQL/releases/download/v0.2.6/SHA256SUMS.txt):
+**Checking integrity.** Every release has one `.sha256` per file and the combined [`SHA256SUMS.txt`](https://github.com/cas1260/casSQL/releases/download/v0.2.7/SHA256SUMS.txt):
 
 ```bash
 sha256sum -c SHA256SUMS.txt --ignore-missing                # Linux
-shasum -a 256 -c casSQL-0.2.6-universal.dmg.sha256          # macOS
+shasum -a 256 -c casSQL-0.2.7-universal.dmg.sha256          # macOS
 ```
 
 ```powershell
 # Windows: compare with the contents of the .sha256 file
-(Get-FileHash .\casSQL-0.2.6-x86_64-setup.exe -Algorithm SHA256).Hash
-Get-Content .\casSQL-0.2.6-x86_64-setup.exe.sha256
+(Get-FileHash .\casSQL-0.2.7-x86_64-setup.exe -Algorithm SHA256).Hash
+Get-Content .\casSQL-0.2.7-x86_64-setup.exe.sha256
 ```
 
 ---
@@ -483,16 +498,16 @@ Default folder: `C:\Program Files\casSQL`. Uninstalling stops and removes the se
 Silent installation:
 
 ```bat
-casSQL-0.2.6-x86_64-setup.exe /VERYSILENT /SAPASSWORD="YourStrongPassword!2026"
-casSQL-0.2.6-x86_64-setup.exe /VERYSILENT /GENERATEPASSWORD
-casSQL-0.2.6-x86_64-setup.exe /VERYSILENT /SAPASSWORD="..." /PORT=1433 /LISTEN=127.0.0.1 ^
+casSQL-0.2.7-x86_64-setup.exe /VERYSILENT /SAPASSWORD="YourStrongPassword!2026"
+casSQL-0.2.7-x86_64-setup.exe /VERYSILENT /GENERATEPASSWORD
+casSQL-0.2.7-x86_64-setup.exe /VERYSILENT /SAPASSWORD="..." /PORT=1433 /LISTEN=127.0.0.1 ^
     /DATADIR="D:\casSQL\data" /LOGDIR="D:\casSQL\logs"
 
 rem Also accept "localhost" in the Windows drivers (only from 0.2.2; see "localhost on Windows"):
-casSQL-0.2.6-x86_64-setup.exe /VERYSILENT /SAPASSWORD="..." /MERGETASKS="localips"
+casSQL-0.2.7-x86_64-setup.exe /VERYSILENT /SAPASSWORD="..." /MERGETASKS="localips"
 
 rem Only casStudio and tools, without the service:
-casSQL-0.2.6-x86_64-setup.exe /VERYSILENT /TYPE=tools
+casSQL-0.2.7-x86_64-setup.exe /VERYSILENT /TYPE=tools
 ```
 
 With `/GENERATEPASSWORD` in silent mode, the generated password is stored in `<destination>\sa-password.txt`. **Save it and delete the file.**
@@ -508,7 +523,7 @@ In silent mode, `/LANG=english` or `/LANG=brazilianportuguese` sets the language
 **Option B, `.pkg`:**
 
 ```bash
-sudo installer -pkg casSQL-0.2.6-universal.pkg -target /
+sudo installer -pkg casSQL-0.2.7-universal.pkg -target /
 sudo cassql-installer install --generate-password --system-wide
 ```
 
@@ -520,9 +535,9 @@ The installer writes the launchd `plist` and prints the `launchctl` commands for
 
 ```bash
 # Debian / Ubuntu
-sudo apt install ./cassql_0.2.6_amd64.deb
+sudo apt install ./cassql_0.2.7_amd64.deb
 # Fedora / RHEL / openSUSE
-sudo dnf install ./cassql-0.2.6-1.x86_64.rpm
+sudo dnf install ./cassql-0.2.7-1.x86_64.rpm
 # If you have the 0.2.2 RPM, the command above fails; use the upgrade command in CHANGELOG.md.
 
 sudo cassql-installer install --generate-password   # or --sa-password '<password>'
@@ -583,7 +598,7 @@ docker compose logs -f cassql
 ```bash
 docker run -d --name cassql --restart unless-stopped \
   -p 127.0.0.1:1433:1433 -e CASSQL_SA_PASSWORD='YourOwnStrongPassword' \
-  -v cassql_data:/var/lib/cassql webfinan/cassql:0.2.6
+  -v cassql_data:/var/lib/cassql webfinan/cassql:0.2.7
 ```
 
 Connect to `127.0.0.1,1433` with the `sa` login. Without the password, the container refuses to start. The variable only counts the first time; after that, change it with `ALTER LOGIN sa WITH PASSWORD = '...'`.
@@ -592,7 +607,7 @@ Connect to `127.0.0.1,1433` with the `sa` login. Without the password, the conta
 
 | To | Command |
 | :--- | :--- |
-| Download the image | `docker pull webfinan/cassql:0.2.6` |
+| Download the image | `docker pull webfinan/cassql:0.2.7` |
 | Check that it is up and healthy | `docker ps --filter name=cassql` |
 | See the log | `docker logs --tail 50 cassql` |
 | Stop | `docker stop cassql` |
@@ -615,7 +630,7 @@ services:
 
 Then put `CASSQL_BIND=0.0.0.0` in `.env` and run `docker compose up -d`. Open the port in the firewall only for the addresses that need it: Docker publishes ports without going through the `ufw` rules.
 
-**Building the image from source:** `docker build -t webfinan/cassql:0.2.6 .`
+**Building the image from source:** `docker build -t webfinan/cassql:0.2.7 .`
 
 Installer details: [`install/README.md`](install/README.md). Full operations guide: [`docs/OPERACAO_E_RESTORE.md`](docs/OPERACAO_E_RESTORE.md).
 
@@ -720,7 +735,13 @@ To turn it off, remove the argument and restart. `cassql.log` says on which IP t
 
 The default is still `standalone`. For a new cluster, run `cassql --bootstrap-raft --config <file.json>` on each node the first time. Omit `--bootstrap-raft` on later starts. Use **new, empty and distinct** `data_dir` folders, a `log_dir` outside the data folder and the same casSQL version. On each node, set the same strong bootstrap password in `CASSQL_SA_PASSWORD` and the same random secret of at least 32 bytes through `cluster.secret_file` or `CASSQL_CLUSTER_SECRET`. Prefer a file protected by system permissions. The cluster rejects `--no-auth` and `--sa-password`. A majority of voting nodes must be online.
 
-**Before upgrading:** back up the data folders with the nodes stopped. Upgrade every node before using new commands. If a node is still on 0.2.5, commands that require the new format return 40510. After the first command that enables that format, going back to 0.2.5 requires the pre-upgrade backup. A converted node starts in the new format.
+**Before upgrading from 0.2.6:** back up the data folders with the nodes stopped. Upgrade every node. The cluster keeps accepting the 0.2.6 commands until you run this on the `rw` port, with `CONTROL SERVER` and outside a transaction:
+
+```sql
+EXEC cassql_enable_raft_v4;
+```
+
+The extended T-SQL described below is only available after that. Activation requires every node on 0.2.7, including macOS nodes. **From then on, going back to 0.2.6 requires restoring the backup of every node.** A cluster created or converted by 0.2.7 already starts this way.
 
 Example of the `cluster` block for node 1 in a local lab (`listen_addr: "127.0.0.1"`, `port: 17601`):
 
@@ -743,34 +764,61 @@ On the other nodes, adjust `node_id`, `raft_listen` and the local TDS port. Keep
 
 - **`rw`:** the gateway uses the known leader. A write is acknowledged after quorum confirmation and local application. Reconnect after a failover. Error 40511 means the outcome is unknown; check the state before sending again. Client cancellation does not cancel a proposal already sent.
 - **`ro`:** spreads new connections over followers, with fallback to the leader's read-only port. The connection stays read-only after promotion; writes return 3906.
-- **Reads on `rw` and `ro`:** queries run locally after quorum confirmation and local application, without writing the query to the Raft log. Without that confirmation, the server returns 976 and no data. Reads support joins, grouping, `TOP`, CTEs, window functions, system views, read-only batches and session `SET` options such as `SET NOCOUNT ON`. `NOLOCK`, `READUNCOMMITTED` and `READCOMMITTED` only see committed data from other sessions. A session in a transaction also sees its own changes. A query sent to a follower's `rw` port returns 976.
+- **Reads:** queries run locally after quorum confirmation and local application, without writing the query to the Raft log. Without that confirmation, the server returns 976 and no data. `NOLOCK`, `READUNCOMMITTED` and `READCOMMITTED` only see committed data from other sessions. A session in a transaction also sees its own changes. A query over two tables can reflect different commits. A query sent to a follower's `rw` port returns 976. The `ro` port accepts joins, grouping, `TOP`, CTEs, window functions, system views, read-only batches and session `SET` options.
 - **Optional TDS routing:** for clients that support `ENVCHANGE` type 20, configure `cluster.routing` with `rw_listen` and/or `ro_listen`, `ca_file` and `server_names` (`node ID` → `TLS name`). Use `--tls-cert` and `--tls-key`; the announced names must resolve to the IP of the direct endpoint and appear in the certificate. Reserve ports different from the TCP entry points and the direct endpoints. The client opens a second connection, with its own TLS and logon. `rw` points to the leader; `ro` prefers followers and, if needed, uses the leader's read-only port. For clients without support, use `gateway_rw_listen` or `gateway_ro_listen`. See the [verified modes](docs/MATRIZ_COMPATIBILIDADE.md#54-protocolo-ms-tds-7480-tls-e-drivers-externos).
-- **Experimental sharding:** `cluster.sharding` configures separate Raft groups, with internal mTLS communication and SQL entry at the coordinating leader. The supported slice uses an `INT` primary key, `SELECT` by equality and `INSERT ... VALUES` by key; `BEGIN`, `COMMIT` and `ROLLBACK` cover inserts in different groups, without exposing partial commits.
+- **Experimental sharding:** `cluster.sharding` configures separate Raft groups, with internal mTLS communication and SQL entry at the coordinating leader. The supported slice uses an `INT` primary key, `SELECT` by equality and `INSERT ... VALUES` by key; `BEGIN`, `COMMIT` and `ROLLBACK` cover inserts in different groups, without exposing partial commits. With sharding, the extended T-SQL and the availability group are not available.
 - **User databases:** connect directly to a database or use the login's default database. `USE`, `CREATE DATABASE`, `DROP DATABASE` and selected `ALTER DATABASE` options are supported: `ONLINE`, `OFFLINE`, `READ_ONLY`, `READ_WRITE`, `RECOVERY` and `COMPATIBILITY_LEVEL`. Database permissions are checked on every command, including on existing connections and prepared statements.
 - **Tables and indexes:** `dbo` tables support integers, `bit`, `char`, `varchar`, `nchar`, `nvarchar`, `decimal`, `numeric`, `money`, `smallmoney`, `real`, `float`, `binary`, `varbinary`, date and time types, and `uniqueidentifier`. Use `PRIMARY KEY`, `UNIQUE`, `FOREIGN KEY`, `CHECK`, `DEFAULT`, `IDENTITY` and `SCOPE_IDENTITY()`. The cluster accepts `CREATE TABLE`, `DROP TABLE`, selected column and constraint operations in `ALTER TABLE`, `CREATE INDEX` and `DROP INDEX`. Foreign keys require `NO ACTION`, different tables, and matching integer or `uniqueidentifier` types. Indexes support `INCLUDE` and `DESC`; filtered indexes and `ALTER INDEX` are unavailable.
-- **SQL limits:** 64 KiB of SQL text per ordinary command, 1 MiB per serialized row and 1,700 bytes per index key. `CREATE ASSEMBLY` and `ALTER ASSEMBLY` have a separate limit for carrying the binary. Writes with `SELECT`, joins, `OUTPUT` or `MERGE`, and batches with several writes, are not accepted. The cluster does not create user T-SQL procedures, views, triggers or functions. `CREATE AVAILABILITY GROUP` and manual failover are unavailable. If a command needs the new format and is refused, the message gives the known reason and says when it is safe to retry.
-- **Transactions:** `BEGIN`, `SAVE`, `ROLLBACK` (full or to a savepoint) and `COMMIT` through SQL Batch or the TDS Transaction Manager, under `READ COMMITTED`. Send in `ALL_HEADERS` the descriptor received in the begin `ENVCHANGE`; it is bound to the connection. The session sees its own changes; other sessions read the committed version. A write conflict returns 1222 without waiting. A transaction does not migrate between leaders: the new epoch undoes uncommitted work, and continuing in the wrong epoch fails with 40512. Transactional DDL, MARS and DTC are not available. In JDBC, `setAutoCommit(false)` turns on `IMPLICIT_TRANSACTIONS`, and writes return 40510; use `BEGIN TRANSACTION` and `COMMIT` in T-SQL. The `ro` port does not open transactions and returns 3906.
-- **Parameterized RPC and prepared statements:** `sp_executesql` (ID 10 or the name `sp_executesql` / `sys.sp_executesql`) accepts `SELECT`, `INSERT`, `UPDATE` and `DELETE` from the subset. The SQL (`@stmt` or `@statement`) and a non-empty declaration (`@params`) are the first two arguments, as non-null `nvarchar`. Up to 2,098 scalar arguments follow, positional ones before named ones. Values are bound by type, without interpolation; `NULL` needs a compatible type. `sp_prepare`, `sp_execute`, `sp_prepexec` and `sp_unprepare` are accepted, with up to **64 active handles per connection**. Only `@handle` can be an output in `sp_prepare`/`sp_prepexec`; TVPs and other output parameters are not supported. A reset invalidates all handles without reusing their IDs: `RESETCONNECTION` rolls back the transaction, while `RESETCONNECTIONSKIPTRAN` keeps the transaction and the descriptor valid. A missing or stale handle returns 8179. Tested through the gateways with SqlClient 8.0.0, ODBC 17 and 18 and JDBC 13.6.3, on Windows.
+- **T-SQL on the `rw` port:** the leader runs the command and sends the changed rows to the other nodes. Procedures, views, functions, triggers, `MERGE`, `OUTPUT`, writes with `SELECT` and joins, cursors, temporary tables, `TRY`/`CATCH` and batches with several writes are accepted. The body of a procedure, function or trigger runs only on the leader. A simple autocommit `INSERT` became about 2% slower than in `0.2.6` (three nodes on the same Windows PC, 2,000 writes per version).
+- **Still refused with 40510:**
+  - permanent `CREATE`, `ALTER` and `DROP` inside a transaction, trigger, procedure or `EXECUTE AS`, or with `IMPLICIT_TRANSACTIONS ON`;
+  - `SELECT INTO` a permanent table: use `CREATE TABLE` and `INSERT ... SELECT`, or a `#temporary` table;
+  - a computed column in a permanent table;
+  - a new `IDENTITY` column, or one with `DEFAULT NEWID()` that would fill existing rows, on a table that has data;
+  - `BACKUP`, `RESTORE`, `sp_rename`, extended properties, Query Store and most `DBCC` commands.
+- **Size limits:** up to 32 MiB of changes per transaction; split larger ones. A single `UPDATE` or `DELETE` outside a transaction can exceed that when its result does not depend on row order. The text of a definition is limited to 64 KiB, each serialized row to 1 MiB and each index key to 1,700 bytes. `CREATE ASSEMBLY` and `ALTER ASSEMBLY` have their own limit.
+- **Transactions:** `BEGIN`, `SAVE`, `ROLLBACK` (full or to a savepoint) and `COMMIT` through SQL Batch or the TDS Transaction Manager. Send in `ALL_HEADERS` the descriptor received in the begin `ENVCHANGE`; it is bound to the connection. A write conflict waits for the lock, following `SET LOCK_TIMEOUT`, and a deadlock returns 1205. A transaction does not migrate between leaders: the change undoes uncommitted work, and continuing fails with 40512. `SET IMPLICIT_TRANSACTIONS ON`, used by JDBC's `setAutoCommit(false)`, is accepted on the `rw` port. An `IDENTITY` or sequence value read before `COMMIT` can be reused after a leader change; the value of a committed row cannot. MARS and DTC are not available. The `ro` port does not open transactions and returns 3906.
+- **Parameterized RPC and prepared statements:** on the `rw` port, call procedures by name, with output parameters, and use `sp_executesql` and prepared statements under the same rules as the ordinary server. **The rest of this item applies to the `ro` port.** `sp_executesql` (ID 10 or the name `sp_executesql` / `sys.sp_executesql`) accepts queries from the subset. The SQL (`@stmt` or `@statement`) and a non-empty declaration (`@params`) are the first two arguments, as non-null `nvarchar`. Up to 2,098 scalar arguments follow, positional ones before named ones. Values are bound by type, without interpolation; `NULL` needs a compatible type. `sp_prepare`, `sp_execute`, `sp_prepexec` and `sp_unprepare` are accepted, with up to **64 active handles per connection**. Only `@handle` can be an output in `sp_prepare`/`sp_prepexec`; TVPs and other output parameters are not supported. On both ports, a reset invalidates all handles without reusing their IDs: `RESETCONNECTION` rolls back the transaction, while `RESETCONNECTIONSKIPTRAN` keeps the transaction and the descriptor valid. A missing or stale handle returns 8179.
   - **Types:** `bit`, `tinyint`, `smallint`, `int` (`integer`), `bigint`, `uniqueidentifier`, `real` and `float`/`float(53)`; floating-point values must be finite. `decimal` (`dec`) and `numeric` accept precision 1–38 and scale 0–precision (defaults 18 and 0), with the same scale on the wire and in the declaration; the value must fit both precisions. `datetime2` and `datetimeoffset` accept scale 0–7 (default 7), equal on the wire and in the declaration, and dates from 0001 to 9999. For `datetimeoffset`, the offset must be in whole minutes up to ±14h, with both UTC and local time inside the range.
   - **Text:** `varchar(1–8000|max)` and `nvarchar(1–4000|max)` require an explicit size; the value must fit the limits of both the wire and the declaration. `varchar` uses CP1252 and only accepts the collation bytes `09 04 D0 00 34` in TDS. `nvarchar` requires valid UTF-16LE, measures size in UTF-16 units and does not restrict the collation bytes.
-  - **Limits and responses:** the listener closes the connection if reassembling an authenticated message exceeds **132 KiB in total**, including headers and arguments, before RPC processing and without SQL error 40510. Within that ceiling, `ALL_HEADERS` is limited to 4 KiB, and the SQL and `@params` are each limited to 64 KiB decoded. RPC outside the contract returns 40510; `INSERT` on `ro` returns 3906. Error 976 means the node refused before appending the proposal; 40511 means an undetermined result and does not authorize automatic resending.
+  - **Limits and responses:** on the `ro` port, the listener closes the connection if reassembling an authenticated message exceeds **132 KiB in total**, including headers and arguments, before RPC processing and without SQL error 40510. Within that ceiling, `ALL_HEADERS` is limited to 4 KiB, and the SQL and `@params` are each limited to 64 KiB decoded. RPC outside the contract returns 40510; `INSERT` on `ro` returns 3906. Error 976 means the node refused before appending the proposal; 40511 means an undetermined result and does not authorize automatic resending.
   - **Completion tokens:** on success, when there is a result or a row count, `DONEINPROC` reports the count with `DONE_MORE | DONE_COUNT`. Then come `RETURNSTATUS = 0`, the output handle when applicable and the final `DONEPROC`. Errors return `ERROR` and `DONEPROC` with `DONE_ERROR`, without `RETURNSTATUS`; when the RPC has already passed decoding, there is also a `DONEINPROC` with `DONE_MORE | DONE_ERROR`. During an active transaction, the `DONE` tokens carry `DONE_INXACT`.
 - **Replicated security:** supported changes to SQL logins, users and roles, plus `GRANT`, `DENY` and `REVOKE`, run in SQL Batch outside an explicit transaction. New commands with `WITH GRANT OPTION` or `REVOKE ... CASCADE` are refused with 40510. LOGIN7 accepts SQL logins authorized for the requested database, without a password change at logon, an active lockout or expiration policy, or an external provider. A denied `CONNECT` also applies to connections that rely on `guest`. DDL credentials travel in the encrypted Raft log and stay out of SQL diagnostics.
-- **Raft Agent:** use `EXEC msdb.dbo.sp_*` with named arguments to create/alter jobs, steps and UTC schedules, start them and query history. Requires `sysadmin`; each step revalidates the owner by principal name and ID. `sp_start_job` confirms that the start was recorded; query `sp_help_jobhistory` to know whether it finished. Steps are only autocommit `SELECT`, `INSERT`, `UPDATE` and `DELETE` from the subset in `master`, without retry or other subsystems. Use `@on_success_action = 3` to go to the next step. Only the leader schedules; confirmed progress is kept in `msdb_agent.json`, so the new leader does not repeat a confirmed step.
-- **Always On dashboard:** in casStudio, connect through the gateway with `VIEW SERVER STATE` and open the dashboard in Object Explorer. The `sys.availability_*` and `sys.dm_hadr_*` views show nodes, the leader and known lag. If the cluster reports that a node returned empty with the same ID, follow [Replacing a lost node](#replacing-a-lost-node). Do not restart a voter with an empty folder and its old ID.
+- **Raft Agent:** use `EXEC msdb.dbo.sp_*` with named arguments to create/alter jobs, steps and UTC schedules, start them and query history. Requires `sysadmin`; each step revalidates the owner by principal name and ID. `sp_start_job` confirms that the start was recorded; query `sp_help_jobhistory` to know whether it finished. Each step is a single `SELECT`, `INSERT`, `UPDATE` or `DELETE` from the subset in `master`, without `EXEC`, retry or other subsystems. The step does not write to a table with a trigger or Ledger, and does not use `#temporary` tables (40510). `sp_add_jobserver` also returns 40510: remove that line from scripts generated by SSMS, because the job runs without it. With the extended T-SQL enabled, the write and the job progress are committed together, and the step fails if it waits for a lock for more than 5 seconds. Use `@on_success_action = 3` to go to the next step. Only the leader schedules; confirmed progress is kept in `msdb_agent.json`, so the new leader does not repeat a confirmed step.
+- **Always On dashboard:** in casStudio, connect with `VIEW SERVER STATE` and open the dashboard in Object Explorer. The `sys.availability_*` and `sys.dm_hadr_*` views show nodes, the leader and known lag. The dashboard also creates and drops the [availability group](#availability-group), joins nodes and fails over; these actions require `CONTROL SERVER`. If the cluster reports that a node returned empty with the same ID, follow [Replacing a lost node](#replacing-a-lost-node). Do not restart a voter with an empty folder and its old ID.
 - **Snapshots and compaction:** each node without sharding creates its first recovery snapshot shortly after joining. Until it is saved, a crash can prevent that node from reopening. Capture is deferred while transactions are open and requires free space of about twice the data size. After the first snapshot, the policy tries to capture after 1,024 entries since the last snapshot and reacts to log growth. At 4 GiB of uncompacted log, new batches outside a transaction may be refused.
   - **Installation on a follower:** authenticated transfers support images larger than 1 GiB in 256 KiB blocks. An interrupted copy can resume for the same image and sender. The follower checks free space before receiving and verifies the full image with SHA-256 before installation. Older nodes can only receive images in a compatible format, up to 1 GiB and without resume support. After installation, reconnect and re-establish sessions, transactions and prepared statements.
-  - **Retention and auditing:** each node allows up to three `engine-<uuid>` directories, including the active generation and leftovers from attempts. The legacy root and the image being received do not count. Installing a snapshot uses one generation, and so does coming back from a crash with new writes. There is no automatic removal. With three, a running node refuses to install another snapshot and keeps the current engine; if it goes down after new writes, it does not start and reports `Limite de gerações SQL Raft atingido` ("SQL Raft generation limit reached"). The original audit trail is in `<data_dir>/security_audit.log`; the later ones, in `<data_dir>/engine-<uuid>/security_audit.log`.
-  - **Freeing generations:** with the node stopped, including after a crash.
-    1. Stop the node and confirm that the process has ended.
-    2. Copy the whole data folder somewhere else.
-    3. Open `engine-current.raft`, which is JSON text. The `generation` field gives the name of the active generation: `engine-<generation>`. If the file does not exist or does not point to an existing folder, do not move anything.
-    4. Move out of the data folder only the other `engine-<uuid>` folders. Do not touch the active one, `engine-current.raft`, `cluster-v1` or the `raft` folder.
-    5. Start the node and wait for it to catch up with the group.
-    6. Keep the folders you moved: each one has its own audit trail.
+  - **Automatic cleanup and auditing:** installing a snapshot, or coming back from a crash with new writes, creates another `engine-<uuid>` folder. The node removes the ones it no longer uses, with no limit on their number. It keeps the active folder, the one that serves as recovery proof and any folder with an unknown file, and logs the reason.
+    - The audit trail and security files of each removed folder are kept in `<data_dir>/retired-audit-<uuid>`. **These folders can contain password hashes:** restrict access and include them in your retention policy.
+    - The original audit trail is in `<data_dir>/security_audit.log`, and the active folder's in `<data_dir>/engine-<uuid>/security_audit.log`.
 - **Persistence and reopening:** the Raft log is encrypted. After a clean shutdown, the same member can reopen its directory with the same identity, initial addresses and Raft secret. The persisted password is kept; `CASSQL_SA_PASSWORD` is only needed at bootstrap. The shutdown seal requires a full read of the engine and Raft files at shutdown and at reopening. Opening invalidates the seal before starting. After a crash with the disk preserved, recovery requires a published local snapshot and a sound committed log; the node rebuilds the state in a separate generation and only opens TDS after the quorum barrier. An invalid marker, a gap in the suffix or a missing snapshot prevents this path. Versions without snapshot support do not reopen a node that has already published one. Do not remove the `cluster-v1` marker or open the cluster folder in standalone mode.
   - **Disk loss:** the optional replacement requires a new identity, per-node mutual TLS and quorum authorization. The candidate starts with `replacement_learner: true`, without `--bootstrap-raft`. It only serves TDS after applying the promotion and confirming quorum. If a response is pending, repeat the same request. See [Replacing a lost node](#replacing-a-lost-node).
-  - **Planned stop:** the node waits up to 10 seconds for transactions to drain, keeping replication active. If a refusable request expires, the node keeps serving. In the native Windows service, the SCM has already accepted the `STOP`; if the drain is not confirmed, the service ends with an error and without a seal. Before stopping a follower this way, stop new `BEGIN`s on the leader and finish the open transactions.
+  - **Planned stop:** the node waits up to 5 seconds for the transactions open on it and then rolls back the remaining ones; their sessions receive 40512. Draining takes up to 10 seconds, with replication active. You can request the shutdown of all nodes at the same time. The last one is normally left without a majority: if it has no pending transaction or write, it starts to stop within 5 to 10 seconds, without the clean-shutdown seal, and recovers when it is started again with a majority. If it does, the request is refused and the node stays up. In the native Windows service, the SCM has already accepted the `STOP`; in that last case, the service ends with an error. In a cluster still using the 0.2.6 format, the last node still refuses to stop without a majority; finish the open transactions on the leader before stopping a follower this way.
+
+#### Availability group
+
+The cluster already copies every database to every node and elects another leader by itself. The group adds names, a listener, read rules and manual failover. It requires the extended T-SQL to be enabled and `CONTROL SERVER`, and does not work with `cluster.sharding`. In casStudio, use the Always On dashboard; in T-SQL, on the primary:
+
+```sql
+CREATE AVAILABILITY GROUP sales WITH (CLUSTER_TYPE = EXTERNAL)
+FOR REPLICA ON
+  N'node1' WITH (ENDPOINT_URL = N'TCP://192.0.2.11:17600', AVAILABILITY_MODE = SYNCHRONOUS_COMMIT, FAILOVER_MODE = AUTOMATIC,
+    SECONDARY_ROLE (ALLOW_CONNECTIONS = READ_ONLY, READ_ONLY_ROUTING_URL = N'TCP://node1.example:1434'),
+    PRIMARY_ROLE (READ_ONLY_ROUTING_LIST = ((N'node2', N'node3'), N'node1'))),
+  N'node2' WITH (ENDPOINT_URL = N'TCP://192.0.2.12:17600', AVAILABILITY_MODE = SYNCHRONOUS_COMMIT, FAILOVER_MODE = AUTOMATIC,
+    SECONDARY_ROLE (ALLOW_CONNECTIONS = READ_ONLY, READ_ONLY_ROUTING_URL = N'TCP://node2.example:1434'),
+    PRIMARY_ROLE (READ_ONLY_ROUTING_LIST = ((N'node1', N'node3'), N'node2'))),
+  N'node3' WITH (ENDPOINT_URL = N'TCP://192.0.2.13:17600', AVAILABILITY_MODE = SYNCHRONOUS_COMMIT, FAILOVER_MODE = AUTOMATIC,
+    SECONDARY_ROLE (ALLOW_CONNECTIONS = READ_ONLY, READ_ONLY_ROUTING_URL = N'TCP://node3.example:1434'),
+    PRIMARY_ROLE (READ_ONLY_ROUTING_LIST = ((N'node1', N'node2'), N'node3')))
+LISTENER N'sales' (WITH IP ((N'192.0.2.20', N'255.255.255.0')), PORT = 1500);
+```
+
+- **One group per cluster**, with every voting node, at least three, and every user database. `ENDPOINT_URL` is the node's `raft_addr`. Only `SYNCHRONOUS_COMMIT` and `FAILOVER_MODE = AUTOMATIC` or `EXTERNAL` are valid.
+- **Joining:** connect to the `ro` port of each secondary, which is the TDS port plus one, and run `ALTER AVAILABILITY GROUP sales JOIN;`. The main port also accepts this command and the failover one, but it refuses queries with 976, so casStudio cannot connect through it. Do not use the listener: it leads to the primary. Without it, the node does not accept manual failover or join the read route. Automatic election does not depend on joining.
+- **Manual failover:** on the secondary that should take over, run `ALTER AVAILABILITY GROUP sales FAILOVER;`. The command waits for open transactions; if they do not finish, it returns 1222 and nothing changes. Error 41131 means the switch may have started without confirmation: check the dashboard before trying again. Canceling the command, or a client timeout, does not stop the switch, and the driver may discard the response: check the dashboard in that case too. Applications must reconnect. `FORCE_FAILOVER_ALLOW_DATA_LOSS` does not exist: the switch requires a majority of nodes.
+- **Listener:** each node opens the listener IPs that already belong to the machine and takes the connection to the primary. casSQL does not create an IP or DNS name; move the address with your network's own tool. Outside loopback, the nodes require TLS.
+- **Reads:** `ApplicationIntent=ReadOnly` follows the primary's list, for a user database named in a TLS connection. Without TLS there is no redirection: connect directly to the secondary's `ro` port. `READ_ONLY_ROUTING_URL` points to the node's `ro` port, which is the TDS port plus one. casSQL does not check this address, and the client sends its login there: verify it and require certificate validation on the client. A secondary with `ALLOW_CONNECTIONS = NO`, the default, refuses user databases with 976; with `READ_ONLY`, it refuses connections that do not declare the intent with 978. The primary only serves declared reads if it is on its own list and does not use `ALLOW_CONNECTIONS = READ_WRITE`; otherwise it returns 979. Changing these rules does not interrupt a running batch: they apply from the next one.
 
 #### Replacing a lost node
 
@@ -818,13 +866,39 @@ EXEC cassql_replace_raft_node {"request":"fdb05c9e-37cb-4ab8-bfa6-7fc1b2421d24",
 
 5. If the response is “Resultado pendente” (result pending), repeat the same request with the same UUID until you get “Substituição Raft confirmada.” (replacement confirmed). The new node becomes a voter and the dashboard warning goes away.
 
-**Limit:** the new node only recognizes nodes from the original list as leader. If the leader is a node that joined as a replacement, the request returns 40510.
+**If any current node joined as a replacement**, add the list of today's voters, with each one's Raft address, to the new node's `cluster` block. All of them must be in `replacement_transport.peers`:
+
+```json
+"replacement_voters": { "1": "192.0.2.11:17600", "2": "192.0.2.12:17600", "4": "192.0.2.14:17600" }
+```
+
+After the promotion, remove `replacement_voters`.
+
+**If there is an availability group**, add the new node with `ADD REPLICA`, remove the old one with `REMOVE REPLICA` and run `JOIN` on the new node. Until it is added, it refuses user databases with 976 while it is a secondary.
 
 **Certificate expiry.** An expired certificate blocks new connections between nodes. Act before it expires:
 
 - **Original nodes:** stop all nodes, replace their certificates and keys, issued by the same CA, update the list on every node and start them.
-- **A node that joined as a replacement:** do not change its certificate while keeping the same ID. The cluster stores that certificate's fingerprint, and the nodes will no longer open. Add a new ID and a new certificate to the list on every node, restarting one at a time and waiting for each to return. Then replace the node using the new ID. This also works if the certificate has already expired, as long as a majority is online.
-- **Do not remove from the list** the `.pem` certificate of a node that joined as a replacement, even if it is retired or expired. Without it, the nodes do not open.
+- **A node that joined as a replacement:** change the certificate without changing the ID, with every node on 0.2.7 and before it expires:
+  1. Issue the new certificate from the same CA, with the same name. Compute the numbers of the old and the new one:
+
+```powershell
+$cert = [Security.Cryptography.X509Certificates.X509Certificate2]::new((Resolve-Path .\node4.pem).Path)
+[Security.Cryptography.SHA256]::Create().ComputeHash($cert.RawData) -join ','
+```
+
+  2. On the `rw` port, with `CONTROL SERVER`, send the request as a single batch. Put the 32 numbers of the old certificate in `old_leaf`, those of the new one in `new_leaf`, and generate a UUID for `request`:
+
+```sql
+EXEC cassql_rotate_raft_leaf {"request":"0c6f0f0e-1f0b-4f0e-9d5a-6a3f4f4f2b10","node_id":4,"old_leaf":[...],"new_leaf":[...],"finalize":false}
+```
+
+  3. Stop that node, replace its certificate and key, also in the `peers` list, and start it.
+  4. Send the same request, with the same UUID and `"finalize":true`. The old certificate is no longer accepted.
+  5. Update the `peers` list on the other nodes, restarting one at a time.
+
+  After the first change, 0.2.6 no longer opens the folder. If the certificate expired before step 2 and the node became unreachable, replace it using a new ID.
+- **Certificate list:** keep the `.pem` of every active node. A retired node's certificate can leave the list once the replacement is confirmed.
 
 #### Bringing an existing casSQL server into a cluster
 
@@ -998,7 +1072,7 @@ Before registering the first Windows login, keep a copy of the data folder. Earl
 1. **Alpha / Beta stage:** it does not replace Microsoft SQL Server in critical production. Validate your workload and keep backups outside casSQL.
 2. **Scalability:** the indexes persisted in `indexes.json` operate in memory and the catalog uses a global `Mutex`. The focus today is light and medium workloads.
 3. **Microsoft SQL Server `.bak` (partial support, since `v0.1.1`):** only full backups, in one file, without compression or encryption; it imports tables, columns, rows and `IDENTITY`, and nothing else. Full list in [Bringing in a SQL Server database](#bringing-in-a-sql-server-database). `v0.1.0` has no support.
-4. **Not supported:** `CREATE AVAILABILITY GROUP`, manual failover, Replication, Mirroring, Log Shipping, Linked Servers, MSDTC, In-Memory OLTP, Columnstore, Full-Text Search, `GEOGRAPHY`/`GEOMETRY`, `HIERARCHYID`, MARS, Bulk Load (`0x07`), Windows authentication on Linux/macOS servers, Windows groups as logins, TDE, Always Encrypted, RLS and Dynamic Data Masking. For Always On monitoring, see the [experimental Raft cluster](#experimental-raft-cluster). SQL CLR, Service Broker and Ledger have been available since `0.2.4`, with the limits described in each guide.
+4. **Not supported:** Replication, Mirroring, Log Shipping, Linked Servers, MSDTC, In-Memory OLTP, Columnstore, Full-Text Search, `GEOGRAPHY`/`GEOMETRY`, `HIERARCHYID`, MARS, Bulk Load (`0x07`), Windows authentication on Linux/macOS servers, Windows groups as logins, TDE, Always Encrypted, RLS and Dynamic Data Masking. For Always On, see the [availability group](#availability-group) of the experimental Raft cluster. SQL CLR, Service Broker and Ledger have been available since `0.2.4`, with the limits described in each guide.
 5. **Windows authentication (`0.2.0`):** validated only with a local account (NTLM) and with casStudio. Domain Kerberos, with the SPN `MSSQLSvc/<FQDN>:<port>` registered, has not been certified yet.
    **Microsoft Entra (`0.2.0`):** experimental, tested only with a test OIDC issuer. See [Microsoft Entra (experimental)](#microsoft-entra-experimental).
    **SSMS 21/22 and ordinary logins (`0.2.0`):** only the SMO library 181.48.0 was tested; the graphical interface and a login without `sysadmin` on a copy of real data were not certified.
@@ -1073,7 +1147,7 @@ Found in the `0.2.0` tests and not fixed yet; almost all predate it (those that 
 - **`SELECT ... INTO`:** a computed column is created as `decimal(38, s)` (SQL Server creates the precision that the type rule computes: `decimal(23,2)` for `d * 1000` with `d` `decimal(18,2)`), and a result with no rows creates the column as `nvarchar(max)` (`SUM`/`MAX`/`MIN` over an empty set are also announced as `nvarchar`, and `ISNULL(aggregate, literal)` over an empty set comes out with the type of the literal, not of the aggregate: `ISNULL(SUM(d), 0)` announces `int` and `ISNULL(MAX(date), '1900-01-01')` announces `nvarchar`, where SQL Server announces `decimal(38,2)` and `date`; the value is correct); a later `INSERT` stores text and `ORDER BY` sorts as text (`1234567890120.00` before `2280.00`). On `v0.1.1` the computed column was created with the precision of the first row and the value was written cut.
 - **DDL and `SELECT ... INTO` inside a procedure use the permission of the procedure's owner:** a user with only `GRANT EXECUTE` on a `dbo` procedure creates tables through it (`CREATE TABLE`, `SELECT ... INTO`, also with `UNION`). SQL Server checks DDL with the caller's permission (ownership chaining does not apply to DDL) and raises error 262; outside the procedure the same user gets 262 here too. Do not give `EXECUTE` on a procedure that creates objects to someone who is not allowed to create them. Same on `v0.1.1`; the form with `UNION` is from this version (on `v0.1.1` it did not create the table, because of the `SELECT ... INTO ... UNION` defect fixed in this version).
 - **`ALTER DATABASE`, `RECONFIGURE` and `KILL` inside a procedure use the owner's permission:** a login with only `EXECUTE` on a `dbo` procedure that runs `ALTER DATABASE ... SET RECOVERY SIMPLE`, `RECONFIGURE` or `KILL` executes the command. Outside the procedure the same login gets 5011, 5812 and 6102, and SQL Server also checks the caller's permission inside it. Only give `EXECUTE` on a procedure that you accept running with the owner's permission. Same on `v0.1.1`, which did not check any of the three, not even outside the procedure.
-- **Limits of the 2026-12-12 fixes (before `0.2.0`):** `ALTER TABLE #t` does `ADD`/`DROP` of columns and constraints, but `ALTER COLUMN`, `CHECK/NOCHECK CONSTRAINT` and `REBUILD` on `#temp` still raise 208. A CTE as the target of `UPDATE`/`DELETE` works for a single-table CTE only; with a join, `TOP`, `DISTINCT` or `GROUP BY` it raises 4405, and the command's `WHERE` uses the names of the base table. In `UPDATE t SET @v = column = expression` the expression is computed twice, so `NEWID()` and `RAND()` give different values in the column and in the variable. Metadata visibility filters `sys.*`, `INFORMATION_SCHEMA`, `OBJECT_DEFINITION`, `sp_helptext`, `sys.dm_exec_*`, `sysprocesses` and `sp_who`, but `OBJECT_ID()`, `sp_help`, `sp_tables` and `sp_columns` still show the object, and the text of a trigger in `sys.sql_modules` follows the name of the trigger, not that of the table.
+- **Limits of the 2026-12-12 fixes (before `0.2.0`):** `ALTER TABLE #t` does `ADD`/`DROP` of columns and constraints, but `ALTER COLUMN`, `CHECK/NOCHECK CONSTRAINT` and `REBUILD` on `#temp` still raise 208. `DROP INDEX` on `#temp` raises 3701, and with `IF EXISTS` it reports success without removing the index; to change it, recreate the table. `CREATE` and `DROP PROCEDURE` of a `#procedure` are not undone by `ROLLBACK`. A CTE as the target of `UPDATE`/`DELETE` works for a single-table CTE only; with a join, `TOP`, `DISTINCT` or `GROUP BY` it raises 4405, and the command's `WHERE` uses the names of the base table. In `UPDATE t SET @v = column = expression` the expression is computed twice, so `NEWID()` and `RAND()` give different values in the column and in the variable. Metadata visibility filters `sys.*`, `INFORMATION_SCHEMA`, `OBJECT_DEFINITION`, `sp_helptext`, `sys.dm_exec_*`, `sysprocesses` and `sp_who`, but `OBJECT_ID()`, `sp_help`, `sp_tables` and `sp_columns` still show the object, and the text of a trigger in `sys.sql_modules` follows the name of the trigger, not that of the table.
 - **`DATEADD` with empty text or with only the time raises error 241** (`DATEADD(day, 1, '')` and `DATEADD(hour, 1, '10:00')`; SQL Server returns `1900-01-02` and `1900-01-01 11:00`), and the result of `DATEADD` on text, `datetime` and `smalldatetime` is announced as `datetime2` (SQL Server announces `datetime` or the input type; the value is correct). Same on `v0.1.1`.
 - **`CASE`, `IIF` and `COALESCE` with decimals whose digits add up to more than 38 raise error 8115** (`CASE ... THEN 12345678901234567890123456789.5 ELSE 0.123456789012 END`; SQL Server reduces the scale and returns `decimal(38,9)`). Same on `v0.1.1`.
 - **Conversion to text in a format different from SQL Server for some types:** `CAST(CAST(1.5 AS MONEY) AS VARCHAR)` gives `1.5000` (SQL Server: `1.50`), `CAST(1e10 AS VARCHAR)` gives `1e+10` (`1e+010`), `time` comes out without padding the fraction (`10:11:12.5`; SQL Server: `10:11:12.5000000`) and `datetimeoffset` comes out without the fraction. `CONCAT` and `||` inherit these differences. Same on `v0.1.1`.
@@ -1133,9 +1207,9 @@ Each script builds the four binaries, assembles the installation tree and writes
 
 | System | Command | Requirements | Output |
 | :--- | :--- | :--- | :--- |
-| Windows | `.\install\packaging\build-windows.ps1 -Version 0.2.6` | [Inno Setup 6](https://jrsoftware.org/isdl.php) (`winget install -e JRSoftware.InnoSetup`). Without it, it generates a simple self-extractor. | `.exe`, `.zip` |
-| Linux | `install/packaging/build-linux.sh --version 0.2.6 --arch amd64` | `dpkg-deb`; `rpmbuild` optional | `.deb`, `.rpm`, `.tar.gz` |
-| macOS | `install/packaging/build-macos.sh --version 0.2.6 --arch universal` | Xcode Command Line Tools (`hdiutil`, `pkgbuild`, `lipo`) | `.dmg`, `.pkg` |
+| Windows | `.\install\packaging\build-windows.ps1 -Version 0.2.7` | [Inno Setup 6](https://jrsoftware.org/isdl.php) (`winget install -e JRSoftware.InnoSetup`). Without it, it generates a simple self-extractor. | `.exe`, `.zip` |
+| Linux | `install/packaging/build-linux.sh --version 0.2.7 --arch amd64` | `dpkg-deb`; `rpmbuild` optional | `.deb`, `.rpm`, `.tar.gz` |
+| macOS | `install/packaging/build-macos.sh --version 0.2.7 --arch universal` | Xcode Command Line Tools (`hdiutil`, `pkgbuild`, `lipo`) | `.dmg`, `.pkg` |
 | `.dmg` outside macOS | `install/packaging/build-dmg.sh --payload <folder-with-darwin-binaries>` | `xorriso` | `.dmg` (unsigned) |
 
 Details, signing and notarization on macOS: [`install/packaging/README.md`](install/packaging/README.md).

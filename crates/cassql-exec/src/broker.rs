@@ -342,7 +342,9 @@ fn persist_broker(engine: &Engine, tid: TxnId, cat: &mut CatalogManager, db: &st
     Ok(())
 }
 
-fn execute_ddl(engine: &Engine, session: &mut SessionState, command: &BrokerStmt) -> CasResult<()> {
+type QueueAddress = (String, String, String);
+
+fn ddl_targets(engine: &Engine, session: &SessionState, command: &BrokerStmt) -> CasResult<(String, Option<QueueAddress>, Option<QueueAddress>)> {
     let address = ddl_queue(command).map(|name| queue_address(engine, session, name)).transpose()?;
     let db = address.as_ref().map(|(db, _, _)| db.clone()).unwrap_or_else(|| session.current_db.clone());
     let service_queue = match command {
@@ -355,6 +357,16 @@ fn execute_ddl(engine: &Engine, session: &mut SessionState, command: &BrokerStmt
         }
         _ => None,
     };
+    Ok((db, address, service_queue))
+}
+
+pub(super) fn authorize_ddl(engine: &Engine, session: &SessionState, command: &BrokerStmt) -> CasResult<()> {
+    let (db, address, service_queue) = ddl_targets(engine, session, command)?;
+    check_ddl_permission(engine, session, &db, command, address.as_ref(), service_queue.as_ref())
+}
+
+fn execute_ddl(engine: &Engine, session: &mut SessionState, command: &BrokerStmt) -> CasResult<()> {
+    let (db, address, service_queue) = ddl_targets(engine, session, command)?;
     check_ddl_permission(engine, session, &db, command, address.as_ref(), service_queue.as_ref())?;
     with_dml_txn(engine, session, |tid, session| {
         let mut names = vec![broker_ddl_name(&db)];
@@ -1057,7 +1069,10 @@ fn apply_service_queue_change(engine: &Engine, session: &SessionState, tid: TxnI
     }).collect();
     if destination.is_none() && !dropping && dropped.is_empty() { return Ok(()); }
 
-    let sides = endpoints(engine, session, &state.endpoints)?;
+    let mut sides = endpoints(engine, session, &state.endpoints)?;
+    // No V4 a ordem física muda de nó para nó, e os valores novos saem na ordem da visita. As entradas antigas mantêm a ordem que a
+    // 0.2.6 usa.
+    if cassql_core::det::is_raft_sql_v4_command() { sides.sort_unstable_by_key(|side| side.handle); }
     if let Some(destination) = destination {
         lock_queue(engine, session, tid, &source)?;
         lock_queue(engine, session, tid, &destination)?;
@@ -1137,10 +1152,11 @@ fn begin_dialog(engine: &Engine, session: &mut SessionState, command: &BrokerStm
     };
     let instance = broker_instance.as_ref().map(|value| eval(engine, session, value)).transpose()?;
     let current_database = instance.as_ref().is_some_and(|value| value.to_string_repr().eq_ignore_ascii_case("CURRENT DATABASE"));
-    if cassql_core::det::is_raft_sql_v2() && instance.is_some() && !current_database {
+    let cluster = cassql_core::det::is_raft_sql_v2() || crate::change_set::leader().is_some();
+    if cluster && instance.is_some() && !current_database {
         return Err(error(40510, "O Service Broker Raft só entrega dentro do próprio banco."));
     }
-    let local_only = current_database || cassql_core::det::is_raft_sql_v2();
+    let local_only = current_database || cluster;
     let remote_broker = match instance {
         None => None,
         Some(_) if local_only => None,
@@ -1743,6 +1759,20 @@ pub(super) fn rollback_receive_state(engine: &Engine, tid: TxnId, name: &str) {
     runtime.received.insert(tid, saved);
 }
 
+pub(super) fn take_received(engine: &Engine, tid: TxnId) -> Vec<String> {
+    let queues = engine.broker_runtime.lock().unwrap().received.remove(&tid).unwrap_or_default();
+    queues.into_iter().collect::<BTreeSet<_>>().into_iter().collect()
+}
+
+pub(super) fn count_receive(cat: &mut CatalogManager, key: &str, committed: bool) -> CasResult<()> {
+    let Some(mut table) = cat.find_table_by_storage_key(key).cloned() else { return Ok(()); };
+    let Some(queue) = table.queue.as_mut() else { return Ok(()); };
+    let count = (!committed && queue.poison_message_handling).then(|| queue.raft_rollbacks.unwrap_or(0).saturating_add(1));
+    if queue.raft_rollbacks == count { return Ok(()); }
+    queue.raft_rollbacks = count;
+    cat.replace_table(table)
+}
+
 pub(super) fn finish_transaction(engine: &Engine, cat: &mut CatalogManager, tid: TxnId, committed: bool) -> CasResult<()> {
     let mut runtime = engine.broker_runtime.lock().unwrap();
     let enqueued = runtime.enqueued.remove(&tid);
@@ -1755,15 +1785,13 @@ pub(super) fn finish_transaction(engine: &Engine, cat: &mut CatalogManager, tid:
         engine.broker_wake.send_modify(|count| *count = count.wrapping_add(1));
     }
     if let Some(queues) = runtime.received.remove(&tid) {
+        if let Some(leader) = crate::change_set::leader() {
+            if !committed { leader.poisoned(queues.into_iter().collect::<BTreeSet<_>>().into_iter().collect()); }
+            return Ok(());
+        }
         if cassql_core::det::is_active() {
             drop(runtime);
-            for key in queues.into_iter().collect::<BTreeSet<_>>() {
-                let Some(mut table) = cat.find_table_by_storage_key(&key).cloned() else { continue; };
-                let Some(queue) = table.queue.as_mut() else { continue; };
-                let count = (!committed && queue.poison_message_handling).then(|| queue.raft_rollbacks.unwrap_or(0).saturating_add(1));
-                if queue.raft_rollbacks != count { queue.raft_rollbacks = count; cat.replace_table(table)?; }
-            }
-            return Ok(());
+            return queues.into_iter().collect::<BTreeSet<_>>().iter().try_for_each(|key| count_receive(cat, key, committed));
         }
         for key in queues {
             if committed { runtime.poison.remove(&key); }
@@ -2947,7 +2975,7 @@ fn wait_for<T>(engine: &Engine, session: &mut SessionState, queue: &ReceiveQueue
             diagnostic = Some(guard);
         }
         let slice = Duration::from_millis(50);
-        std::thread::sleep(deadline.map_or(slice, |end| slice.min(end.saturating_duration_since(Instant::now()))));
+        crate::change_set::sleep(deadline.map_or(slice, |end| slice.min(end.saturating_duration_since(Instant::now()))));
     }
 }
 

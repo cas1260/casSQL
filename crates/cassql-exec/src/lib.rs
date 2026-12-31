@@ -1,5 +1,6 @@
 mod attach;
 pub mod broker;
+pub mod change_set;
 mod clr;
 pub mod ledger;
 pub mod eval;
@@ -516,6 +517,10 @@ pub struct ExecResult {
     pub return_status: Option<i32>,
     pub output_params: Vec<(String, SqlValue)>,
     pub output_types: HashMap<String, SqlType>,
+    /// Posição, entre os parâmetros da chamada, de cada item de `output_params`; `None` se a chamada não o passou. O TDS a devolve em
+    /// RETURNVALUE. Vazio nas procedures de sistema que não a informam.
+    #[serde(default)]
+    pub output_positions: Vec<Option<usize>>,
     pub db_changed_to: Option<String>,
     /// W4: ordem real dos eventos do lote (result sets, contagens de DML, erros não fatais).
     pub events: Vec<ExecEvent>,
@@ -621,6 +626,8 @@ pub fn classify_error(err: &CasError) -> (i32, u8, u8, String) {
         CasError::NotImplemented(msg) => (1000, 1, 16, msg.clone()),
         CasError::Storage(msg) => (824, 1, 16, msg.clone()),
         CasError::Serde(msg) => (50000, 1, 16, msg.clone()),
+        CasError::RaftV4TooLarge => (40510, 1, 16, err.to_string()),
+        CasError::RaftV4PolicyChanged => (40512, 1, 16, err.to_string()),
         CasError::Io(e) => (50000, 1, 16, e.to_string()),
     }
 }
@@ -669,6 +676,7 @@ pub(crate) fn absorb_partial(session: &mut SessionState, out: &mut ExecResult) {
 
 /// KILL ou `ROLLBACK IMMEDIATE` atingiu a sessão durante o lote: nada mais dela executa nem confirma.
 pub(crate) fn ensure_not_killed(engine: &Engine, session: &SessionState) -> CasResult<()> {
+    change_set::check_leader()?;
     // No Raft o registro de sessões é local e não pode influenciar a aplicação do log.
     if engine.diag.is_killed(session.session_id as i32) && !cassql_core::det::is_active() {
         return Err(CasError::Sql {
@@ -723,6 +731,7 @@ pub(crate) fn statement_error_continues(session: &SessionState, err: &CasError) 
         || (session.xact_abort && !raiserror)
         || session.batch_abort
         || aborts_batch(err)
+        || change_set::ends_batch(err)
     {
         return false;
     }
@@ -813,7 +822,8 @@ fn scan_checked(engine: &Engine, session: &SessionState, storage_key: &str, isol
     }
     if let Some(table) = cat.find_table_by_storage_key(storage_key) { check(table)?; }
     let rows = cat.storage_ref().scan_rows_with_ids(storage_key)?;
-    if isolation == IsolationLevel::ReadUncommitted && !replica_read(session) {
+    // No líder do cluster, a alteração alheia ainda não foi ao log e pode nunca existir.
+    if isolation == IsolationLevel::ReadUncommitted && !replica_read(session) && (session.sees_pending || change_set::leader().is_none()) {
         drop(cat);
         return Ok(rows.into_iter().map(|(_, r)| r).collect());
     }
@@ -888,6 +898,16 @@ fn scan_raft_committed(engine: &Engine, session: &SessionState, key: &str, check
             return Ok(confirmed_rows(rows, &before, key));
         }
     }
+}
+
+/// Linhas de uma tabela para contagem. No cluster, sem a alteração pendente de outra sessão; fora dele, o heap como está.
+pub(crate) fn countable_rows(engine: &Engine, session: &SessionState, cat: &CatalogManager, key: &str) -> CasResult<Vec<Vec<u8>>> {
+    if !cassql_core::det::is_local_query() && change_set::leader().is_none() { return cat.storage_ref().scan_rows(key); }
+    let rows = cat.storage_ref().scan_rows_with_ids(key)?;
+    let mut undo = Vec::new();
+    engine.txn.lock().unwrap().visit_other_table_undo(session.current_txn, &[key], |_, entry| undo.push(entry.clone()));
+    undo.reverse();
+    Ok(confirmed_rows(rows, &undo, key))
 }
 
 /// Tira de `rows` o que as transações abertas mudaram na tabela.
@@ -1092,6 +1112,9 @@ pub struct TempSessionState {
 /// Per-connection / per-session execution state enabling concurrent multi-session TDS execution.
 #[derive(Debug, Clone)]
 pub struct SessionState {
+    pub raft_identity_resets: RaftIdentityResets,
+    #[doc(hidden)]
+    pub raft_reset_savepoints: Vec<(String, RaftIdentityResets)>,
     #[doc(hidden)]
     pub query_store_observation: Option<query_store::Observation>,
     pub session_id: u16,
@@ -1102,9 +1125,17 @@ pub struct SessionState {
     pub host_name: String,
     pub app_name: String,
     pub isolation_level: IsolationLevel,
+    /// UPDATE e DELETE procurando as linhas em disputa, que precisam esperar: veem o pendente também no cluster.
+    pub sees_pending: bool,
     pub current_txn: Option<TxnId>,
+    /// Primeira transação que o pedido atual encerrou por COMMIT (`true`) ou ROLLBACK.
+    pub ended_txn: Option<(TxnId, bool)>,
     /// Índice confirmado do BEGIN Raft, usado como descritor da conexão TDS.
     pub cluster_txn_index: Option<u64>,
+    /// `ApplicationIntent=ReadOnly` no LOGIN7.
+    pub read_intent: bool,
+    /// Recusa do grupo de disponibilidade aos bancos de usuário neste nó. O servidor a calcula a cada pedido; o aplicador nunca a tem.
+    pub user_databases_refused: Option<(i32, String)>,
     pub trancount: usize,
     pub xact_abort: bool,
     pub nocount: bool,
@@ -1190,6 +1221,8 @@ pub struct SessionState {
 impl SessionState {
     pub fn new(session_id: u16) -> Self {
         Self {
+            raft_identity_resets: Default::default(),
+            raft_reset_savepoints: Vec::new(),
             session_id,
             cluster_principal_id: None,
             current_db: "master".to_string(),
@@ -1197,8 +1230,12 @@ impl SessionState {
             host_name: "localhost".to_string(),
             app_name: "casSQL".to_string(),
             isolation_level: IsolationLevel::ReadCommitted,
+            sees_pending: false,
             current_txn: None,
             cluster_txn_index: None,
+            ended_txn: None,
+            read_intent: false,
+            user_databases_refused: None,
             trancount: 0,
             xact_abort: false,
             nocount: false,
@@ -1255,6 +1292,8 @@ impl SessionState {
         }
     }
 }
+
+type RaftIdentityResets = BTreeMap<cassql_core::det::CounterKey, (i64, bool)>;
 
 impl Default for SessionState {
     fn default() -> Self {
@@ -1360,6 +1399,13 @@ impl SessionState {
             let transaction_level = tracked.then(|| self.temp_state.undo.len() - 1);
             self.temp_state.output_undo.push(Some(TempOutputUndo { key: key.to_owned(), object_id, len, appended, transaction_level }));
         }
+    }
+
+    /// A transação da sessão terminou sem confirmar.
+    fn undo_session_txn(&mut self) {
+        self.restore_temp_tables(0);
+        self.raft_identity_resets.clear();
+        self.raft_reset_savepoints.clear();
     }
 
     fn restore_temp_tables(&mut self, from: usize) {
@@ -1476,7 +1522,7 @@ impl SessionState {
                 self.batch_abort = true;
                 if let Some(tid) = self.current_txn.take() {
                     let _ = rollback_full_txn(engine, tid);
-                    self.restore_temp_tables(0);
+                    self.undo_session_txn();
                     self.trancount = 0;
                 }
             } else if !cassql_core::det::is_active() {
@@ -1868,7 +1914,7 @@ impl Engine {
     fn close_session_with(&self, session: &mut SessionState, after_rollback: impl FnOnce()) {
         if let Some(tid) = session.current_txn.take() {
             let _ = rollback_full_txn(self, tid);
-            session.restore_temp_tables(0);
+            session.undo_session_txn();
             session.trancount = 0;
         }
         self.clear_session_resources(session.session_id);
@@ -1878,7 +1924,7 @@ impl Engine {
         self.live_spids.lock().unwrap_or_else(|e| e.into_inner()).remove(&session.session_id);
     }
 
-    fn clear_session_resources(&self, spid: u16) {
+    pub fn clear_session_resources(&self, spid: u16) {
         self.txn.lock().unwrap().lock_manager().release_all(procedural::session_applock_owner(spid));
         self.auth.end_session(spid);
         sec::end_session(spid);
@@ -1966,7 +2012,7 @@ impl Engine {
         session.trancount = 0;
         if let Some(tid) = session.current_txn.take() {
             let result = rollback_full_txn(self, tid);
-            session.restore_temp_tables(0);
+            session.undo_session_txn();
             result?;
         }
         let out = match result {
@@ -1982,19 +2028,21 @@ impl Engine {
     }
 
     /// Erro que encerrou o lote ou o RPC com XACT_ABORT ON: a transação é desfeita. O RAISERROR não conta; o THROW, sim (`batch_abort`).
-    fn abort_txn_on_error(&self, session: &mut SessionState, err: &CasError) {
+    fn abort_txn_on_error(&self, session: &mut SessionState, err: &CasError) -> CasResult<()> {
         let raiserror = !session.batch_abort && matches!(err, CasError::Sql { number, .. } if *number >= 50000);
         if !cassql_core::det::is_active() && session.try_depth > 0 && (aborts_batch(err) || session.xact_abort) {
             if let Some(tid) = session.current_txn {
                 let _ = self.txn.lock().unwrap().mark_uncommittable(tid);
             }
         } else if aborts_batch(err) || session.xact_abort && !raiserror {
-            if let Some(tid) = session.current_txn.take() {
-                let _ = rollback_full_txn(self, tid);
-                session.restore_temp_tables(0);
+            if let Some(tid) = session.current_txn {
+                rollback_full_txn(self, tid)?;
+                session.current_txn = None;
+                session.undo_session_txn();
                 session.trancount = 0;
             }
         }
+        Ok(())
     }
 
     /// Thread-safe T-SQL batch execution inside a caller-owned `SessionState`.
@@ -2034,6 +2082,7 @@ impl Engine {
         });
 
         if session.batch_depth == 0 {
+            session.ended_txn = None;
             session.results = 0;
         }
         session.batch_depth += 1;
@@ -2080,7 +2129,7 @@ impl Engine {
             Err(err) => {
                 let err_num = classify_error(&err).0;
                 session.last_error = err_num;
-                self.abort_txn_on_error(session, &err);
+                self.abort_txn_on_error(session, &err)?;
                 self.diag.record_query_stat(monitored_sql, elapsed_us, 0, false);
                 Err(err)
             }
@@ -2162,6 +2211,7 @@ impl Engine {
         });
 
         if session.batch_depth == 0 {
+            session.ended_txn = None;
             session.results = 0;
         }
         session.batch_depth += 1;
@@ -2179,7 +2229,7 @@ impl Engine {
                 Ok(out)
             }
             Err(e) => {
-                self.abort_txn_on_error(session, &e);
+                self.abort_txn_on_error(session, &e)?;
                 self.diag.record_query_stat(proc_name, elapsed_us, 0, false);
                 Err(e)
             }
@@ -2871,6 +2921,8 @@ fn record_ddl_undo(engine: &Engine, cur: &str, stmt: &Statement, tid: TxnId) -> 
     let Some((targets, schemas)) = ddl_targets(cur, stmt) else { return Ok(()) };
     let cat = engine.catalog.lock().unwrap();
     let (snaps, rows) = ddl_capture_targets(&cat, &targets, schemas.then_some(cur), stmt)?;
+    // Só objetos da sessão (`#t`): ela mesma os devolve, e o catálogo não mudou.
+    if snaps.is_empty() && rows.is_empty() { return Ok(()); }
     if !cassql_core::det::is_active() && !matches!(stmt, Statement::DropTable { .. } | Statement::Query(_)) {
         let mut wal = engine.wal.lock().unwrap();
         for snap in &snaps {
@@ -4113,13 +4165,27 @@ fn transfer_schema(engine: &Engine, session: &SessionState, stmt: &Statement,
 // ============================================================================
 
 fn begin_session_txn(engine: &Engine, session: &SessionState, sql_transaction: bool) -> CasResult<TxnId> {
+    begin_sql_txn(engine, session, sql_transaction, false)
+}
+
+fn begin_sql_txn(engine: &Engine, session: &SessionState, sql_transaction: bool, raft_local: bool) -> CasResult<TxnId> {
     if cassql_core::det::is_local_query() { return Err(raft_read_mutation()); }
+    match change_set::leader() {
+        Some(leader) if sql_transaction => leader.begin(engine, &mut || open_txn(engine, session, true, true)),
+        leader => open_txn(engine, session, sql_transaction, raft_local || leader.is_some()),
+    }
+}
+
+fn open_txn(engine: &Engine, session: &SessionState, sql_transaction: bool, raft_local: bool) -> CasResult<TxnId> {
     let (isolation, xact_abort) = if sql_transaction {
         (session.isolation_level, session.xact_abort)
     } else {
         (IsolationLevel::ReadCommitted, false)
     };
     let txn = engine.txn.lock().unwrap();
+    if raft_local && !txn.local_id_available_for_raft() {
+        return Err(CasError::Storage("Faixa local de transações Raft esgotada; reabra o motor.".into()));
+    }
     let tid = txn.begin_with_options(isolation, xact_abort, session.deadlock_priority);
     txn.lock_manager().register_session(tid, session.session_id);
     if sql_transaction {
@@ -4163,8 +4229,16 @@ fn exec_commit_tran(
                 .into(),
         });
     };
-    session.trancount = commit_durable(engine, session, tid).map_err(deterministic_dml_error)?;
+    let committed = commit_sql(engine, session, tid);
+    if committed.as_ref().is_err_and(|error| change_set::leader().is_some()
+        && (change_set::undecided(error) || engine.txn.lock().unwrap().state(tid) != Some(cassql_txn::TxnState::Active))) {
+        session.undo_session_txn();
+        session.current_txn = None;
+        session.trancount = 0;
+    }
+    session.trancount = committed.map_err(deterministic_dml_error)?;
     if session.trancount == 0 {
+        session.ended_txn.get_or_insert((tid, true));
         session.current_txn = None;
         session.temp_state.undo.clear();
     }
@@ -4183,6 +4257,16 @@ fn set_wal_hook(storage: &mut cassql_storage::StorageManager, wal: &Arc<Mutex<Wa
 }
 
 const WAL_CHECKPOINT_BYTES: u64 = 32 * 1024 * 1024;
+
+/// COMMIT pedido pela sessão. No líder, o nível externo só termina quando o log confirma.
+fn commit_sql(engine: &Engine, session: &mut SessionState, tid: TxnId) -> CasResult<usize> {
+    let Some(leader) = change_set::leader() else { return commit_durable(engine, session, tid) };
+    if engine.txn.lock().unwrap().trancount(tid) > 1 { return commit_durable(engine, session, tid); }
+    leader.commit(engine, session, tid)?;
+    session.raft_identity_resets.clear();
+    session.raft_reset_savepoints.clear();
+    Ok(0)
+}
 
 fn commit_durable(engine: &Engine, session: &SessionState, tid: TxnId) -> CasResult<usize> {
     let mut cat = engine.catalog.lock().unwrap();
@@ -4312,6 +4396,9 @@ fn exec_save_tran(
             message: "Cannot issue SAVE TRANSACTION when there is no active transaction.".into(),
         });
     };
+    if cassql_core::det::captures_raft_v4_counters() {
+        session.raft_reset_savepoints.push((name.to_owned(), session.raft_identity_resets.clone()));
+    }
     engine
         .txn
         .lock()
@@ -4372,6 +4459,10 @@ fn exec_rollback_tran(
                 return Err(CasError::Sql { number: 3931, message: "The current transaction cannot be committed and cannot be rolled back to a savepoint. Roll back the entire transaction.".into() });
             }
             let entries = engine.txn.lock().unwrap().rollback_to(tid, &exact_name).map_err(deterministic_dml_error)?;
+            if let Some(index) = session.raft_reset_savepoints.iter().rposition(|(name, _)| name == &exact_name) {
+                session.raft_identity_resets.clone_from(&session.raft_reset_savepoints[index].1);
+                session.raft_reset_savepoints.truncate(index + 1);
+            }
             if let Some(index) = session.temp_state.undo.iter().rposition(|undo| undo.name.as_deref() == Some(&exact_name)) {
                 session.restore_temp_tables(index);
                 session.temp_state.undo.push(TempUndo { name: Some(exact_name.clone()), ..TempUndo::default() });
@@ -4398,7 +4489,8 @@ fn exec_rollback_tran(
     let done = rollback_full_txn(engine, tid);
     // A falha no log pode vir depois do aborto: a sessão acompanha o gerenciador.
     if done.is_ok() || engine.txn.lock().unwrap().state(tid) != Some(cassql_txn::TxnState::Active) {
-        session.restore_temp_tables(0);
+        session.ended_txn.get_or_insert((tid, false));
+        session.undo_session_txn();
         session.current_txn = None;
         session.trancount = 0;
     }
@@ -4814,6 +4906,7 @@ where
         let mark = engine.txn.lock().unwrap().undo_mark(tid);
         let since = Some(engine.wal.lock().unwrap().next_lsn());
         let savepoint = "\u{1}raft_statement";
+        let resets = session.raft_identity_resets.clone();
         if cassql_core::det::is_active() {
             engine.wal.lock().unwrap().append(tid.0, WalRecordType::Savepoint { name: savepoint.into() })?;
         }
@@ -4829,6 +4922,7 @@ where
                 if session.current_txn.is_none() {
                     return Err(trigger_ended_batch_abort(session, Some(e)));
                 }
+                session.raft_identity_resets = resets;
                 let mut cat = engine.catalog.lock().unwrap();
                 if let Err(wal_error) = engine.wal.lock().unwrap().ensure_writable() {
                     return Err(if cassql_core::det::is_active() && matches!(e, CasError::Io(_) | CasError::Storage(_)) {
@@ -4866,7 +4960,13 @@ where
         }
         match res {
             Ok(val) => {
-                if let Err(e) = commit_durable(engine, session, tid) {
+                if let Err(e) = commit_sql(engine, session, tid) {
+                    if change_set::leader().is_some() {
+                        session.undo_session_txn();
+                        let active = engine.txn.lock().unwrap().state(tid) == Some(cassql_txn::TxnState::Active);
+                        if active && !change_set::undecided(&e) { rollback_full_txn(engine, tid)?; }
+                        return Err(e);
+                    }
                     // O WAL pode ter confirmado antes de uma falha ao liberar reservas Raft.
                     if cassql_core::det::is_active()
                         && engine.txn.lock().unwrap().state(tid) == Some(cassql_txn::TxnState::Committed)
@@ -4876,10 +4976,10 @@ where
                     }
                     // Com o log falho não há como desfazer: vale o erro do COMMIT.
                     if engine.wal.lock().unwrap().ensure_writable().is_err() {
-                        session.restore_temp_tables(0);
+                        session.undo_session_txn();
                         return Err(deterministic_dml_error(e));
                     }
-                    session.restore_temp_tables(0);
+                    session.undo_session_txn();
                     rollback_full_txn(engine, tid)?;
                     return Err(deterministic_dml_error(e));
                 }
@@ -4887,7 +4987,7 @@ where
                 Ok(val)
             }
             Err(err) => {
-                session.restore_temp_tables(0);
+                session.undo_session_txn();
                 // WAL falho ou indeterminado: preservar a falha original e não publicar Abort.
                 if engine.wal.lock().unwrap().ensure_writable().is_err() {
                     return Err(err);
@@ -5228,6 +5328,15 @@ fn batch_insert_udt(engine: &Engine, session: &SessionState, meta: &TableMeta, n
     Ok(true)
 }
 
+/// Último IDENTITY da tabela e se já houve algum. No líder Raft conta também o que o log ainda não confirmou.
+pub(crate) fn identity_state(cat: &cassql_catalog::CatalogManager, session: &SessionState, table: &TableMeta) -> Option<(i64, bool)> {
+    let column = table.columns.iter().find(|column| column.is_identity)?;
+    let confirmed = (column.identity_current, column.identity_has_generated);
+    if !cassql_core::det::captures_raft_v4_counters() { return Some(confirmed); }
+    let Ok((key, _, _)) = cat.raft_identity_key(&table.database, &table.schema, &table.name) else { return Some(confirmed); };
+    Some(session.raft_identity_resets.get(&key).copied().or_else(|| cat.pending_raft_counter(key)).unwrap_or(confirmed))
+}
+
 fn build_row_for_insert(
     engine: &Engine,
     session: &mut SessionState,
@@ -5334,16 +5443,22 @@ fn build_row_for_insert(
                             session.temp_identity(meta, col, Some(n))?;
                         } else {
                             let mut cat = engine.catalog.lock().unwrap();
-                            let cur = cat
-                                .get_table_in_db(&meta.database, &meta.schema, &meta.name)
-                                .and_then(|t| t.columns.iter().find(|c| c.is_identity))
-                                .map(|c| (c.identity_has_generated, c.identity_current, c.identity_increment));
-                            if let Some((generated, current, inc)) = cur {
+                            let inc = col.identity_increment;
+                            let cur = cat.get_table_in_db(&meta.database, &meta.schema, &meta.name).and_then(|table| identity_state(&cat, session, table));
+                            if let Some((current, generated)) = cur {
                                 let beyond = !generated
                                     || (inc > 0 && n > current)
                                     || (inc < 0 && n < current);
                                 if beyond {
-                                    cat.reseed_identity(&meta.database, &meta.schema, &meta.name, n)?;
+                                    // Depois de TRUNCATE na mesma transação, é o reinício que vai ao log no COMMIT.
+                                    let reset = if session.raft_identity_resets.is_empty() { None } else {
+                                        let (key, _, _) = cat.raft_identity_key(&meta.database, &meta.schema, &meta.name)?;
+                                        session.raft_identity_resets.get_mut(&key)
+                                    };
+                                    match reset {
+                                        Some(state) => *state = (n, true),
+                                        None => cat.reseed_identity(&meta.database, &meta.schema, &meta.name, n)?,
+                                    }
                                 }
                             }
                         }
@@ -5358,11 +5473,18 @@ fn build_row_for_insert(
                     let next_id = if temporary {
                         session.temp_identity(meta, col, None)?
                     } else {
-                        engine.catalog.lock().unwrap().next_identity_in_db(
-                            &meta.database,
-                            &meta.schema,
-                            &meta.name,
-                        )?
+                        let mut cat = engine.catalog.lock().unwrap();
+                        let reset = if session.raft_identity_resets.is_empty() { None } else {
+                            let (key, seed, increment) = cat.raft_identity_key(&meta.database, &meta.schema, &meta.name)?;
+                            session.raft_identity_resets.get_mut(&key).map(|state| (state, seed, increment))
+                        };
+                        if let Some((state, seed, increment)) = reset {
+                            let value = if state.1 { state.0.checked_add(increment).ok_or_else(|| CasError::Sql {
+                                number: 8115, message: "Estouro na geração de IDENTITY após TRUNCATE.".into(),
+                            })? } else { seed };
+                            *state = (value, true);
+                            value
+                        } else { cat.next_identity_in_db(&meta.database, &meta.schema, &meta.name)? }
                     };
                     let id_val = SqlValue::I64(next_id);
                     session.last_identity = Some(id_val.clone());
@@ -6024,13 +6146,22 @@ fn insert_indexed_row(engine: &Engine, tid: TxnId, sk: &str, row: &mut Vec<SqlVa
     ledger::prepare_insert(engine, &cat, tid, sk, row)?;
     let row_bytes = encode_storage_row(&cat, sk, row)?;
     let v_before = cat.storage_ref().table_version(sk);
+    let rid = insert_physical_row(engine, &mut cat, tid, sk, row, row_bytes)?;
+    let v_after = cat.storage_ref().table_version(sk);
+    drop(cat);
+    // PERF: conjuntos de chaves PK/UNIQUE/FK seguem em dia sem reconstruir (a proxima linha do lote os usa).
+    perf_keys_after_insert(engine, sk, v_before, v_after, row, rid);
+    Ok(())
+}
+
+fn insert_physical_row(engine: &Engine, cat: &mut CatalogManager, tid: TxnId, sk: &str, row: &[SqlValue], row_bytes: Vec<u8>) -> CasResult<RowId> {
     let rid = cat.storage().insert_row_returning_id(sk, row_bytes.clone()).map_err(raft_user_dml_error)?;
     // Registre o undo antes dos índices, do lock da linha e do WAL, e antes de soltar o catálogo: sem ele a
     // linha pareceria confirmada às outras sessões.
     let undo = UndoEntry::Insert { table: sk.to_string(), page_id: rid.page_id, slot_id: rid.slot_id };
     let recorded = engine.txn.lock().unwrap().record_undo(tid, undo);
     recorded.or_else(|error| {
-        undo_insert_strict(&mut cat, sk, rid)?;
+        undo_insert_strict(cat, sk, rid)?;
         Err(deterministic_dml_error(error))
     })?;
     // Antes de tudo que possa falhar: o desfazer do comando também vai ao WAL e precisa do que desfaz.
@@ -6039,11 +6170,7 @@ fn insert_indexed_row(engine: &Engine, tid: TxnId, sk: &str, row: &mut Vec<SqlVa
     // RowId novo, que ninguém mais viu: a trava sai na hora, e antes de soltar o catálogo.
     let lm = engine.txn.lock().unwrap().lock_manager().clone();
     lm.acquire(tid, LockResource::Row(sk.to_string(), rid.page_id, rid.slot_id), LockMode::Exclusive, 0)?;
-    let v_after = cat.storage_ref().table_version(sk);
-    drop(cat);
-    // PERF: conjuntos de chaves PK/UNIQUE/FK seguem em dia sem reconstruir (a proxima linha do lote os usa).
-    perf_keys_after_insert(engine, sk, v_before, v_after, row, rid);
-    Ok(())
+    Ok(rid)
 }
 
 fn update_indexed_row(
@@ -6059,33 +6186,46 @@ fn update_indexed_row(
     ledger::preserve_version(engine, &mut cat, tid, sk, old_vals, Some(new_vals))?;
     let new_bytes = encode_storage_row(&cat, sk, new_vals)?;
     let v_before = cat.storage_ref().table_version(sk);
-    let new_rid = cat.storage().update_row(sk, rid, new_bytes.clone()).map_err(raft_user_dml_error)?;
+    let new_rid = update_physical_row(engine, &mut cat, tid, sk, rid, (old_vals, old_bytes), (new_vals, new_bytes))?;
+    let v_after = cat.storage_ref().table_version(sk);
+    drop(cat);
+    perf_keys_after_update(engine, sk, v_before, v_after, old_vals, new_vals, rid, new_rid);
+    Ok(())
+}
+
+fn update_physical_row(
+    engine: &Engine,
+    cat: &mut CatalogManager,
+    tid: TxnId,
+    table: &str,
+    rid: RowId,
+    (old_vals, old_bytes): (&[SqlValue], &[u8]),
+    (new_vals, new_bytes): (&[SqlValue], Vec<u8>),
+) -> CasResult<RowId> {
+    let new_rid = cat.storage().update_row(table, rid, new_bytes.clone()).map_err(raft_user_dml_error)?;
     cat.storage().keep_replaced_lobs(tid);
     // Registrar antes dos índices e do WAL: uma falha em qualquer um exige desfazer a linha.
     let txn = engine.txn.lock().unwrap();
     if new_rid != rid {
-        txn.remap_undo_rows(tid, sk, (rid.page_id, rid.slot_id), (new_rid.page_id, new_rid.slot_id));
+        txn.remap_undo_rows(tid, table, (rid.page_id, rid.slot_id), (new_rid.page_id, new_rid.slot_id));
     }
     txn.record_undo(tid, UndoEntry::Update {
-        table: sk.to_string(),
+        table: table.to_string(),
         page_id: new_rid.page_id,
         slot_id: new_rid.slot_id,
         old_row: old_bytes.to_vec(),
     }).map_err(deterministic_dml_error)?;
     // Como no INSERT: antes da trava e dos índices, que podem falhar.
-    engine.wal.lock().unwrap().append(tid.0, wal_update(sk, rid, new_rid, old_bytes.to_vec(), new_bytes))?;
+    engine.wal.lock().unwrap().append(tid.0, wal_update(table, rid, new_rid, old_bytes.to_vec(), new_bytes))?;
     if new_rid != rid {
         // Como no INSERT: o RowId novo nasce travado.
-        txn.lock_manager().acquire(tid, LockResource::Row(sk.to_string(), new_rid.page_id, new_rid.slot_id), LockMode::Exclusive, 0)?;
+        txn.lock_manager().acquire(tid, LockResource::Row(table.to_string(), new_rid.page_id, new_rid.slot_id), LockMode::Exclusive, 0)?;
     }
     drop(txn);
-    cat.storage().maintain_indexes_on_update(sk, (old_vals, rid), (new_vals, new_rid)).map_err(|error| {
+    cat.storage().maintain_indexes_on_update(table, (old_vals, rid), (new_vals, new_rid)).map_err(|error| {
         if matches!(error, CasError::Sql { number: 2601 | 2627, .. }) { error } else { deterministic_dml_error(error) }
     })?;
-    let v_after = cat.storage_ref().table_version(sk);
-    drop(cat);
-    perf_keys_after_update(engine, sk, v_before, v_after, old_vals, new_vals, rid, new_rid);
-    Ok(())
+    Ok(new_rid)
 }
 
 // O heap guarda linhas maiores que uma página como LOB; limite de admissão antes de gravar heap ou WAL.
@@ -6094,12 +6234,20 @@ const MAX_RAFT_KEY_BYTES: usize = 1700;
 
 fn encode_storage_row(cat: &CatalogManager, table: &str, values: &[SqlValue]) -> CasResult<Vec<u8>> {
     if !cassql_core::det::is_raft_sql_v3() { return Ok(serde_json::to_vec(values)?); }
+    encode_raft_row(&cat.storage_ref().list_table_indexes(table), values)
+}
+
+fn nonfinite_raft_row() -> CasError {
+    CasError::Sql { number: 8115, message: "O Raft não grava FLOAT ou REAL não finito.".into() }
+}
+
+fn encode_raft_row(indexes: &[StorageIndexMeta], values: &[SqlValue]) -> CasResult<Vec<u8>> {
     if values.iter().any(|value| match value {
         SqlValue::F32(value) => !value.is_finite(), SqlValue::F64(value) => !value.is_finite(), _ => false,
-    }) { return alter_error(8115, "O Raft não grava FLOAT ou REAL não finito.".into()); }
+    }) { return Err(nonfinite_raft_row()); }
     let row = serde_json::to_vec(values)?;
     if row.len() > MAX_RAFT_ROW_BYTES { return alter_error(1701, "Linha serializada excede 1 MiB no Raft.".into()); }
-    for index in cat.storage_ref().list_table_indexes(table) {
+    for index in indexes {
         check_raft_key_size(&index.column_indices, values)?;
     }
     Ok(row)
@@ -6702,6 +6850,12 @@ fn delete_row_and_entries(cat: &mut CatalogManager, table: &str, rid: RowId, val
 fn delete_indexed_row(engine: &Engine, tid: TxnId, table: &str, rid: RowId, before: Vec<u8>, values: &[SqlValue]) -> CasResult<()> {
     let mut cat = engine.catalog.lock().unwrap();
     ledger::preserve_version(engine, &mut cat, tid, table, values, None)?;
+    delete_physical_row(engine, &mut cat, tid, table, rid, (before, values))
+}
+
+fn delete_physical_row(engine: &Engine, cat: &mut CatalogManager, tid: TxnId, table: &str, rid: RowId,
+    (before, values): (Vec<u8>, &[SqlValue]),
+) -> CasResult<()> {
     if cassql_core::det::is_raft_sql_v2() {
         let mut wal = engine.wal.lock().unwrap();
         wal.append(tid.0, WalRecordType::Delete { table: table.to_owned(), page_id: rid.page_id, slot_id: rid.slot_id, before: before.clone() })?;
@@ -6713,7 +6867,7 @@ fn delete_indexed_row(engine: &Engine, tid: TxnId, table: &str, rid: RowId, befo
             table: table.to_owned(), page_id: rid.page_id, slot_id: rid.slot_id, old_row: before,
         }).map_err(deterministic_dml_error);
     }
-    if !delete_row_and_entries(&mut cat, table, rid, values)? {
+    if !delete_row_and_entries(cat, table, rid, values)? {
         return Err(CasError::NotFound(format!("row {rid:?}")));
     }
     cat.storage().keep_replaced_lobs(tid);
@@ -7198,7 +7352,9 @@ fn lock_matches(
         if !dirty.is_empty() && limit.is_none_or(|limit| matches.len() < limit) {
             let all: Vec<RowId> = dirty.iter().map(|(rid, _)| *rid).collect();
             session.isolation_level = IsolationLevel::ReadUncommitted;
+            let outer = std::mem::replace(&mut session.sees_pending, true);
             let seen = collect(session, dirty);
+            session.sees_pending = outer;
             session.isolation_level = level;
             match seen {
                 // Aqui sobram linhas da junção sem correspondente: só as em disputa foram entregues.
@@ -7959,11 +8115,15 @@ fn exec_truncate(
             let old_vals: Vec<SqlValue> = serde_json::from_slice(&old_bytes).unwrap_or_default();
             delete_indexed_row(engine, tid, &meta.storage_key, rid, old_bytes, &old_vals)?;
         }
+        if cassql_core::det::captures_raft_v4_counters() && meta.columns.iter().any(|column| column.is_identity) {
+            let (key, _, _) = engine.catalog.lock().unwrap().raft_identity_key(&db, &schema, &tbl_name)?;
+            sess.raft_identity_resets.insert(key, (0, false));
+        }
         Ok(())
     })?;
     // Reset IDENTITY column back to seed (next insert will generate seed!).
     // ponytail: dentro de BEGIN TRAN o contador nao e revertido por ROLLBACK, entao nao reiniciamos nesse caso.
-    if !in_explicit_txn && meta.columns.iter().any(|c| c.is_identity) {
+    if !in_explicit_txn && !cassql_core::det::captures_raft_v4_counters() && meta.columns.iter().any(|c| c.is_identity) {
         let mut cat = engine.catalog.lock().unwrap();
         cat.reset_identity(&db, &schema, &tbl_name)?;
     }
@@ -8352,7 +8512,11 @@ fn check_write_targets(engine: &Engine, session: &SessionState, stmt: &Statement
             }
         }
         check_write_target(engine, session, &table, event)?;
-        return into.map_or(Ok(()), |into| check_write_target(engine, session, &into, None));
+        change_set::check_table(engine, session, &table)?;
+        return into.map_or(Ok(()), |into| {
+            check_write_target(engine, session, &into, None)?;
+            change_set::check_table(engine, session, &into)
+        });
     }
     // Os demais mexem no próprio objeto do nome, inclusive quando ele é um sinônimo.
     let names: Vec<&ObjectName> = match stmt {
@@ -8437,6 +8601,14 @@ pub(crate) fn check_writable(engine: &Engine, session: &SessionState, database: 
     Ok(())
 }
 
+/// O papel do nó no grupo de disponibilidade vale para os bancos de usuário; os de sistema seguem abertos.
+pub(crate) fn check_group_access(session: &SessionState, database: &cassql_catalog::DatabaseMeta) -> CasResult<()> {
+    match &session.user_databases_refused {
+        Some((number, message)) if database.database_id > 4 => Err(CasError::Sql { number: *number, message: message.clone() }),
+        _ => Ok(()),
+    }
+}
+
 /// RT: porta unica de "o banco pode ser aberto por esta sessao?".
 /// `entering` = true para USE/login (valida SINGLE_USER/RESTRICTED_USER); false para uso corrente do banco
 /// (so estado). Estado vem do catalogo (`DatabaseState`, `user_access`).
@@ -8450,7 +8622,10 @@ pub(crate) fn check_database_open(
     let (name, state, user_access) = {
         let cat = engine.catalog.lock().unwrap();
         match cat.get_database(db) {
-            Some(d) => (d.name.clone(), d.state, d.user_access.clone()),
+            Some(d) => {
+                check_group_access(session, d)?;
+                (d.name.clone(), d.state, d.user_access.clone())
+            }
             None => return Ok(()), // inexistente: quem chama decide (911)
         }
     };
@@ -9656,7 +9831,7 @@ fn exec_create_table(
     for ty in cols.iter().filter_map(|col| col.clr_type.as_ref()) { clr::authorize_type_in(engine, session, &cat, ty)?; }
     validate_udt_keys(raw_name, &cols, &cons)?;
     validate_udt_fks(&cat, (&db, &schema, raw_name), &cols, &cons)?;
-    if cassql_core::det::is_raft_sql_v3() && options.is_some() {
+    if cassql_core::det::is_raft_sql_v3() && !cassql_core::det::is_raft_sql_v4_command() && options.is_some() {
         return alter_error(40510, "Use a definição própria de tabela Ledger neste banco Raft.".into());
     }
     if cassql_core::det::is_raft_sql_v3() {
@@ -10851,6 +11026,7 @@ fn apply_alter_steps(
             .map(|c| ColumnBinding { table_alias: Some(after.name.clone()), column_name: c.name.clone(), unicode: unicode_type(&c.type_name), exact: exact_type(&c.type_name), clr_type: c.clr_type.clone().map(Arc::new), })
             .collect();
         let mut next_id = Some(col.identity_seed);
+        let mut fill = None;
         for row in rows.iter_mut() {
             if adding {
                 row.push(SqlValue::Null);
@@ -10874,6 +11050,10 @@ fn apply_alter_steps(
             } else {
                 // Sem WITH VALUES, a coluna anulável começa em NULL mesmo com DEFAULT, como no SQL Server.
                 match col.default_expr.as_deref().filter(|_| !col.nullable || matches!(step, AlterStep::Add(_, true))) {
+                    Some(default) if cassql_core::det::is_raft_sql_v4_command() => {
+                        if fill.is_none() { fill = Some(eval_sql_scalar_expr(engine, session, default, &RowContext::empty())?); }
+                        fill.as_ref().unwrap().clone()
+                    }
                     Some(default) => eval_sql_scalar_expr(engine, session, default, &RowContext::empty())?,
                     None => SqlValue::Null,
                 }
@@ -11029,6 +11209,7 @@ fn exec_create_index(
             return alter_error(40517, "DROP_EXISTING não é suportado em índices de tabelas temporárias.".into());
         }
         let key = tbl_name.to_ascii_lowercase();
+        session.remember_temp_table(&key);
         let Some((tmeta, _)) = session.temp_tables.get_mut(&key) else {
             return Err(CasError::Sql {
                 number: 1088,

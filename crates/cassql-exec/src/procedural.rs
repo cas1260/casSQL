@@ -183,6 +183,13 @@ fn exec_statement_with_collation(
     let empty_ctes = CteMap::new();
 
     crate::ensure_not_canceled(session)?;
+    if matches!(stmt, Statement::AvailabilityGroup { .. }) {
+        return Err(CasError::Sql { number: 40510, message: "Comandos de grupo de disponibilidade exigem um cluster Raft e um lote só com o comando.".into() });
+    }
+    if let Some(done) = crate::change_set::define(engine, session, stmt, raw_sql)? {
+        merge_exec_result(out, done);
+        return Ok(FlowControl::Normal);
+    }
     match stmt {
         Statement::Label(l) => {
             // RT: marcador de linha emitido por `parse_batches_lined`/`parse_sql_lined`.
@@ -382,6 +389,7 @@ fn exec_statement_with_collation(
                 Ok(flow) => Ok(flow),
                 // Cancelamento do cliente: o CATCH não roda.
                 Err(err @ CasError::Sql { number: 3617, .. }) => Err(err),
+                Err(err) if crate::change_set::ends_batch(&err) => Err(err),
                 Err(err) => {
                     if !cassql_core::det::is_active() && (crate::aborts_batch(&err) || session.xact_abort) {
                         if let Some(tid) = session.current_txn {
@@ -1150,7 +1158,7 @@ fn exec_waitfor(engine: &Engine, session: &SessionState, kind: cassql_sql_parser
             });
         }
         let left = deadline.saturating_duration_since(std::time::Instant::now());
-        std::thread::sleep(left.min(std::time::Duration::from_millis(50)));
+        crate::change_set::sleep(left.min(std::time::Duration::from_millis(50)));
     }
     Ok(())
 }
@@ -1993,6 +2001,9 @@ fn exec_exec_stmt(
                     .get(&obj.name().to_ascii_lowercase())
                     .map(|p| p.params.iter().map(|x| x.name.to_ascii_lowercase()).collect())
                     .unwrap_or_default()
+            } else if obj.name().eq_ignore_ascii_case("sp_executesql") {
+                let declared = parse_param_decl_list(&dynamic_declarations(&params), engine, &session.current_db);
+                ["@stmt".into(), "@params".into()].into_iter().chain(declared.into_iter().map(|(name, _, _)| name.to_ascii_lowercase())).collect()
             } else {
                 let cat = engine.catalog.lock().unwrap();
                 let (db, schema, name) = resolve_object_with_synonym(&cat, &session.current_db, obj);
@@ -2049,6 +2060,7 @@ fn exec_exec_stmt(
     }
 }
 
+/// As saídas e o código de retorno ficam de fora: são só da chamada que os produziu, e não do módulo ou lote que a fez.
 pub(crate) fn merge_exec_result(dst: &mut ExecResult, src: ExecResult) {
     // RT: preserva a ordem real dos eventos (result sets, contagens, erros, mensagens).
     let mut src_sets: Vec<Option<ResultSet>> = src.result_sets.into_iter().map(Some).collect();
@@ -2067,13 +2079,8 @@ pub(crate) fn merge_exec_result(dst: &mut ExecResult, src: ExecResult) {
     }
     dst.rows_affected += src.rows_affected;
     dst.info_messages.extend(src.info_messages);
-    dst.output_params.extend(src.output_params);
-    dst.output_types.extend(src.output_types);
     if !src.message.is_empty() {
         dst.message = src.message;
-    }
-    if src.return_status.is_some() {
-        dst.return_status = src.return_status;
     }
     if src.db_changed_to.is_some() {
         dst.db_changed_to = src.db_changed_to;
@@ -2124,6 +2131,7 @@ fn call_procedure(
         .unwrap_or(&cleaned)
         .to_ascii_lowercase();
 
+    crate::change_set::check_procedure(engine, session, &cleaned, &short_lower)?;
     let udt_rpc = types.iter().any(|ty| matches!(ty, SqlType::ClrUdt(_)));
     if udt_rpc {
         match short_lower.as_str() {
@@ -2386,7 +2394,7 @@ fn call_procedure(
         }
         "sp_statistics" | "sp_statistics_100" => {
             let default_db = extract_proc_db_prefix(&cleaned, &session.current_db);
-            return exec_sp_statistics_100(engine, &default_db, params);
+            return exec_sp_statistics_100(engine, session, &default_db, params);
         }
         "sp_stored_procedures" => {
             let default_db = extract_proc_db_prefix(&cleaned, &session.current_db);
@@ -2884,7 +2892,8 @@ pub(crate) fn exec_user_procedure(
         session.set_scope_end(engine, set_scope, result.is_err());
         session.proc_stack.pop();
         session.proc_depth -= 1;
-        let out = result?;
+        let mut out = result?;
+        note_output_positions(&mut out, proc_meta, call_params);
         if session.trancount != started_trancount {
             session.partial_out = Some(out);
             return Err(CasError::Sql { number: 266, message: format!("Transaction count after EXECUTE indicates a mismatching number of BEGIN and COMMIT statements. Previous count = {started_trancount}, current count = {}.", session.trancount) });
@@ -2973,8 +2982,16 @@ pub(crate) fn exec_user_procedure(
         }
         out.output_params.push((pname, val));
     }
+    note_output_positions(&mut out, proc_meta, call_params);
 
     Ok(out)
+}
+
+fn note_output_positions(out: &mut ExecResult, meta: &ProcedureMeta, params: &[(Option<String>, SqlValue, bool)]) {
+    out.output_positions = out.output_params.iter().map(|(name, _)| {
+        let index = meta.params.iter().position(|param| param.name.eq_ignore_ascii_case(name))?;
+        argument_position(params, index, name)
+    }).collect();
 }
 
 // ============================================================================
@@ -3521,6 +3538,28 @@ fn check_rpc_udt(db: &str, wire: &cassql_types::ClrUdtType, declared: &cassql_ty
     Ok(())
 }
 
+/// As declarações de `sp_executesql`: o argumento `@params`, em qualquer posição, ou o segundo.
+fn dynamic_declarations(params: &[(Option<String>, SqlValue, bool)]) -> String {
+    params.iter().find(|(name, _, _)| name.as_deref().is_some_and(|name| name.eq_ignore_ascii_case("@params"))).or_else(|| params.get(1))
+        .map(|(_, value, _)| value.to_string_repr()).unwrap_or_default()
+}
+
+/// Posição, na chamada, do parâmetro declarado em `index`: o argumento com o nome dele ou o que veio sem nome no lugar dele.
+fn argument_position(params: &[(Option<String>, SqlValue, bool)], index: usize, name: &str) -> Option<usize> {
+    params.iter().position(|(given, _, _)| given.as_deref().is_some_and(|given| given.eq_ignore_ascii_case(name)))
+        .or_else(|| params.get(index).filter(|(given, _, _)| given.is_none()).map(|_| index))
+}
+
+/// O texto que `sp_executesql` executa: o argumento com o nome dele, em qualquer posição, ou o primeiro.
+pub fn dynamic_statement(params: &[(Option<String>, SqlValue, bool)]) -> Option<&SqlValue> {
+    params.iter().find(|(name, _, _)| name.as_deref().is_some_and(is_statement_argument)).or_else(|| params.first()).map(|(_, value, _)| value)
+}
+
+pub(crate) fn is_statement_argument(name: &str) -> bool {
+    let name = name.trim_start_matches('@');
+    name.eq_ignore_ascii_case("statement") || name.eq_ignore_ascii_case("stmt")
+}
+
 fn exec_sp_executesql_typed(engine: &Engine, session: &mut SessionState, params: &[(Option<String>, SqlValue, bool)], types: &[SqlType]) -> CasResult<ExecResult> {
     if params.is_empty() {
         return Err(CasError::Sql {
@@ -3528,27 +3567,9 @@ fn exec_sp_executesql_typed(engine: &Engine, session: &mut SessionState, params:
             message: "Procedure sp_executesql expects parameter '@statement'.".into(),
         });
     }
-    let stmt_sql = params
-        .iter()
-        .find(|(n, _, _)| {
-            n.as_deref()
-                .map(|s| s.eq_ignore_ascii_case("@statement") || s.eq_ignore_ascii_case("@stmt"))
-                .unwrap_or(false)
-        })
-        .or_else(|| params.first())
-        .map(|(_, v, _)| v.to_string_repr())
-        .unwrap_or_default();
+    let stmt_sql = dynamic_statement(params).map(SqlValue::to_string_repr).unwrap_or_default();
 
-    let params_decl = params
-        .iter()
-        .find(|(n, _, _)| {
-            n.as_deref()
-                .map(|s| s.eq_ignore_ascii_case("@params"))
-                .unwrap_or(false)
-        })
-        .or_else(|| params.get(1))
-        .map(|(_, v, _)| v.to_string_repr())
-        .unwrap_or_default();
+    let params_decl = dynamic_declarations(params);
 
     with_dynamic_variables(session, |session, caller_tables| {
         execute_dynamic_parameters(engine, session, caller_tables, params, types, &params_decl, &stmt_sql)
@@ -3663,8 +3684,13 @@ fn execute_dynamic_parameters(
     let exec_res = crate::sec::in_dynamic(engine, session, false, |s| engine.execute_in_session(s, stmt_sql));
     session.set_scope_end(engine, set_scope, exec_res.is_err()); // RT2
     let mut out = exec_res?;
-    for (pname, ty, is_out) in &decls {
+    // Um erro tratado no texto pode ter deixado aqui as saídas da procedure que falhou.
+    out.output_params.clear();
+    out.output_types.clear();
+    out.output_positions.clear();
+    for (index, (pname, ty, is_out)) in decls.iter().enumerate() {
         if *is_out {
+            out.output_positions.push(argument_position(value_params, index, pname).map(|position| position + 2));
             let v = session.variables
                 .get(&pname.to_ascii_lowercase())
                 .cloned()
@@ -3708,6 +3734,7 @@ fn exec_sp_prepare(
         .clone()
         .unwrap_or_else(|| "@handle".to_string());
     let mut out = ExecResult::default();
+    out.output_positions.push(Some(0));
     out.output_params
         .push((handle_name, SqlValue::I32(handle)));
     out.return_status = Some(0);
@@ -3747,7 +3774,10 @@ fn exec_sp_execute(
     ];
     forward.extend_from_slice(&params[1..]);
     let forward_types = [SqlType::SqlVariant, SqlType::SqlVariant].into_iter().chain(types.iter().skip(1).cloned()).collect::<Vec<_>>();
-    exec_sp_executesql_typed(engine, session, &forward, &forward_types)
+    let mut out = exec_sp_executesql_typed(engine, session, &forward, &forward_types)?;
+    // `sp_execute` tem um argumento antes dos parâmetros; `sp_executesql`, dois.
+    out.output_positions.iter_mut().flatten().for_each(|position| *position -= 1);
+    Ok(out)
 }
 
 fn exec_sp_prepexec(
@@ -3780,6 +3810,9 @@ fn exec_sp_prepexec(
         Ok(out) => out,
         Err(error) => { session.prepared_stmts.remove(&handle); return Err(error); }
     };
+    // Aqui são três argumentos antes dos parâmetros, e o primeiro é o identificador.
+    out.output_positions.iter_mut().flatten().for_each(|position| *position += 2);
+    out.output_positions.splice(0..0, prep_out.output_positions);
     let mut combined_outputs = prep_out.output_params;
     combined_outputs.extend(out.output_params);
     out.output_params = combined_outputs;
@@ -4099,6 +4132,7 @@ fn exec_sp_spaceused(
         obj.as_deref(),
         Some(&engine.data_dir),
         Some(&session.current_db),
+        |key| crate::countable_rows(engine, session, &cat, key),
     )?;
     let mut out = ExecResult::default();
     if obj.is_none() {
@@ -5856,6 +5890,7 @@ fn exec_sp_fkeys(
 
 fn exec_sp_statistics_100(
     engine: &Engine,
+    session: &SessionState,
     default_db: &str,
     params: &[(Option<String>, SqlValue, bool)],
 ) -> CasResult<ExecResult> {
@@ -5902,11 +5937,7 @@ fn exec_sp_statistics_100(
                 continue;
             }
         }
-        let row_cnt = cat
-            .storage_ref()
-            .scan_rows(&tbl.storage_key)
-            .map(|r| r.len() as i32)
-            .unwrap_or(0);
+        let row_cnt = crate::countable_rows(engine, session, &cat, &tbl.storage_key).map_or(0, |rows| rows.len() as i32);
         let page_cnt = cat
             .storage_ref()
             .table_pages(&tbl.storage_key)

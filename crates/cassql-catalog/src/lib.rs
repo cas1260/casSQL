@@ -1,6 +1,7 @@
 pub mod system_views;
 
 use cassql_core::{CasError, CasResult};
+use cassql_core::det::{self, CounterChange, CounterKey, CounterKind};
 use cassql_storage::{ColumnDef, IndexKind, IndexMeta, StorageManager, TableDef};
 use cassql_types::SqlType;
 use serde::{Deserialize, Serialize};
@@ -1830,6 +1831,51 @@ struct CatalogFile {
     next_database_id: i32,
     #[serde(default = "default_next_object_id")]
     next_object_id: i32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    raft_counters: Vec<CounterChange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    availability_group: Option<AvailabilityGroupMeta>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SecondaryAccess { #[default] No, ReadOnly, All }
+
+/// Grupo de disponibilidade: nomes e política por cima do cluster. Eleição, quórum e cópia são só do Raft.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AvailabilityGroupMeta {
+    pub id: uuid::Uuid,
+    pub name: String,
+    pub replicas: Vec<AvailabilityReplicaMeta>,
+    pub listener: Option<AvailabilityListenerMeta>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AvailabilityReplicaMeta {
+    pub node: u64,
+    pub name: String,
+    /// Aderiu com JOIN: vale para o failover manual e a rota de leitura.
+    pub joined: bool,
+    pub secondary: SecondaryAccess,
+    pub primary_read_write: bool,
+    pub routing_url: Option<String>,
+    /// Níveis de prioridade; dentro de cada um, as réplicas dividem as conexões.
+    pub routing_list: Vec<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AvailabilityListenerMeta {
+    pub id: uuid::Uuid,
+    pub name: String,
+    pub ips: Vec<(std::net::IpAddr, Option<std::net::Ipv4Addr>)>,
+    pub port: u16,
+    pub restarts: u64,
+}
+
+impl AvailabilityGroupMeta {
+    pub fn replica(&self, node: u64) -> Option<&AvailabilityReplicaMeta> { self.replicas.iter().find(|replica| replica.node == node) }
+    pub fn named(&self, name: &str) -> Option<&AvailabilityReplicaMeta> {
+        self.replicas.iter().find(|replica| replica.name.to_lowercase() == name.to_lowercase())
+    }
 }
 
 pub const PENDING_RESTORE: &str = "restore.pending.json";
@@ -2041,6 +2087,9 @@ pub struct CatalogManager {
     extended_properties: Vec<ExtendedPropertyMeta>,
     /// Fim da faixa já gravada, por ID de banco e de tabela. O catálogo em memória mantém o último valor entregue.
     identity_reserved: HashMap<(i32, i32), i64>,
+    raft_counters: BTreeMap<CounterKey, CounterChange>,
+    availability_group: Option<AvailabilityGroupMeta>,
+    pending_counters: BTreeMap<CounterKey, CounterChange>,
     identity_dirty: bool,
     /// DDL ou IDENTITY mudou na memória e ainda não chegou ao disco. `planning` não conta: é ensaio ou desfazer.
     catalog_dirty: bool,
@@ -2206,6 +2255,9 @@ impl CatalogManager {
             storage,
             extended_properties: cf.extended_properties.clone(),
             identity_reserved: HashMap::new(),
+            raft_counters: cf.raft_counters.into_iter().map(|counter| (counter.key, counter)).collect(),
+            availability_group: cf.availability_group,
+            pending_counters: BTreeMap::new(),
             identity_dirty: false, // PERF
             catalog_dirty: false,
         };
@@ -4121,13 +4173,35 @@ impl CatalogManager {
         if col.identity_increment == 0 {
             return Err(CasError::Invalid("IDENTITY increment cannot be 0".into()));
         }
-        let next_val = if col.identity_has_generated {
-            col.identity_current.checked_add(col.identity_increment).ok_or_else(identity_overflow)?
+        let pending = self.pending_counters.get(&CounterKey { database_id: table_id.0, object_id: table_id.1, kind: CounterKind::Identity })
+            .filter(|_| det::captures_raft_v4_counters());
+        let (current, generated) = pending.map_or((col.identity_current, col.identity_has_generated), |counter| (counter.value, counter.generated));
+        let next_val = if generated {
+            current.checked_add(col.identity_increment).ok_or_else(identity_overflow)?
         } else {
             col.identity_seed
         };
         self.advance_identity(&key, table_id, at, next_val, false)?;
         Ok(next_val)
+    }
+
+    pub fn raft_identity_key(&self, db: &str, schema: &str, table: &str) -> CasResult<(CounterKey, i64, i64)> {
+        let key = Self::obj_key(db, schema, table);
+        let (id, at) = self.identity_column(db, &key)?;
+        let col = &self.tables[&key].columns[at];
+        Ok((CounterKey { database_id: id.0, object_id: id.1, kind: CounterKind::Identity }, col.identity_seed, col.identity_increment))
+    }
+
+    /// Valor entregue no líder que ainda não voltou pelo log.
+    pub fn pending_raft_counter(&self, key: CounterKey) -> Option<(i64, bool)> {
+        self.pending_counters.get(&key).map(|counter| (counter.value, counter.generated))
+    }
+
+    /// Próxima ordem do contador, sem reservar: uma proposta recusada não deixa rastro.
+    pub fn next_raft_counter(&self, key: CounterKey, value: i64, generated: bool, modified_at_ms: Option<i64>) -> CasResult<CounterChange> {
+        let order = self.pending_counters.get(&key).or_else(|| self.raft_counters.get(&key)).map_or(0, |counter| counter.order)
+            .checked_add(1).ok_or_else(|| CasError::Storage("Ordem de contador SQL Raft esgotada.".into()))?;
+        Ok(CounterChange { key, order, value, generated, modified_at_ms })
     }
 
     /// Reseeds the IDENTITY column of a table (DBCC CHECKIDENT RESEED semantics).
@@ -4164,7 +4238,7 @@ impl CatalogManager {
         if !(min..=max).contains(&value) {
             return Err(identity_overflow());
         }
-        if cassql_core::det::is_raft_sql_v2() {
+        if det::captures_raft_v4_counters() || det::is_raft_sql_v4_command() || cassql_core::det::is_raft_sql_v2() {
             // O snapshot e o replay partem do valor exato; um nó que reabre não pode pular uma reserva local.
             return self.store_identity(key, table_id, at, value, true, None);
         }
@@ -4188,6 +4262,10 @@ impl CatalogManager {
     }
 
     fn store_identity(&mut self, key: &str, table_id: (i32, i32), at: usize, value: i64, generated: bool, end: Option<i64>) -> CasResult<()> {
+        if det::captures_raft_v4_counters() || det::is_raft_sql_v4_command() {
+            let key = CounterKey { database_id: table_id.0, object_id: table_id.1, kind: CounterKind::Identity };
+            return self.record_counter(key, value, generated, None);
+        }
         let col = &mut self.tables.get_mut(key).unwrap().columns[at];
         let previous = (col.identity_current, col.identity_has_generated);
         (col.identity_current, col.identity_has_generated) = (value, generated);
@@ -4203,6 +4281,83 @@ impl CatalogManager {
         self.identity_dirty |= end.is_some_and(|end| end != value);
         Ok(())
     }
+
+    fn record_counter(&mut self, key: CounterKey, value: i64, generated: bool, modified_at_ms: Option<i64>) -> CasResult<()> {
+        if det::captures_raft_v4_counters() {
+            let counter = self.next_raft_counter(key, value, generated, modified_at_ms)?;
+            self.pending_counters.insert(key, counter);
+            det::record_raft_v4_counter(counter);
+            return Ok(());
+        }
+        // A pendência só existe no líder. Um comando replicado precisa dar a mesma ordem em todos os nós.
+        self.pending_counters.remove(&key);
+        let mut counter = self.next_raft_counter(key, value, generated, modified_at_ms)?;
+        // O salto deixa para trás o consumo de transação desfeita que ainda está a caminho do log.
+        // ponytail: supõe menos de 2^32 valores entregues e não confirmados por contador; acima disso, drene antes do comando.
+        counter.order = counter.order.checked_add(1 << 32).ok_or_else(|| CasError::Storage("Ordem de contador SQL Raft esgotada.".into()))?;
+        self.apply_raft_counters(&[counter])
+    }
+
+    pub fn clear_pending_raft_counters(&mut self) { self.pending_counters.clear(); }
+
+    pub fn raft_counter_exists(&self, key: CounterKey) -> bool {
+        self.databases.values().find(|db| db.database_id == key.database_id).is_some_and(|db| match key.kind {
+            CounterKind::Identity => self.tables.values().any(|table| {
+                table.database == db.name && table.object_id == key.object_id && table.columns.iter().any(|col| col.is_identity)
+            }),
+            CounterKind::Sequence => self.sequences.values().any(|sequence| {
+                sequence.database == db.name && sequence.object_id == key.object_id
+            }),
+        })
+    }
+
+    pub fn validate_raft_counters(&self, counters: &[CounterChange]) -> CasResult<()> {
+        for counter in counters {
+            if counter.order == 0 || counter.modified_at_ms.is_some() != (counter.key.kind == CounterKind::Sequence)
+                || !self.raft_counter_exists(counter.key) {
+                return Err(CasError::Storage("Contador SQL Raft V4 não corresponde ao catálogo.".into()));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn apply_raft_counters(&mut self, counters: &[CounterChange]) -> CasResult<()> {
+        self.validate_raft_counters(counters)?;
+        let mut changed = false;
+        for &counter in counters {
+            let key = counter.key;
+            if !counter.is_newer_than(self.raft_counters.get(&key).map_or(0, |previous| previous.order)) { continue; }
+            let db = self.databases.values().find(|db| db.database_id == key.database_id).unwrap();
+            match key.kind {
+                CounterKind::Identity => {
+                    let table = self.tables.values_mut().find(|table| table.database == db.name && table.object_id == key.object_id).unwrap();
+                    let col = table.columns.iter_mut().find(|col| col.is_identity).unwrap();
+                    (col.identity_current, col.identity_has_generated) = (counter.value, counter.generated);
+                    self.identity_reserved.remove(&(key.database_id, key.object_id));
+                }
+                CounterKind::Sequence => {
+                    let sequence = self.sequences.values_mut().find(|seq| seq.database == db.name && seq.object_id == key.object_id).unwrap();
+                    (sequence.current_value, sequence.has_generated) = (counter.value, counter.generated);
+                    sequence.modified_at_ms = counter.modified_at_ms.unwrap();
+                }
+            }
+            self.raft_counters.insert(key, counter);
+            if self.pending_counters.get(&key).is_some_and(|pending| pending.order <= counter.order) { self.pending_counters.remove(&key); }
+            changed = true;
+        }
+        if changed { self.persist_identity()?; }
+        Ok(())
+    }
+
+    pub fn availability_group(&self) -> Option<&AvailabilityGroupMeta> { self.availability_group.as_ref() }
+
+    /// Só o aplicador de uma entrada confirmada chama este caminho.
+    pub fn set_availability_group(&mut self, next: Option<AvailabilityGroupMeta>) -> CasResult<()> {
+        let previous = std::mem::replace(&mut self.availability_group, next);
+        self.persist_identity().inspect_err(|_| self.availability_group = previous)
+    }
+
+    pub fn raft_counter_order(&self, key: CounterKey) -> u64 { self.raft_counters.get(&key).map_or(0, |counter| counter.order) }
 
     // -------------------------------------------------------------------------
     // Constraints CRUD
@@ -5369,6 +5524,9 @@ impl CatalogManager {
         cycle: Option<bool>,
     ) -> CasResult<()> {
         let key = Self::obj_key(db, schema, name);
+        let counter_key = self.get_database(db).zip(self.get_sequence_in_db(db, schema, name)).map(|(db, seq)| CounterKey {
+            database_id: db.database_id, object_id: seq.object_id, kind: CounterKind::Sequence,
+        });
         let seq = self.sequences.get_mut(&key).ok_or_else(|| CasError::Sql {
             number: 15151,
             message: format!(
@@ -5413,8 +5571,13 @@ impl CatalogManager {
             n.has_generated = false;
         }
         n.modified_at_ms = now_epoch_ms();
+        let state = (n.current_value, n.has_generated, n.modified_at_ms);
         *seq = n;
-        self.persist()
+        if restart.is_some() && det::is_raft_sql_v4_command() {
+            self.record_counter(counter_key.expect("sequência do catálogo"), state.0, state.1, Some(state.2))
+        } else {
+            self.persist()
+        }
     }
 
     /// Único ponto de entrada de um tipo no catálogo: liga a marca lida por `has_clr_types`.
@@ -5551,25 +5714,28 @@ impl CatalogManager {
     ) -> CasResult<i64> {
         cassql_core::det::ensure_writable()?;
         let key = Self::obj_key(db, schema, name);
+        let raft = det::captures_raft_v4_counters();
+        let counter_key = self.get_sequence_in_db(db, schema, name).zip(self.get_database(db)).map(|(seq, db)| CounterKey {
+            database_id: db.database_id, object_id: seq.object_id, kind: CounterKind::Sequence,
+        });
+        let pending = counter_key.and_then(|key| self.pending_counters.get(&key).copied()).filter(|_| raft);
         let seq = self
             .sequences
             .get_mut(&key)
             .ok_or_else(|| CasError::NotFound(format!("sequence '{}.{}'", schema, name)))?;
-        let val = if !seq.has_generated {
+        let (initial, generated) = pending.map_or((seq.current_value, seq.has_generated), |counter| (counter.value, counter.generated));
+        let val = if !generated {
             // CAT2: current_value is the next value to hand out (start_value, or the ALTER SEQUENCE ... RESTART value)
-            seq.has_generated = true;
-            seq.current_value
+            initial
         } else {
-            let candidate = seq.current_value.checked_add(seq.increment);
+            let candidate = initial.checked_add(seq.increment);
             if seq.increment > 0 {
                 match candidate {
                     Some(v) if v <= seq.max_value => {
-                        seq.current_value = v;
                         v
                     }
                     _ => {
                         if seq.is_cycling {
-                            seq.current_value = seq.min_value;
                             seq.min_value
                         } else {
                             return Err(CasError::Sql {
@@ -5585,12 +5751,10 @@ impl CatalogManager {
             } else {
                 match candidate {
                     Some(v) if v >= seq.min_value => {
-                        seq.current_value = v;
                         v
                     }
                     _ => {
                         if seq.is_cycling {
-                            seq.current_value = seq.max_value;
                             seq.max_value
                         } else {
                             return Err(CasError::Sql {
@@ -5605,7 +5769,14 @@ impl CatalogManager {
                 }
             }
         };
-        seq.modified_at_ms = now_epoch_ms();
+        let modified = now_epoch_ms();
+        if raft {
+            self.record_counter(counter_key.expect("sequência do catálogo"), val, true, Some(modified))?;
+            return Ok(val);
+        }
+        seq.current_value = val;
+        seq.has_generated = true;
+        seq.modified_at_ms = modified;
         self.persist()?;
         Ok(val)
     }
@@ -6589,6 +6760,8 @@ impl CatalogManager {
             user_types: self.user_types.clone(),
             next_database_id: self.next_database_id,
             next_object_id: self.next_object_id,
+            raft_counters: self.raft_counters.values().copied().collect(),
+            availability_group: self.availability_group.clone(),
         }
     }
 

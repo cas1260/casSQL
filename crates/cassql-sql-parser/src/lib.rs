@@ -1,4 +1,5 @@
 pub mod ast;
+pub mod availability;
 mod broker;
 mod clr;
 mod ledger;
@@ -613,7 +614,18 @@ impl Parser {
         let r = self.parse_one_inner();
         self.leave();
         if let (Some(spans), Ok(stmt)) = (&mut self.query_store_spans, &r) {
-            if matches!(stmt, Statement::Query(_) | Statement::Insert { .. } | Statement::Update { .. } | Statement::Delete { .. } | Statement::Merge { .. }) {
+            if matches!(stmt, Statement::Query(_) | Statement::Insert { .. } | Statement::Update { .. } | Statement::Delete { .. } | Statement::Merge { .. }
+                | Statement::CreateTable { .. } | Statement::AlterTable { .. } | Statement::DropTable { .. } | Statement::CreateIndex { .. }
+                | Statement::DropIndex { .. } | Statement::CreateSequence { .. } | Statement::AlterSequence { .. } | Statement::DropSequence { .. }
+                | Statement::CreateDatabase { .. } | Statement::AlterDatabase { .. } | Statement::DropDatabase { .. } | Statement::Dbcc { .. }
+                | Statement::CreateLogin { .. } | Statement::AlterLogin { .. } | Statement::DropLogin { .. } | Statement::CreateUser { .. }
+                | Statement::AlterUser { .. } | Statement::DropUser { .. } | Statement::CreateRole { .. } | Statement::AlterRole { .. }
+                | Statement::DropRole { .. } | Statement::CreateServerRole { .. } | Statement::AlterServerRole { .. }
+                | Statement::DropServerRole { .. } | Statement::Permission { .. } | Statement::DropView { .. } | Statement::DropProcedure { .. }
+                | Statement::DropFunction { .. } | Statement::DropTrigger { .. } | Statement::EnableDisableTrigger { .. }
+                | Statement::CreateSchema { .. } | Statement::DropSchema { .. } | Statement::CreateSynonym { .. } | Statement::DropSynonym { .. }
+                | Statement::CreateType { .. } | Statement::DropType { .. } | Statement::Exec(_) | Statement::Broker(_)
+                | Statement::Clr(_) | Statement::Reconfigure { .. }) {
                 let last = self.toks[self.pos - 1].span;
                 spans.push((stmt.clone(), start..last.offset + last.len));
             }
@@ -2659,6 +2671,7 @@ impl Parser {
             }
             // SEC: CREATE MASTER KEY / CERTIFICATE / SYMMETRIC KEY / ASYMMETRIC KEY
             Token::Ident(s) if Self::is_crypto_kind_word(s) => self.parse_crypto_ddl("CREATE"),
+            Token::Ident(_) if self.is_availability_word(0, "availability") => self.parse_create_availability_group(),
             // PAR: CREATE TYPE (alias / TABLE type)
             Token::Ident(s) if s.eq_ignore_ascii_case("type") => self.parse_create_type(),
             // PAR: CREATE [NONCLUSTERED|CLUSTERED] COLUMNSTORE INDEX é lido como índice comum (ver parse_create_index)
@@ -3756,7 +3769,11 @@ impl Parser {
 
     fn parse_alter(&mut self) -> CasResult<Statement> {
         match self.peek() {
+            Token::Database if self.is_availability_word(2, "set") && self.is_availability_word(3, "hadr") => {
+                self.reject_availability_command()
+            }
             Token::Ident(_) if self.is_broker_ddl() => self.parse_broker_ddl("ALTER"),
+            Token::Ident(_) if self.is_availability_word(0, "availability") => self.parse_alter_availability_group(),
             Token::Ident(_) if self.broker_is("assembly") => self.parse_alter_assembly(),
             // PAR: `ALTER DATABASE SCOPED CONFIGURATION [FOR SECONDARY] SET|CLEAR ...` (SSMS envia ao criar banco): aceito e ignorado.
             // ponytail: sys.database_scoped_configurations segue vazio; persistir quando o otimizador usar MAXDOP etc.
@@ -3916,6 +3933,9 @@ impl Parser {
             // Só o banco e o schema têm dono trocado: nas outras classes o comando é aceito, e quem executa avisa que não teve efeito.
             Token::Authorization => {
                 self.advance();
+                if matches!(self.peek(), Token::On) && self.is_availability_word(1, "availability") {
+                    return self.reject_availability_command();
+                }
                 let on_schema = match (self.peek(), self.peek_at(1), self.peek_at(2)) {
                     (Token::On, Token::Database, Token::ColonColon) => false,
                     (Token::On, Token::Schema, Token::ColonColon) => true,
@@ -3942,10 +3962,13 @@ impl Parser {
     }
 
     /// `ALTER SERVER CONFIGURATION SET PROCESS AFFINITY CPU = AUTO | a [TO b][, ...] | NUMANODE = ...`.
-    /// Outras opcoes (DIAGNOSTICS LOG, BUFFER POOL EXTENSION, HADR...) sao aceitas e ignoradas.
+    /// Outras opções, como DIAGNOSTICS LOG e BUFFER POOL EXTENSION, são aceitas e ignoradas.
     fn parse_alter_server_configuration(&mut self) -> CasResult<Statement> {
         self.advance(); // SERVER
         self.advance(); // CONFIGURATION
+        if matches!(self.peek(), Token::Set) && self.is_availability_word(1, "hadr") {
+            return self.reject_availability_command();
+        }
         let word = |t: &Token, w: &str| matches!(t, Token::Ident(s) if s.eq_ignore_ascii_case(w));
         let is_affinity = matches!(self.peek(), Token::Set)
             && word(self.peek_at(1), "process")
@@ -4241,6 +4264,7 @@ impl Parser {
 
     fn parse_drop(&mut self) -> CasResult<Statement> {
         match self.peek() {
+            Token::Ident(_) if self.is_availability_word(0, "availability") => self.parse_drop_availability_group(),
             Token::Ident(_) if self.is_broker_ddl() => self.parse_broker_ddl("DROP"),
             Token::Ident(_) if self.broker_is("assembly") => self.parse_drop_assembly(),
             Token::Ident(_) if self.broker_is("aggregate") => self.parse_drop_aggregate(),

@@ -917,6 +917,15 @@ impl StorageManager {
         Ok(m.pages.clone())
     }
 
+    pub fn table_has_rows(&self, name: &str) -> CasResult<bool> {
+        let table = self.catalog.tables.get(name).ok_or_else(|| CasError::NotFound(name.into()))?;
+        let mut bp = self.bp.lock().unwrap();
+        for &page in &table.pages {
+            if bp.get(page)?.slots().iter().any(|slot| !slot.is_deleted()) { return Ok(true); }
+        }
+        Ok(false)
+    }
+
     pub fn has_table(&self, name: &str) -> bool {
         self.catalog.tables.contains_key(name)
     }

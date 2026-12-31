@@ -81,6 +81,32 @@ pub(super) async fn compare(nodes: &[Option<Backend>], writer: usize, database: 
     expected.1
 }
 
+/// Igualdade lógica: no V4 a mesma linha pode ocupar outro lugar no heap do líder. Cada índice vivo é conferido com o heap do próprio nó.
+pub(super) async fn compare_v4(nodes: &[Option<Backend>], writer: usize, database: &str) -> Vec<(String, Vec<Vec<SqlValue>>)> {
+    let logical = |node: &Backend| {
+        let (meta, tables) = image(node, database);
+        let engine = node.machine.engine().unwrap();
+        let catalog = engine.catalog.lock().unwrap();
+        let tables: Vec<_> = tables.into_iter().map(|table| {
+            if table.metadata.indexes.iter().all(|index| index.filter_expr.is_none()) {
+                validate_checkpoint_indexes(catalog.storage_ref(), &table.metadata).unwrap_or_else(|error| panic!("índice de {}: {error}", table.metadata.name));
+            }
+            let mut rows: Vec<_> = table.rows.into_iter().map(|(_, row)| row).collect();
+            rows.sort_by_key(|row| serde_json::to_string(row).unwrap());
+            (table.metadata, rows)
+        }).collect();
+        (meta, tables)
+    };
+    let expected = logical(nodes[writer].as_ref().unwrap());
+    for node in nodes.iter().flatten() {
+        node.node.authorize_read(Duration::from_secs(10)).await.unwrap();
+        let actual = logical(node);
+        assert_eq!(expected.1, actual.1);
+        if database != "master" { assert_eq!(expected.0, actual.0); }
+    }
+    expected.1.into_iter().map(|(metadata, rows)| (metadata.name, rows)).collect()
+}
+
 async fn start_group() -> (Group, Vec<Option<Backend>>) {
     let (group, listeners) = Group::new();
     let mut nodes = Vec::new();

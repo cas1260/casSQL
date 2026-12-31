@@ -113,6 +113,10 @@ pub struct Transaction {
     /// Chronological list of undo operations recorded during this transaction.
     pub undo_log: Vec<UndoEntry>,
     touched_ledger: bool,
+    /// Identidade desta transação no livro, quando não é o `id` local.
+    ledger_id: Option<u64>,
+    /// As linhas do livro já estão no undo: o COMMIT não as prepara de novo.
+    ledger_prepared: bool,
     /// SQL Server `@@TRANCOUNT` nesting depth (1 on initial `begin()`, 0 after final commit/rollback).
     pub nesting_level: u32,
     /// Active isolation level for this transaction (default: `IsolationLevel::ReadCommitted`).
@@ -148,15 +152,31 @@ impl TxnManager {
         self.next.fetch_max(next, Ordering::Relaxed);
     }
 
+    pub fn local_id_available_for_raft(&self) -> bool {
+        self.next.load(Ordering::Relaxed) < cassql_core::det::RAFT_TXN_ID_BASE
+    }
+
     pub fn ledger_changes_for_commit(&self, id: TxnId) -> Vec<LedgerChange> {
         let txns = self.txns.lock().unwrap();
         let Some(txn) = txns.get(&id).filter(|txn| {
-            txn.touched_ledger && txn.nesting_level == 1 && txn.xact_state == XactState::ActiveCommitable
+            txn.touched_ledger && !txn.ledger_prepared && txn.nesting_level == 1 && txn.xact_state == XactState::ActiveCommitable
         }) else { return Vec::new(); };
         txn.undo_log.iter().filter_map(|entry| match entry {
             UndoEntry::Ledger(change) => Some(*change),
             _ => None,
         }).collect()
+    }
+
+    pub fn ledger_id(&self, id: TxnId) -> Option<u64> {
+        self.txns.lock().unwrap().get(&id).and_then(|txn| txn.ledger_id)
+    }
+
+    pub fn set_ledger_id(&self, id: TxnId, ledger_id: u64) {
+        if let Some(txn) = self.txns.lock().unwrap().get_mut(&id) { txn.ledger_id = Some(ledger_id); }
+    }
+
+    pub fn mark_ledger_prepared(&self, id: TxnId) {
+        if let Some(txn) = self.txns.lock().unwrap().get_mut(&id) { txn.ledger_prepared = true; }
     }
 
     pub fn active_ledger_in_db(&self, database_id: i32) -> bool {
@@ -233,6 +253,8 @@ impl TxnManager {
                     savepoint_offsets: Vec::new(),
                     undo_log: Vec::new(),
                     touched_ledger: false,
+                    ledger_id: None,
+                    ledger_prepared: false,
                     nesting_level: 1,
                     isolation_level,
                     xact_state: XactState::ActiveCommitable,
@@ -513,6 +535,13 @@ impl TxnManager {
         g.get(&id)
             .map(|t| t.undo_log.iter().skip(mark).cloned().collect())
             .unwrap_or_default()
+    }
+
+    /// Lê o undo de uma transação ativa sem copiá-lo. O chamador deve manter o heap estável
+    /// e não pode chamar novamente o gerenciador de transações dentro da visita.
+    pub fn with_active_undo<R>(&self, id: TxnId, visit: impl FnOnce(XactState, u32, &[UndoEntry]) -> R) -> Option<R> {
+        let txns = self.txns.lock().unwrap();
+        txns.get(&id).filter(|txn| txn.state == TxnState::Active).map(|txn| visit(txn.xact_state, txn.nesting_level, &txn.undo_log))
     }
 
     /// W4: entradas de undo de TODAS as outras transações ativas (para esconder dados não confirmados

@@ -216,6 +216,18 @@ public static class Procedimentos
             soma = (int)comando.ExecuteScalar();
         }
     }
+
+    [SqlProcedure]
+    public static void DeixarAberta(out SqlInt32 valor)
+    {
+        using (var conexao = new SqlConnection("context connection=true"))
+        using (var comando = new SqlCommand("BEGIN TRAN", conexao))
+        {
+            conexao.Open();
+            comando.ExecuteNonQuery();
+            valor = 7;
+        }
+    }
 }
 
 public static class Gatilhos

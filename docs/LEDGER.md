@@ -142,6 +142,7 @@ No casStudio: pasta "Tabelas de Livro-Razão" e menu "Livro-Razão" do banco.
 - Não vale para tabela temporária nem banco de sistema.
 - Raft 0.2.4, sem sharding: criação em banco de usuário, `INSERT`, `UPDATE`, `DELETE`, `DROP TABLE`, transações e geração de digest são ordenados pelo líder. A verificação com digest informado roda no nó consultado. Use `USE` para selecionar o banco. Veja [formato e atualização do cluster](CLUSTER_RECURSOS_024.md).
 - No Raft, a lista de comandos é restrita: alterações de esquema do Ledger, `SELECT INTO`, subconsultas de escrita e armazenamento externo de digest ficam fora do subconjunto.
+- Desde a 0.2.7, com o T-SQL ampliado ativo, a gravação em tabela Ledger aceita `SELECT`, junção, `MERGE` e procedures. Alteração de esquema, `SELECT INTO` e armazenamento externo de digest continuam fora.
 - Cadeia criada no SQL Server da Microsoft não é importada, e o digest do casSQL não é igual ao dele.
 
 [limites-ms]: https://learn.microsoft.com/en-us/sql/relational-databases/security/ledger/ledger-limits?view=sql-server-ver17

@@ -34,6 +34,8 @@ impl Applier for Legacy {
 
 impl Group {
     pub(super) fn new() -> (Self, Vec<std::net::TcpListener>) {
+        // Só para diagnóstico: um teste isolado não instala coletor de log.
+        if std::env::var_os("CASSQL_TEST_LOG").is_some() { let _ = tracing_subscriber::fmt().with_ansi(false).try_init(); }
         let root = std::env::temp_dir().join(format!("cassql-recursos-{}", Uuid::new_v4()));
         let listeners: Vec<_> = (0..3).map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap()).collect();
         let peers: Vec<_> = listeners.iter().enumerate().map(|(index, listener)| PeerAddr { id: index as u64 + 1,
@@ -87,7 +89,10 @@ pub(super) async fn leader(nodes: &[Option<Backend>]) -> usize {
 
 pub(super) fn session(node: &Backend, db: &str) -> SessionState {
     let principal_id = node.machine.engine().unwrap().auth.get_login("sa").unwrap().principal_id;
-    SessionState { cluster_principal_id: Some(principal_id), current_db: db.into(), ..Default::default() }
+    // Como numa conexão real, cada sessão tem o próprio número: o detector de impasse junta as transações pelo SPID.
+    static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(1_000);
+    SessionState { session_id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), cluster_principal_id: Some(principal_id),
+        current_db: db.into(), ..Default::default() }
 }
 
 pub(super) async fn run(node: &Backend, life: &Arc<Uuid>, session: &mut SessionState, sql: &str) -> ExecResult {
@@ -97,11 +102,21 @@ pub(super) async fn run(node: &Backend, life: &Arc<Uuid>, session: &mut SessionS
 async fn observe(node: &Backend, db: &str, sql: &str) -> Vec<Vec<SqlValue>> {
     let life = Arc::new(Uuid::new_v4());
     let mut session = session(node, db);
-    node.batch(&life, &mut session, sql.into(), true).await.unwrap().typed_rows
+    node.batch(&life, &mut session, sql.into(), true).await
+        .unwrap_or_else(|error| panic!("nó {}: {sql}: {error}; {:?}", node.node.node_id(), node.node.status())).typed_rows
 }
 
 pub(super) async fn stop(node: Backend) {
+    // Como na parada real: corta o Raft num ponto em que tudo o que foi confirmado já foi aplicado. Sem quórum não há corte.
+    let start = std::time::Instant::now();
+    let cut = loop {
+        if let Ok(Some(cut)) = tokio::time::timeout(Duration::from_secs(3), node.node.try_shutdown_cut()).await.map(|cut| cut.unwrap()) { break Some(cut); }
+        if start.elapsed() > Duration::from_secs(3) && node.node.authorize_read(Duration::from_secs(1)).await.is_err() { break None; }
+        assert!(start.elapsed() < Duration::from_secs(30), "nó com quórum não chegou ao corte da parada");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
     Arc::try_unwrap(node.node).ok().unwrap().shutdown().await.unwrap();
+    drop(cut);
 }
 
 /// Tira do lugar a pasta de um nó parado. No Windows, antivírus e indexação seguram por pouco tempo um arquivo recém-fechado (erros 5 e
@@ -235,6 +250,14 @@ async fn broker_raft_ativa_uma_vez_apos_eleicao_e_preserva_temporizador() {
     stop(nodes[old].take().unwrap()).await;
     let elected = leader(&nodes).await;
     let writer = nodes[elected].as_ref().unwrap();
+    // Trabalho que falha só volta depois de 1 segundo ou mais, como no serviço: três rodadas seguidas podem não bastar.
+    let start = std::time::Instant::now();
+    while observe(writer, "Mensagens", "SELECT id FROM dbo.ativadas").await.is_empty() {
+        let failures: Vec<_> = writer.machine.broker_schedule.lock().unwrap().failures.values().map(|(count, _)| *count).collect();
+        assert!(start.elapsed() < WAIT, "a ativação não rodou; falhas por trabalho: {failures:?}");
+        writer.run_broker_tick().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     for _ in 0..3 { writer.run_broker_tick().await.unwrap(); }
     fresh_via_snapshot(&group, &mut nodes, old, elected).await;
     for node in nodes.iter().flatten() {
@@ -702,24 +725,27 @@ async fn clr_raft_grava_hora_e_aleatorio_iguais_nos_tres_nos_apos_eleicao() {
     for node in nodes.into_iter().flatten() { stop(node).await; }
 }
 
-async fn clr_cluster() -> (Group, Vec<Option<Backend>>, usize) {
-    let (group, listeners) = Group::new();
+pub(super) fn clr_statements(group: &Group) -> Vec<String> {
     let image = clr_probe(&group.root);
     let hex = |bytes: &[u8]| bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    vec!["CREATE DATABASE Managed".to_owned(), "USE Managed".into(), "EXEC sp_configure 'clr enabled', 1".into(), "RECONFIGURE".into(),
+        format!("CREATE ASSEMBLY Sonda FROM 0x{} WITH PERMISSION_SET = SAFE", hex(&image)),
+        format!("EXEC sys.sp_add_trusted_assembly @hash = 0x{}", hex(&cassql_funcs::system_funcs::sha2_512(&image))),
+        "CREATE FUNCTION dbo.HoraAleatoria() RETURNS bigint AS EXTERNAL NAME Sonda.[Sonda].HoraAleatoria".into(),
+        "CREATE FUNCTION dbo.Girar() RETURNS bigint AS EXTERNAL NAME Sonda.[Sonda].Girar".into(),
+        "CREATE FUNCTION dbo.Enorme() RETURNS nvarchar(max) AS EXTERNAL NAME Sonda.[Sonda].Enorme".into()]
+}
+
+async fn clr_cluster() -> (Group, Vec<Option<Backend>>, usize) {
+    let (group, listeners) = Group::new();
+    let statements = clr_statements(&group);
     let mut nodes = Vec::new();
     for (index, listener) in listeners.into_iter().enumerate() { nodes.push(Some(group.start(index, listener).await)); }
     let elected = leader(&nodes).await;
     let writer = nodes[elected].as_ref().unwrap();
     let life = Arc::new(Uuid::new_v4());
     let mut current = session(writer, "master");
-    for sql in ["CREATE DATABASE Managed".to_owned(), "USE Managed".into(), "EXEC sp_configure 'clr enabled', 1".into(), "RECONFIGURE".into(),
-        format!("CREATE ASSEMBLY Sonda FROM 0x{} WITH PERMISSION_SET = SAFE", hex(&image)),
-        format!("EXEC sys.sp_add_trusted_assembly @hash = 0x{}", hex(&cassql_funcs::system_funcs::sha2_512(&image))),
-        "CREATE FUNCTION dbo.HoraAleatoria() RETURNS bigint AS EXTERNAL NAME Sonda.[Sonda].HoraAleatoria".into(),
-        "CREATE FUNCTION dbo.Girar() RETURNS bigint AS EXTERNAL NAME Sonda.[Sonda].Girar".into(),
-        "CREATE FUNCTION dbo.Enorme() RETURNS nvarchar(max) AS EXTERNAL NAME Sonda.[Sonda].Enorme".into()] {
-        run(writer, &life, &mut current, &sql).await;
-    }
+    for sql in statements { run(writer, &life, &mut current, &sql).await; }
     (group, nodes, elected)
 }
 

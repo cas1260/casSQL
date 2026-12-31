@@ -338,6 +338,10 @@ pub fn execute_query_top(
     query: &Query,
     outer_ctes: &CteMap,
 ) -> CasResult<QueryExecOutcome> {
+    if cassql_core::det::captures_raft_v4_counters()
+        && leftmost_select_into(&query.body).is_some_and(|target| target.parts.len() != 1 || !target.name().starts_with('#')) {
+        return Err(crate::change_set::permanent_into_error());
+    }
     let _binary_text_scope = crate::eval::BinaryTextScope::enter();
     let _subq_scope = crate::eval::SubqScope::enter();
     let mut ctes = outer_ctes.clone();
@@ -2660,7 +2664,15 @@ fn eval_named_table(
                 crate::broker::conversation_view(engine, session, &db_ctx, &raw_name.to_ascii_lowercase())?
             } else { None };
             let cat = engine.catalog.lock().unwrap();
-            if let Some((cols, mut rows)) = broker.or_else(|| query_system_view(&cat, &db_ctx, schema, raw_name)) {
+            let catalog_view = || {
+                if !cassql_core::det::is_local_query() && crate::change_set::leader().is_none() {
+                    return query_system_view(&cat, &db_ctx, schema, raw_name);
+                }
+                cassql_catalog::system_views::query_system_view_with_counts(&cat, &db_ctx, schema, raw_name, |key| {
+                    crate::countable_rows(engine, session, &cat, key).map_or(0, |rows| rows.len() as i64)
+                })
+            };
+            if let Some((cols, mut rows)) = broker.or_else(catalog_view) {
                 crate::sec::filter_metadata_rows(engine, session, &cat, &db_ctx, (schema, raw_name), &cols, &mut rows);
                 crate::sec::fill_database_owner(engine, raw_name, &cols, &mut rows);
                 crate::query_store::fill_databases(engine, raw_name, &cols, &mut rows);
@@ -2736,6 +2748,7 @@ fn eval_named_table(
             // RT: nome de 3 partes em banco RESTORING/OFFLINE/SUSPECT (927/942/926).
             if !db.eq_ignore_ascii_case(&session.current_db) {
                 if let Some(d) = cat.get_database(&db) {
+                    crate::check_group_access(session, d)?;
                     if d.state != cassql_catalog::DatabaseState::Online {
                         let st = d.state;
                         let dn = d.name.clone();
@@ -2988,7 +3001,22 @@ fn reserved_table(
         Ok((result, false))
     };
     let rows = if request.readpast {
-        let rows = engine.catalog.lock().unwrap().storage_ref().scan_rows_with_ids(&meta.storage_key)?;
+        // A linha que outra transação mudou está travada e seria pulada: o valor pendente dela nem chega ao filtro.
+        let rows = {
+            let cat = engine.catalog.lock().unwrap();
+            let mut rows = cat.storage_ref().scan_rows_with_ids(&meta.storage_key)?;
+            // O RECEIVE reserva o grupo da conversa, e não a linha: fora do cluster, na fila só a trava decide.
+            if meta.queue.is_none() || crate::change_set::leader().is_some() {
+                let mut busy = HashSet::new();
+                engine.txn.lock().unwrap().visit_other_table_undo(session.current_txn, &[&meta.storage_key], |_, entry| {
+                    if let crate::UndoEntry::Insert { page_id, slot_id, .. } | crate::UndoEntry::Update { page_id, slot_id, .. } = entry {
+                        busy.insert((*page_id, *slot_id));
+                    }
+                });
+                rows.retain(|(rid, _)| !busy.contains(&(rid.page_id, rid.slot_id)));
+            }
+            rows
+        };
         let (rows, _) = matching(session, rows)?;
         let mut ordered = Vec::with_capacity(rows.len());
         for (rid, raw, values, _) in rows {

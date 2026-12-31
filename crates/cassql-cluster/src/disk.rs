@@ -21,6 +21,8 @@ use crate::{storage_error, Entry, LogId, Types, Vote, AEAD_OVERHEAD, MAX_ENTRY_F
 
 const BOOTSTRAP_FILE: &str = "bootstrap.raft";
 const BOOTSTRAP_AAD: &[u8] = b"casSQL raft bootstrap v1";
+const IDENTITY_BOOTSTRAP_AAD: &[u8] = b"casSQL raft bootstrap identidade v2";
+const SQL_V4_BOOTSTRAP_AAD: &[u8] = b"casSQL raft bootstrap SQL V4";
 const HARD_STATE_FILE: &str = "hard.raft";
 const HARD_STATE_AAD: &[u8] = b"casSQL raft vote/commit v1";
 const LOG_FILE: &str = "log.raft";
@@ -32,6 +34,10 @@ const HEADER_LEN: u64 = 8;
 struct Bootstrap {
     node_id: u64,
     ready: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    identity_revision: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    sql_v4: bool,
 }
 
 pub(crate) struct DirectoryLock {
@@ -75,10 +81,9 @@ impl DirectoryLock {
     }
 
     pub(crate) fn verify_reopen(path: &Path, node_id: u64, cipher: &Aes256GcmCipher) -> CasResult<()> {
-        let marker: Bootstrap = read_metadata(&path.join(BOOTSTRAP_FILE), cipher, BOOTSTRAP_AAD)
-            .map_err(storage_error)?;
+        let marker = read_bootstrap(&path.join(BOOTSTRAP_FILE), cipher).map_err(storage_error)?;
         marker.verify_node(node_id).map_err(storage_error)?;
-        if !marker.ready {
+        if !marker.ready && !marker.identity_revision && !marker.sql_v4 {
             return Err(storage_error(invalid("bootstrap Raft ainda não concluído")));
         }
         Ok(())
@@ -86,10 +91,10 @@ impl DirectoryLock {
 
     pub(crate) fn bootstrap(&self, node_id: u64, cipher: &Aes256GcmCipher) -> io::Result<()> {
         let marker_path = self.path.join(BOOTSTRAP_FILE);
-        match read_metadata::<Bootstrap>(&marker_path, cipher, BOOTSTRAP_AAD) {
+        match read_bootstrap(&marker_path, cipher) {
             Ok(marker) => {
                 marker.verify_node(node_id)?;
-                if marker.ready {
+                if marker.ready || marker.identity_revision || marker.sql_v4 {
                     return Ok(());
                 }
                 // O Raft só inicia após `ready`; um log não vazio não pertence a esse bootstrap.
@@ -109,7 +114,7 @@ impl DirectoryLock {
                         return Ok(());
                     }
                 }
-                write_metadata(&marker_path, cipher, BOOTSTRAP_AAD, &Bootstrap { node_id, ready: false })?;
+                write_metadata(&marker_path, cipher, BOOTSTRAP_AAD, &Bootstrap { node_id, ready: false, identity_revision: false, sql_v4: false })?;
             }
             Err(error) => return Err(error),
         }
@@ -118,7 +123,47 @@ impl DirectoryLock {
         write_metadata(&self.path.join(HARD_STATE_FILE), cipher, HARD_STATE_AAD, &hard_state)?;
         StateMachine::initialize(self, cipher)?;
         write_atomic(&self.path.join(LOG_FILE), &[])?;
-        write_metadata(&marker_path, cipher, BOOTSTRAP_AAD, &Bootstrap { node_id, ready: true })
+        write_metadata(&marker_path, cipher, BOOTSTRAP_AAD, &Bootstrap { node_id, ready: true, identity_revision: false, sql_v4: false })
+    }
+}
+
+/// A 0.2.6 não lê o marcador da nova revisão, mesmo depois da compactação do log.
+pub(crate) fn require_identity_revision(dir: &Path, cipher: &Aes256GcmCipher) -> io::Result<()> {
+    let path = dir.join(BOOTSTRAP_FILE);
+    let mut marker = read_bootstrap(&path, cipher)?;
+    if !marker.identity_revision {
+        marker.ready = false;
+        marker.identity_revision = true;
+        write_metadata(&path, cipher, if marker.sql_v4 { SQL_V4_BOOTSTRAP_AAD } else { IDENTITY_BOOTSTRAP_AAD }, &marker)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn require_sql_v4_revision(dir: &Path, cipher: &Aes256GcmCipher) -> io::Result<()> {
+    let path = dir.join(BOOTSTRAP_FILE);
+    let mut marker = read_bootstrap(&path, cipher)?;
+    if !marker.sql_v4 {
+        marker.ready = false;
+        marker.sql_v4 = true;
+        write_metadata(&path, cipher, SQL_V4_BOOTSTRAP_AAD, &marker)?;
+    }
+    Ok(())
+}
+
+fn read_bootstrap(path: &Path, cipher: &Aes256GcmCipher) -> io::Result<Bootstrap> {
+    match read_metadata::<Bootstrap>(path, cipher, SQL_V4_BOOTSTRAP_AAD) {
+        Ok(marker) if marker.sql_v4 && !marker.ready => return Ok(marker),
+        Ok(_) => return Err(invalid("marcador SQL Raft V4 inválido")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(error),
+        Err(_) => {}
+    }
+    match read_metadata::<Bootstrap>(path, cipher, IDENTITY_BOOTSTRAP_AAD) {
+        Ok(marker) if marker.identity_revision && !marker.ready && !marker.sql_v4 => Ok(marker),
+        Ok(_) => Err(invalid("marcador de identidade Raft inválido")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(error),
+        Err(_) => read_metadata::<Bootstrap>(path, cipher, BOOTSTRAP_AAD).and_then(|marker| {
+            if marker.identity_revision || marker.sql_v4 { Err(invalid("marcador de revisão Raft inválido")) } else { Ok(marker) }
+        }),
     }
 }
 
@@ -265,6 +310,27 @@ enum Record {
     Entry(Box<Entry>),
     Truncate(Option<LogId>),
     Purge(LogId),
+}
+
+pub(crate) fn check_sql_v4_entry_size(payload: crate::Payload, epoch: crate::LeaderEpoch) -> CasResult<crate::Payload> {
+    use std::io::Write;
+    // O índice ainda será atribuído pelo core. Use o maior u64 para reservar todos os seus dígitos.
+    let leader = openraft::impls::leader_id_adv::LeaderId { term: epoch.term, node_id: epoch.node_id };
+    let entry = Entry { log_id: LogId::new(leader, u64::MAX), payload: openraft::EntryPayload::Normal(payload) };
+    let record = Record::Entry(Box::new(entry));
+    struct Budget(usize);
+    impl Write for Budget {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 = self.0.checked_sub(bytes.len()).ok_or_else(|| invalid("entrada V4 excedeu o limite"))?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+    let budget = crate::MAX_SQL_V4_ENTRY_BYTES - AEAD_OVERHEAD - HEADER_LEN as usize;
+    serde_json::to_writer(Budget(budget), &record).map_err(|_| cassql_core::CasError::RaftV4TooLarge)?;
+    let Record::Entry(entry) = record else { unreachable!() };
+    let openraft::EntryPayload::Normal(payload) = entry.payload else { unreachable!() };
+    Ok(payload)
 }
 
 struct Location {
@@ -803,7 +869,7 @@ mod tests {
         let (release, _) = oneshot::channel();
         let directory = DirectoryLock::open(&path, release).unwrap();
         let marker = path.join(BOOTSTRAP_FILE);
-        write_metadata(&marker, &cipher, BOOTSTRAP_AAD, &Bootstrap { node_id: 1, ready: false }).unwrap();
+        write_metadata(&marker, &cipher, BOOTSTRAP_AAD, &Bootstrap { node_id: 1, ready: false, identity_revision: false, sql_v4: false }).unwrap();
         StateMachine::initialize(&directory, &cipher).unwrap();
         assert!(directory.bootstrap(2, &cipher).is_err());
         directory.bootstrap(1, &cipher).unwrap();
@@ -813,5 +879,62 @@ mod tests {
         assert_eq!(fs::metadata(path.join(LOG_FILE)).unwrap().len(), 0);
         drop(directory);
         fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn revisao_de_identidade_preserva_dados_e_impede_leitura_do_marcador_legado() {
+        let path = std::env::temp_dir().join(format!("cassql-identidade-{}", uuid::Uuid::new_v4()));
+        let cipher = Aes256GcmCipher::generate();
+        let (release, _) = oneshot::channel();
+        let directory = DirectoryLock::open(&path, release).unwrap();
+        directory.bootstrap(1, &cipher).unwrap();
+        let marker = path.join(BOOTSTRAP_FILE);
+        assert!(read_metadata::<Bootstrap>(&marker, &cipher, BOOTSTRAP_AAD).is_ok());
+        let files = [HARD_STATE_FILE, STATE_FILE, LOG_FILE].map(|name| fs::read(path.join(name)).unwrap());
+
+        require_identity_revision(&path, &cipher).unwrap();
+        let revision = fs::read(&marker).unwrap();
+        assert!(read_metadata::<Bootstrap>(&marker, &cipher, BOOTSTRAP_AAD).is_err());
+        require_identity_revision(&path, &cipher).unwrap();
+        assert_eq!(fs::read(&marker).unwrap(), revision);
+        DirectoryLock::verify_reopen(&path, 1, &cipher).unwrap();
+        assert!(DirectoryLock::verify_reopen(&path, 2, &cipher).is_err());
+        directory.bootstrap(1, &cipher).unwrap();
+        assert_eq!([HARD_STATE_FILE, STATE_FILE, LOG_FILE].map(|name| fs::read(path.join(name)).unwrap()), files);
+        drop(directory);
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn v4_e_revisao_de_identidade_sobrevivem_em_qualquer_ordem() {
+        for identity_first in [true, false] {
+            let path = std::env::temp_dir().join(format!("cassql_raft_v4_marker_{}", uuid::Uuid::new_v4()));
+            let cipher = Aes256GcmCipher::generate();
+            let (release, _) = tokio::sync::oneshot::channel();
+            let directory = DirectoryLock::open(&path, release).unwrap();
+            directory.bootstrap(1, &cipher).unwrap();
+            let marker = path.join(BOOTSTRAP_FILE);
+            assert!(read_metadata::<Bootstrap>(&marker, &cipher, BOOTSTRAP_AAD).is_ok());
+            if identity_first {
+                require_identity_revision(&path, &cipher).unwrap();
+                require_sql_v4_revision(&path, &cipher).unwrap();
+            } else {
+                require_sql_v4_revision(&path, &cipher).unwrap();
+                assert!(read_metadata::<Bootstrap>(&marker, &cipher, BOOTSTRAP_AAD).is_err());
+                require_identity_revision(&path, &cipher).unwrap();
+            }
+            let stored = read_bootstrap(&marker, &cipher).unwrap();
+            assert!(stored.identity_revision && stored.sql_v4);
+            // Sem entrada SQL no log: a recusa antiga não depende de Enable ainda estar lá.
+            assert!(fs::read(path.join(LOG_FILE)).unwrap().is_empty());
+            assert!(read_metadata::<Bootstrap>(&marker, &cipher, BOOTSTRAP_AAD).is_err());
+            let bytes = fs::read(&marker).unwrap();
+            require_identity_revision(&path, &cipher).unwrap();
+            require_sql_v4_revision(&path, &cipher).unwrap();
+            assert_eq!(fs::read(&marker).unwrap(), bytes);
+            DirectoryLock::verify_reopen(&path, 1, &cipher).unwrap();
+            drop(directory);
+            fs::remove_dir_all(path).unwrap();
+        }
     }
 }

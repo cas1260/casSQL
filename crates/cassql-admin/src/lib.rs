@@ -845,16 +845,17 @@ impl AdminManager {
         table: Option<&str>,
         data_dir: Option<&Path>,
     ) -> CasResult<SpaceUsedReport> {
-        self.space_used_in(catalog, table, data_dir, None)
+        self.space_used_in(catalog, table, data_dir, None, |key| catalog.storage_ref().scan_rows(key))
     }
 
-    /// Like `space_used_at` but for the explicit database `db` (the session's current database).
+    /// Like `space_used_at` but for the explicit database `db` (the session's current database) and the rows the caller may see.
     pub fn space_used_in(
         &self,
         catalog: &CatalogManager,
         table: Option<&str>,
         data_dir: Option<&Path>,
         db: Option<&str>,
+        rows_of: impl Fn(&str) -> CasResult<Vec<Vec<u8>>>,
     ) -> CasResult<SpaceUsedReport> {
         let target_db = resolve_db_override(catalog, &self.database_name, db)?;
         let all_tables = catalog.list_tables_in_db(target_db, None);
@@ -874,7 +875,6 @@ impl AdminManager {
             sorted
         };
 
-        let storage = catalog.storage_ref();
         let payload_per_page = (PAGE_SIZE - PAGE_HEADER_SIZE) as u64;
         let mut usages = Vec::with_capacity(selected.len());
         let mut total_reserved_kb = 0u64;
@@ -886,7 +886,7 @@ impl AdminManager {
         for tbl in selected {
             let display_name = format!("{}.{}", tbl.schema, tbl.name);
             let storage_key = resolve_storage_key(catalog, target_db, &tbl.schema, &tbl.name);
-            let rows = storage.scan_rows(&storage_key)?;
+            let rows = rows_of(&storage_key)?;
             let row_count = rows.len();
             let raw_data_bytes: u64 = rows.iter().map(|r| r.len() as u64).sum();
             let slot_overhead: u64 = (row_count as u64) * (SLOT_SIZE as u64);

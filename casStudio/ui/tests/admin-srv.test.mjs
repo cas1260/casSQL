@@ -5,7 +5,7 @@ import {
   csv, fmtLogDate, isoToMs, perSecond, pushRolling, chartScale, waitCategory, aggregateWaits, waitDeltas, sortRows,
   distinctValues, filterRows, headBlockers, parseLogText, filterLog, statEvents, requestChanges, attributeEvents,
   fnvHex, handleHash, textForHandle, pieSlices, arcPath, fmtNum, batchRate, cpuEstimate,
-  parseConnList, addConn, removeConn, staleConns, haRows, haSummary,
+  parseConnList, addConn, removeConn, staleConns, availabilityGroupScript, haGroup, haRows, haSummary,
   logFiles, logFileLabel, fmtLogSize, agentLevel, logErrorText,
 } from '../js/admin/server-pure.js';
 import { configMap, diffConfig, buildConfigSql, splitGo, userOptionsSet, userOptionsValue, pendingRestart, permissionSql } from '../js/admin/server-config.js';
@@ -17,6 +17,22 @@ const CFG = [
   { name: 'nested triggers', value: '1', value_in_use: '1', minimum: '0', maximum: '1', description: 'z', is_dynamic: '1', is_advanced: '0' },
   { name: 'user options', value: '0', value_in_use: '0', minimum: '0', maximum: '32767', description: 'w', is_dynamic: '1', is_advanced: '0' },
 ];
+
+export function availabilityGroupScriptEscapaNomesEValidaOuvinte() {
+  const replicas = ['nó 1', "nó'2", 'nó 3'].map((name, i) => ({ name, endpoint: `TCP://no${i + 1}:5022` }));
+  const listener = { name: 'ag.exemplo', ip: '2001:db8::2', mask: '', port: 1500 };
+  const sql = availabilityGroupScript('ag]1', replicas, listener);
+  assert.match(sql, /^CREATE AVAILABILITY GROUP \[ag\]\]1\] WITH \(CLUSTER_TYPE = EXTERNAL\)/);
+  assert.match(sql, /N'nó''2' WITH \(ENDPOINT_URL = N'TCP:\/\/no2:5022'/);
+  assert.ok(sql.endsWith("LISTENER N'ag.exemplo' (WITH IP ((N'2001:db8::2')), PORT = 1500);"));
+  assert.doesNotMatch(availabilityGroupScript('ag', replicas), /LISTENER|SECONDARY_ROLE/);
+  assert.match(availabilityGroupScript('ag', replicas.map((r) => ({ ...r, read: 'READ_ONLY' }))), /FAILOVER_MODE = AUTOMATIC, SECONDARY_ROLE \(ALLOW_CONNECTIONS = READ_ONLY\)\),/);
+  assert.throws(() => availabilityGroupScript('ag', [replicas[0], replicas[1], replicas[0]]), /nomes válidos e distintos/);
+  assert.throws(() => availabilityGroupScript('ag', replicas, { ...listener, port: 0 }), /porta de 1 a 65535/);
+  assert.throws(() => availabilityGroupScript('ag', replicas, { ...listener, ip: '192.0.2.20' }), /IPv4 com máscara/);
+  assert.throws(() => availabilityGroupScript('ag', replicas, { ...listener, ip: '192.0.2.20', mask: '255.0.255.0' }), /IPv4 com máscara/);
+  assert.match(availabilityGroupScript('ag', replicas, { ...listener, ip: '192.0.2.20', mask: '255.255.255.0' }), /N'192.0.2.20', N'255.255.255.0'/);
+}
 
 export function configDiffSoDoQueMudou() {
   const cfg = configMap(CFG);
@@ -370,8 +386,26 @@ export function mensagemDePermissaoDoLog() {
 export function painelDoClusterListaOsLimitesDaVersao() {
   const source = readFileSync(new URL('../js/admin/ha.js', import.meta.url), 'utf8');
   const limits = source.slice(source.indexOf('const LIMITS'), source.indexOf('const SETUP'));
-  for (const limit of ['experimental', '0.2.7', 'OUTPUT', 'MERGE', '1222', '64 KiB', 'CREATE AVAILABILITY GROUP']) assert.ok(limits.includes(limit), limit);
-  for (const old of ['1 GiB', 'Uma instrução por lote', 'só o banco master']) assert.ok(!limits.includes(old), old);
+  for (const limit of ['experimental', 'cassql_enable_raft_v4', 'SELECT INTO', '32 MiB', '64 KiB', 'ALTER AVAILABILITY GROUP']) assert.ok(limits.includes(limit), limit);
+  for (const old of ['1 GiB', 'Uma instrução por lote', 'só o banco master', '0.2.7', '1222']) assert.ok(!limits.includes(old), old);
+}
+
+export function painelDoClusterSoOfereceOQueONoPodeFazer() {
+  const replicas = (leader, local = 1) => [1, 2, 3].map((id) => ({ raft_node_id: id, is_local: id === local ? 1 : 0, raft_is_voter: 1,
+    endpoint_url: `TCP://10.0.0.${id}:7000`, role_desc: !leader ? 'RESOLVING' : id === leader ? 'PRIMARY' : 'SECONDARY' }));
+  const members = (...joined) => [1, 2, 3].map((id) => ({ ag_name: 'ag', replica_server_name: `no${id}`, raft_node_id: String(id),
+    join_state: joined.includes(id) ? '1' : '0', dns_name: 'vendas', port: 1500 }));
+  const can = (rows, group) => { const g = haGroup(rows, group); return ['create', 'join', 'failover', 'drop'].filter((name) => g[name]).join(); };
+  assert.equal(can(replicas(1), []), 'create');
+  assert.equal(can(replicas(2), []), '');
+  assert.equal(can(replicas(1).slice(0, 2), []), '');
+  assert.equal(can(replicas(1), null), '');
+  assert.equal(can(replicas(1), members(1)), 'drop');
+  assert.equal(can(replicas(1, 2), members(1)), 'join');
+  assert.equal(can(replicas(1, 2), members(1, 2)), 'failover');
+  assert.equal(can(replicas(3, 3), members(1)), 'join,drop'); // eleita sozinha antes de aderir
+  assert.equal(can(replicas(0), members(1, 2, 3)), '');
+  assert.equal(haGroup(replicas(1), members(1, 2)).text, 'Grupo: ag · ouvinte vendas:1500 · sem adesão: no3');
 }
 
 export function painelDoClusterAcompanhaTrocaDeLider() {

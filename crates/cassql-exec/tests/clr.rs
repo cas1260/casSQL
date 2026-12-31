@@ -754,6 +754,20 @@ fn procedure_envia_mensagem_linhas_e_output() {
 
 #[test]
 #[ignore = "exige o .NET 10"]
+fn saida_de_procedure_clr_que_falhou_em_try_nao_vai_ao_chamador() {
+    use cassql_types::{SqlType, SqlValue};
+    let mut b = Banco::novo();
+    b.ver("CREATE PROCEDURE dbo.DeixarAberta @valor int OUTPUT AS EXTERNAL NAME Exemplo.[Procedimentos].DeixarAberta");
+    // A procedure devolve 7 e deixa uma transação aberta: erro 266, tratado no próprio texto.
+    let text = "BEGIN TRY EXEC dbo.DeixarAberta @valor = @x OUTPUT END TRY BEGIN CATCH SET @x = ERROR_NUMBER() END CATCH; IF @@TRANCOUNT > 0 ROLLBACK";
+    let args = [(None, SqlValue::String(text.into()), false), (None, SqlValue::String("@x int OUTPUT".into()), false), (None, SqlValue::Null, true)];
+    let result = b.engine.execute_typed_rpc(&mut b.sessao, "sp_executesql", &args, &[SqlType::SqlVariant, SqlType::SqlVariant, SqlType::Int]).unwrap();
+    assert_eq!(result.output_params, [("@x".into(), SqlValue::I32(266))]);
+    assert_eq!(result.output_positions, [Some(2)]);
+}
+
+#[test]
+#[ignore = "exige o .NET 10"]
 fn subconsulta_de_contexto_clr_usa_o_argumento_da_linha() {
     let mut b = Banco::novo();
     b.ver("CREATE TABLE dbo.vendas(valor int); INSERT dbo.vendas VALUES (1),(2),(3)");

@@ -53,6 +53,50 @@ impl Drop for RestoreContext {
 thread_local! {
     static SQL_V2: std::cell::Cell<Option<(u64, u16)>> = const { std::cell::Cell::new(None) };
     static SQL_V3: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SQL_V4_COMMAND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SQL_V4_COUNTERS: RefCell<Option<Vec<CounterChange>>> = const { RefCell::new(None) };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum CounterKind { Identity, Sequence }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CounterKey { pub database_id: i32, pub object_id: i32, pub kind: CounterKind }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CounterChange {
+    pub key: CounterKey,
+    pub order: u64,
+    pub value: i64,
+    pub generated: bool,
+    pub modified_at_ms: Option<i64>,
+}
+
+impl CounterChange {
+    pub fn is_newer_than(&self, applied_order: u64) -> bool { self.order > applied_order }
+}
+
+pub fn raft_v4_counters<R>(f: impl FnOnce() -> R) -> (R, Vec<CounterChange>) {
+    struct Restore(Option<Vec<CounterChange>>);
+    impl Drop for Restore { fn drop(&mut self) { SQL_V4_COUNTERS.replace(self.0.take()); } }
+    let _restore = Restore(SQL_V4_COUNTERS.replace(Some(Vec::new())));
+    let value = f();
+    (value, SQL_V4_COUNTERS.take().expect("captura de contadores Raft V4"))
+}
+
+pub fn captures_raft_v4_counters() -> bool { SQL_V4_COUNTERS.with_borrow(Option::is_some) }
+
+pub fn record_raft_v4_counter(counter: CounterChange) {
+    SQL_V4_COUNTERS.with_borrow_mut(|slot| {
+        if let Some(changes) = slot { changes.push(counter); }
+    });
+}
+
+/// O que foi gasto até aqui, sem encerrar a captura: um lote pode confirmar várias transações.
+pub fn take_raft_v4_counters() -> Vec<CounterChange> {
+    SQL_V4_COUNTERS.with_borrow_mut(|slot| slot.as_mut().map(std::mem::take).unwrap_or_default())
 }
 
 pub const RAFT_TXN_ID_BASE: u64 = 1 << 48;
@@ -78,6 +122,15 @@ pub fn raft_sql_v3_scope<R>(index: u64, f: impl FnOnce() -> R) -> R {
 }
 
 pub fn is_raft_sql_v3() -> bool { SQL_V3.get() }
+
+pub fn raft_sql_v4_command_scope<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore { fn drop(&mut self) { SQL_V4_COMMAND.set(self.0); } }
+    let _restore = Restore(SQL_V4_COMMAND.replace(true));
+    f()
+}
+
+pub fn is_raft_sql_v4_command() -> bool { SQL_V4_COMMAND.get() }
 
 pub fn raft_transaction_id() -> Option<u64> {
     if !is_active() { return None; }

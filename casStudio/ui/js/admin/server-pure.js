@@ -1,4 +1,5 @@
 // Funções puras (sem DOM) do Monitor de Atividades, Visualizador de Log, relatórios e Profiler. Dono: ADMIN-SRV.
+import { qn, qs } from '../sql.js';
 
 const pad = (n, w = 2) => String(n).padStart(w, '0');
 
@@ -291,6 +292,60 @@ export function haSummary(rows, term, last) {
     text: `${leaderText} · mandato ${term ?? '-'} · ${rows.length} nó(s)${downText}`,
     change: last && leader && last !== leader ? `Troca de líder: ${last} para ${leader}` : null,
   };
+}
+
+/** Grupo criado e o que este nó pode fazer com ele. `members` vem vazio sem grupo e null em servidor sem esse recurso. */
+export function haGroup(replicas, members) {
+  const on = (v) => v === true || String(v) === '1';
+  const local = replicas.find((r) => on(r.is_local));
+  const own = members?.find((m) => String(m.raft_node_id) === String(local?.raft_node_id));
+  const voters = replicas.filter((r) => on(r.raft_is_voter));
+  const led = replicas.some((r) => r.role_desc === 'PRIMARY');
+  const primary = local?.role_desc === 'PRIMARY';
+  const { ag_name: name = null, dns_name: dns, port } = members?.[0] ?? {};
+  const pending = (members ?? []).filter((m) => !on(m.join_state)).map((m) => m.replica_server_name);
+  let text = 'Nenhum grupo criado. Os nós já replicam todos os bancos; o grupo acrescenta nomes, ouvinte, regra de leitura e failover manual.';
+  if (!members) text = 'Este servidor não oferece grupos de disponibilidade.';
+  else if (name) text = `Grupo: ${name}${dns ? ` · ouvinte ${dns}:${port}` : ''}${pending.length ? ` · sem adesão: ${pending.join(', ')}` : ''}`;
+  return {
+    name, text, node: own?.replica_server_name ?? '',
+    create: !!members && !name && primary && voters.length >= 3 && voters.every((r) => r.endpoint_url),
+    join: led && !!own && !on(own.join_state),
+    failover: led && !!own && on(own.join_state) && local.role_desc === 'SECONDARY',
+    drop: !!name && primary,
+  };
+}
+
+export function availabilityGroupScript(name, replicas, listener) {
+  name = name.trim();
+  if (!name || name.length > 128 || /[\r\n\0]/.test(name)) throw new Error('Informe um nome de grupo válido.');
+  if (replicas.length < 3) throw new Error('São necessárias pelo menos três réplicas votantes.');
+  const names = replicas.map((r) => r.name.trim());
+  if (names.some((n) => !n || n.length > 128 || /[\r\n\0]/.test(n)) || new Set(names.map((n) => n.toLowerCase())).size !== names.length) {
+    throw new Error('Informe nomes válidos e distintos para as réplicas.');
+  }
+  const declarations = replicas.map((r, i) =>
+    `  ${qs(names[i])} WITH (ENDPOINT_URL = ${qs(r.endpoint)}, AVAILABILITY_MODE = SYNCHRONOUS_COMMIT, FAILOVER_MODE = AUTOMATIC${r.read ? `, SECONDARY_ROLE (ALLOW_CONNECTIONS = ${r.read})` : ''})`);
+  let sql = `CREATE AVAILABILITY GROUP ${qn(name)} WITH (CLUSTER_TYPE = EXTERNAL)\nFOR REPLICA ON\n${declarations.join(',\n')}`;
+  if (listener) {
+    const { name, ip, mask, port } = listener;
+    const dnsLabel = /^[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?$/i;
+    const ipv4 = (value) => {
+      const parts = value.split('.');
+      return parts.length === 4 && parts.every((part) => /^(?:0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255);
+    };
+    const validMask = (value) => ipv4(value) && /^1*0*$/.test(value.split('.').map((part) => Number(part).toString(2).padStart(8, '0')).join(''));
+    const ipv6 = (value) => {
+      if (!/^[\da-f:.]+$/i.test(value) || !value.includes(':')) return false;
+      try { new URL(`http://[${value}]/`); return true; } catch { return false; }
+    };
+    if (name.length > 63 || !name.split('.').every((label) => dnsLabel.test(label))) throw new Error('Informe um nome DNS válido para o ouvinte.');
+    const v4 = ipv4(ip);
+    if (!(v4 ? validMask(mask) : ipv6(ip) && !mask)) throw new Error('Informe um IPv4 com máscara ou um IPv6 sem máscara.');
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Informe uma porta de 1 a 65535.');
+    sql += `\nLISTENER ${qs(name)} (WITH IP ((${qs(ip)}${v4 ? `, ${qs(mask)}` : ''})), PORT = ${port})`;
+  }
+  return `${sql};`;
 }
 
 // --- gráfico de pizza (SVG) ---------------------------------------------------------------------

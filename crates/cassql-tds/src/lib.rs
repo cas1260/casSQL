@@ -321,6 +321,18 @@ mod tests {
     }
 
     #[test]
+    fn login7_intencao_de_leitura_usa_apenas_o_bit_de_type_flags() {
+        for version in [TDS_7_3B, TDS_7_4, TDS_8_0] {
+            for flags in [0x00, 0x40, 0x20, 0x60] {
+                let request = Login7Request { tds_version: version, type_flags: flags, option_flags2: 0x20, ..Default::default() };
+                let parsed = parse_login7(&encode_login7(&request)).unwrap();
+                assert_eq!(parsed.type_flags, flags);
+                assert_eq!(parsed.read_only_intent(), version != TDS_7_3B && flags & 0x20 != 0);
+            }
+        }
+    }
+
+    #[test]
     fn test_login7_full_roundtrip() {
         let req = Login7Request {
             length: 0,

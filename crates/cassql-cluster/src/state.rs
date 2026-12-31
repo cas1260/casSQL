@@ -17,6 +17,9 @@ use uuid::Uuid;
 
 use crate::disk::{covers, invalid, read_metadata, replace_file, write_metadata, DirectoryLock, LogStore};
 use crate::{storage_error, Applier, Entry, LeaderEpoch, LogId, Payload, RecordedReplacement, SnapshotCapture, Types};
+use crate::network::rotation::{self, IdentityPolicy, Rotations};
+
+type PeerConfiguration = (StoredMembershipOf<Types>, Vec<RecordedReplacement>, Rotations);
 
 const STATE_AAD: &[u8] = b"casSQL raft applied state v1";
 pub(crate) const STATE_FILE: &str = "state.raft";
@@ -34,14 +37,25 @@ pub(crate) struct SnapshotManifest {
     pub(crate) sql_v3: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) replacements: Vec<RecordedReplacement>,
+    #[serde(default, skip_serializing_if = "Rotations::is_empty")]
+    pub(crate) rotations: Rotations,
     #[serde(default, skip_serializing_if = "ShardRecords::is_empty")]
     pub(crate) shard_records: ShardRecords,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) sql_policy_index: Option<u64>,
 }
 
 impl SnapshotManifest {
+    pub(crate) fn sql_v4(&self) -> bool { self.format == 3 }
+
     pub(crate) fn validate(&self) -> io::Result<LogId> {
         let last = self.meta.last_log_id.ok_or_else(|| invalid("snapshot Raft sem fronteira"))?;
-        if self.format != 1 || self.len == 0 || self.len > MAX_SNAPSHOT_BYTES || self.replacements.len() > MAX_REPLACEMENTS
+        let format = if self.sql_v4() { 3 } else if self.rotations.is_empty() { 1 } else { 2 };
+        if self.format != format || self.sql_v4() && !self.shard_records.is_empty()
+            || self.sql_policy_index.is_some_and(|index| !self.sql_v4() || index > last.index)
+            || self.len == 0 || self.len > MAX_SNAPSHOT_BYTES || self.replacements.len() > MAX_REPLACEMENTS
+            || self.rotations.len() > self.replacements.len()
+            || !rotation::validate_manifest(&self.rotations, &self.replacements, last.index)
             || self.shard_records.len() > MAX_SHARD_RECORDS
             || self.shard_records.iter().any(|(id, record)| id.is_nil() || !valid_shard_record(record))
             || !self.meta.last_membership.log_id().is_some_and(|member| {
@@ -215,8 +229,22 @@ struct Progress {
     recovery: Option<RecoveryCheckpoint>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     replacements: Vec<RecordedReplacement>,
+    #[serde(default, skip_serializing_if = "Rotations::is_empty")]
+    rotations: Rotations,
     #[serde(default, skip_serializing_if = "ShardRecords::is_empty")]
     shard_records: ShardRecords,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    sql_v4: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sql_policy_index: Option<u64>,
+}
+
+fn is_sql_command(entry: &Entry) -> bool {
+    match &entry.payload {
+        EntryPayload::Normal(Payload::Sql(_) | Payload::SqlV2 { .. } | Payload::SqlV3 { .. }) => true,
+        EntryPayload::Normal(Payload::SqlV4(record)) => matches!(record.sql_v4.body(), crate::SqlV4Body::Command { .. }),
+        _ => false,
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -225,6 +253,12 @@ struct RecoveryCheckpoint {
     proof: crate::RecoveryProof,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     replacements: Option<Vec<RecordedReplacement>>,
+    #[serde(default, skip_serializing_if = "Rotations::is_empty")]
+    rotations: Rotations,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    sql_v4: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sql_policy_index: Option<u64>,
 }
 
 const MAX_REPLACEMENTS: usize = 1024;
@@ -333,11 +367,17 @@ pub(crate) struct StateMachine {
     directory: Arc<DirectoryLock>,
     cipher: Arc<Aes256GcmCipher>,
     applier: Arc<dyn Applier>,
+    identity_policy: Option<Arc<IdentityPolicy>>,
     progress: Progress,
+    sql_v4: Arc<std::sync::atomic::AtomicBool>,
+    sql_policy_index: Arc<std::sync::atomic::AtomicU64>,
     snapshot_publication_failed: bool,
 }
 
 impl StateMachine {
+    pub(crate) fn sql_v4_status(&self) -> Arc<std::sync::atomic::AtomicBool> { self.sql_v4.clone() }
+    pub(crate) fn sql_policy_status(&self) -> Arc<std::sync::atomic::AtomicU64> { self.sql_policy_index.clone() }
+
     pub(crate) fn recover(
         directory: Arc<DirectoryLock>, cipher: Arc<Aes256GcmCipher>, applier: Arc<dyn Applier>,
         members: &std::collections::BTreeMap<u64, openraft::BasicNode>, dynamic: bool,
@@ -355,6 +395,9 @@ impl StateMachine {
             let published = progress.snapshot.as_ref().ok_or_else(|| invalid("recuperação exige snapshot Raft local publicado"))?;
             let mut image = SnapshotFile::open(&directory.path, published)?;
             let manifest = image.verify()?;
+            if (manifest.sql_v4() || progress.sql_v4) && !applier.supports_sql_v4() {
+                return Err(invalid("recuperação exige suporte ao SQL Raft V4"));
+            }
             if manifest.shard_records.values().any(|record| applier.shard_group() != Some(record.coordinator)) {
                 return Err(invalid("snapshot de shard incompatível com o motor local"));
             }
@@ -372,9 +415,10 @@ impl StateMachine {
             // Revalida o sufixo antes de criar o candidato; nunca abre o heap original.
             let mut restored_membership = manifest.meta.last_membership.clone();
             let mut replacements = manifest.replacements.clone();
+            let mut rotations = manifest.rotations.clone();
             let mut shard_records = manifest.shard_records.clone();
-            if applied == boundary && (restored_membership != progress.membership || replacements != progress.replacements
-                || shard_records != progress.shard_records) {
+            if applied == boundary && (restored_membership != progress.membership || replacements != progress.replacements || rotations != progress.rotations
+                || shard_records != progress.shard_records || manifest.sql_v4() != progress.sql_v4 || manifest.sql_policy_index != progress.sql_policy_index) {
                 return Err(invalid("snapshot não corresponde à filiação aplicada"));
             }
             let target = logs.replay_recovery(boundary, applied, progress.applying, |entry| {
@@ -400,22 +444,55 @@ impl StateMachine {
             };
             let resumable = progress.recovery.as_ref().filter(|checkpoint| checkpoint.boundary == target);
             let resumed = if let Some(checkpoint) = resumable {
+                if checkpoint.sql_v4 && !applier.supports_sql_v4() {
+                    return Err(invalid("prova de recuperação com revisão SQL Raft incompatível"));
+                }
                 replacements = checkpoint.replacements.clone().unwrap_or_else(|| progress.replacements.clone());
+                rotations.clone_from(&checkpoint.rotations);
                 applier.resume_recovery(&checkpoint.proof, target.index, epoch(target))?
             } else { false };
-            if resumed {
+            if let Some(checkpoint) = resumable.filter(|_| resumed) {
+                progress.sql_v4 = checkpoint.sql_v4;
+                progress.sql_policy_index = checkpoint.sql_policy_index;
+                if progress.sql_v4 { crate::disk::require_sql_v4_revision(&directory.path, &cipher)?; }
                 tracing::info!(index = target.index, "Retomada de geração SQL comprovada pelo checkpoint de recuperação");
             } else {
                 replacements = manifest.replacements.clone();
+                rotations = manifest.rotations.clone();
                 let mut membership = manifest.meta.last_membership.clone();
+                // A prova anterior ainda vale no disco. A próxima materialização pode precisar do espaço das órfãs.
+                applier.mark_generations_on_open(progress.recovery.as_ref().map(|checkpoint| checkpoint.proof.generation));
                 let mut candidate = applier.prepare_recovery(image.file.try_clone()?, epoch(boundary))?;
+                let mut sql_v4 = manifest.sql_v4();
+                let mut sql_policy_index = manifest.sql_policy_index;
                 let id = logs.replay_recovery(boundary, applied, progress.applying, |entry| {
                     let index = entry.log_id.index;
                     let epoch = epoch(entry.log_id);
+                    let command = is_sql_command(&entry);
                     match &entry.payload {
                         EntryPayload::Normal(Payload::Sql(payload)) => candidate.apply(index, epoch, Some(payload)),
                         EntryPayload::Normal(Payload::SqlV2 { sql_v2 }) => candidate.apply_sql_v2(index, epoch, sql_v2)?,
                         EntryPayload::Normal(Payload::SqlV3 { sql_v3 }) => candidate.apply_sql_v3(index, epoch, sql_v3)?,
+                        EntryPayload::Normal(Payload::SqlV4(record)) => {
+                            if !applier.supports_sql_v4() { return Err(invalid("recuperação exige suporte ao SQL Raft V4")); }
+                            let entry = &record.sql_v4;
+                            entry.validate(epoch)?;
+                            match entry.body() {
+                                crate::SqlV4Body::Enable { operator } => {
+                                    candidate.apply(index, epoch, None);
+                                    if !sql_v4 && candidate.authorize_replacement(operator) {
+                                        sql_v4 = true;
+                                        sql_policy_index = Some(index);
+                                    }
+                                }
+                                crate::SqlV4Body::Bootstrap => {
+                                    candidate.apply(index, epoch, None);
+                                    if !sql_v4 { sql_policy_index = Some(index); sql_v4 = true; }
+                                }
+                                _ if sql_v4 => candidate.apply_sql_v4(index, entry, sql_policy_index.unwrap_or(0))?,
+                                _ => return Err(invalid("entrada SQL Raft V4 anterior à ativação")),
+                            }
+                        }
                         _ => candidate.apply(index, epoch, None),
                     }
                     match entry.payload {
@@ -423,16 +500,24 @@ impl StateMachine {
                         EntryPayload::Normal(Payload::ReplaceNode(record)) if candidate.authorize_replacement(&record.operator) => {
                             record_replacement(&mut replacements, &membership, record);
                         }
+                        EntryPayload::Normal(Payload::RotateLeaf(record)) if candidate.authorize_replacement(&record.operator) => {
+                            rotation::apply(&mut rotations, &replacements, &membership, record.rotation, index);
+                        }
                         _ => {}
                     }
-                    if entry.log_id == applied && replacements != progress.replacements {
-                        return Err(invalid("pedidos de substituição divergem do progresso aplicado"));
+                    if command && sql_v4 { sql_policy_index = Some(index); }
+                    if entry.log_id == applied && (replacements != progress.replacements || rotations != progress.rotations || sql_v4 != progress.sql_v4
+                        || progress.sql_policy_index.is_some() && sql_policy_index != progress.sql_policy_index) {
+                        return Err(invalid("identidade ou revisão SQL diverge do progresso aplicado"));
                     }
                     Ok(())
                 })?;
+                if sql_v4 { crate::disk::require_sql_v4_revision(&directory.path, &cipher)?; }
                 progress.recovery = candidate.checkpoint()?.map(|proof| RecoveryCheckpoint {
-                    boundary: id, proof, replacements: dynamic.then(|| replacements.clone()),
+                    boundary: id, proof, replacements: dynamic.then(|| replacements.clone()), rotations: rotations.clone(), sql_v4,
+                    sql_policy_index,
                 });
+                if !rotations.is_empty() { crate::disk::require_identity_revision(&directory.path, &cipher)?; }
                 if let Some(checkpoint) = &progress.recovery {
                     if let Err(error) = write_metadata(&path, &cipher, STATE_AAD, &progress) {
                         // Se a substituição ficou visível (ou não pode ser verificada),
@@ -450,14 +535,20 @@ impl StateMachine {
                     write_metadata(&path, &cipher, STATE_AAD, &progress)?;
                 }
                 candidate.publish(id.index, epoch(id))?;
+                progress.sql_v4 = sql_v4;
+                progress.sql_policy_index = sql_policy_index;
             }
             progress.last_applied = Some(target);
             progress.membership = restored_membership;
             progress.replacements = replacements;
+            progress.rotations = rotations;
             progress.shard_records = shard_records;
             progress.applying = None;
+            if !progress.rotations.is_empty() { crate::disk::require_identity_revision(&directory.path, &cipher)?; }
             write_metadata(&path, &cipher, STATE_AAD, &progress)?;
-            Ok((Self { directory, cipher, applier, progress, snapshot_publication_failed: false }, logs))
+            let sql_v4 = Arc::new(progress.sql_v4.into());
+            let sql_policy_index = Arc::new(progress.sql_policy_index.unwrap_or(0).into());
+            Ok((Self { directory, cipher, applier, progress, sql_v4, sql_policy_index, snapshot_publication_failed: false, identity_policy: None }, logs))
         })();
         result.map_err(storage_error)
     }
@@ -473,12 +564,16 @@ impl StateMachine {
         let boundary = LogId::new(vote.leader_id().to_committed(), 0);
         let membership = openraft::Membership::new(vec![members.keys().copied().collect()], members).map_err(io::Error::other)?;
         let mut progress = Progress { last_applied: Some(boundary), membership: StoredMembershipOf::<Types>::new(Some(boundary), membership),
+            sql_v4: applier.seed_sql_v4(),
+            sql_policy_index: applier.seed_sql_v4().then_some(boundary.index),
             ..Default::default() };
+        if progress.sql_v4 && !applier.supports_sql_v4() { return Err(invalid("semente exige suporte ao SQL Raft V4")); }
         let mut image = SnapshotFile::stage(&directory.path)?;
         if !applier.capture_snapshot(&mut BoundedSnapshotWriter { file: &mut image.file, remaining: MAX_SNAPSHOT_BYTES })? {
             return Err(snapshot_unsupported());
         }
         let manifest = Self::image_manifest(&progress, &mut image, applier.sql_v3_enabled())?;
+        if progress.sql_v4 { crate::disk::require_sql_v4_revision(&directory.path, cipher)?; }
         let published = image.publish(&directory.path, manifest)?;
         Self::persist_snapshot(directory, cipher, &mut progress, published)?;
         Ok(boundary)
@@ -490,6 +585,8 @@ impl StateMachine {
         applier: Arc<dyn Applier>,
     ) -> CasResult<Self> {
         let progress = Progress::read(&directory.path, &cipher)?;
+        if progress.sql_v4 && !applier.supports_sql_v4() { return Err(storage_error(invalid("nó exige suporte ao SQL Raft V4"))); }
+        if progress.sql_v4 { crate::disk::require_sql_v4_revision(&directory.path, &cipher).map_err(storage_error)?; }
         if progress.shard_records.values().any(|record| applier.shard_group() != Some(record.coordinator)) {
             return Err(storage_error(invalid("metadados de shard incompatíveis com o motor local")));
         }
@@ -501,13 +598,19 @@ impl StateMachine {
             if !covers(progress.last_applied, snapshot.manifest.validate().map_err(storage_error)?) {
                 return Err(storage_error(invalid("snapshot Raft adiante da materialização")));
             }
+            if snapshot.manifest.sql_v4() && !progress.sql_v4 {
+                return Err(storage_error(invalid("snapshot SQL Raft V4 não corresponde ao progresso")));
+            }
         }
         applier.verify_snapshot_startup(progress.last_applied.map(|last| {
             let leader = last.committed_leader_id();
             (last.index, LeaderEpoch { term: leader.term, node_id: leader.node_id })
         })).map_err(storage_error)?;
+        applier.mark_generations_on_open(progress.recovery.as_ref().map(|checkpoint| checkpoint.proof.generation));
         remove_capture_stages(&directory.path).map_err(storage_error)?;
-        Ok(Self { directory, cipher, applier, progress, snapshot_publication_failed: false })
+        let sql_v4 = Arc::new(progress.sql_v4.into());
+        let sql_policy_index = Arc::new(progress.sql_policy_index.unwrap_or(0).into());
+        Ok(Self { directory, cipher, applier, progress, sql_v4, sql_policy_index, snapshot_publication_failed: false, identity_policy: None })
     }
 
     fn ensure_snapshot_publication(&self) -> io::Result<()> {
@@ -582,6 +685,16 @@ impl StateMachine {
 
     pub(crate) fn replacements(directory: &Path, cipher: &Aes256GcmCipher) -> io::Result<Vec<RecordedReplacement>> {
         read_metadata::<Progress>(&directory.join(STATE_FILE), cipher, STATE_AAD).map(|progress| progress.replacements)
+    }
+
+    /// Com uma entrada em aplicação, o arquivo ainda traz a configuração da última aplicada: serve do mesmo jeito.
+    pub(crate) fn peer_configuration(directory: &Path, cipher: &Aes256GcmCipher) -> io::Result<PeerConfiguration> {
+        let progress: Progress = read_metadata(&directory.join(STATE_FILE), cipher, STATE_AAD)?;
+        Ok((progress.membership, progress.replacements, progress.rotations))
+    }
+
+    pub(crate) fn set_identity_policy(&mut self, policy: Arc<IdentityPolicy>) {
+        self.identity_policy = Some(policy);
     }
 
     pub(crate) fn awaiting_first_snapshot(directory: &Path, cipher: &Aes256GcmCipher) -> io::Result<bool> {
@@ -681,9 +794,11 @@ impl StateMachine {
         let len = image.file.metadata()?.len();
         let manifest = SnapshotManifest {
             meta: SnapshotMeta { last_log_id: progress.last_applied, last_membership: progress.membership.clone() },
-            len, digest: hash(&mut image.file, len)?, format: 1, sql_v3,
+            len, digest: hash(&mut image.file, len)?, format: if progress.sql_v4 { 3 } else if progress.rotations.is_empty() { 1 } else { 2 }, sql_v3,
             replacements: progress.replacements.clone(),
+            rotations: progress.rotations.clone(),
             shard_records: progress.shard_records.clone(),
+            sql_policy_index: progress.sql_policy_index,
         };
         manifest.validate()?;
         Ok(manifest)
@@ -721,10 +836,14 @@ impl StateMachine {
         let directory = self.directory.clone();
         let cipher = self.cipher.clone();
         let applier = self.applier.clone();
+        let identities = self.identity_policy.clone();
+        let sql_v4 = self.sql_v4.clone();
+        let sql_policy_index = self.sql_policy_index.clone();
         let mut next = self.progress.clone();
         self.progress = tokio::task::spawn_blocking(move || {
             let leader = entry.log_id.committed_leader_id();
             let epoch = LeaderEpoch { term: leader.term, node_id: leader.node_id };
+            let command = is_sql_command(&entry);
             next.recovery = None;
             next.applying = Some(index);
             Self::write_progress(&directory, &cipher, &mut next)?;
@@ -732,10 +851,40 @@ impl StateMachine {
                 EntryPayload::Normal(Payload::Sql(payload)) => applier.apply_committed(index, epoch, Some(&payload)),
                 EntryPayload::Normal(Payload::SqlV2 { sql_v2 }) => applier.apply_sql_v2(index, epoch, &sql_v2),
                 EntryPayload::Normal(Payload::SqlV3 { sql_v3 }) => applier.apply_sql_v3(index, epoch, &sql_v3),
+                EntryPayload::Normal(Payload::SqlV4(record)) => {
+                    if !applier.supports_sql_v4() { return Err(invalid("nó não suporta SQL Raft V4")); }
+                    let entry = &record.sql_v4;
+                    entry.validate(epoch)?;
+                    match entry.body() {
+                        crate::SqlV4Body::Enable { operator } => {
+                            applier.apply_committed(index, epoch, None);
+                            if !next.sql_v4 && applier.authorize_replacement(operator) {
+                                crate::disk::require_sql_v4_revision(&directory.path, &cipher)?;
+                                next.sql_v4 = true;
+                                next.sql_policy_index = Some(index);
+                            }
+                        }
+                        crate::SqlV4Body::Bootstrap => {
+                            applier.apply_committed(index, epoch, None);
+                            crate::disk::require_sql_v4_revision(&directory.path, &cipher)?;
+                            if !next.sql_v4 { next.sql_policy_index = Some(index); }
+                            next.sql_v4 = true;
+                        }
+                        _ if next.sql_v4 => applier.apply_sql_v4(index, entry, next.sql_policy_index.unwrap_or(0))?,
+                        _ => return Err(invalid("entrada SQL Raft V4 anterior à ativação")),
+                    }
+                }
                 EntryPayload::Normal(Payload::ReplaceNode(record)) => {
                     applier.apply_committed(index, epoch, None);
                     if applier.authorize_replacement(&record.operator) {
                         record_replacement(&mut next.replacements, &next.membership, record);
+                    }
+                }
+                EntryPayload::Normal(Payload::RotateLeaf(record)) => {
+                    applier.apply_committed(index, epoch, None);
+                    if applier.authorize_replacement(&record.operator) {
+                        rotation::apply(&mut next.rotations, &next.replacements, &next.membership, record.rotation, index);
+                        if !next.rotations.is_empty() { crate::disk::require_identity_revision(&directory.path, &cipher)?; }
                     }
                 }
                 EntryPayload::Normal(Payload::Shard(change)) => {
@@ -749,9 +898,13 @@ impl StateMachine {
                 }
                 EntryPayload::Blank => applier.apply_committed(index, epoch, None),
             }
+            if command && next.sql_v4 { next.sql_policy_index = Some(index); }
             next.applying = None;
             next.last_applied = Some(entry.log_id);
             Self::write_progress(&directory, &cipher, &mut next)?;
+            if let Some(identities) = identities { identities.publish(&next.rotations)?; }
+            sql_v4.store(next.sql_v4, std::sync::atomic::Ordering::Release);
+            sql_policy_index.store(next.sql_policy_index.unwrap_or(0), std::sync::atomic::Ordering::Release);
             Ok::<_, io::Error>(next)
         }).await.map_err(|_| io::Error::other("aplicação Raft interrompida"))??;
         Ok(())
@@ -805,6 +958,9 @@ impl RaftStateMachine<Types> for StateMachine {
     async fn install_snapshot(&mut self, meta: &SnapshotMetaOf<Types>, mut snapshot: SnapshotFile) -> io::Result<()> {
         self.ensure_snapshot_publication()?;
         if !self.applier.snapshots_enabled() { return Err(snapshot_unsupported()); }
+        if let (Some(policy), Some(manifest)) = (&self.identity_policy, &snapshot.manifest) {
+            policy.verify_snapshot(&manifest.rotations)?;
+        }
         let directory = self.directory.clone();
         let cipher = self.cipher.clone();
         let applier = self.applier.clone();
@@ -813,6 +969,9 @@ impl RaftStateMachine<Types> for StateMachine {
         let (progress, mut prepared, receipt_slot) = tokio::task::spawn_blocking(move || {
             let dir = &directory.path;
             let manifest = snapshot.verify()?;
+            if manifest.sql_v4() && !applier.supports_sql_v4() || !manifest.sql_v4() && progress.sql_v4 {
+                return Err(invalid("versão SQL Raft incompatível na imagem"));
+            }
             if manifest.shard_records.values().any(|record| applier.shard_group() != Some(record.coordinator)) {
                 return Err(invalid("snapshot de shard incompatível com o motor local"));
             }
@@ -821,6 +980,8 @@ impl RaftStateMachine<Types> for StateMachine {
                 return Err(invalid("fronteira inválida para instalar snapshot Raft"));
             }
             if let Some(prepared) = snapshot.prepared.as_mut() { prepared.begin_publication(); }
+            if !manifest.rotations.is_empty() { crate::disk::require_identity_revision(dir, &cipher)?; }
+            if manifest.sql_v4() { crate::disk::require_sql_v4_revision(dir, &cipher)?; }
             let published = snapshot.publish(dir, manifest)?;
             // Sem marca de aplicação: o motor novo fica em outra pasta e entra por uma troca só. Até `persist_snapshot`, valem o
             // estado, a imagem e o log anteriores, e depois de uma queda a recuperação refaz o motor inteiro por eles.
@@ -836,11 +997,17 @@ impl RaftStateMachine<Types> for StateMachine {
             progress.last_applied = Some(last);
             progress.membership = meta.last_membership;
             progress.replacements = published.manifest.replacements.clone();
+            progress.rotations = published.manifest.rotations.clone();
             progress.shard_records = published.manifest.shard_records.clone();
+            progress.sql_v4 = published.manifest.sql_v4();
+            progress.sql_policy_index = published.manifest.sql_policy_index;
             Self::persist_snapshot(&directory, &cipher, &mut progress, published)?;
             Ok::<_, io::Error>((progress, snapshot.prepared.take(), snapshot.receipt_slot.take()))
         }).await.map_err(io::Error::other)??;
         self.progress = progress;
+        self.sql_v4.store(self.progress.sql_v4, std::sync::atomic::Ordering::Release);
+        self.sql_policy_index.store(self.progress.sql_policy_index.unwrap_or(0), std::sync::atomic::Ordering::Release);
+        if let Some(identities) = &self.identity_policy { identities.publish(&self.progress.rotations)?; }
         if let Some(prepared) = prepared.as_mut() { prepared.complete(); }
         drop(prepared);
         drop(receipt_slot);
@@ -931,6 +1098,49 @@ mod tests {
     use crate::Vote;
 
     #[test]
+    fn abertura_entrega_prova_persistida_apos_validar_o_progresso() {
+        #[derive(Default)]
+        struct Fixture {
+            verified: AtomicBool,
+            proof: std::sync::Mutex<Option<Option<Uuid>>>,
+        }
+        impl Applier for Fixture {
+            fn apply(&self, _index: u64, _payload: &[u8]) { unreachable!(); }
+
+            fn verify_snapshot_startup(&self, _boundary: Option<(u64, LeaderEpoch)>) -> io::Result<()> {
+                self.verified.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+
+            fn mark_generations_on_open(&self, proof: Option<Uuid>) {
+                assert!(self.verified.load(Ordering::SeqCst));
+                *self.proof.lock().unwrap() = Some(proof);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("cassql_open_recovery_proof_{}", Uuid::new_v4()));
+        let (release, _) = tokio::sync::oneshot::channel();
+        let directory = Arc::new(DirectoryLock::open(&dir, release).unwrap());
+        let cipher = Arc::new(Aes256GcmCipher::generate());
+        directory.bootstrap(1, &cipher).unwrap();
+        let vote = Vote::new_committed(1, 1);
+        let boundary = LogId::new(vote.leader_id().to_committed(), 0);
+        let generation = Uuid::new_v4();
+        let mut progress = Progress { last_applied: Some(boundary), ..Default::default() };
+        for proof in [None, Some(generation)] {
+            progress.recovery = proof.map(|generation| RecoveryCheckpoint { boundary,
+                proof: crate::RecoveryProof { generation, files: Default::default() }, replacements: None, rotations: Rotations::default(),
+                sql_v4: false, sql_policy_index: None });
+            write_metadata(&directory.path.join(STATE_FILE), &cipher, STATE_AAD, &progress).unwrap();
+            let applier = Arc::new(Fixture::default());
+            drop(StateMachine::open(directory.clone(), cipher.clone(), applier.clone()).unwrap());
+            assert_eq!(*applier.proof.lock().unwrap(), Some(proof));
+        }
+        drop(directory);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn decisao_de_shard_exige_preparo_e_release_exige_finalizacao() {
         let id = Uuid::new_v4();
         let initial = ShardRecord { coordinator: 1, participants: [1, 2].into(), prepared: Default::default(),
@@ -999,6 +1209,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn v4_ativacao_ordenada_reconfere_autoridade_e_resiste_ao_snapshot() {
+        struct Fixture;
+        impl Applier for Fixture {
+            fn apply(&self, _: u64, _: &[u8]) { unreachable!(); }
+            fn snapshots_enabled(&self) -> bool { true }
+            fn supports_sql_v4(&self) -> bool { true }
+            fn authorize_replacement(&self, operator: &crate::ReplacementOperator) -> bool { operator.principal_id == 1 }
+            fn capture_snapshot(&self, output: &mut dyn Write) -> io::Result<bool> { output.write_all(b"checkpoint").map(|()| true) }
+        }
+        let dir = std::env::temp_dir().join(format!("cassql_v4_apply_{}", Uuid::new_v4()));
+        let (release, _) = tokio::sync::oneshot::channel();
+        let directory = Arc::new(DirectoryLock::open(&dir, release).unwrap());
+        let cipher = Arc::new(Aes256GcmCipher::generate());
+        directory.bootstrap(1, &cipher).unwrap();
+        let leader = Vote::new_committed(1, 1).leader_id().to_committed();
+        let epoch = LeaderEpoch { term: 1, node_id: 1 };
+        let mut machine = StateMachine::open(directory.clone(), cipher.clone(), Arc::new(Fixture)).unwrap();
+        let nodes = std::collections::BTreeMap::from([(1, openraft::BasicNode::new("127.0.0.1:17760"))]);
+        let membership = openraft::Membership::new(vec![[1].into_iter().collect()], nodes).unwrap();
+        machine.apply_entry(Entry { log_id: LogId::new(leader, 0), payload: EntryPayload::Membership(membership) }).await.unwrap();
+        let activate = |index, principal_id| {
+            let sql_v4 = crate::SqlV4::new(Uuid::from_u128(u128::from(index) + 1), epoch, crate::SqlV4Body::Enable {
+                operator: crate::ReplacementOperator { login: "operador".into(), principal_id },
+            }).unwrap();
+            Entry { log_id: LogId::new(leader, index), payload: EntryPayload::Normal(Payload::SqlV4(crate::SqlV4Record { sql_v4 })) }
+        };
+        machine.apply_entry(activate(1, 2)).await.unwrap();
+        assert!(!machine.progress.sql_v4);
+        machine.apply_entry(activate(2, 1)).await.unwrap();
+        machine.apply_entry(activate(3, 1)).await.unwrap();
+        assert!(machine.progress.sql_v4);
+        let captured = machine.capture().await.unwrap().expect("imagem publicada");
+        assert!(matches!(captured, SnapshotBuilder::Ready(Ok(_))));
+        drop(machine);
+        let reopened = StateMachine::open(directory, cipher, Arc::new(Fixture)).unwrap();
+        assert!(reopened.progress.snapshot.as_ref().unwrap().manifest.sql_v4());
+        assert!(reopened.progress.sql_v4);
+        assert_eq!(reopened.progress.sql_policy_index, Some(2));
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn progresso_e_manifesto_legados_preservam_bytes_sem_politica_v4() {
+        let progress = Progress::default();
+        let bytes = serde_json::to_vec(&progress).unwrap();
+        assert_eq!(bytes, br#"{"last_applied":null,"membership":{"log_id":null,"membership":{"configs":[],"nodes":{}}},"applying":null,"snapshot":null}"#);
+        let legacy = format!(r#"{{"meta":{{"last_log_id":null,"last_membership":{{"log_id":null,"membership":{{"configs":[],"nodes":{{}}}}}},"snapshot_id":"antigo"}},"len":9,"digest":{},"format":1}}"#,
+            serde_json::to_string(&[0u8; 32]).unwrap());
+        let manifest: SnapshotManifest = serde_json::from_str(&legacy).unwrap();
+        assert_eq!(serde_json::to_string(&manifest).unwrap(), legacy.replace("antigo", ""));
+    }
+
+    #[tokio::test]
+    async fn v4_seguidor_aplica_sem_imagem_local() {
+        struct Fixture;
+        impl Applier for Fixture {
+            fn apply(&self, _index: u64, _payload: &[u8]) { unreachable!(); }
+            fn supports_sql_v4(&self) -> bool { true }
+            fn apply_sql_v4(&self, _: u64, _: &crate::SqlV4, _: u64) -> io::Result<()> { Ok(()) }
+        }
+        let dir = std::env::temp_dir().join(format!("cassql_v4_no_image_{}", Uuid::new_v4()));
+        let (release, _) = tokio::sync::oneshot::channel();
+        let directory = Arc::new(DirectoryLock::open(&dir, release).unwrap());
+        let cipher = Arc::new(Aes256GcmCipher::generate());
+        directory.bootstrap(2, &cipher).unwrap();
+        let mut machine = StateMachine::open(directory, cipher, Arc::new(Fixture)).unwrap();
+        let epoch = LeaderEpoch { term: 1, node_id: 1 };
+        let leader = Vote::new_committed(1, 1).leader_id().to_committed();
+        for (index, body) in [crate::SqlV4Body::Bootstrap, crate::SqlV4Body::Command { command_json: "{}".into() }].into_iter().enumerate() {
+            let sql_v4 = crate::SqlV4::new(Uuid::new_v4(), epoch, body).unwrap();
+            let entry = Entry { log_id: LogId::new(leader, index as u64), payload: EntryPayload::Normal(Payload::SqlV4(crate::SqlV4Record { sql_v4 })) };
+            machine.apply_entry(entry).await.unwrap();
+        }
+        assert!(machine.progress.sql_v4);
+        assert!(machine.progress.snapshot.is_none());
+        assert_eq!(machine.last_applied().unwrap().index, 1);
+        drop(machine);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn reabre_instalacao_concluida_antes_da_troca_do_log() {
         use openraft::storage::{IOFlushed, RaftLogStorage};
         use openraft::RaftLogReader;
@@ -1036,7 +1328,7 @@ mod tests {
         let mut snapshot = SnapshotFile::stage(&dir).unwrap();
         let bytes = b"checkpoint";
         snapshot.file.write_all(bytes).unwrap();
-        snapshot.manifest = Some(SnapshotManifest { meta: meta.clone(), len: bytes.len() as u64, digest: Sha256::digest(bytes).into(), format: 1, sql_v3: false, replacements: Vec::new(), shard_records: Default::default() });
+        snapshot.manifest = Some(SnapshotManifest { meta: meta.clone(), len: bytes.len() as u64, digest: Sha256::digest(bytes).into(), format: 1, sql_v3: false, replacements: Vec::new(), rotations: Default::default(), shard_records: Default::default(), sql_policy_index: None });
         state.install_snapshot(&meta, snapshot).await.unwrap();
         // A nova geração pode chegar ao disco, mas a troca de hard.raft falha.
         let selector_stage = dir.join("hard.tmp");
@@ -1054,6 +1346,7 @@ mod tests {
         let mut pending = state.progress.clone();
         pending.applying = Some(applied.index);
         write_metadata(&dir.join(STATE_FILE), &cipher, STATE_AAD, &pending).unwrap();
+        assert!(StateMachine::peer_configuration(&dir, &cipher).is_ok(), "identidade legível durante a aplicação");
         let log_before = std::fs::read(dir.join("log.raft")).unwrap();
         assert!(crate::LogStore::open(directory.clone(), cipher.clone(), Some(applied)).is_err());
         assert_eq!(std::fs::read(dir.join("log.raft")).unwrap(), log_before);
@@ -1238,8 +1531,8 @@ mod tests {
             let mut snapshot = SnapshotFile::stage(dir).unwrap();
             let bytes = b"imagem do lider";
             snapshot.file.write_all(bytes).unwrap();
-            snapshot.manifest = Some(SnapshotManifest { meta: meta.clone(), len: bytes.len() as u64, digest: Sha256::digest(bytes).into(), format: 1, sql_v3: false,
-                replacements: Vec::new(), shard_records: Default::default() });
+            snapshot.manifest = Some(SnapshotManifest { meta: meta.clone(), len: bytes.len() as u64, digest: Sha256::digest(bytes).into(), format: 1, sql_v3: false, sql_policy_index: None,
+                replacements: Vec::new(), rotations: Default::default(), shard_records: Default::default() });
             snapshot
         };
 
@@ -1465,5 +1758,54 @@ mod tests {
         state.apply_entry(Entry::new_blank(LogId::new(leader, 1))).await.unwrap();
         drop((state, directory));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn marcador_v4_adiantado_nao_invalida_imagem_e_log_v3() {
+        struct Fixture;
+        impl crate::SnapshotRecovery for Fixture {
+            fn apply(&mut self, _: u64, _: LeaderEpoch, _: Option<&[u8]>) {}
+            fn checkpoint(&mut self) -> io::Result<Option<crate::RecoveryProof>> { Ok(None) }
+            fn preserve_checkpoint(&mut self) {}
+            fn publish(self: Box<Self>, _: u64, _: LeaderEpoch) -> io::Result<()> { Ok(()) }
+        }
+        impl Applier for Fixture {
+            fn apply(&self, _: u64, _: &[u8]) {}
+            fn snapshots_enabled(&self) -> bool { true }
+            fn supports_sql_v4(&self) -> bool { true }
+            fn sql_v3_enabled(&self) -> bool { true }
+            fn capture_snapshot(&self, output: &mut dyn Write) -> io::Result<bool> { output.write_all(b"imagem V3").map(|()| true) }
+            fn restore_snapshot(&self, _: u64, _: LeaderEpoch, _: &mut dyn Read) -> io::Result<()> { Ok(()) }
+            fn prepare_recovery(&self, _: File, _: LeaderEpoch) -> io::Result<Box<dyn crate::SnapshotRecovery>> { Ok(Box::new(Fixture)) }
+        }
+        let cipher = Arc::new(Aes256GcmCipher::generate());
+        let vote = Vote::new_committed(1, 1);
+        let members = std::collections::BTreeMap::from([(1, openraft::BasicNode::default())]);
+        for format in [1, 3] {
+            let dir = std::env::temp_dir().join(format!("cassql_raft_v4_partial_{}", Uuid::new_v4()));
+            let (release, _) = tokio::sync::oneshot::channel();
+            let directory = Arc::new(DirectoryLock::open(&dir, release).unwrap());
+            directory.bootstrap(1, &cipher).unwrap();
+            let old = StateMachine::seed(&directory, &cipher, &Fixture, vote, members.clone()).unwrap();
+            LogStore::seed(directory.clone(), cipher.clone(), vote, old).unwrap();
+            // Estado em disco exato da interrupção: só o bootstrap foi substituído.
+            let old_progress = std::fs::read(dir.join(STATE_FILE)).unwrap();
+            crate::disk::require_sql_v4_revision(&dir, &cipher).unwrap();
+            assert_eq!(std::fs::read(dir.join(STATE_FILE)).unwrap(), old_progress);
+            let (mut reopened, log) = StateMachine::recover(directory.clone(), cipher.clone(), Arc::new(Fixture), &members, false).unwrap();
+            assert!(!reopened.progress.sql_v4);
+            assert_eq!(reopened.last_applied(), Some(old));
+            let mut snapshot = SnapshotFile::stage(&dir).unwrap();
+            snapshot.file.write_all(b"nova imagem").unwrap();
+            let new = LogId::new(vote.leader_id().to_committed(), 1);
+            let meta = SnapshotMeta { last_log_id: Some(new), last_membership: reopened.progress.membership.clone() };
+            snapshot.manifest = Some(SnapshotManifest { meta: meta.clone(), len: 11, digest: Sha256::digest(b"nova imagem").into(),
+                format, sql_v3: true, replacements: Vec::new(), rotations: Default::default(), shard_records: Default::default(),
+                sql_policy_index: (format == 3).then_some(new.index) });
+            reopened.install_snapshot(&meta, snapshot).await.unwrap();
+            assert_eq!(reopened.progress.sql_v4, format == 3);
+            drop((reopened, log, directory));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 }

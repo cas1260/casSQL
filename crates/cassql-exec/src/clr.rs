@@ -864,14 +864,63 @@ pub(super) fn restore_warnings(engine: &Engine, db: &str, out: &mut ExecResult) 
 }
 
 pub(super) fn diagnostic_sql(sql: &str) -> &str {
-    if !sql.as_bytes().windows(3).any(|part| part.eq_ignore_ascii_case(b"clr") || part.eq_ignore_ascii_case(b"ass")) { return sql; }
+    if !may_be_sensitive(sql) { return sql; }
     let tokens = cassql_sql_lexer::tokenize(sql);
     let Ok(tokens) = tokens else { return "[SQL CLR]"; };
     let ddl = tokens.windows(2).any(|pair| matches!(&pair[0], Token::Create | Token::Alter | Token::Drop)
         && matches!(&pair[1], Token::Ident(name) if name.eq_ignore_ascii_case("assembly")));
     if ddl || tokens.iter().any(|token| matches!(token, Token::Ident(name) | Token::QuotedIdent(name)
         if name.eq_ignore_ascii_case("sp_add_trusted_assembly") || name.eq_ignore_ascii_case("sp_drop_trusted_assembly")))
-    { "[SQL CLR]" } else { sql }
+    { "[SQL CLR]" } else if carries_secret(&tokens) { "[SQL COM SENHA]" } else { sql }
+}
+
+/// Filtro barato antes de separar os tokens: `clr`, `assembly`, `password`, `passphrase`, `secret` e `sp_addlogin`.
+fn may_be_sensitive(sql: &str) -> bool {
+    sql.as_bytes().windows(3).any(|part| [b"clr", b"ass", b"sec", b"ddl"].iter().any(|word| part.eq_ignore_ascii_case(*word)))
+}
+
+/// Senha ou segredo escrito no texto, também dentro de SQL dinâmico.
+fn carries_secret(tokens: &[Token]) -> bool {
+    let named = |token: &Token, names: &[&str]| match token {
+        Token::Ident(name) | Token::QuotedIdent(name) => names.iter().any(|known| name.eq_ignore_ascii_case(known)),
+        Token::Password => names.contains(&"password"),
+        _ => false,
+    };
+    tokens.windows(3).any(|part| named(&part[0], &["password", "old_password", "secret"]) && part[1] == Token::Eq
+            && matches!(part[2], Token::StringLit(_) | Token::NStringLit(_) | Token::HexLit(_)))
+        || tokens.iter().any(|token| named(token, &["sp_addlogin", "sp_password", "encryptbypassphrase", "decryptbypassphrase"]))
+        || dynamic_texts(tokens).iter().any(|text| may_be_sensitive(text)
+            // Texto somado a uma variável pode não separar em tokens.
+            && cassql_sql_lexer::tokenize(text).map_or_else(|_| text.to_ascii_lowercase().contains("password"), |inner| carries_secret(&inner)))
+}
+
+/// Os literais do lote, com os que são somados entre si já unidos.
+/// ponytail: texto montado em variável por mais de uma instrução não é unido; seguir as variáveis se isso aparecer em uso real.
+fn dynamic_texts(tokens: &[Token]) -> Vec<String> {
+    let mut texts: Vec<String> = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        let (Token::StringLit(text) | Token::NStringLit(text)) = token else { continue };
+        let joined = index >= 2 && matches!(tokens[index - 1], Token::Plus | Token::Concat)
+            && matches!(tokens[index - 2], Token::StringLit(_) | Token::NStringLit(_));
+        match texts.last_mut().filter(|_| joined) {
+            Some(last) => last.push_str(text),
+            None => texts.push(text.clone()),
+        }
+    }
+    texts
+}
+
+#[test]
+fn diagnostico_omite_senha_e_mantem_consulta_comum() {
+    for sql in ["CREATE LOGIN a WITH PASSWORD = 'x', CHECK_POLICY = OFF", "alter login a with password=N'x' old_password=N'y'", "SELECT 1; CREATE LOGIN a WITH PASSWORD = 0x01 HASHED",
+        "EXEC sp_addlogin 'a', 'x'", "EXEC('CREATE LOGIN a WITH PASSWORD = ''x'' ')", "EXEC('CREATE LOGIN a WITH PASSWORD = ''x' + 'y'' ')", "EXEC('CREATE LOGIN a WITH PASS' + N'WORD = ''x'' ')",
+        "EXEC('CREATE LOGIN a WITH PASSWORD = ''' + @p + ''' ')", "SELECT ENCRYPTBYPASSPHRASE('x', 'y')", "UPDATE u SET [password] = 'x'"] {
+        assert_eq!(diagnostic_sql(sql), "[SQL COM SENHA]", "{sql}");
+    }
+    for sql in ["SELECT password FROM u WHERE id = 1", "INSERT u VALUES ('assunto: it''s ok', 'section')", "SELECT class FROM t", "SELECT 'pass' + 'agem', 'word = 1'"] {
+        assert_eq!(diagnostic_sql(sql), sql);
+    }
+    assert_eq!(diagnostic_sql("DROP ASSEMBLY a"), "[SQL CLR]");
 }
 
 pub(super) fn trust_proc(engine: &Engine, session: &SessionState, add: bool,
@@ -1294,6 +1343,7 @@ impl Loaded<'_> {
 
     fn check(&self, engine: &Engine, spid: u16) -> CasResult<()> {
         ensure_not_interrupted_id(engine, spid)?;
+        crate::change_set::check_call()?;
         let admin = engine.admin.lock().unwrap();
         if admin.get_option("clr enabled").is_none_or(|opt| opt.run_value != 1) {
             return Err(sql(6263, "A execução de código CLR está desabilitada."));

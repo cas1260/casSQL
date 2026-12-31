@@ -270,11 +270,26 @@ pub struct ClusterRpc {
     pub args: Vec<ScalarRpcArg>,
 }
 
+pub struct ClusterCall {
+    pub name: String,
+    pub params: Vec<(Option<String>, SqlValue, bool)>,
+    pub types: Vec<SqlType>,
+}
+
 /// Destino selecionado pela política do listener, nunca por dados fornecidos no LOGIN7.
 /// O coordenador deve garantir destino autorizado, TLS válido e ausência de ciclos entre listeners.
 pub struct ClusterRoutingTarget {
     pub server: String,
     pub port: u16,
+}
+
+/// Decisão do grupo de disponibilidade sobre uma conexão com `ApplicationIntent=ReadOnly`.
+pub enum ReadRoute {
+    /// O grupo não se aplica aqui: vale a política do listener.
+    Unmanaged,
+    /// Fica neste nó, que decide ao abrir o banco. A rota fixa não vale.
+    Here,
+    To(ClusterRoutingTarget),
 }
 
 /// Recebe apenas o login autenticado e a instrução decodificada do TDS.
@@ -285,6 +300,14 @@ pub trait ClusterSql: Send + Sync + 'static {
         _cancel: watch::Receiver<bool>) -> ClusterBatch<'a> { self.batch(connection, session, sql, read_only) }
     fn rpc<'a>(&'a self, connection: &'a Arc<Uuid>, session: &'a mut SessionState, rpc: ClusterRpc, read_only: bool) -> ClusterBatch<'a>;
     fn prepare(&self, sql: &str, declarations: &str, read_only: bool) -> CasResult<()>;
+
+    /// O destino executa T-SQL completo na sessão da conexão. Vale para todos os limites e formas de RPC do TDS comum.
+    fn full_sql(&self) -> bool { false }
+
+    /// RPC com o nome e os tipos recebidos; só é chamado com `full_sql`.
+    fn call<'a>(&'a self, _connection: &'a Arc<Uuid>, _session: &'a mut SessionState, _call: ClusterCall) -> ClusterBatch<'a> {
+        Box::pin(async { Err(cluster_rpc_invalid()) })
+    }
 
     /// Opt-in por listener para clientes cuja compatibilidade com Routing seja conhecida.
     /// O implementador deve excluir o próprio listener e todos os ciclos da topologia,
@@ -298,6 +321,10 @@ pub trait ClusterSql: Send + Sync + 'static {
         read_only: bool,
     ) -> Pin<Box<dyn Future<Output = CasResult<Option<ClusterRoutingTarget>>> + Send + 'a>> {
         Box::pin(async move { self.routing_target(read_only) })
+    }
+
+    fn read_intent_target<'a>(&'a self, _database: &'a str) -> Pin<Box<dyn Future<Output = CasResult<ReadRoute>> + Send + 'a>> {
+        Box::pin(async { Ok(ReadRoute::Unmanaged) })
     }
 
     fn login<'a>(&'a self, _name: &'a str, _password: &'a str) -> ClusterLogin<'a> {
@@ -1029,6 +1056,11 @@ async fn session_killed(engine: &Engine, sid: i32, kills: &mut watch::Receiver<u
     }
 }
 
+/// A porta de leitura continua no subconjunto anterior.
+fn full_cluster_sql(state: &ConnState) -> bool {
+    state.cluster.as_ref().is_some_and(|cluster| !cluster.read_only && cluster.sql.full_sql())
+}
+
 async fn read_authenticated_packet<S: AsyncRead + Unpin>(stream: &mut S, cluster: bool) -> CasResult<Packet> {
     if cluster {
         cassql_tds::read_packet_with_type_limit_async(stream, |ptype| if ptype == PacketType::SqlBatch as u8 {
@@ -1077,7 +1109,7 @@ where
                         return Ok(());
                     }
                     _ = wait_for_kill(engine, state, &mut kills) => return Ok(()),
-                    res = tokio::time::timeout(idle, read_authenticated_packet(stream, state.cluster.is_some())) => match res {
+                    res = tokio::time::timeout(idle, read_authenticated_packet(stream, state.cluster.is_some() && !full_cluster_sql(state))) => match res {
                         Ok(r) => r,
                         Err(_) => {
                             debug!(
@@ -1097,7 +1129,7 @@ where
                         return Ok(());
                     }
                     _ = wait_for_kill(engine, state, &mut kills) => return Ok(()),
-                    res = read_authenticated_packet(stream, state.cluster.is_some()) => res,
+                    res = read_authenticated_packet(stream, state.cluster.is_some() && !full_cluster_sql(state)) => res,
                 }
             };
             match read_res {
@@ -1680,11 +1712,26 @@ where
         (name, "master".to_string(), Vec::new(), "SQL".to_string(), None)
     };
 
-    // Routing não cria sessão local; a política é opt-in e não depende de campos do cliente.
+    let target_db = if !login.database.trim().is_empty() {
+        login.database.trim().to_string()
+    } else if !auth_default_db.trim().is_empty() {
+        auth_default_db
+    } else {
+        "master".to_string()
+    };
+
+    // Routing não cria sessão local; a política é opt-in. Do cliente, só a intenção de leitura conta, e só no grupo de disponibilidade.
     if ctx.require_auth && ctx.tls_enabled && matches!(login.tds_version, TDS_7_4 | TDS_8_0)
         && matches!(negotiate_tds_version(login.tds_version), Ok(TDS_7_4 | TDS_8_0)) {
         if let Some(cluster) = &state.cluster {
-            let target = cluster.sql.routing_target_verified(cluster.read_only).await;
+            // A lista de leitura do grupo vem antes: pela rota fixa, o cliente faria dois redirecionamentos, e nem todo driver aceita.
+            let declared = if login.read_only_intent() { cluster.sql.read_intent_target(&target_db).await } else { Ok(ReadRoute::Unmanaged) };
+            let target = match declared {
+                Ok(ReadRoute::To(target)) => Ok(Some(target)),
+                Ok(ReadRoute::Here) => Ok(None),
+                Ok(ReadRoute::Unmanaged) => cluster.sql.routing_target_verified(cluster.read_only).await,
+                Err(error) => Err(error),
+            };
             let target = match target {
                 Ok(target) => target,
                 Err(_) => {
@@ -1724,14 +1771,6 @@ where
         engine.close_session(&mut old_sess);
     }
 
-    let target_db = if !login.database.trim().is_empty() {
-        login.database.trim().to_string()
-    } else if !auth_default_db.trim().is_empty() {
-        auth_default_db
-    } else {
-        "master".to_string()
-    };
-
     if let Some((_, principal_id, expires_at)) = &state.entra_session {
         if !entra_unexpired(*expires_at)
             || engine.auth.authorize_entra_session(&auth_login_name, *principal_id, Some(&target_db)).is_err()
@@ -1746,6 +1785,7 @@ where
     let mut session = engine.new_session();
     session.login_name = auth_login_name;
     session.cluster_principal_id = cluster_principal_id;
+    session.read_intent = login.read_only_intent();
     session.auth_disabled = !ctx.require_auth;
     session.auth_scheme = auth_scheme;
     if !login.host_name.is_empty() {
@@ -1772,7 +1812,7 @@ where
             engine.close_session(&mut session);
             let (login_num, login_state, login_sev, login_msg) = match &e {
                 CasError::Sql { number: 18456, message } => (18456, 38, 14, message.clone()),
-                CasError::Sql { number: 976, message } if state.cluster.is_some() => (976, 1, 14, message.clone()),
+                CasError::Sql { number: n @ (976 | 978 | 979), message } if state.cluster.is_some() => (*n, 1, 14, message.clone()),
                 CasError::Sql { number: n @ (924 | 926 | 927 | 942), message } => (*n, 1, 14, message.clone()), // SEC: 916 (sem acesso) cai em 4060 abaixo
                 _ => (
                     4060,
@@ -1953,6 +1993,7 @@ async fn write_attention_ack<S>(
     engine: &Arc<Engine>,
     state: &mut ConnState,
     prev_txn: Option<cassql_core::TxnId>,
+    result: &CasResult<ExecResult>,
 ) -> CasResult<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -1961,7 +2002,9 @@ where
     session.last_error = 0;
     let cur_txn = session.current_txn;
     let mut tokens = Vec::new();
-    emit_txn_envchange_if_changed(state, prev_txn, cur_txn, "rollback", &mut tokens);
+    // O cancelamento pode chegar com o COMMIT já feito: o aviso diz o que aconteceu.
+    let message = result.as_ref().map_or("rollback", |result| result.message.as_str());
+    emit_txn_envchange_if_changed(state, prev_txn, cur_txn, message, &mut tokens);
     tokens.extend(encode_attention_ack());
     write_tabular_response(stream, engine, state, &tokens).await
 }
@@ -2037,7 +2080,13 @@ where
             };
             in_waitfor.store(false, std::sync::atomic::Ordering::Relaxed);
             outcome
-        } else { (cluster.sql.batch(&state.cluster_connection, sess, sql, cluster.read_only).await, false) };
+        } else {
+            // O encerramento espera o resultado, até `SHUTDOWN_DRAIN_TIMEOUT`: a proposta já pode ter sido entregue aos outros nós.
+            in_waitfor.store(true, std::sync::atomic::Ordering::Relaxed);
+            let res = cluster.sql.batch(&state.cluster_connection, sess, sql, cluster.read_only).await;
+            in_waitfor.store(false, std::sync::atomic::Ordering::Relaxed);
+            (res, false)
+        };
         state.cluster_indeterminate = closes_cluster_connection(&res);
         (prev_db, prev_txn, res, attention)
     } else {
@@ -2052,7 +2101,7 @@ where
     };
 
     if attn {
-        return write_attention_ack(stream, engine, state, prev_txn).await;
+        return write_attention_ack(stream, engine, state, prev_txn, &exec_res).await;
     }
 
     let mut tokens = Vec::new();
@@ -2268,7 +2317,10 @@ fn encode_exec_events(
             cmd: 0x00C1,
             count: res.rows.len() as u64,
         });
-    } else if !has_count && !nocount && res.rows_affected > 0 && res.result_sets.is_empty() {
+    } else if !has_count && !nocount && res.rows_affected > 0 && res.result_sets.is_empty()
+        && !events.iter().any(|event| matches!(event, ExecEvent::Error(_)))
+    {
+        // Depois de um erro não há contagem de reserva: ela viria após o erro e o último DONE pareceria de sucesso.
         segs.push(Seg {
             body: std::mem::take(&mut cur),
             status: DONE_COUNT,
@@ -2585,7 +2637,8 @@ async fn handle_rpc_packet<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    if let Some(cluster) = &state.cluster {
+    let full = full_cluster_sql(state);
+    if let Some(cluster) = state.cluster.as_ref().filter(|_| !full) {
         let Ok(rpc) = parse_cluster_rpc(&pkt.data, state.txn_descriptor) else {
             return reject_cluster_packet(stream, engine, state, "RPC fora do subconjunto permitido no modo Raft.", true).await;
         };
@@ -2629,7 +2682,7 @@ where
         let inxact = if sess.current_txn.is_some() { DONE_INXACT } else { 0 };
         state.cluster_indeterminate = closes_cluster_connection(&result);
         if attention? && !state.cluster_indeterminate {
-            return write_attention_ack(stream, engine, state, prev_txn).await;
+            return write_attention_ack(stream, engine, state, prev_txn, &result).await;
         }
         let mut tokens = Vec::new();
         let status = match result {
@@ -2650,7 +2703,15 @@ where
         tokens.extend_from_slice(&encode_doneproc(status | inxact, 0x00E0, 0));
         return write_tabular_response(stream, engine, state, &tokens).await;
     }
-    let rpc = match parse_rpc(&pkt.data) {
+    if full {
+        let valid = cassql_tds::parse_all_headers(&pkt.data).is_ok_and(|(headers, _)| headers.total_length <= CLUSTER_MAX_ALL_HEADERS
+            && cluster_headers(&pkt.data[4..headers.total_length], state.txn_descriptor));
+        if !valid {
+            return reject_cluster_packet(stream, engine, state, "Descritor de transação ou cabeçalho inválido no modo Raft.", true).await;
+        }
+    }
+    let parsed = if full { cassql_tds::rpc::parse_single_rpc(&pkt.data) } else { parse_rpc(&pkt.data) };
+    let rpc = match parsed {
         Ok(r) => r,
         Err(e) => {
             let mut tokens = encode_error_full(
@@ -2687,7 +2748,38 @@ where
         "Executing TDS RPC"
     );
 
-    let (prev_db, prev_txn, exec_res, attn) = {
+    let (prev_db, prev_txn, exec_res, attn) = if full {
+        let cluster = state.cluster.clone().expect("cluster checked");
+        let connection = state.cluster_connection.clone();
+        let sess = state.session.as_mut().expect("session checked");
+        let (prev_db, prev_txn, spid) = (sess.current_db.clone(), sess.current_txn, sess.session_id);
+        let mut kills = engine.diag.subscribe_kills();
+        cassql_types::cancel::clear(spid);
+        in_waitfor.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut work = cluster.sql.call(&connection, sess, ClusterCall { name: proc_name.clone(), params: exec_params, types: param_types });
+        let event = tokio::select! {
+            biased;
+            _ = wait_for_shutdown_watch(shutdown_rx) => Err(CasError::Protocol("Conexão TDS encerrada durante o RPC.".into())),
+            packet = cassql_tds::read_packet_with_limit_async(stream, CLUSTER_MAX_MESSAGE) => packet.and_then(|packet| {
+                if packet.ptype != PacketType::Attention as u8 { return Err(CasError::Protocol("Apenas ATTENTION é aceito durante o RPC Raft.".into())); }
+                Ok(None)
+            }),
+            _ = session_killed(engine, i32::from(spid), &mut kills) => Err(CasError::Sql { number: 596, message: "Sessão Raft encerrada por KILL.".into() }),
+            res = &mut work => Ok(Some(res)),
+        };
+        let (res, attention) = match event {
+            Ok(Some(res)) => (res, Ok(false)),
+            event => {
+                cassql_types::cancel::request(spid);
+                (work.await, event.map(|_| true))
+            }
+        };
+        cassql_types::cancel::clear(spid);
+        in_waitfor.store(false, std::sync::atomic::Ordering::Relaxed);
+        state.cluster_indeterminate = closes_cluster_connection(&res);
+        // Todo ATTENTION é confirmado; o resultado indeterminado ainda vai ao cliente antes de fechar.
+        (prev_db, prev_txn, res, attention? && !state.cluster_indeterminate)
+    } else {
         let sess = state.session.take().expect("session checked");
         let prev_db = sess.current_db.clone();
         let prev_txn = sess.current_txn;
@@ -2700,7 +2792,7 @@ where
     };
 
     if attn {
-        return write_attention_ack(stream, engine, state, prev_txn).await;
+        return write_attention_ack(stream, engine, state, prev_txn, &exec_res).await;
     }
 
     let (in_txn, nocount, cur_txn) = state
@@ -2731,18 +2823,25 @@ where
 
             tokens.extend_from_slice(&encode_returnstatus(res.return_status.unwrap_or(0)));
 
-            for (ordinal, (out_name, out_val)) in res.output_params.iter().enumerate() {
-                let declared_type = res.output_types.get(&out_name.to_ascii_lowercase()).cloned().or_else(|| rpc
-                    .params
-                    .iter()
-                    .find(|p| p.name.eq_ignore_ascii_case(out_name))
-                    .map(|p| p.sql_type.clone()))
-                    .unwrap_or_else(|| wire_type(&infer_sql_type(out_val), state.wire));
+            for (index, (out_name, out_val)) in res.output_params.iter().enumerate() {
+                // O driver acha o parâmetro pela posição no pedido. A saída que ele não pediu não volta.
+                let position = match res.output_positions.get(index) {
+                    Some(None) => continue,
+                    Some(&position) => position,
+                    None => rpc.params.iter().position(|p| p.name.eq_ignore_ascii_case(out_name))
+                        .or_else(|| rpc.params.iter().enumerate().filter(|(_, p)| p.is_output()).nth(index).map(|(position, _)| position)),
+                };
+                let param = position.and_then(|position| rpc.params.get(position));
+                if param.is_some_and(|param| !param.is_output()) { continue; }
+                // Sem nome, o tipo vem do valor; o NULL não tem tipo, e vale o do pedido.
+                let declared_type = res.output_types.get(&out_name.to_ascii_lowercase()).cloned()
+                    .or_else(|| param.filter(|p| !p.name.is_empty() || out_val.is_null()).map(|p| p.sql_type.clone()))
+                    .unwrap_or_else(|| infer_sql_type(out_val));
                 tokens.extend_from_slice(&encode_returnvalue_typed(
-                    ordinal as u16,
+                    position.unwrap_or(index) as u16,
                     out_name,
                     0x01,
-                    &declared_type,
+                    &wire_type(&declared_type, state.wire),
                     out_val,
                 ));
             }
@@ -2772,7 +2871,8 @@ fn closes_cluster_connection(result: &CasResult<ExecResult>) -> bool {
     matches!(result, Err(CasError::Sql { number: 40511 | 40512, .. }))
 }
 
-fn cluster_tm_sql(data: &[u8], descriptor: [u8; 8]) -> Option<(String, bool)> {
+fn cluster_tm_sql(data: &[u8], descriptor: [u8; 8], full: bool) -> Option<(String, bool)> {
+    let isolation_allowed = |isolation: u8| matches!(isolation, 0 | 2) || full && isolation <= 5;
     let (headers, body) = cassql_tds::parse_all_headers(data).ok()?;
     if headers.total_length > CLUSTER_MAX_ALL_HEADERS || !cluster_headers(&data[4..headers.total_length], descriptor) {
         return None;
@@ -2782,7 +2882,7 @@ fn cluster_tm_sql(data: &[u8], descriptor: [u8; 8]) -> Option<(String, bool)> {
     let (command, body) = match kind {
         TmRequestType::BeginXact => {
             let (&isolation, body) = body.split_first()?;
-            if !matches!(isolation, 0 | 2) { return None; } // padrão ou READ COMMITTED
+            if !isolation_allowed(isolation) { return None; } // fora do V4, só o padrão ou READ COMMITTED
             ("BEGIN TRANSACTION", body)
         }
         TmRequestType::CommitXact => ("COMMIT TRANSACTION", body),
@@ -2796,7 +2896,7 @@ fn cluster_tm_sql(data: &[u8], descriptor: [u8; 8]) -> Option<(String, bool)> {
     let chained = match (kind, flags) {
         (TmRequestType::CommitXact | TmRequestType::RollbackXact, [] | [0]) => false,
         // O ODBC mantém a sessão transacional após concluir a transação anterior.
-        (TmRequestType::CommitXact | TmRequestType::RollbackXact, [1, 0 | 2, 0]) if name.is_empty() => true,
+        (TmRequestType::CommitXact | TmRequestType::RollbackXact, [1, isolation, 0]) if name.is_empty() && isolation_allowed(*isolation) => true,
         (TmRequestType::BeginXact | TmRequestType::SaveXact, []) => false,
         _ => return None,
     };
@@ -2811,11 +2911,14 @@ fn cluster_tm_sql(data: &[u8], descriptor: [u8; 8]) -> Option<(String, bool)> {
 async fn handle_cluster_tm<S: AsyncWrite + Unpin>(
     stream: &mut S, engine: &Arc<Engine>, state: &mut ConnState, pkt: &Packet,
 ) -> CasResult<()> {
-    let Some((sql, chained)) = cluster_tm_sql(&pkt.data, state.txn_descriptor) else {
+    let full = full_cluster_sql(state);
+    let Some((sql, chained)) = cluster_tm_sql(&pkt.data, state.txn_descriptor, full) else {
         return reject_cluster_packet(stream, engine, state, "Transaction Manager fora do subconjunto Raft.", false).await;
     };
     let cluster = state.cluster.clone().expect("cluster checked");
+    let request = if full { parse_transaction_manager(&pkt.data).ok() } else { None };
     let session = state.session.as_mut().expect("session checked");
+    if let Some(isolation) = request.as_ref().and_then(|request| request.isolation_level) { session.isolation_level = isolation; }
     let prev = session.current_txn;
     let result = cluster.sql.batch(&state.cluster_connection, session, sql, cluster.read_only).await;
     let current = session.current_txn;
@@ -2826,6 +2929,7 @@ async fn handle_cluster_tm<S: AsyncWrite + Unpin>(
             emit_txn_envchange_if_changed(state, prev, current, &result.message, &mut tokens);
             if chained && current.is_none() {
                 let session = state.session.as_mut().expect("session checked");
+                if let Some(isolation) = request.as_ref().and_then(|request| request.chained_begin_isolation) { session.isolation_level = isolation; }
                 match cluster.sql.batch(&state.cluster_connection, session, "BEGIN TRANSACTION".into(), cluster.read_only).await {
                     Ok(result) => {
                         let current = session.current_txn;
@@ -2841,6 +2945,8 @@ async fn handle_cluster_tm<S: AsyncWrite + Unpin>(
             } else { DONE_FINAL }
         }
         Err(error) => {
+            // O COMMIT recusado encerra a transação: o cliente precisa largar o descritor dela.
+            emit_txn_envchange_if_changed(state, prev, current, "rollback", &mut tokens);
             let (number, state, severity, message) = map_cas_error_to_sql(&error);
             tokens.extend_from_slice(&encode_error_full(number, state, severity, &message, SERVER_NAME, "", 1));
             DONE_ERROR
@@ -3019,6 +3125,11 @@ fn emit_txn_envchange_if_changed(
     tokens: &mut Vec<u8>,
 ) {
     match (prev_txn, cur_txn) {
+        // O mesmo pedido encerrou uma e deixou outra aberta.
+        (Some(old), Some(new)) if old != new => {
+            emit_txn_envchange_if_changed(state, prev_txn, None, message, tokens);
+            emit_txn_envchange_if_changed(state, None, cur_txn, message, tokens);
+        }
         (None, Some(tid)) => {
             let desc = if state.cluster.is_some() {
                 state.session.as_ref().and_then(|s| s.cluster_txn_index)
@@ -3036,10 +3147,13 @@ fn emit_txn_envchange_if_changed(
                 prev_txn.map(|t| t.0.to_le_bytes()).unwrap_or([0u8; 8])
             };
             state.txn_descriptor = [0u8; 8];
-            if message.to_ascii_lowercase().contains("roll") {
-                tokens.extend_from_slice(&encode_envchange_rollback_tran(old_desc));
-            } else {
+            // O que vem depois no lote muda a mensagem; ela só vale quando o motor não registrou o desfecho desta transação.
+            let committed = state.session.as_ref().and_then(|session| session.ended_txn).filter(|(tid, _)| Some(*tid) == prev_txn)
+                .map_or_else(|| !message.to_ascii_lowercase().contains("roll"), |(_, committed)| committed);
+            if committed {
                 tokens.extend_from_slice(&encode_envchange_commit_tran(old_desc));
+            } else {
+                tokens.extend_from_slice(&encode_envchange_rollback_tran(old_desc));
             }
         }
         _ => {}
@@ -3069,6 +3183,7 @@ async fn reset_cluster_session(state: &mut ConnState, mode: ClusterResetMode) ->
     let mut reset = SessionState::new(session.session_id);
     reset.login_name.clone_from(&session.login_name);
     reset.cluster_principal_id = session.cluster_principal_id;
+    reset.read_intent = session.read_intent;
     reset.auth_scheme.clone_from(&session.auth_scheme);
     reset.app_name.clone_from(&session.app_name);
     reset.host_name.clone_from(&session.host_name);
@@ -3079,6 +3194,8 @@ async fn reset_cluster_session(state: &mut ConnState, mode: ClusterResetMode) ->
         reset.current_txn = session.current_txn;
         reset.cluster_txn_index = session.cluster_txn_index;
         reset.trancount = session.trancount;
+        reset.raft_identity_resets = std::mem::take(&mut session.raft_identity_resets);
+        reset.raft_reset_savepoints = std::mem::take(&mut session.raft_reset_savepoints);
     } else {
         state.txn_descriptor = [0; 8];
         session.current_txn = None;
@@ -3433,16 +3550,20 @@ mod tests {
             name: Some("ponto".into()), flags: 0, chained_begin_isolation: None, chained_begin_name: None, payload: Vec::new(),
         };
         let wire = encode_transaction_manager(&request);
-        assert_eq!(super::cluster_tm_sql(&wire, descriptor), Some(("SAVE TRANSACTION [ponto]".into(), false)));
+        assert_eq!(super::cluster_tm_sql(&wire, descriptor, false), Some(("SAVE TRANSACTION [ponto]".into(), false)));
         let mut chained = cassql_tds::encode_all_headers(descriptor, 1);
         chained.extend_from_slice(&[7, 0, 0, 1, 0, 0]);
-        assert_eq!(super::cluster_tm_sql(&chained, descriptor), Some(("COMMIT TRANSACTION".into(), true)));
-        assert!(super::cluster_tm_sql(&wire, [0; 8]).is_none());
+        assert_eq!(super::cluster_tm_sql(&chained, descriptor, false), Some(("COMMIT TRANSACTION".into(), true)));
+        assert!(super::cluster_tm_sql(&wire, [0; 8], false).is_none());
         request.headers.outstanding_request_count = 2;
-        assert!(super::cluster_tm_sql(&encode_transaction_manager(&request), descriptor).is_none());
+        assert!(super::cluster_tm_sql(&encode_transaction_manager(&request), descriptor, false).is_none());
         request.headers.outstanding_request_count = 1;
         request.request_type = TmRequestType::PromoteXact;
-        assert!(super::cluster_tm_sql(&encode_transaction_manager(&request), descriptor).is_none());
+        assert!(super::cluster_tm_sql(&encode_transaction_manager(&request), descriptor, false).is_none());
+        let mut serializable = cassql_tds::encode_all_headers(descriptor, 1);
+        serializable.extend_from_slice(&[5, 0, 4, 0]);
+        assert!(super::cluster_tm_sql(&serializable, descriptor, false).is_none());
+        assert_eq!(super::cluster_tm_sql(&serializable, descriptor, true), Some(("BEGIN TRANSACTION".into(), false)));
         assert!(!super::cluster_headers(&[], descriptor));
         assert!(super::cluster_headers(&encode_all_headers(descriptor, 1)[4..], descriptor));
     }
@@ -3591,6 +3712,65 @@ mod tests {
         assert_eq!(state.session.as_ref().unwrap().current_txn, Some(cassql_core::TxnId(12)));
     }
 
+    #[test]
+    fn contagem_calada_por_nocount_nao_aparece_depois_do_erro() {
+        let encode = |res: &ExecResult, proc: Option<&str>| {
+            let mut tokens = Vec::new();
+            encode_exec_events(res, false, 0, proc, WireCaps::default(), &mut tokens);
+            tokens
+        };
+        let done = ExecResult { rows_affected: 1, ..Default::default() };
+        assert_eq!(encode(&done, None), encode_done_with_status(DONE_COUNT, 0, 1));
+        let mut session = SessionState { nocount: true, partial_out: Some(done), ..Default::default() };
+        let error = CasError::Sql { number: 40512, message: "transação encerrada".into() };
+        let res = cassql_exec::finalize_error(&mut session, &error);
+        assert!(session.partial_out.is_none());
+        for (proc, last) in [(None, encode_done_with_status(DONE_ERROR, 0, 0)), (Some("p"), encode_doneinproc(DONE_ERROR | DONE_MORE, 0, 0))] {
+            let tokens = encode(&res, proc);
+            assert!(tokens.ends_with(&last), "{proc:?}: {:?}", scan_tokens(&tokens));
+            assert!(!scan_tokens(&tokens).iter().any(|token| matches!(token, DecodedToken::Done { status, .. } if status & DONE_COUNT != 0)));
+        }
+    }
+
+    #[test]
+    fn aviso_de_fim_da_transacao_segue_o_desfecho_e_nao_a_ultima_mensagem() {
+        let dir = TempDataDir::new("txn-desfecho");
+        let engine = Engine::open(dir.0.clone()).unwrap();
+        let mut state = ConnState::new(false);
+        state.session = Some(engine.new_session());
+        for (sql, committed) in [("ROLLBACK; SELECT 1", false), ("COMMIT; PRINT 'rollback'", true), ("COMMIT; SELECT 1/0", true),
+            ("COMMIT; BEGIN TRANSACTION; ROLLBACK", true), ("ROLLBACK; BEGIN TRANSACTION; COMMIT", false), ("COMMIT", true), ("ROLLBACK", false)] {
+            let session = state.session.as_mut().unwrap();
+            engine.execute_in_session(session, "BEGIN TRANSACTION").unwrap();
+            let before = session.current_txn;
+            let result = engine.execute_in_session(session, sql);
+            assert!(before.is_some() && session.current_txn.is_none(), "{sql}");
+            state.txn_descriptor = [7; 8];
+            let mut tokens = Vec::new();
+            super::emit_txn_envchange_if_changed(&mut state, before, None, result.as_ref().map_or("rollback", |result| result.message.as_str()), &mut tokens);
+            let expected = if committed { super::encode_envchange_commit_tran([7; 8]) } else { super::encode_envchange_rollback_tran([7; 8]) };
+            assert_eq!(tokens, expected, "{sql}");
+        }
+        // Outra transação fica aberta: o cliente recebe o fim da antiga e o começo da nova. Aninhada, não muda nada.
+        for (sql, committed) in [("COMMIT; BEGIN TRANSACTION", Some(true)), ("ROLLBACK; BEGIN TRANSACTION; SELECT 1/0", Some(false)),
+            ("BEGIN TRANSACTION; COMMIT", None)] {
+            let session = state.session.as_mut().unwrap();
+            engine.execute_in_session(session, "BEGIN TRANSACTION").unwrap();
+            let before = session.current_txn;
+            let result = engine.execute_in_session(session, sql);
+            let after = session.current_txn;
+            assert!(before.is_some() && after.is_some(), "{sql}");
+            state.txn_descriptor = [7; 8];
+            let mut tokens = Vec::new();
+            super::emit_txn_envchange_if_changed(&mut state, before, after, result.as_ref().map_or("rollback", |result| result.message.as_str()), &mut tokens);
+            let new = after.unwrap().0.to_le_bytes();
+            let end = committed.map(|committed| if committed { super::encode_envchange_commit_tran([7; 8]) } else { super::encode_envchange_rollback_tran([7; 8]) });
+            assert_eq!(tokens, end.map_or_else(Vec::new, |end| [end, super::encode_envchange_begin_tran(new)].concat()), "{sql}");
+            assert_eq!(state.txn_descriptor, if committed.is_some() { new } else { [7; 8] }, "{sql}");
+            engine.execute_in_session(state.session.as_mut().unwrap(), "ROLLBACK").unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn attention_no_cluster_e_sempre_confirmado_salvo_resultado_indeterminado() {
         /// O texto do lote escolhe o que sai depois do sinal de cancelamento; 0 é `Ok`.
@@ -3600,11 +3780,19 @@ mod tests {
                 unreachable!("todo lote é cancelável")
             }
             fn cancelable_batch(&self, _: &str) -> bool { true }
-            fn batch_with_cancel<'a>(&'a self, _: &'a Arc<Uuid>, _: &'a mut SessionState, sql: String, _: bool,
+            fn batch_with_cancel<'a>(&'a self, _: &'a Arc<Uuid>, session: &'a mut SessionState, sql: String, _: bool,
                 mut cancel: watch::Receiver<bool>) -> ClusterBatch<'a> {
                 Box::pin(async move {
                     if sql == "seguinte" { return Ok(ExecResult::default()); }
+                    if sql == "abre" {
+                        (session.current_txn, session.cluster_txn_index) = (Some(cassql_core::TxnId(12)), Some(12));
+                        return Ok(ExecResult::default());
+                    }
                     cancel.wait_for(|cancelled| *cancelled).await.unwrap();
+                    if sql == "confirma" {
+                        (session.current_txn, session.cluster_txn_index) = (None, None);
+                        return Ok(ExecResult::default());
+                    }
                     match sql.parse().unwrap() {
                         -1 => Ok(ExecResult::default()),
                         number => Err(CasError::Sql { number, message: "teste".into() }),
@@ -3633,6 +3821,17 @@ mod tests {
             tokio::join!(
                 run_packet_loop(&mut server, &engine, &ctx, &mut shutdown_rx, &mut state, &mut pending, (deadline, &in_waitfor)),
                 async move {
+                    // Cancelado depois do COMMIT: o aviso é de transação confirmada, não desfeita.
+                    let descriptor = 12u64.to_le_bytes();
+                    cassql_tds::write_packet_async(&mut client, PacketType::SqlBatch as u8, &lote("abre")).await.unwrap();
+                    read_packet_async(&mut client).await.unwrap();
+                    let mut commit = lote("confirma");
+                    commit[..22].copy_from_slice(&cassql_tds::encode_all_headers(descriptor, 1));
+                    cassql_tds::write_packet_async(&mut client, PacketType::SqlBatch as u8, &commit).await.unwrap();
+                    cassql_tds::write_packet_async(&mut client, PacketType::Attention as u8, &[]).await.unwrap();
+                    let reply = read_packet_async(&mut client).await.unwrap();
+                    assert_eq!(reply.data, [super::encode_envchange_commit_tran(descriptor), cassql_tds::encode_attention_ack()].concat());
+
                     for sql in ["-1", "0", "208", "40511"] {
                         cassql_tds::write_packet_async(&mut client, PacketType::SqlBatch as u8, &lote(sql)).await.unwrap();
                         cassql_tds::write_packet_async(&mut client, PacketType::Attention as u8, &[]).await.unwrap();
@@ -3650,6 +3849,108 @@ mod tests {
                 }
             )
         }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn encerramento_espera_o_comando_que_nao_aceita_cancelamento() {
+        #[derive(Default)]
+        struct SlowSql { started: tokio::sync::Notify, finish: tokio::sync::Notify }
+        impl ClusterSql for SlowSql {
+            fn batch<'a>(&'a self, _: &'a Arc<Uuid>, _: &'a mut SessionState, _: String, _: bool) -> ClusterBatch<'a> {
+                Box::pin(async move {
+                    self.started.notify_one();
+                    self.finish.notified().await;
+                    Ok(ExecResult::default())
+                })
+            }
+            fn rpc<'a>(&'a self, _: &'a Arc<Uuid>, _: &'a mut SessionState, _: ClusterRpc, _: bool) -> ClusterBatch<'a> { unreachable!() }
+            fn prepare(&self, _: &str, _: &str, _: bool) -> CasResult<()> { Ok(()) }
+        }
+
+        let dir = TempDataDir::new("raft-encerramento");
+        let engine = Arc::new(Engine::open(dir.0.clone()).unwrap());
+        let sql = Arc::new(SlowSql::default());
+        let cluster = ClusterTds { sql: sql.clone(), read_only: false };
+        let ctx = ConnectionContext { require_auth: false, ..Default::default() };
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let (mut server, mut client) = tokio::io::duplex(4096);
+        let (served, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                super::handle_connection_inner(&mut server, engine, ctx, shutdown_rx, None, true, (None, Some(cluster), false)),
+                async move {
+                    write_packet_async(&mut client, PacketType::SqlBatch as u8, &lote("ALTER AVAILABILITY GROUP ag FAILOVER")).await.unwrap();
+                    sql.started.notified().await;
+                    shutdown.send_replace(true);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    sql.finish.notify_one();
+                    let tokens = scan_tokens(&read_packet_async(&mut client).await.unwrap().data);
+                    assert!(matches!(tokens.last(), Some(DecodedToken::Done { status, .. }) if status & DONE_ERROR == 0), "{tokens:?}");
+                }
+            )
+        }).await.expect("o cliente ficou sem o resultado");
+        served.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rpc_completo_no_cluster_leva_nome_saida_e_texto_grande() {
+        use cassql_types::SqlValue;
+        /// Guarda a chamada e devolve o que uma procedure devolveria.
+        struct FullSql(std::sync::Mutex<Vec<super::ClusterCall>>);
+        impl ClusterSql for FullSql {
+            fn batch<'a>(&'a self, _: &'a Arc<Uuid>, _: &'a mut SessionState, _: String, _: bool) -> ClusterBatch<'a> { unreachable!() }
+            fn rpc<'a>(&'a self, _: &'a Arc<Uuid>, _: &'a mut SessionState, _: ClusterRpc, _: bool) -> ClusterBatch<'a> { unreachable!("a rota antiga não roda") }
+            fn prepare(&self, _: &str, _: &str, _: bool) -> CasResult<()> { Ok(()) }
+            fn full_sql(&self) -> bool { true }
+            fn call<'a>(&'a self, _: &'a Arc<Uuid>, _: &'a mut SessionState, call: super::ClusterCall) -> ClusterBatch<'a> {
+                self.0.lock().unwrap().push(call);
+                Box::pin(async { Ok(ExecResult { return_status: Some(9), output_params: vec![("@id".into(), SqlValue::I32(70))], ..Default::default() }) })
+            }
+        }
+
+        let dir = TempDataDir::new("raft-rpc-completo");
+        let engine = Arc::new(Engine::open(dir.0.clone()).unwrap());
+        let sql = Arc::new(FullSql(Default::default()));
+        let mut state = ConnState::new(false);
+        state.cluster = Some(ClusterTds { sql: sql.clone(), read_only: false });
+        state.authenticated = true;
+        state.session = Some(engine.new_session());
+        let ctx = ConnectionContext::default();
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (mut server, mut client) = tokio::io::duplex(64 * 1024);
+        let mut pending = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let in_waitfor = std::sync::atomic::AtomicBool::new(false);
+        let long = "x".repeat(900 * 1024);
+        let request = encode_rpc_request(&RpcRequest {
+            headers: AllHeaders { outstanding_request_count: 1, ..Default::default() }, proc: RpcProc::Named("dbo.grava".into()), option_flags: 0,
+            params: vec![
+                RpcParam { name: "@v".into(), status_flags: 0, sql_type: SqlType::NVarChar { max: None }, value: SqlValue::String(long.clone()) },
+                RpcParam { name: "@id".into(), status_flags: PARAM_STATUS_BY_REF, sql_type: SqlType::Int, value: SqlValue::Null },
+            ],
+        });
+        let mut two = request.clone();
+        two.push(cassql_tds::rpc::RPC_BATCH_SEP_72);
+        two.extend_from_slice(&[0xFF, 0xFF, 10, 0, 0, 0]);
+        let (_, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(
+                run_packet_loop(&mut server, &engine, &ctx, &mut shutdown_rx, &mut state, &mut pending, (deadline, &in_waitfor)),
+                async move {
+                    write_packet_async(&mut client, PacketType::Rpc as u8, &request).await.unwrap();
+                    let tokens = scan_tokens(&read_packet_async(&mut client).await.unwrap().data);
+                    assert!(tokens.iter().any(|t| matches!(t, DecodedToken::ReturnStatus(9))), "{tokens:?}");
+                    assert!(tokens.iter().any(|t| matches!(t, DecodedToken::ReturnValue { ordinal: 1, name, int_val: Some(70) } if name == "@id")), "{tokens:?}");
+                    // Duas chamadas na mesma mensagem: recusa, em vez de executar só a primeira.
+                    write_packet_async(&mut client, PacketType::Rpc as u8, &two).await.unwrap();
+                    let tokens = scan_tokens(&read_packet_async(&mut client).await.unwrap().data);
+                    assert!(tokens.iter().any(|t| matches!(t, DecodedToken::Error { .. })), "{tokens:?}");
+                }
+            )
+        }).await.unwrap();
+        let calls = sql.0.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "dbo.grava");
+        assert_eq!(calls[0].params, [(Some("@v".into()), SqlValue::String(long), false), (Some("@id".into()), SqlValue::Null, true)]);
+        assert_eq!(calls[0].types, [SqlType::NVarChar { max: None }, SqlType::Int]);
     }
 
     #[test]
@@ -4382,6 +4683,14 @@ mod tests {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 Ok(self.target.map(|(server, port)| ClusterRoutingTarget { server: server.into(), port }))
             }
+            fn read_intent_target<'a>(&'a self, database: &'a str) -> Pin<Box<dyn Future<Output = CasResult<super::ReadRoute>> + Send + 'a>> {
+                Box::pin(async move { match database {
+                    "master" => Ok(super::ReadRoute::To(ClusterRoutingTarget { server: "leitura.example".into(), port: 17401 })),
+                    "fica" => Ok(super::ReadRoute::Here),
+                    "erro" => Err(CasError::Storage("indisponível".into())),
+                    _ => Ok(super::ReadRoute::Unmanaged),
+                } })
+            }
             fn authorize_session<'a>(&'a self, _: &'a SessionState, _: bool) -> ClusterReset<'a> {
                 Box::pin(async move {
                     if self.reject_authorization { Err(CasError::Storage("indisponível".into())) } else { Ok(()) }
@@ -4459,6 +4768,36 @@ mod tests {
             }
             if let Some(mut session) = state.session.take() { engine.close_session(&mut session); }
         }
+        // A lista de leitura do grupo vale antes da rota fixa do listener.
+        for (fixed, intent, expected) in [(None, 0x20, Some(("leitura.example", 17401))), (None, 0, None), (Some(("node.example", 17400)), 0x20, Some(("leitura.example", 17401))),
+            (Some(("node.example", 17400)), 0, Some(("node.example", 17400)))] {
+            request.type_flags = intent;
+            let mut state = ConnState::new(true);
+            state.cluster = Some(ClusterTds { sql: Arc::new(RoutingSql { auth: engine.clone(), target: fixed, calls: AtomicUsize::new(0), reject_authorization: false }), read_only: false });
+            let (mut server, mut client) = duplex(8192);
+            let accepted = handle_login7_packet(&mut server, &engine, &ctx, &mut state, &packet(&request)).await.unwrap();
+            assert_eq!(accepted, expected.is_none());
+            let reply = read_packet_async(&mut client).await.unwrap();
+            if let Some((name, port)) = expected {
+                let route = encode_envchange_routing(name, port).unwrap();
+                assert!(reply.data.windows(route.len()).any(|window| window == route));
+            }
+            if let Some(mut session) = state.session.take() { engine.close_session(&mut session); }
+        }
+        // Se o grupo decidiu ficar na primária, ou não pôde decidir, a rota fixa não assume.
+        request.type_flags = 0x20;
+        for (database, routed) in [("fica", false), ("erro", false), ("outro", true)] {
+            request.database = database.into();
+            let mut state = ConnState::new(true);
+            state.cluster = Some(ClusterTds { sql: Arc::new(RoutingSql { auth: engine.clone(), target: Some(("node.example", 17400)), calls: AtomicUsize::new(0), reject_authorization: false }), read_only: false });
+            let (mut server, mut client) = duplex(8192);
+            handle_login7_packet(&mut server, &engine, &ctx, &mut state, &packet(&request)).await.unwrap();
+            let tokens = scan_tokens(&read_packet_async(&mut client).await.unwrap().data);
+            assert_eq!(tokens.iter().any(|t| matches!(t, DecodedToken::EnvChange { env_type: cassql_tds::ENVCHANGE_ROUTING, .. })), routed, "{database}");
+            if let Some(mut session) = state.session.take() { engine.close_session(&mut session); }
+        }
+        request.database = "master".into();
+        request.type_flags = 0;
         let mut standalone = ConnState::new(true);
         let (mut server, mut client) = duplex(8192);
         assert!(handle_login7_packet(&mut server, &engine, &ctx, &mut standalone, &packet(&request)).await.unwrap());
@@ -4489,7 +4828,7 @@ mod tests {
         ColMeta { col_count: u16, first_type_id: Option<u8> },
         Row,
         ReturnStatus(i32),
-        ReturnValue { name: String, int_val: Option<i32> },
+        ReturnValue { ordinal: u16, name: String, int_val: Option<i32> },
         Done { token: u8, status: u16, rowcount: u64 },
     }
 
@@ -4625,7 +4964,8 @@ mod tests {
                     out.push(DecodedToken::ReturnStatus(v));
                 }
                 TOKEN_RETURNVALUE => {
-                    pos += 2; // ordinal
+                    let ordinal = u16::from_le_bytes([data[pos], data[pos + 1]]);
+                    pos += 2;
                     let name_chars = data[pos] as usize;
                     pos += 1;
                     let name = decode_utf16le_slice(&data[pos..pos + name_chars * 2]);
@@ -4658,7 +4998,7 @@ mod tests {
                         }
                         other => panic!("unexpected RETURNVALUE type 0x{:02X}", other),
                     };
-                    out.push(DecodedToken::ReturnValue { name, int_val });
+                    out.push(DecodedToken::ReturnValue { ordinal, name, int_val });
                 }
                 TOKEN_DONE | TOKEN_DONEPROC | TOKEN_DONEINPROC => {
                     let status = u16::from_le_bytes([data[pos], data[pos + 1]]);
@@ -5036,6 +5376,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn saida_de_rpc_leva_a_posicao_do_parametro_no_pedido() {
+        let (_dir, engine, addr, shutdown_tx, handle) = spawn_test_server("rpc-posicao", "RpcPass!123").await;
+        let mut session = engine.new_session();
+        engine.execute_in_session_strict(&mut session, "CREATE PROCEDURE saidas @a int, @b int OUTPUT, @c int, @d int OUTPUT AS BEGIN SET @b = @a + 1; SET @d = @c + 1 END").unwrap();
+        engine.execute_in_session_strict(&mut session, "CREATE PROCEDURE opcionais @a int = 1 OUTPUT, @b int = 2 OUTPUT AS BEGIN SET @a = 10; SET @b = 20 END").unwrap();
+        engine.execute_in_session_strict(&mut session, "CREATE PROCEDURE nulo @x json OUTPUT AS SET @x = NULL").unwrap();
+        engine.close_session(&mut session);
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let _ = do_prelogin(&mut stream).await;
+        let _ = do_login7(&mut stream, "sa", "RpcPass!123", "master").await;
+        let int = |value: Option<i32>, output: bool| RpcParam { name: String::new(), status_flags: if output { PARAM_STATUS_BY_REF } else { 0 },
+            sql_type: SqlType::Int, value: value.map_or(SqlValue::Null, SqlValue::I32) };
+        let text = |value: &str| RpcParam { name: String::new(), status_flags: 0, sql_type: SqlType::NVarChar { max: Some(4000) }, value: SqlValue::String(value.into()) };
+        let named = |name: &str, param: RpcParam| RpcParam { name: name.into(), ..param };
+        let (sql, declared) = ("EXEC dbo.saidas @P0, @P1 OUT, @P2, @P3 OUT", "@P0 int, @P1 int OUTPUT, @P2 int, @P3 int OUTPUT");
+        let values = || [int(Some(10), false), int(None, true), int(Some(20), false), int(None, true)];
+        let special = RpcProc::Special;
+        for (proc, params, expected) in [
+            (special(SpecialProcId::SpExecuteSql), [text(sql), text(declared)].into_iter().chain(values()).collect::<Vec<_>>(), vec![(3, 11), (5, 21)]),
+            (special(SpecialProcId::SpPrepExec), [int(None, true), text(declared), text(sql)].into_iter().chain(values()).collect(), vec![(0, 1), (4, 11), (6, 21)]),
+            (special(SpecialProcId::SpExecute), [int(Some(1), false)].into_iter().chain(values()).collect(), vec![(2, 11), (4, 21)]),
+            (RpcProc::Named("dbo.saidas".into()), values().into(), vec![(1, 11), (3, 21)]),
+            // Só a segunda saída foi pedida, e os nomes vêm fora da ordem da declaração.
+            (RpcProc::Named("dbo.saidas".into()), vec![named("@d", int(None, true)), named("@c", int(Some(20), false)), named("@b", int(None, false)),
+                named("@a", int(Some(10), false))], vec![(0, 21)]),
+            // A saída omitida não toma o lugar da pedida.
+            (RpcProc::Named("dbo.opcionais".into()), vec![named("@b", int(None, true))], vec![(0, 20)]),
+            // Parâmetros do texto com o nome dos argumentos da procedure de sistema.
+            (special(SpecialProcId::SpPrepExec), vec![int(None, true), text("@statement int OUTPUT"), text("SET @statement = 7"), int(None, true)], vec![(0, 2), (3, 7)]),
+            (special(SpecialProcId::SpExecute), vec![int(Some(2), false), int(None, true)], vec![(1, 7)]),
+            (special(SpecialProcId::SpPrepExec), vec![int(None, true), text("@handle int OUTPUT"), text("SET @handle = 7"), int(None, true)], vec![(0, 3), (3, 7)]),
+        ] {
+            let request = encode_rpc_request(&RpcRequest { headers: AllHeaders { outstanding_request_count: 1, ..Default::default() }, proc, option_flags: 0, params });
+            write_packet_async(&mut stream, PacketType::Rpc as u8, &request).await.unwrap();
+            let tokens = scan_tokens(&read_packet_async(&mut stream).await.unwrap().data);
+            let outputs: Vec<_> = tokens.iter().filter_map(|token| match token {
+                DecodedToken::ReturnValue { ordinal, int_val, .. } => Some((*ordinal, int_val.unwrap())),
+                _ => None,
+            }).collect();
+            assert_eq!(outputs, expected, "{tokens:?}");
+        }
+        // JSON nulo, sem o recurso negociado no login: volta como nvarchar.
+        let json = RpcParam { name: String::new(), status_flags: PARAM_STATUS_BY_REF, sql_type: SqlType::Json, value: SqlValue::Null };
+        let request = encode_rpc_request(&RpcRequest { headers: AllHeaders { outstanding_request_count: 1, ..Default::default() },
+            proc: RpcProc::Named("dbo.nulo".into()), option_flags: 0, params: vec![json] });
+        write_packet_async(&mut stream, PacketType::Rpc as u8, &request).await.unwrap();
+        let reply = read_packet_async(&mut stream).await.unwrap().data;
+        let token = [TOKEN_RETURNVALUE, 0, 0, 2, b'@', 0, b'x', 0, 1, 0, 0, 0, 0];
+        let at = reply.windows(token.len()).position(|bytes| bytes == token).unwrap();
+        assert_eq!(reply[at + token.len() + 2], TYPE_NVARCHAR, "{reply:?}");
+        shutdown_tx.send(true).unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn test_rpc_sp_executesql_with_result_and_output_param() {
         let (_dir, _engine, addr, shutdown_tx, handle) =
             spawn_test_server("rpc", "RpcPass!123").await;
@@ -5099,7 +5494,7 @@ mod tests {
         assert!(
             tokens.iter().any(|t| matches!(
                 t,
-                DecodedToken::ReturnValue { name, int_val: Some(70) } if name == "@out_val"
+                DecodedToken::ReturnValue { ordinal: 3, name, int_val: Some(70) } if name == "@out_val"
             )),
             "expected RETURNVALUE @out_val = 70, got {:?}",
             tokens
