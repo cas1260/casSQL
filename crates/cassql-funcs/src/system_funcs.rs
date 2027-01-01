@@ -13,7 +13,7 @@ pub fn eval_system_func(
 ) -> Option<CasResult<SqlValue>> {
     match name {
         "@@VERSION" => Some(fn_version(args, ctx)),
-        "@@MICROSOFTVERSION" => Some(fn_microsoftversion(args)),
+        "@@MICROSOFTVERSION" => Some(fn_microsoftversion(args, ctx)),
         "@@DEF_SORTORDER_ID" => Some(fn_const_i32("@@DEF_SORTORDER_ID", args, 52)),
         "@@DEFAULT_LANGID" => Some(fn_const_i32("@@DEFAULT_LANGID", args, 0)),
         "@@LANGID" => Some(fn_const_i16("@@LANGID", args, 0)),
@@ -184,13 +184,12 @@ fn fn_decompress(args: &[SqlValue]) -> CasResult<SqlValue> {
 
 fn fn_version(args: &[SqlValue], ctx: &FuncContext) -> CasResult<SqlValue> {
     expect_args("@@VERSION", args, 0)?;
-    Ok(SqlValue::String(ctx.version.clone()))
+    Ok(SqlValue::String(ctx.version.banner(env!("CARGO_PKG_VERSION"))))
 }
 
-fn fn_microsoftversion(args: &[SqlValue]) -> CasResult<SqlValue> {
+fn fn_microsoftversion(args: &[SqlValue], ctx: &FuncContext) -> CasResult<SqlValue> {
     expect_args("@@MICROSOFTVERSION", args, 0)?;
-    // SQL Server 17.0.1000: (17 << 24) | (0 << 16) | 1000 = 0x110003E8 (285213672)
-    Ok(SqlValue::I32(cassql_core::version::MICROSOFT_VERSION))
+    Ok(SqlValue::I32(ctx.version.microsoft_version()))
 }
 
 fn fn_const_i32(name: &str, args: &[SqlValue], v: i32) -> CasResult<SqlValue> {
@@ -386,18 +385,18 @@ fn fn_serverproperty(args: &[SqlValue], ctx: &FuncContext) -> CasResult<SqlValue
         "servername" => SqlValue::String(ctx.server_name.clone()),
         "machinename" | "computernamephysicalnetbios" => SqlValue::String(ctx.host_name.clone()),
         "instancename" => SqlValue::Null,
-        "productversion" => SqlValue::String(cassql_core::version::PRODUCT_VERSION.to_string()),
-        "productmajorversion" => SqlValue::String(cassql_core::version::PRODUCT_MAJOR.to_string()),
-        "productminorversion" => SqlValue::String(cassql_core::version::PRODUCT_MINOR.to_string()),
-        "productbuild" => SqlValue::String(cassql_core::version::PRODUCT_BUILD.to_string()),
+        "productversion" => SqlValue::String(ctx.version.product.to_string()),
+        "productmajorversion" => SqlValue::String(ctx.version.major.to_string()),
+        "productminorversion" => SqlValue::String(ctx.version.minor.to_string()),
+        "productbuild" => SqlValue::String(ctx.version.build.to_string()),
         "productbuildtype" | "productupdatelevel" | "productupdatereference" => SqlValue::Null,
         "productlevel" => SqlValue::String("RTM".to_string()),
-        "resourceversion" => SqlValue::String(cassql_core::version::RESOURCE_VERSION.to_string()),
+        "resourceversion" => SqlValue::String(ctx.version.resource.to_string()),
         "resourcelastupdatedatetime" => SqlValue::datetime_micros(1_665_187_200_000_000),
         "pathseparator" => SqlValue::String("/".to_string()),
         "hadrmanagerstatus" => SqlValue::I32(0),
         "ishadrenabled" => SqlValue::I32(i32::from(ctx.hadr_enabled)),
-        "edition" => SqlValue::String(cassql_core::version::EDITION.to_string()),
+        "edition" => SqlValue::String(ctx.version.edition.to_string()),
         "editionid" => SqlValue::I64(-2117995310),
         "engineedition" => SqlValue::I32(3),
         "collation" => SqlValue::String(ctx.collation.name().to_string()),

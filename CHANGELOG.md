@@ -6,6 +6,67 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o 
 
 ---
 
+## [0.2.8] - 2027-01-01
+
+### Adicionado
+
+- `RESTORE` de backup do SQL Server 2016, 2019, 2022 e 2025 com compressão (MS_XPRESS), além do sem compressão.
+- `RESTORE` de backup do SQL Server feito com o banco em uso. O log contido no backup é aplicado: transação confirmada entra, e a não confirmada fica de fora.
+- `RESTORE` de backup do SQL Server gravado em vários arquivos: `RESTORE DATABASE ... FROM DISK = 'a.bak', DISK = 'b.bak'`, em qualquer ordem.
+- `RESTORE` de backup diferencial do SQL Server: o completo `WITH NORECOVERY` e depois o diferencial `WITH RECOVERY`. O banco fica em `RESTORING` entre os dois, inclusive depois de reiniciar o servidor.
+- O `RESTORE` do SQL Server traz também tabelas com compressão `ROW` e `PAGE`, chaves primárias e estrangeiras, `UNIQUE`, índices, `DEFAULT`, `CHECK`, views, procedures, funções, gatilhos, sequences, sinônimos e tipos. O que não é importado aparece na mensagem do comando, com nome e motivo.
+- Criar e alterar tabelas pelo designer do SSMS 19.2 e 20.2, inclusive quando a alteração recria a tabela com dados.
+- `ROWVERSION` (`timestamp`) recebe um valor novo a cada `INSERT` e `UPDATE`. No cluster Raft a coluna continua sem valor.
+
+### Alterado
+
+- O servidor informa a versão `16.0.1000.6` ao SSMS 19 e 20, porque o designer deles recusa servidores 17.x. Os demais clientes continuam recebendo `17.0.1000.7`.
+- `RESTORE` de backup do SQL Server: os índices são montados depois dos dados, com uma gravação só no fim. O comando deixa de ficar mais lento por causa dos outros bancos do servidor.
+- `RESTORE` de backup do SQL Server: arquivo danificado, cortado, criptografado ou de outro conjunto é recusado, e o banco existente fica intacto. Arquivo faltando retorna 3132, e diferencial de outra base, 3136.
+- Se o servidor cair no meio do `RESTORE` de um backup do SQL Server, o banco incompleto é removido na abertura seguinte, e o banco antigo continua como estava.
+- `CREATE DATABASE ... FOR ATTACH` recusa arquivos do SQL Server que dependem do log, em vez de importar dados incompletos ou não confirmados (1813). Bancos desanexados, `OFFLINE` ou de um servidor parado normalmente continuam aceitos.
+- `FOR ATTACH` recusa `.mdf` ou `.ndf` incompleto (5172), arquivos de bancos ou de momentos diferentes, quando a diferença é detectada (5173), e bancos com TDE (33111).
+- Views restauradas de um backup do SQL Server mostram o `CREATE VIEW` original em `sys.sql_modules`, `OBJECT_DEFINITION` e `sp_helptext`.
+- `sys.partitions` traz uma linha por heap ou índice, como no SQL Server.
+
+### Corrigido
+
+- `RESTORE` de backup do SQL Server feito com o banco em uso podia entrar com a contagem de linhas errada, sem aviso.
+- `RESTORE` de backup do SQL Server com mais de um `DISK` lia só o primeiro arquivo, sem aviso.
+- `RESTORE` de backup do SQL Server com TDE criava um banco sem tabelas, em vez de recusar.
+- `FOR ATTACH` de um `.mdf` incompleto podia criar um banco sem tabelas, sem erro.
+- Backups do SQL Server 2022 e 2025 sem tabelas Ledger eram recusados como se tivessem.
+- `INSERT` em tabela com `ROWVERSION NOT NULL` retornava 515.
+- Data e hora nos formatos `20200102 03:04:05.678` e `JAN 01 2008 00:00AM` retornava 241.
+- `EXEC` e `OBJECT_ID` não encontravam objetos com `]` ou ponto no nome.
+- Queda do servidor no fim de um `RESTORE ... WITH REPLACE` de backup do SQL Server podia deixar o banco restaurado com um nome provisório, ou um banco a mais.
+- `INSERT` com `IDENTITY_INSERT ON` regravava o catálogo a cada linha. Recriar pelo SSMS uma tabela de 50 mil linhas caiu de 92 para 2,4 segundos no teste.
+- Cancelar um `INSERT`, `UPDATE`, `DELETE` ou `TRUNCATE TABLE` grande só tinha efeito depois de gravar todas as linhas. Agora a gravação para na linha seguinte e é desfeita.
+- `OBJECT_SCHEMA_NAME` retornava `dbo` para objetos de outros esquemas.
+- Coluna calculada com `decimal` e literal inteiro, como `Saldo * 2`, recebia precisão maior que a do SQL Server. A correção vale para colunas novas, fora do cluster Raft.
+
+### Atenção ao atualizar
+
+- Pare o servidor e copie a pasta de dados antes de atualizar.
+- **Refaça com a 0.2.8 os `RESTORE` de backups do SQL Server feitos com a 0.2.7 ou anterior,** se o banco de origem estava em uso durante o backup. Eles podiam entrar com a contagem de linhas errada, sem aviso.
+- Confira os bancos anexados com `FOR ATTACH` na 0.2.7 ou anterior. Um `.mdf` incompleto podia entrar sem nenhuma tabela.
+- Script que soma `sys.partitions.rows` precisa filtrar `index_id IN (0, 1)`. Sem o filtro, cada índice é contado, como no SQL Server.
+
+### Limites
+
+- Backup do SQL Server com compressão ZSTD, criptografado (`WITH ENCRYPTION`) ou de banco com TDE é recusado. Banco com tabelas Ledger também.
+- Tabelas em memória e tabelas com índice columnstore clusterizado não são importadas. Índices columnstore, XML, espaciais e de views também não.
+- `geography`, `geometry` e `hierarchyid` entram como binário. `sql_variant` perde o tipo declarado de alguns valores, e XML no formato binário entra como bytes.
+- Usuários, papéis, permissões e propriedades estendidas não são importados. Coluna com máscara de dados entra sem a máscara, com aviso.
+- Backup com log de tabela em memória é recusado com 3013. É o caso dos arquivos `WideWorldImporters-Full` e `AdventureWorks2016_EXT`, da Microsoft. Eles só entram com `CONTINUE_AFTER_ERROR`, que não aplica o log e pode trazer dados inconsistentes.
+- `RESTORE LOG`, `STANDBY` e `STOPAT` sobre backup do SQL Server, FILESTREAM e `RESTORE` de backup do SQL Server no cluster Raft não são suportados.
+- Módulos criados com `ANSI_NULLS` ou `QUOTED_IDENTIFIER` em `OFF` entram só com um aviso: o casSQL não tem essas opções por módulo.
+- `NORECOVERY` com `REPLACE` deixa o banco existente sem acesso até o fim do `RESTORE`. Mantenha os arquivos do backup completo no lugar até lá.
+- Copiar dados pelo SMO (`TransferData`) retorna 102. Só a estrutura é copiada.
+- O SSMS 19 e o 20 mostram o nível de compatibilidade 170 como 160.
+- `FOR ATTACH`: um `.ndf` mais velho que o `.mdf` pode ser aceito quando só linhas mudaram, com dados desatualizados. Nos casos testados, o SQL Server também aceita. Copie todos os arquivos juntos, com o banco desanexado.
+- `FOR ATTACH`: em arquivos anteriores ao SQL Server 2016, a falta do desligamento normal gera um aviso, e não o erro 1813. Não houve teste com arquivos do 2012 nem do 2014.
+
 ## [0.2.7] - 2026-12-31
 
 ### Adicionado

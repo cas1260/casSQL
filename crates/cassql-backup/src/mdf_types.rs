@@ -4,6 +4,7 @@
 //! of a data record (already sliced by the caller); results use the same `SqlValue` shapes as the
 //! TDS decoder (`cassql-tds::rpc`).
 
+use crate::codepage;
 use cassql_core::{CasError, CasResult};
 use cassql_types::{guid_swap, SqlValue};
 
@@ -37,6 +38,7 @@ pub fn type_name(xtype: u8, length: i16, precision: u8, scale: u8) -> Option<Str
         60 => "money".into(),
         61 => "datetime".into(),
         62 => "float".into(),
+        98 => "sql_variant".into(),
         99 => "ntext".into(),
         104 => "bit".into(),
         106 => format!("decimal({precision},{scale})"),
@@ -146,6 +148,32 @@ fn decode_xml(b: &[u8]) -> CasResult<SqlValue> {
     match std::str::from_utf8(t) {
         Ok(s) if s.trim_start().starts_with('<') => Ok(SqlValue::String(s.to_string())),
         _ => Ok(SqlValue::Bytes(b.to_vec())),
+    }
+}
+
+/// Value of a `sql_variant`: base type, version (1), the properties of that type (precision and scale;
+/// scale; maximum length and collation id; maximum length), then the value as in a column of the type.
+pub fn decode_variant(b: &[u8]) -> Option<SqlValue> {
+    let (&xtype, rest) = b.split_first()?;
+    let rest = rest.strip_prefix(&[1])?;
+    let props = match xtype {
+        106 | 108 | 165 | 173 => 2,
+        41..=43 => 1,
+        167 | 175 | 231 | 239 => 6,
+        _ => 0,
+    };
+    let (p, data) = rest.split_at_checked(props)?;
+    match xtype {
+        167 | 175 => codepage::decode(codepage::of_collation(u32::from_le_bytes(p[2..6].try_into().ok()?)), data).map(SqlValue::String),
+        // the magnitude is stored without its high zero bytes, whatever the declared precision
+        106 | 108 if (2..=17).contains(&data.len()) => {
+            let mut full = [0u8; 17];
+            full[..data.len()].copy_from_slice(data);
+            decode_value(xtype, 38, p[1], &full).ok()
+        }
+        41..=43 => decode_value(xtype, 0, p[0], data).ok(),
+        34 | 35 | 99 | 189 | 241 => None,
+        _ => decode_value(xtype, 0, 0, data).ok(),
     }
 }
 
@@ -269,7 +297,8 @@ mod tests {
         ] {
             assert_eq!(type_name(x, 0, 0, 0).as_deref(), Some(n));
         }
-        assert_eq!(type_name(98, 0, 0, 0), None);
+        assert_eq!(type_name(98, 0, 0, 0).as_deref(), Some("sql_variant"));
+        assert_eq!(type_name(240, 0, 0, 0), None);
         assert_eq!(type_name(0, 0, 0, 0), None);
     }
 
@@ -426,6 +455,21 @@ mod tests {
         assert_eq!(decode_value(241, 0, 0, b"<a/>").unwrap(), SqlValue::String("<a/>".into()));
         let bin = vec![0xDF, 0xFF, 0x00, 0x01];
         assert_eq!(decode_value(241, 0, 0, &bin).unwrap(), SqlValue::Bytes(bin));
+    }
+
+    /// Bytes captured from data pages and `sysseobjvalues` of SQL Server 2019.
+    #[test]
+    fn mdf_types_variant() {
+        assert_eq!(decode_variant(&[0xA7, 1, 0x0A, 0, 8, 0xD0, 0, 0, b'a', b'b', b'c']), Some(SqlValue::String("abc".into())));
+        assert_eq!(decode_variant(&[0x6A, 1, 9, 2, 1, 0x7D, 0, 0, 0]), Some(dec(125, 2)));
+        // decimal(20,6): 13 bytes in a column of the type
+        assert_eq!(decode_variant(&[0x6A, 1, 20, 6, 0, 0x15, 0xCD, 0x5B, 0x07]), Some(dec(-123_456_789, 6)));
+        assert_eq!(decode_variant(&[0x6A, 1, 20, 6]), None);
+        assert_eq!(decode_variant(&[0x68, 1, 1]), Some(SqlValue::Bool(true)));
+        assert_eq!(decode_variant(&[0x38, 1, 5, 0, 0, 0]), Some(SqlValue::I32(5)));
+        assert_eq!(decode_variant(&[0x38, 2, 5, 0, 0, 0]), None);
+        assert_eq!(decode_variant(&[0xA7, 1, 0x0A]), None);
+        assert_eq!(decode_variant(&[]), None);
     }
 
     #[test]

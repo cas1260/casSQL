@@ -2578,7 +2578,7 @@ fn eval_named_table(
             lname.as_str(),
             "sysprocesses" | "sysobjects" | "syscolumns" | "sysindexes" | "sysdatabases" | "sysusers" | "syslogins" | "sysfiles"
                 | "sysforeignkeys" | "sysconstraints" | "sysreferences" | "sysdepends" | "sysindexkeys" | "sysmembers"
-                | "spt_values" | "syscomments" | "sysfilegroups" | "systypes" // CAT
+                | "spt_values" | "syscomments" | "sysfilegroups" | "systypes" | "sysfulltextcatalogs" // CAT
         );
         if is_legacy && name.schema().is_none_or(|s| s.eq_ignore_ascii_case("dbo")) {
             let user_has = {
@@ -2676,6 +2676,12 @@ fn eval_named_table(
                 crate::sec::filter_metadata_rows(engine, session, &cat, &db_ctx, (schema, raw_name), &cols, &mut rows);
                 crate::sec::fill_database_owner(engine, raw_name, &cols, &mut rows);
                 crate::query_store::fill_databases(engine, raw_name, &cols, &mut rows);
+                // O SSMS antigo não conhece o nível 170: a sessão vê no máximo o nível da versão informada a ela. O gravado não muda.
+                let level = match raw_name.to_ascii_lowercase().as_str() { "databases" => "compatibility_level", "sysdatabases" => "cmptlevel", _ => "" };
+                if let Some(i) = cols.iter().position(|c| c == level) {
+                    let max = i16::from(session.server_version.max_compatibility_level);
+                    for row in &mut rows { if let SqlValue::I16(v) = &mut row[i] { *v = (*v).min(max); } }
+                }
                 drop(cat);
                 let parameters = schema.eq_ignore_ascii_case("sys") && (raw_name.eq_ignore_ascii_case("parameters") || raw_name.eq_ignore_ascii_case("all_parameters"));
                 if parameters { crate::clr::parameter_defaults(engine, session, &db_ctx, &mut rows)?; }
@@ -2713,6 +2719,9 @@ fn eval_named_table(
                             SqlType::NVarChar { max: None }
                         };
                         let sql_type = if parameters && lc == "default_value" { SqlType::SqlVariant }
+                            else if raw_name.eq_ignore_ascii_case("sysfulltextcatalogs") && matches!(lc.as_str(), "ftcatid" | "status") { SqlType::SmallInt }
+                            else if raw_name.eq_ignore_ascii_case("edge_constraints") && lc == "delete_referential_action" { SqlType::TinyInt }
+                            else if raw_name.eq_ignore_ascii_case("edge_constraint_clauses") { SqlType::Int }
                             else { crate::broker::view_column_type(raw_name, &lc).unwrap_or_else(|| infer_column_type_from_rows(&rows, i, fallback)) };
                         TypedColumn {
                             name: c.clone(),
@@ -2777,6 +2786,9 @@ fn eval_named_table(
             }
             CatalogSource::View(view.database.clone(), view.definition_sql.clone())
         } else {
+            // Banco à espera do diferencial ainda não tem tabelas: o motivo é o estado dele (927), não o nome.
+            drop(cat);
+            crate::check_database_open(engine, session, &db, false)?;
             return Err(CasError::Sql {
                 number: 208,
                 message: format!("Invalid object name '{}'.", name.full_name()),
@@ -2786,6 +2798,7 @@ fn eval_named_table(
 
     match source {
         CatalogSource::View(view_db, def_sql) => {
+            crate::check_database_open(engine, session, &view_db, false)?;
             // o corpo vale no banco da view, e a cadeia de propriedade dela não alcança os outros
             // ponytail: confere todas as colunas do corpo; quem só tem SELECT em algumas, na tabela de outro banco, recebe 230
             // mesmo sem pedir as demais.

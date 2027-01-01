@@ -449,6 +449,14 @@ pub fn parse_date(input: &str) -> CasResult<NaiveDate> {
     )))
 }
 
+/// `00:00AM` e `13:05PM`, que o SQL Server aceita e `%I` não: o texto sem o AM/PM. O designer do SSMS manda `JAN 01 2008 00:00AM`.
+fn without_redundant_ampm(s: &str) -> Option<&str> {
+    let (clock, half) = s.split_at_checked(s.len().checked_sub(2)?)?;
+    let clock = clock.trim_end();
+    let hour: u32 = clock.rsplit(' ').next()?.split_once(':')?.0.parse().ok()?;
+    (half.eq_ignore_ascii_case("AM") && hour == 0 || half.eq_ignore_ascii_case("PM") && (13..24).contains(&hour)).then_some(clock)
+}
+
 /// Parses a SQL / ISO time string into `NaiveTime`.
 pub fn parse_time(input: &str) -> CasResult<NaiveTime> {
     let s = input.trim();
@@ -465,6 +473,9 @@ pub fn parse_time(input: &str) -> CasResult<NaiveTime> {
         if let Ok(t) = NaiveTime::parse_from_str(s, fmt) {
             return Ok(t);
         }
+    }
+    if let Some(clock) = without_redundant_ampm(s) {
+        return parse_time(clock);
     }
     if let Ok(dt) = parse_datetime(s) {
         return Ok(dt.time());
@@ -502,6 +513,8 @@ pub fn parse_datetime(input: &str) -> CasResult<NaiveDateTime> {
         "%Y-%m-%dT%H:%M:%S",
         "%Y-%m-%d %H:%M",
         "%Y-%m-%dT%H:%M",
+        "%Y%m%d %H:%M:%S%.f",
+        "%Y%m%d %H:%M",
         "%Y/%m/%d %H:%M:%S%.f",
         "%Y/%m/%d %H:%M:%S",
         "%m/%d/%Y %H:%M:%S%.f",
@@ -511,6 +524,8 @@ pub fn parse_datetime(input: &str) -> CasResult<NaiveDateTime> {
         "%b %d %Y %I:%M%p",
         "%b %d %Y %I:%M %p",
         "%b %d %Y %H:%M:%S",
+        "%b %d %Y %H:%M",
+        "%m/%d/%Y %H:%M",
         "%d %b %Y %H:%M:%S%.f",
         "%d %b %Y %H:%M:%S",
     ];
@@ -518,6 +533,9 @@ pub fn parse_datetime(input: &str) -> CasResult<NaiveDateTime> {
         if let Ok(dt) = NaiveDateTime::parse_from_str(s, fmt) {
             return Ok(dt);
         }
+    }
+    if let Some(clock) = without_redundant_ampm(s) {
+        return parse_datetime(clock);
     }
     // Check RFC3339 / with Z or offset
     if let Ok(dto) = DateTime::parse_from_rfc3339(s) {
@@ -1059,5 +1077,24 @@ fn conversion_date_error(msg: &str) -> CasError {
     CasError::Sql {
         number: 241,
         message: msg.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_datetime, parse_time};
+
+    /// Medido no SQL Server 2019: a hora 0 só vale com AM, e de 13 a 23 só com PM (o resto é erro).
+    #[test]
+    fn hora_zero_com_am_e_hora_24_com_pm() {
+        let hora = |s: &str| parse_datetime(s).map(|dt| dt.to_string()).ok();
+        assert_eq!(hora("JAN 01 2008 00:00AM").as_deref(), Some("2008-01-01 00:00:00"));
+        assert_eq!(hora("JAN 01 2008 13:05PM").as_deref(), Some("2008-01-01 13:05:00"));
+        assert_eq!(hora("2008-01-01 00:10:05 AM").as_deref(), Some("2008-01-01 00:10:05"));
+        assert_eq!(hora("JAN 01 2008 12:00AM").as_deref(), Some("2008-01-01 00:00:00"));
+        for ruim in ["JAN 01 2008 00:00PM", "JAN 01 2008 13:05AM", "AM", "çAM", "24:00PM"] {
+            assert_eq!(hora(ruim), None, "{ruim}");
+        }
+        assert_eq!(parse_time("00:10AM").unwrap().to_string(), "00:10:00");
     }
 }

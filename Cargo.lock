@@ -193,7 +193,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cassql-admin"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "cassql-catalog",
  "cassql-core",
@@ -208,7 +208,7 @@ dependencies = [
 
 [[package]]
 name = "cassql-agent"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "cassql-core",
  "cassql-types",
@@ -223,7 +223,7 @@ dependencies = [
 
 [[package]]
 name = "cassql-auth"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "base64",
  "cassql-core",
@@ -242,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "cassql-backup"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "bytes",
  "cassql-catalog",
@@ -265,7 +265,7 @@ dependencies = [
 
 [[package]]
 name = "cassql-catalog"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "cassql-core",
  "cassql-storage",
@@ -280,7 +280,7 @@ dependencies = [
 
 [[package]]
 name = "cassql-cli"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "anyhow",
  "cassql-admin",
@@ -300,7 +300,7 @@ dependencies = [
 
 [[package]]
 name = "cassql-cluster"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "cassql-core",
  "cassql-crypto",
@@ -320,7 +320,7 @@ dependencies = [
 
 [[package]]
 name = "cassql-core"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "chrono",
  "rand 0.8.8",
@@ -335,7 +335,7 @@ dependencies = [
 
 [[package]]
 name = "cassql-crypto"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "aes-gcm",
  "base64",
@@ -353,7 +353,7 @@ dependencies = [
 
 [[package]]
 name = "cassql-diag"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "cassql-core",
  "chrono",
@@ -366,7 +366,7 @@ dependencies = [
 
 [[package]]
 name = "cassql-exec"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "cassql-admin",
  "cassql-agent",
@@ -396,7 +396,7 @@ dependencies = [
 
 [[package]]
 name = "cassql-funcs"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "cassql-core",
  "cassql-types",
@@ -411,7 +411,7 @@ dependencies = [
 
 [[package]]
 name = "cassql-installer"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "anyhow",
  "cassql-auth",
@@ -423,7 +423,7 @@ dependencies = [
 
 [[package]]
 name = "cassql-net"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "bytes",
  "cassql-auth",
@@ -445,7 +445,7 @@ dependencies = [
 
 [[package]]
 name = "cassql-plan"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "cassql-catalog",
  "cassql-core",
@@ -459,7 +459,7 @@ dependencies = [
 
 [[package]]
 name = "cassql-platform"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "cassql-core",
  "cassql-types",
@@ -473,7 +473,7 @@ dependencies = [
 
 [[package]]
 name = "cassql-server"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "anyhow",
  "cassql-admin",
@@ -511,7 +511,7 @@ dependencies = [
 
 [[package]]
 name = "cassql-sql-bind"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "cassql-catalog",
  "cassql-core",
@@ -522,7 +522,7 @@ dependencies = [
 
 [[package]]
 name = "cassql-sql-lexer"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "cassql-core",
  "thiserror 1.0.69",
@@ -530,7 +530,7 @@ dependencies = [
 
 [[package]]
 name = "cassql-sql-parser"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "cassql-core",
  "cassql-sql-lexer",
@@ -540,7 +540,7 @@ dependencies = [
 
 [[package]]
 name = "cassql-storage"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "cassql-core",
  "cassql-types",
@@ -555,7 +555,7 @@ dependencies = [
 
 [[package]]
 name = "cassql-tds"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "bytes",
  "cassql-core",
@@ -569,7 +569,7 @@ dependencies = [
 
 [[package]]
 name = "cassql-txn"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "cassql-core",
  "thiserror 1.0.69",
@@ -580,7 +580,7 @@ dependencies = [
 
 [[package]]
 name = "cassql-types"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "cassql-core",
  "chrono",
@@ -593,7 +593,7 @@ dependencies = [
 
 [[package]]
 name = "cassql-wal"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "bytes",
  "cassql-core",
@@ -607,7 +607,7 @@ dependencies = [
 
 [[package]]
 name = "casstudio"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "anyhow",
  "cassql-core",

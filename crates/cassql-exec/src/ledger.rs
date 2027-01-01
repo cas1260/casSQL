@@ -289,7 +289,7 @@ pub(super) fn infer_computed(cat: &CatalogManager, db: &str, others: &[ColumnMet
     // Entrada Raft de formato antigo grava o mesmo que um nó 0.2.3.
     if ast.iter().all(|col| col.computed.is_none()) || cassql_core::det::is_active() && !cassql_core::det::is_raft_sql_v2() { return; }
     let context = table_context("dbo", "", &[others, &*columns].concat());
-    let binder = Binder::new(cat, db);
+    let binder = Binder::new(cat, db).for_division();
     for (ast, col) in ast.iter().zip(columns) {
         let Some(computed) = &ast.computed else { continue };
         let kind = match binder.infer_computed_type(&computed.expr, &context) {

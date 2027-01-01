@@ -31,7 +31,8 @@ pub struct FuncContext {
     pub host_name: String,
     pub app_name: String,
     pub server_name: String,
-    pub version: String,
+    /// Versão informada a esta sessão.
+    pub version: &'static cassql_core::version::ServerVersion,
     pub collation: Collation,
     pub ident_current: HashMap<String, i64>,
     /// TYP: SET DATEFIRST (1..7) e SET DATEFORMAT ("mdy"/"dmy"/"ymd"...; vazio = mdy) da sessao.
@@ -61,7 +62,7 @@ impl Default for FuncContext {
             host_name: "localhost".to_string(),
             app_name: "casSQL".to_string(),
             server_name: "CASSQL".to_string(),
-            version: cassql_core::version::banner(env!("CARGO_PKG_VERSION")),
+            version: &cassql_core::version::SQL_SERVER_2025,
             collation: Collation::default(),
             ident_current: HashMap::new(),
             date_first: 7,

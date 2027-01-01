@@ -199,7 +199,7 @@ fn laco_sem_fim_para_por_cancelamento_e_kill() {
     assert!(errados.is_empty(), "{}", errados.join("\n"));
 }
 
-/// O pedido chega durante um comando que não o consulta. Ele é desfeito, e o seguinte não roda.
+/// O pedido chega no meio da gravação: ela para na linha seguinte, é desfeita, e o resto do lote não roda.
 #[test]
 fn cancelamento_durante_gravacao_grande() {
     let b = Banco::novo();
@@ -207,16 +207,32 @@ fn cancelamento_durante_gravacao_grande() {
         b.engine.execute_in_session_strict(&mut b.engine.new_session(), "DELETE t").unwrap();
         let mut s = b.engine.new_session();
         let spid = s.session_id as i32;
-        // O WAITFOR marca o começo da gravação: o pedido sai logo depois dele.
+        // O WAITFOR marca o começo da gravação: o pedido sai com parte das linhas já gravada.
         let sql = format!("{antes}; WAITFOR DELAY '00:00:00.200'; INSERT g SELECT value FROM GENERATE_SERIES(1, 60000); INSERT t VALUES (2)");
         let inicio = Instant::now();
-        let numero = b.cancelar(&mut s, &sql, move |e| e.diag.has_session(spid) && inicio.elapsed() > Duration::from_millis(230));
+        let numero = b.cancelar(&mut s, &sql, move |e| e.diag.has_session(spid) && inicio.elapsed() > Duration::from_millis(600));
         assert_eq!(numero, 3617);
         assert_eq!(b.ver(&mut s, "SELECT id FROM t ORDER BY id"), linhas, "{antes}");
         assert_eq!(b.ver(&mut s, "SELECT COUNT(*) FROM g"), "0", "{antes}");
         assert_eq!(b.ver(&mut s, "SELECT @@TRANCOUNT, XACT_STATE()"), transacao, "{antes}");
         b.engine.close_session(&mut s);
     }
+}
+
+/// UPDATE, DELETE e TRUNCATE parados no meio devolvem as linhas já alteradas.
+#[test]
+fn cancelamento_desfaz_alteracao_pela_metade() {
+    let b = Banco::novo();
+    let mut s = b.engine.new_session();
+    b.ver(&mut s, "INSERT g SELECT value FROM GENERATE_SERIES(1, 20000)");
+    for (inicio, contagem) in [("", "0"), ("BEGIN TRAN", "1")] {
+        if !inicio.is_empty() { b.ver(&mut s, inicio); }
+        for sql in ["UPDATE g SET id = id + 1", "DELETE g", "TRUNCATE TABLE g"] {
+            assert_eq!(b.cancelar(&mut s, sql, depois_de(300)), 3617, "{inicio} {sql}");
+            assert_eq!(b.ver(&mut s, "SELECT COUNT(*), SUM(id), @@TRANCOUNT FROM g"), format!("20000,200010000,{contagem}"), "{inicio} {sql}");
+        }
+    }
+    b.engine.close_session(&mut s);
 }
 
 /// A aplicação do log do Raft é igual em todos os nós: um pedido local não muda nada nela.

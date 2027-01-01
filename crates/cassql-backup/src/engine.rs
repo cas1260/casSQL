@@ -646,6 +646,8 @@ pub struct BackupLabelInfo {
     pub block_size: usize,
     pub media_date: String,
     pub backup_set_count: usize,
+    #[serde(default)]
+    pub is_compressed: bool,
 }
 
 /// Verification result returned by `RESTORE VERIFYONLY`.
@@ -1354,7 +1356,7 @@ pub fn backup_database_with_objects(
 
 /// `RESTORE HEADERONLY`: inspect all backup sets in an MTF `.bak` file (both casSQL & MSSQL).
 pub fn restore_headeronly(backup_path: &Path) -> CasResult<Vec<BackupHeaderInfo>> {
-    if let Some(ms) = crate::msbak::MsBackup::open(backup_path)? {
+    if let Some(ms) = crate::msbak::MsBackup::open_metadata(backup_path)? {
         return Ok(ms.headers());
     }
     let mut f = open_backup_file(backup_path)?;
@@ -1392,7 +1394,7 @@ pub fn restore_filelistonly(
     backup_path: &Path,
     file_number: usize,
 ) -> CasResult<Vec<BackupFileEntry>> {
-    if let Some(ms) = crate::msbak::MsBackup::open(backup_path)? {
+    if let Some(ms) = crate::msbak::MsBackup::open_metadata(backup_path)? {
         return ms.file_list(file_number);
     }
     let mut f = open_backup_file(backup_path)?;
@@ -1458,7 +1460,7 @@ pub fn restore_filelistonly(
 
 /// `RESTORE LABELONLY`: read the MTF `TAPE` media label block.
 pub fn restore_labelonly(backup_path: &Path) -> CasResult<BackupLabelInfo> {
-    if let Some(ms) = crate::msbak::MsBackup::open(backup_path)? {
+    if let Some(ms) = crate::msbak::MsBackup::open_metadata(backup_path)? {
         return Ok(ms.label());
     }
     let mut f = open_backup_file(backup_path)?;
@@ -1478,6 +1480,7 @@ pub fn restore_labelonly(backup_path: &Path) -> CasResult<BackupLabelInfo> {
         block_size: container.block_size,
         media_date: container.tape.media_date.to_iso_string(),
         backup_set_count: container.sets.len(),
+        is_compressed: false,
     })
 }
 
@@ -1848,7 +1851,7 @@ fn restore_database_full_in_dir(
     opts: &RestoreOptions,
 ) -> CasResult<RestoreReport> {
     let started = Instant::now();
-    if crate::msbak::MsBackup::open(backup_path)?.is_some() {
+    if crate::msbak::MsBackup::open_metadata(backup_path)?.is_some() {
         // the rows go through the SQL engine, not this file-level path: see `cassql-exec::attach`
         return Err(CasError::NotImplemented(
             "Microsoft SQL Server backups are restored with the RESTORE DATABASE statement".into(),

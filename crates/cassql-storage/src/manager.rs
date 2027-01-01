@@ -173,6 +173,10 @@ pub struct StorageManager {
     emptied_pages: usize,
     // Tabelas com linha ou página ilegível: os índices delas estão incompletos e não podem ser usados.
     unreadable: BTreeSet<String>,
+    // Tabelas em importação, com índices que ainda podem não ter todas as linhas: até lá o `indexes.dirty` não sai.
+    importing: BTreeSet<String>,
+    // Aberto com o `indexes.dirty` no disco: até o primeiro checkpoint ele cobre os índices criados e tirados.
+    opened_dirty: bool,
     // Índices refeitos das linhas desde a abertura, para o log.
     rebuilt: BTreeSet<String>,
     // PERF: versao por tabela (contador global monotonico entre instancias) para caches derivados do executor.
@@ -273,6 +277,8 @@ impl StorageManager {
             reuse_pages: false,
             emptied_pages: 0,
             unreadable: BTreeSet::new(),
+            importing: BTreeSet::new(),
+            opened_dirty: dirty,
             rebuilt: BTreeSet::new(),
             versions: HashMap::new(),
             heap_indexes: HashMap::new(),
@@ -675,6 +681,11 @@ impl StorageManager {
         saved
     }
 
+    /// PERF: a abertura depois de uma queda acerta os índices um a um, e cada gravação levaria os de todos os bancos.
+    fn save_changed_indexes(&mut self) -> CasResult<()> {
+        if self.opened_dirty { Ok(()) } else { self.save_indexes() }
+    }
+
     /// PERF: indices em memoria passaram a ficar a frente do arquivo; grava o marcador (com fsync) uma vez por periodo.
     fn mark_indexes_dirty(&mut self) -> CasResult<()> {
         // Marcador já gravado não é recusado: um DELETE interrompido precisa devolver a linha ao índice.
@@ -855,6 +866,7 @@ impl StorageManager {
         self.heap_indexes.remove(name);
         self.bump(name);
         self.unreadable.remove(name);
+        self.importing.remove(name);
         let cleared = (|| {
             let mut bp = self.bp.lock().unwrap();
             for pid in meta.pages {
@@ -885,7 +897,8 @@ impl StorageManager {
             for idx_name in to_remove {
                 self.indexes.remove(&idx_name);
             }
-            self.save_indexes()?;
+            // PERF: o próximo checkpoint grava o arquivo. Apagar um banco o regravaria, com os índices de todos, a cada tabela.
+            self.mark_indexes_dirty()?;
         }
         self.save_catalog()?;
         cleared
@@ -1543,6 +1556,41 @@ impl StorageManager {
     }
 
     pub fn create_index(&mut self, meta: IndexMeta) -> CasResult<()> {
+        self.add_index(meta)?;
+        self.save_changed_indexes()
+    }
+
+    /// Como `create_index`, sem regravar o `indexes.json`, que tem os índices de todos os bancos: quem importa preenche o índice com
+    /// `restore_index_row` e chama `checkpoint()` no fim. O checkpoint de outra sessão no meio não tira o marcador.
+    pub fn create_index_for_import(&mut self, meta: IndexMeta) -> CasResult<()> {
+        let table = meta.table.clone();
+        self.add_index(meta)?;
+        self.importing.insert(table);
+        Ok(())
+    }
+
+    /// Se os índices das tabelas em importação já têm todas as linhas. A tabela completa sai da lista.
+    fn imports_filled(&mut self) -> bool {
+        while let Some(table) = self.importing.first() {
+            if !self.indexes_filled(table).unwrap_or(false) { return false; }
+            self.importing.pop_first();
+        }
+        true
+    }
+
+    /// PERF: para na primeira linha a mais que as do índice; só a tabela completa é lida até o fim.
+    fn indexes_filled(&self, table: &str) -> CasResult<bool> {
+        let sizes: BTreeSet<usize> = self.indexes.values().filter(|i| i.meta.table == table).map(BTreeIndex::len).collect();
+        let Some(&size) = sizes.first() else { return Ok(true) };
+        let mut rows = 0;
+        for page in self.table_pages(table)? {
+            rows += self.bp.lock().unwrap().get(page)?.slots().iter().filter(|slot| !slot.is_deleted()).count();
+            if rows > size { return Ok(false); }
+        }
+        Ok(sizes.len() == 1 && rows == size)
+    }
+
+    fn add_index(&mut self, meta: IndexMeta) -> CasResult<()> {
         self.ensure_writable()?;
         if !self.catalog.tables.contains_key(&meta.table) {
             return Err(CasError::NotFound(meta.table.clone()));
@@ -1557,7 +1605,7 @@ impl StorageManager {
         self.mark_indexes_dirty()?;
         let name = meta.name.clone();
         self.indexes.insert(name, BTreeIndex::new(meta));
-        self.save_indexes()
+        Ok(())
     }
 
     pub fn drop_index(&mut self, name: &str) -> CasResult<()> {
@@ -1565,7 +1613,7 @@ impl StorageManager {
         if self.indexes.remove(name).is_none() {
             return Err(CasError::NotFound(name.into()));
         }
-        self.save_indexes()
+        self.save_changed_indexes()
     }
 
     /// Como `drop_index`, mas sem poder gravar o índice continua valendo.
@@ -1574,7 +1622,7 @@ impl StorageManager {
         let Some(index) = self.indexes.remove(name) else {
             return Err(CasError::NotFound(name.into()));
         };
-        self.save_indexes().inspect_err(|_| { self.indexes.insert(name.to_string(), index); })
+        self.save_changed_indexes().inspect_err(|_| { self.indexes.insert(name.to_string(), index); })
     }
 
     pub fn get_index(&self, name: &str) -> Option<&BTreeIndex> {
@@ -1798,12 +1846,13 @@ impl StorageManager {
         self.bp.lock().unwrap().flush()?;
         self.save_catalog()?;
         self.catalog_dirty = false;
-        if !self.indexes.is_empty() {
+        if !self.indexes.is_empty() || self.indexes_dirty {
             self.save_indexes()?;
         }
+        self.opened_dirty = false;
         // PERF: heap e indices gravados e consistentes: o marcador de "indices defasados" pode sair.
         // Com tabela ilegível o marcador fica: cada abertura refaz os índices e volta a encontrá-la.
-        if self.indexes_dirty && self.unreadable.is_empty() {
+        if self.indexes_dirty && self.unreadable.is_empty() && self.imports_filled() {
             let _ = std::fs::remove_file(self.data_dir.join("indexes.dirty"));
             self.indexes_dirty = false;
         }
@@ -2412,6 +2461,80 @@ mod tests {
             });
             wait.recv_timeout(std::time::Duration::from_secs(20)).unwrap_or_else(|e| panic!("ciclo={cycle}: {e}"));
         }
+    }
+
+    /// Importação: o arquivo só é gravado no checkpoint. Com o de outra sessão no meio, uma queda refaz os índices das linhas.
+    #[test]
+    fn indice_importado_pela_metade_nao_vale_depois_da_queda() {
+        let dir = temp_dir("importacao");
+        let row = |v: i32| serde_json::to_vec(&[SqlValue::I32(v)]).unwrap();
+        let index = |table: &str| IndexMeta::new(format!("{table}::ix"), table, vec!["v".into()], vec![0], IndexKind::Nonclustered);
+        // Queda agora: a pasta é copiada com o motor aberto.
+        let crash = |when: &str, expected: usize| {
+            let copy = temp_dir("importacao_queda");
+            std::fs::create_dir_all(&copy).unwrap();
+            for item in std::fs::read_dir(&dir).unwrap().map(Result::unwrap) {
+                std::fs::copy(item.path(), copy.join(item.file_name())).unwrap();
+            }
+            let sm = StorageManager::open(copy.clone()).unwrap();
+            for name in sm.list_indexes().into_iter().map(|i| i.name) {
+                sm.verify_index(&name, || Ok(())).unwrap_or_else(|e| panic!("{when}: {name}: {e}"));
+            }
+            assert_eq!(sm.list_indexes().len(), expected, "{when}");
+            drop(sm);
+            let _ = std::fs::remove_dir_all(copy);
+        };
+        let (file, marker) = (dir.join("indexes.json"), dir.join("indexes.dirty"));
+        let mut sm = StorageManager::open(dir.clone()).unwrap();
+        for table in ["antiga", "nova", "vazia"] {
+            sm.create_table(tabela(table)).unwrap();
+        }
+        sm.create_index(index("antiga")).unwrap();
+        let old = sm.insert_row_returning_id("antiga", row(1)).unwrap();
+        sm.maintain_indexes_on_insert("antiga", &[SqlValue::I32(1)], old).unwrap();
+        sm.checkpoint().unwrap();
+        sm.insert_rows_append("nova", (0..5000).map(row).collect()).unwrap();
+        sm.commit_flush().unwrap();
+        let rows = sm.scan_rows_with_ids("nova").unwrap();
+
+        let saved = std::fs::read(&file).unwrap();
+        sm.create_index_for_import(index("nova")).unwrap();
+        sm.create_index_for_import(index("vazia")).unwrap();
+        assert!(marker.exists());
+        assert_eq!(std::fs::read(&file).unwrap(), saved);
+        crash("criados", 1);
+        for (i, (rid, _)) in rows.iter().enumerate() {
+            if i % 1000 == 0 {
+                sm.checkpoint().unwrap();
+                assert!(marker.exists(), "{i}");
+                crash(&format!("{i} linhas"), 3);
+            }
+            sm.restore_index_row("nova", &[SqlValue::I32(i as i32)], *rid).unwrap();
+        }
+        // Sem poder gravar o arquivo, o erro aparece e o marcador fica.
+        std::fs::create_dir(dir.join("indexes.json.tmp")).unwrap();
+        assert!(sm.checkpoint().is_err() && marker.exists());
+        std::fs::remove_dir(dir.join("indexes.json.tmp")).unwrap();
+        crash("falha no fim", 3);
+        sm.checkpoint().unwrap();
+        assert!(!marker.exists());
+        crash("completa", 3);
+
+        // Importação desfeita: os índices somem com a tabela e não prendem o marcador.
+        sm.create_table(tabela("outra")).unwrap();
+        sm.insert_rows_append("outra", vec![row(1)]).unwrap();
+        sm.create_index_for_import(index("outra")).unwrap();
+        sm.drop_table("outra").unwrap();
+        crash("desfeita", 3);
+        sm.checkpoint().unwrap();
+        assert!(!marker.exists());
+        for table in ["antiga", "nova", "vazia"] {
+            sm.drop_table(table).unwrap();
+        }
+        sm.checkpoint().unwrap();
+        crash("sem nenhum", 0);
+        drop(sm);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Índice com uma chave só em 100 mil linhas: a conferência passa uma vez por ele.

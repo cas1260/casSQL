@@ -1,6 +1,6 @@
 # Guia de Operação, Segurança, Monitoramento e Backup/Restore — casSQL
 
-Este manual cobre a operação do **casSQL** (`0.2.7`): instalação, configuração do servidor, Docker, linha de comando, backup e restauração, monitoramento e resolução de problemas.
+Este manual cobre a operação do **casSQL** (`0.2.8`): instalação, configuração do servidor, Docker, linha de comando, backup e restauração, monitoramento e resolução de problemas.
 
 A última verificação completa dos comandos, flags, arquivos e comportamentos deste manual, no código-fonte e em testes ao vivo, foi em **2026-11-30**, na `v0.1.0`.
 
@@ -403,32 +403,53 @@ RESTORE LOG      AppDB FROM DISK = '/backups/AppDB_log.bak' WITH RECOVERY;
 | :--- | :--- | :--- |
 | Ciclo completo `casSQL <-> casSQL` (`Full`, `Differential`, `Log`, `CopyOnly`, `NOINIT`/`FILE = n`, `COMPRESSION`, `CHECKSUM`/`NO_CHECKSUM`, AES-256-GCM, `MOVE`, `REPLACE`, `NORECOVERY` → `RECOVERY`) | **Validado nativamente** | Coberto por 23 testes em `cassql-backup`, `integration_e2e`, `cassql-cli` e auditoria T-SQL. |
 | Decodificador `sql_page.rs` de páginas SQL Server de 8 KB | **Validado contra `.mdf` de sistema** | Validado em páginas reais (`master`/`model`/`msdb` com restauração de torn bits e boot page) via teste `#[ignore]` `report_real_mdf_pages`. |
-| `RESTORE DATABASE` de `.bak` gravado pelo Microsoft SQL Server | **Parcial** | Backup completo, em um único arquivo, sem compressão e sem criptografia. Veja 6.5. |
+| `RESTORE DATABASE` de `.bak` gravado pelo Microsoft SQL Server | **Parcial** | SQL Server 2016, 2019, 2022 e 2025: completo e diferencial, em um ou mais arquivos, com MS_XPRESS ou sem compressão, inclusive com o banco em uso. Sem ZSTD, criptografia nem TDE. Veja 6.5. |
 
 ### 6.5. Restaurando um `.bak` do Microsoft SQL Server
 
 ```sql
--- No SQL Server de origem: backup completo, sem compressão, com o banco parado
-BACKUP DATABASE Vendas TO DISK = 'C:\bak\Vendas.bak' WITH INIT, NO_COMPRESSION;
+-- No SQL Server de origem: o banco pode estar em uso
+BACKUP DATABASE Vendas TO DISK = 'C:\bak\Vendas.bak' WITH INIT, COMPRESSION, CHECKSUM;
 
 -- No casSQL
 RESTORE HEADERONLY FROM DISK = 'C:\bak\Vendas.bak';
+RESTORE VERIFYONLY FROM DISK = 'C:\bak\Vendas.bak';
 RESTORE DATABASE Vendas FROM DISK = 'C:\bak\Vendas.bak';                 -- banco novo
 RESTORE DATABASE Vendas FROM DISK = 'C:\bak\Vendas.bak' WITH FILE = 2, REPLACE;
+
+-- Backup em vários arquivos: todos os arquivos do conjunto, em qualquer ordem
+RESTORE DATABASE Vendas FROM DISK = 'C:\bak\Vendas_1.bak', DISK = 'C:\bak\Vendas_2.bak';
+
+-- Completo e diferencial
+RESTORE DATABASE Vendas FROM DISK = 'C:\bak\Vendas_full.bak' WITH NORECOVERY;
+RESTORE DATABASE Vendas FROM DISK = 'C:\bak\Vendas_dif.bak' WITH RECOVERY;
 ```
 
-- **O que é importado:** tabelas (com o schema), colunas, linhas e `IDENTITY` (semente, incremento e último valor), inclusive valores fora da linha (`text`/`ntext`/`image`, tipos `(max)`, row-overflow), arquivos de dados secundários e tabelas particionadas.
-- **O que não é importado:** índices, chaves primárias e estrangeiras, `DEFAULT`/`CHECK`, views, procedures, functions e triggers; tabelas com compressão `ROW`/`PAGE`; colunas `sql_variant`, `hierarchyid`, sparse e computadas não persistidas. A mensagem do `RESTORE` lista cada item ignorado e cada tabela cuja contagem de linhas difere da registrada no catálogo de origem. Recrie os objetos com um script gerado na origem.
-- **Conversões:** coluna computada `PERSISTED` vira coluna comum com o valor gravado; `char`/`varchar`/`text` com collation fora da code page 1252 viram `nchar`/`nvarchar`/`ntext` (fora do Windows, só 1252 e UTF-8 são decodificadas: os demais valores não ASCII entram como `NULL` e são contados na mensagem); `xml` no formato binário do SQL Server entra como bytes, não como texto.
-- **Vários arquivos e filegroups:** tabelas espalhadas em vários `.ndf`, em filegroups diferentes, particionadas entre filegroups, com LOB (`TEXTIMAGE_ON`) em outro filegroup, e filegroup somente leitura dentro do backup completo: tudo importado e conferido valor a valor.
+> **Bancos restaurados com a `0.2.7` ou anterior:** um backup feito com o banco em uso podia entrar com a contagem de linhas errada, sem aviso. Refaça esses `RESTORE` com a `0.2.8`.
+
+- **O que é importado:** tabelas (com o esquema), inclusive com compressão `ROW` e `PAGE`, colunas, linhas, `IDENTITY`, chaves primárias e estrangeiras, `UNIQUE`, `DEFAULT`, `CHECK`, índices, views, procedures, funções, gatilhos, sequences, sinônimos e tipos. Entram também os valores fora da linha (`text`/`ntext`/`image`, tipos `(max)`, row-overflow), os arquivos de dados secundários e as tabelas particionadas, com uma partição só.
+- **O que não é importado:** tabelas em memória e com índice columnstore clusterizado; índices columnstore, XML, espaciais e de views; módulos com T-SQL que o casSQL não aceita ou criados `WITH ENCRYPTION`; usuários, papéis, permissões e propriedades estendidas. A mensagem do `RESTORE` lista o que ficou de fora, com nome e motivo. Leia essa mensagem antes de usar o banco.
+- **Conversões:** `geography`, `geometry`, `hierarchyid` e `vector` entram como binário; `sql_variant` mantém os valores, mas alguns mudam de tipo; coluna esparsa perde a propriedade `SPARSE`; tabela temporal vira tabela comum; coluna com máscara de dados entra **sem a máscara**; `char`/`varchar`/`text` com collation fora da code page 1252 viram `nchar`/`nvarchar`/`ntext` (fora do Windows, só 1252 e UTF-8 são decodificadas: os demais valores não ASCII entram como `NULL` e são contados na mensagem); `xml` no formato binário do SQL Server entra como bytes, não como texto.
+- **Módulos:** os criados com `ANSI_NULLS` ou `QUOTED_IDENTIFIER` em `OFF` entram só com um aviso. O casSQL não tem essas opções por módulo.
+- **Vários arquivos de dados e filegroups:** tabelas espalhadas em vários `.ndf`, em filegroups diferentes, particionadas entre filegroups, com LOB (`TEXTIMAGE_ON`) em outro filegroup, e filegroup somente leitura dentro do backup completo são importados. No casSQL, tudo fica em `PRIMARY`.
 - **Backup parcial (`READ_WRITE_FILEGROUPS`):** importado como um completo. A tabela de um filegroup que não está no backup (o somente leitura deixado de fora) não é criada vazia: é ignorada com a nota `table X not imported (it is in filegroup FG, which is not in this backup)`.
-- **Memory-optimized:** o filegroup `MEMORY_OPTIMIZED_DATA` é aceito (`FILELISTONLY` mostra o contêiner como tipo `S`) e as tabelas em disco do banco são importadas; as tabelas memory-optimized **não** são, e a mensagem do `RESTORE` avisa. FILESTREAM não foi testado (o LocalDB não tem FILESTREAM).
-- **Backups recusados:** comprimidos (o arquivo começa com `MSSQLBAK`), diferenciais, de log, de arquivo/filegroup (`FILEGROUP =`) e em stripe (vários arquivos). Backup criptografado não foi testado, por falta de amostra.
-- **Transações em andamento:** o log contido no backup não é reaplicado. Um backup tirado enquanto o banco era alterado é recusado; `WITH CONTINUE_AFTER_ERROR` importa as páginas como estão, e linhas de transações não confirmadas podem aparecer.
-- **Só `WITH RECOVERY`:** `NORECOVERY`, `STANDBY` e `RESTORE LOG` não se aplicam a backups da Microsoft. `MOVE` é aceito e ignorado (o casSQL não cria os arquivos `.mdf`/`.ldf`).
+- **Banco de origem em uso:** o log contido no backup é aplicado. Transação confirmada durante o backup entra, e a não confirmada fica de fora.
+- **Tabelas em memória:** as tabelas em disco do banco são importadas, e as tabelas em memória ficam de fora, com aviso pelo nome. Se o backup tem log de tabela em memória, ele é recusado com 3013. É o caso de `WideWorldImporters-Full` e `AdventureWorks2016_EXT`, da Microsoft. `WITH CONTINUE_AFTER_ERROR` importa as páginas como estão, **sem aplicar o log, e pode trazer dados inconsistentes**. FILESTREAM não foi testado.
+- **Diferencial:** só `WITH RECOVERY`, sobre o completo restaurado `WITH NORECOVERY`. Entre os dois comandos o banco fica em `RESTORING`, inclusive depois de reiniciar, e responde 927. O casSQL guarda só a referência aos arquivos do completo: não mova, altere nem apague esses arquivos antes do segundo comando. Com `REPLACE`, o banco existente fica sem acesso até lá.
+- **Recusados:** backup com compressão ZSTD, criptografado (`WITH ENCRYPTION`) ou de banco com TDE; banco com tabelas Ledger; backup de log e de arquivo ou filegroup (`FILEGROUP =`); conjunto com arquivo faltando (3132) ou de outro backup; diferencial de outra base (3136) ou sem um completo à espera (3117 ou 3118).
+- **Fora do alcance:** `RESTORE LOG`, `STANDBY` e `STOPAT` não se aplicam a backups da Microsoft. O cluster Raft não restaura esses backups. `MOVE` é aceito, mas não tem efeito: o casSQL não cria os arquivos `.mdf`/`.ldf`.
 - **`REPLACE`:** o banco existente só é substituído depois que o novo foi importado por inteiro; se o `RESTORE` falhar, o banco anterior fica como estava.
-- **Integridade:** uma página lida com checksum inválido aborta o `RESTORE` (erro 824). `RESTORE VERIFYONLY` confere o checksum de todas as páginas do backup, inclusive as que o `RESTORE` não lê.
-- **Versões conferidas:** valores comparados um a um com exportações do SQL Server 2019 (15.0.4382) e 2025 (17.0.4025); contagem de linhas conferida nas amostras `AdventureWorksLT` 2012, 2014, 2016, 2017, 2019 e 2022. O maior banco testado tem 160 MB.
+- **Queda do servidor:** se ele cair no meio do `RESTORE`, o banco incompleto é removido na abertura seguinte, e o banco antigo continua como estava. Testado com queda do processo, não com corte de energia.
+- **Integridade:** página danificada ou arquivo cortado interrompe o `RESTORE`. `RESTORE VERIFYONLY` confere o backup sem importar.
+- **Índices:** são montados depois dos dados, com uma gravação só no fim. O tempo do `RESTORE` não cresce mais por causa dos outros bancos do servidor.
+- **Versões conferidas:** 368 backups feitos com o banco em uso, no SQL Server 2016, 2019, 2022 e 2025, com e sem compressão, iguais à origem. Conjuntos de 2 e 3 arquivos, iguais ao arquivo único. Diferencial com o banco em uso, igual à origem. O maior banco usado tem cerca de 545 MB. De 2012, 2014 e 2017, só a contagem de linhas das amostras `AdventureWorksLT`.
+
+### 6.6. Anexando arquivos do SQL Server (`FOR ATTACH`)
+
+- Anexe arquivos de um banco desanexado ou de um servidor parado normalmente. Os que dependem do log são recusados com 1813.
+- Arquivo incompleto é recusado com 5172, e banco com TDE, com 33111.
+- Copie o `.mdf` e todos os `.ndf` juntos. Arquivos de momentos diferentes são recusados com 5173 quando a diferença é detectada. Um `.ndf` mais velho em que só linhas mudaram ainda pode ser aceito, com dados desatualizados.
+- Na `0.2.7` e nas anteriores, um `.mdf` incompleto podia entrar com zero tabelas. Confira os bancos anexados com essas versões.
 
 ---
 

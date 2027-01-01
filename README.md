@@ -15,7 +15,8 @@
 ## Sumário
 
 - [Situação atual](#situação-atual)
-- [O que mudou na 0.2.7](#o-que-mudou-na-027)
+- [O que mudou na 0.2.8](#o-que-mudou-na-028)
+- [O que mudou da 0.2.6 para a 0.2.7](#o-que-mudou-da-026-para-a-027)
 - [O que mudou da 0.2.5 para a 0.2.6](#o-que-mudou-da-025-para-a-026)
 - [O que mudou da 0.2.4 para a 0.2.5](#o-que-mudou-da-024-para-a-025)
 - [O que mudou da 0.2.3 para a 0.2.4](#o-que-mudou-da-023-para-a-024)
@@ -48,8 +49,11 @@
 
 | | |
 | :--- | :--- |
-| **Versão** | [`v0.2.7`](https://github.com/cas1260/casSQL/releases/tag/v0.2.7), de 2026-12-31, para Windows, Linux e macOS. Anterior: [`v0.2.6`](https://github.com/cas1260/casSQL/releases/tag/v0.2.6). |
-| **Novo na `0.2.7`** | Procedures, gatilhos e lotes com várias gravações no cluster Raft, e grupo de disponibilidade com ouvinte e failover manual. Veja o [resumo](#o-que-mudou-na-027) e o [CHANGELOG](CHANGELOG.md#027---2026-12-31). |
+| **Versão** | [`v0.2.8`](https://github.com/cas1260/casSQL/releases/tag/v0.2.8), de 2027-01-01, para Windows, Linux e macOS. Anterior: [`v0.2.7`](https://github.com/cas1260/casSQL/releases/tag/v0.2.7). |
+| **Novo na `0.2.8`** | `RESTORE` de backup do SQL Server 2016, 2019, 2022 e 2025 com compressão, com o banco em uso, em vários arquivos e diferencial, com chaves, índices e módulos. Criação e alteração de tabelas pelo SSMS 19.2 e 20.2. Veja o [resumo](#o-que-mudou-na-028) e o [CHANGELOG](CHANGELOG.md#028---2027-01-01). |
+| **Testes da `0.2.8`** | Resultados por sistema nas [notas da versão](https://github.com/cas1260/casSQL/releases/tag/v0.2.8). `RESTORE` de backups do SQL Server 2016, 2019, 2022 e 2025: 368 backups feitos com o banco em uso, iguais à origem; 275 casos de recusa, todos certos; 163 quedas do processo durante o comando, sem banco incompleto. Comparação de estrutura e valores com a origem: 48 casos, inclusive um banco de 545 MB nas quatro versões, sem diferença que o comando não avise. Interface do SSMS 19.2 e 20.2: criação e alteração de tabelas. |
+| **Não testado na `0.2.8`** | Interface gráfica do SSMS 21 e 22, corte físico de energia, FILESTREAM, cluster em três computadores separados, instaladores gráficos e serviço do macOS, macOS num Mac Intel e o serviço em um Linux com systemd. |
+| **Novo na `0.2.7`** | Procedures, gatilhos e lotes com várias gravações no cluster Raft, e grupo de disponibilidade com ouvinte e failover manual. Veja o [resumo](#o-que-mudou-da-026-para-a-027) e o [CHANGELOG](CHANGELOG.md#027---2026-12-31). |
 | **Testes da `0.2.7`** | Windows: 1.485 testes Rust aprovados, 0 falhas e 72 ignorados. Ubuntu 24.04: 1.433 aprovados, 0 falhas e 67 ignorados. macOS 27.3.1 (Apple Silicon): 1.433 aprovados, 0 falhas e 69 ignorados. Clippy sem erros nos três. No Windows, os testes de C#, mTLS, reposição de nó e shards passaram à parte. Cluster de três nós no mesmo computador, com quedas, rede cortada (Linux) e JDBC 13.6.3. Medido em 2026-12-30 e 2026-12-31. |
 | **Não testado na `0.2.7`** | Cluster em três computadores separados, corte físico de energia, instaladores gráficos e serviço do macOS, macOS num Mac Intel, o serviço em um Linux com systemd e a interface gráfica do SSMS. |
 | **Novo na `0.2.6`** | Consultas, bancos de usuário e mais opções de tabela no cluster Raft. Painel Always On no casStudio, cópia inicial retomável e entrada de servidor existente. Veja o [resumo](#o-que-mudou-da-025-para-a-026) e o [CHANGELOG](CHANGELOG.md#026---2026-12-29). |
@@ -75,7 +79,25 @@
 
 ---
 
-## O que mudou na 0.2.7
+## O que mudou na 0.2.8
+
+- **Backups do SQL Server:** o `RESTORE` aceita `.bak` do 2016, 2019, 2022 e 2025 com ou sem compressão, feito com o banco em uso, em vários arquivos e diferencial. Veja [Trazer um banco do SQL Server](#trazer-um-banco-do-sql-server).
+- **Mais do banco é importado:** chaves, índices, `DEFAULT`, `CHECK`, views, procedures, funções, gatilhos, sequences, sinônimos, tipos e tabelas com compressão `ROW` e `PAGE`. A mensagem do `RESTORE` lista o que ficou de fora, com nome e motivo.
+- **Recusa em vez de dado errado:** backup danificado, cortado, criptografado ou de outro conjunto é recusado, e o banco existente fica intacto. Uma queda do servidor no meio do `RESTORE` não deixa banco incompleto.
+- **`RESTORE` sem o peso dos outros bancos:** os índices são montados depois dos dados, com uma gravação só.
+- **SSMS 19.2 e 20.2:** crie e altere tabelas pelo designer.
+- **`FOR ATTACH` mais seguro:** arquivos que dependem do log, incompletos ou com TDE são recusados.
+
+**Atenção ao atualizar:**
+
+- Pare o servidor e copie a pasta de dados antes de instalar.
+- Na 0.2.7 e nas anteriores, um backup do SQL Server feito com o banco em uso podia entrar com a contagem de linhas errada, sem aviso. **Refaça esses `RESTORE` com a 0.2.8.**
+- Nessas versões, um `.mdf` incompleto podia entrar com zero tabelas. Confira os bancos anexados com `FOR ATTACH`.
+- Script que soma `sys.partitions.rows` precisa filtrar `index_id IN (0, 1)`.
+
+A lista completa e os limites estão no [`CHANGELOG.md`](CHANGELOG.md#028---2027-01-01).
+
+## O que mudou da 0.2.6 para a 0.2.7
 
 - **T-SQL ampliado no [cluster Raft experimental](#cluster-raft-experimental):** procedures, views, funções, gatilhos, `MERGE`, `OUTPUT`, tabelas temporárias e lotes com várias gravações. O `setAutoCommit(false)` do JDBC funciona.
 - **[Grupo de disponibilidade](#grupo-de-disponibilidade):** criação, adesão, failover manual, ouvinte e rota de leitura, por T-SQL ou pelo painel do casStudio.
@@ -368,14 +390,14 @@ Mudanças de 13/12/2026 no código da `0.2.0`, mais as de autenticação e login
 **1. Suba o servidor** com o Docker:
 
 ```bash
-docker run -d --name cassql --restart unless-stopped -p 127.0.0.1:1433:1433 -e CASSQL_SA_PASSWORD='MinhaSenhaForte!2026' -v cassql_data:/var/lib/cassql webfinan/cassql:0.2.7
+docker run -d --name cassql --restart unless-stopped -p 127.0.0.1:1433:1433 -e CASSQL_SA_PASSWORD='MinhaSenhaForte!2026' -v cassql_data:/var/lib/cassql webfinan/cassql:0.2.8
 ```
 
 Ou com o [pacote portável](#downloads):
 
 ```bash
 # Linux
-tar -xzf cassql-0.2.7-amd64-linux.tar.gz && cd cassql-0.2.7-amd64
+tar -xzf cassql-0.2.8-amd64-linux.tar.gz && cd cassql-0.2.8-amd64
 export CASSQL_SA_PASSWORD='MinhaSenhaForte!2026'
 ./cassql --data-dir ./data --log-dir ./logs
 ```
@@ -417,7 +439,7 @@ Ana      160.40  1
 Bruno    80.00   2
 ```
 
-Para os clientes, o servidor se apresenta como SQL Server 2025 RTM (`17.0.1000.7`, nível de compatibilidade 170 nos bancos novos). Isso vale desde a `0.2.0`: a `v0.1.1` publicada se apresenta como SQL Server 2022 (`16.0.1000.6`, nível 160).
+Para os clientes, o servidor se apresenta como SQL Server 2025 RTM (`17.0.1000.7`, nível de compatibilidade 170 nos bancos novos). Isso vale desde a `0.2.0`: a `v0.1.1` publicada se apresenta como SQL Server 2022 (`16.0.1000.6`, nível 160). Desde a `0.2.8`, o SSMS 19 e o 20 recebem `16.0.1000.6`, porque o designer deles recusa servidores 17.x. Eles mostram o nível 170 como 160: confira o nível nos scripts que gerarem.
 
 ---
 
@@ -438,39 +460,39 @@ Os outros 21 crates em `crates/` são as bibliotecas do motor. Veja a [Estrutura
 
 ## Downloads
 
-Pacotes da **`0.2.7`** (página do release: [`v0.2.7`](https://github.com/cas1260/casSQL/releases/tag/v0.2.7)).
+Pacotes da **`0.2.8`** (página do release: [`v0.2.8`](https://github.com/cas1260/casSQL/releases/tag/v0.2.8)).
 
 | Sistema | Arquivo | Conteúdo |
 | :--- | :--- | :--- |
-| Windows x64 | [`casSQL-0.2.7-x86_64-setup.exe`](https://github.com/cas1260/casSQL/releases/download/v0.2.7/casSQL-0.2.7-x86_64-setup.exe) | Instalador gráfico: servidor, serviço e ferramentas, com o casStudio opcional |
-| Windows x64 | [`casSQL-0.2.7-x86_64.zip`](https://github.com/cas1260/casSQL/releases/download/v0.2.7/casSQL-0.2.7-x86_64.zip) | Pacote portátil, sem instalação (executáveis em `bin\`) |
-| macOS (Intel + Apple Silicon) | [`casSQL-0.2.7-universal.dmg`](https://github.com/cas1260/casSQL/releases/download/v0.2.7/casSQL-0.2.7-universal.dmg) | `casSQL Setup.app`, `cas Management Studio.app` e os binários |
-| macOS (Intel + Apple Silicon) | [`casSQL-0.2.7-universal.pkg`](https://github.com/cas1260/casSQL/releases/download/v0.2.7/casSQL-0.2.7-universal.pkg) | Instalador nativo da Apple (instala em `/usr/local/bin`) |
-| Debian / Ubuntu | [`cassql_0.2.7_amd64.deb`](https://github.com/cas1260/casSQL/releases/download/v0.2.7/cassql_0.2.7_amd64.deb) | Pacote `.deb` com unit systemd e usuário `cassql` |
-| Fedora / RHEL / openSUSE | [`cassql-0.2.7-1.x86_64.rpm`](https://github.com/cas1260/casSQL/releases/download/v0.2.7/cassql-0.2.7-1.x86_64.rpm) | Pacote `.rpm` com unit systemd e usuário `cassql` |
-| Linux x86-64 (glibc 2.39 ou mais nova) | [`cassql-0.2.7-amd64-linux.tar.gz`](https://github.com/cas1260/casSQL/releases/download/v0.2.7/cassql-0.2.7-amd64-linux.tar.gz) | Pacote portátil (pasta `cassql-0.2.7-amd64`) |
-| Windows x64 | [`casStudio-0.2.7-x86_64-setup.exe`](https://github.com/cas1260/casSQL/releases/download/v0.2.7/casStudio-0.2.7-x86_64-setup.exe) | Só o casStudio |
-| macOS (Intel + Apple Silicon) | [`casStudio-0.2.7-universal.dmg`](https://github.com/cas1260/casSQL/releases/download/v0.2.7/casStudio-0.2.7-universal.dmg) | Só o casStudio |
-| Debian / Ubuntu | [`casstudio_0.2.7_amd64.deb`](https://github.com/cas1260/casSQL/releases/download/v0.2.7/casstudio_0.2.7_amd64.deb) | Só o casStudio |
-| Fedora / RHEL / openSUSE | [`casstudio-0.2.7-1.x86_64.rpm`](https://github.com/cas1260/casSQL/releases/download/v0.2.7/casstudio-0.2.7-1.x86_64.rpm) | Só o casStudio |
+| Windows x64 | [`casSQL-0.2.8-x86_64-setup.exe`](https://github.com/cas1260/casSQL/releases/download/v0.2.8/casSQL-0.2.8-x86_64-setup.exe) | Instalador gráfico: servidor, serviço e ferramentas, com o casStudio opcional |
+| Windows x64 | [`casSQL-0.2.8-x86_64.zip`](https://github.com/cas1260/casSQL/releases/download/v0.2.8/casSQL-0.2.8-x86_64.zip) | Pacote portátil, sem instalação (executáveis em `bin\`) |
+| macOS (Intel + Apple Silicon) | [`casSQL-0.2.8-universal.dmg`](https://github.com/cas1260/casSQL/releases/download/v0.2.8/casSQL-0.2.8-universal.dmg) | `casSQL Setup.app`, `cas Management Studio.app` e os binários |
+| macOS (Intel + Apple Silicon) | [`casSQL-0.2.8-universal.pkg`](https://github.com/cas1260/casSQL/releases/download/v0.2.8/casSQL-0.2.8-universal.pkg) | Instalador nativo da Apple (instala em `/usr/local/bin`) |
+| Debian / Ubuntu | [`cassql_0.2.8_amd64.deb`](https://github.com/cas1260/casSQL/releases/download/v0.2.8/cassql_0.2.8_amd64.deb) | Pacote `.deb` com unit systemd e usuário `cassql` |
+| Fedora / RHEL / openSUSE | [`cassql-0.2.8-1.x86_64.rpm`](https://github.com/cas1260/casSQL/releases/download/v0.2.8/cassql-0.2.8-1.x86_64.rpm) | Pacote `.rpm` com unit systemd e usuário `cassql` |
+| Linux x86-64 (glibc 2.39 ou mais nova) | [`cassql-0.2.8-amd64-linux.tar.gz`](https://github.com/cas1260/casSQL/releases/download/v0.2.8/cassql-0.2.8-amd64-linux.tar.gz) | Pacote portátil (pasta `cassql-0.2.8-amd64`) |
+| Windows x64 | [`casStudio-0.2.8-x86_64-setup.exe`](https://github.com/cas1260/casSQL/releases/download/v0.2.8/casStudio-0.2.8-x86_64-setup.exe) | Só o casStudio |
+| macOS (Intel + Apple Silicon) | [`casStudio-0.2.8-universal.dmg`](https://github.com/cas1260/casSQL/releases/download/v0.2.8/casStudio-0.2.8-universal.dmg) | Só o casStudio |
+| Debian / Ubuntu | [`casstudio_0.2.8_amd64.deb`](https://github.com/cas1260/casSQL/releases/download/v0.2.8/casstudio_0.2.8_amd64.deb) | Só o casStudio |
+| Fedora / RHEL / openSUSE | [`casstudio-0.2.8-1.x86_64.rpm`](https://github.com/cas1260/casSQL/releases/download/v0.2.8/casstudio-0.2.8-1.x86_64.rpm) | Só o casStudio |
 
-Os binários Linux da `0.2.7` (`.deb`, `.rpm` e `.tar.gz`) exigem glibc 2.39 ou mais nova, como no Ubuntu 24.04. Os pacotes macOS da `0.2.7` não são assinados nem notarizados (veja [macOS](#macos)). O auxiliar do Microsoft Entra não vem nos pacotes (veja [Microsoft Entra (experimental)](#microsoft-entra-experimental)).
+Os binários Linux da `0.2.8` (`.deb`, `.rpm` e `.tar.gz`) exigem glibc 2.39 ou mais nova, como no Ubuntu 24.04. Os pacotes macOS da `0.2.8` não são assinados nem notarizados (veja [macOS](#macos)). O auxiliar do Microsoft Entra não vem nos pacotes (veja [Microsoft Entra (experimental)](#microsoft-entra-experimental)).
 
 Pacotes das versões anteriores: [Releases](https://github.com/cas1260/casSQL/releases).
 
 Os pacotes portáveis trazem `cassql`, `cassql-cli`, `cassql-installer`, `casstudio`, `LICENSE`, `config.example.json` e este README (como `README-casSQL.md`).
 
-**Verificar a integridade.** Toda release traz um `.sha256` por arquivo e o consolidado [`SHA256SUMS.txt`](https://github.com/cas1260/casSQL/releases/download/v0.2.7/SHA256SUMS.txt):
+**Verificar a integridade.** Toda release traz um `.sha256` por arquivo e o consolidado [`SHA256SUMS.txt`](https://github.com/cas1260/casSQL/releases/download/v0.2.8/SHA256SUMS.txt):
 
 ```bash
 sha256sum -c SHA256SUMS.txt --ignore-missing                # Linux
-shasum -a 256 -c casSQL-0.2.7-universal.dmg.sha256          # macOS
+shasum -a 256 -c casSQL-0.2.8-universal.dmg.sha256          # macOS
 ```
 
 ```powershell
 # Windows: compare com o conteúdo do .sha256
-(Get-FileHash .\casSQL-0.2.7-x86_64-setup.exe -Algorithm SHA256).Hash
-Get-Content .\casSQL-0.2.7-x86_64-setup.exe.sha256
+(Get-FileHash .\casSQL-0.2.8-x86_64-setup.exe -Algorithm SHA256).Hash
+Get-Content .\casSQL-0.2.8-x86_64-setup.exe.sha256
 ```
 
 ---
@@ -494,16 +516,16 @@ Pasta padrão: `C:\Program Files\casSQL`. A desinstalação para e remove o serv
 Instalação silenciosa:
 
 ```bat
-casSQL-0.2.7-x86_64-setup.exe /VERYSILENT /SAPASSWORD="SuaSenhaForte!2026"
-casSQL-0.2.7-x86_64-setup.exe /VERYSILENT /GENERATEPASSWORD
-casSQL-0.2.7-x86_64-setup.exe /VERYSILENT /SAPASSWORD="..." /PORT=1433 /LISTEN=127.0.0.1 ^
+casSQL-0.2.8-x86_64-setup.exe /VERYSILENT /SAPASSWORD="SuaSenhaForte!2026"
+casSQL-0.2.8-x86_64-setup.exe /VERYSILENT /GENERATEPASSWORD
+casSQL-0.2.8-x86_64-setup.exe /VERYSILENT /SAPASSWORD="..." /PORT=1433 /LISTEN=127.0.0.1 ^
     /DATADIR="D:\casSQL\data" /LOGDIR="D:\casSQL\logs"
 
 rem Aceitar também "localhost" nos drivers do Windows (só a partir da 0.2.2; veja "localhost no Windows"):
-casSQL-0.2.7-x86_64-setup.exe /VERYSILENT /SAPASSWORD="..." /MERGETASKS="localips"
+casSQL-0.2.8-x86_64-setup.exe /VERYSILENT /SAPASSWORD="..." /MERGETASKS="localips"
 
 rem Somente casStudio e ferramentas, sem serviço:
-casSQL-0.2.7-x86_64-setup.exe /VERYSILENT /TYPE=tools
+casSQL-0.2.8-x86_64-setup.exe /VERYSILENT /TYPE=tools
 ```
 
 Com `/GENERATEPASSWORD` em modo silencioso, a senha gerada fica em `<destino>\sa-password.txt`. **Guarde-a e apague o arquivo.**
@@ -519,7 +541,7 @@ Em modo silencioso, `/LANG=english` ou `/LANG=brazilianportuguese` define o idio
 **Opção B, `.pkg`:**
 
 ```bash
-sudo installer -pkg casSQL-0.2.7-universal.pkg -target /
+sudo installer -pkg casSQL-0.2.8-universal.pkg -target /
 sudo cassql-installer install --generate-password --system-wide
 ```
 
@@ -531,9 +553,9 @@ O instalador grava o `plist` do launchd e imprime os comandos `launchctl` para v
 
 ```bash
 # Debian / Ubuntu
-sudo apt install ./cassql_0.2.7_amd64.deb
+sudo apt install ./cassql_0.2.8_amd64.deb
 # Fedora / RHEL / openSUSE
-sudo dnf install ./cassql-0.2.7-1.x86_64.rpm
+sudo dnf install ./cassql-0.2.8-1.x86_64.rpm
 # Quem tem o RPM da 0.2.2: o comando acima falha; use o comando de atualização que está no CHANGELOG.md.
 
 sudo cassql-installer install --generate-password   # ou --sa-password '<senha>'
@@ -594,7 +616,7 @@ docker compose logs -f cassql
 ```bash
 docker run -d --name cassql --restart unless-stopped \
   -p 127.0.0.1:1433:1433 -e CASSQL_SA_PASSWORD='UmaSenhaForteSua' \
-  -v cassql_data:/var/lib/cassql webfinan/cassql:0.2.7
+  -v cassql_data:/var/lib/cassql webfinan/cassql:0.2.8
 ```
 
 Conecte em `127.0.0.1,1433` com o login `sa`. Sem a senha, o contêiner recusa iniciar. A variável só vale na primeira vez; depois, troque com `ALTER LOGIN sa WITH PASSWORD = '...'`.
@@ -603,7 +625,7 @@ Conecte em `127.0.0.1,1433` com o login `sa`. Sem a senha, o contêiner recusa i
 
 | Para | Comando |
 | :--- | :--- |
-| Baixar a imagem | `docker pull webfinan/cassql:0.2.7` |
+| Baixar a imagem | `docker pull webfinan/cassql:0.2.8` |
 | Ver se está no ar e saudável | `docker ps --filter name=cassql` |
 | Ver o log | `docker logs --tail 50 cassql` |
 | Parar | `docker stop cassql` |
@@ -626,7 +648,7 @@ services:
 
 Depois ponha `CASSQL_BIND=0.0.0.0` no `.env` e rode `docker compose up -d`. Libere a porta no firewall só para os endereços que precisam dela: o Docker publica portas sem passar pelas regras do `ufw`.
 
-**Gerar a imagem a partir do código:** `docker build -t webfinan/cassql:0.2.7 .`
+**Gerar a imagem a partir do código:** `docker build -t webfinan/cassql:0.2.8 .`
 
 Detalhes do instalador: [`install/README.md`](install/README.md). Operação completa: [`docs/OPERACAO_E_RESTORE.md`](docs/OPERACAO_E_RESTORE.md).
 
@@ -908,13 +930,9 @@ O teste no Windows converteu 5 GiB e enviou a cópia aos outros nós.
 
 **Desde a `v0.1.1`.** Há dois caminhos, e os dois usam o mesmo leitor de páginas do SQL Server.
 
-**A partir de um `.bak`.** No SQL Server de origem, tire um backup completo, sem compressão, com o banco parado:
+**A partir de um `.bak`.** Desde a `0.2.8`, o casSQL restaura backups completos e diferenciais do SQL Server 2016, 2019, 2022 e 2025, com compressão padrão (MS_XPRESS) ou sem compressão. O banco de origem pode estar em uso: o log contido no backup é aplicado.
 
-```sql
-BACKUP DATABASE Vendas TO DISK = 'C:\bak\Vendas.bak' WITH INIT, NO_COMPRESSION;
-```
-
-No casSQL (o caminho do arquivo é lido pelo servidor, não pelo cliente):
+O caminho do arquivo é lido pelo servidor, não pelo cliente:
 
 ```sql
 RESTORE HEADERONLY FROM DISK = 'C:\bak\Vendas.bak';
@@ -922,33 +940,64 @@ RESTORE DATABASE Vendas FROM DISK = 'C:\bak\Vendas.bak';
 RESTORE DATABASE Vendas FROM DISK = 'C:\bak\Vendas.bak' WITH FILE = 2, REPLACE;
 ```
 
+**Backup em vários arquivos.** Informe todos os arquivos do conjunto, em qualquer ordem:
+
+```sql
+RESTORE DATABASE Vendas FROM DISK = 'C:\bak\Vendas_1.bak', DISK = 'C:\bak\Vendas_2.bak';
+```
+
+**Completo e diferencial.** O diferencial precisa ter sido tirado a partir desse mesmo completo:
+
+```sql
+RESTORE DATABASE Vendas FROM DISK = 'C:\bak\Vendas_full.bak' WITH NORECOVERY;
+RESTORE DATABASE Vendas FROM DISK = 'C:\bak\Vendas_dif.bak' WITH RECOVERY;
+```
+
+Entre os dois comandos o banco fica em `RESTORING`. Mantenha os arquivos do completo no lugar: os dados só são importados no segundo comando. Com `REPLACE`, o banco existente fica sem acesso até lá.
+
 **A partir dos arquivos de dados** (`.mdf` e `.ndf`):
 
 ```sql
 CREATE DATABASE Legado ON (FILENAME = 'C:\dados\Legado.mdf'), (FILENAME = 'C:\dados\Legado_2.ndf') FOR ATTACH;
 ```
 
-O `.ldf` nunca é lido. Anexe arquivos de um banco desanexado ou de um servidor parado normalmente. Como no SQL Server, basta o `.mdf`: os `.ndf` que ele registra e que não foram informados são abertos no caminho gravado no `.mdf`, e se algum não estiver lá o comando falha com o erro 5120 citando o arquivo (informe-o então em outro `FILENAME`).
+O `.ldf` nunca é lido. Anexe arquivos de um banco desanexado ou de um servidor parado normalmente; os que dependem do log são recusados com o erro 1813, e os incompletos com o 5172. Copie o `.mdf` e todos os `.ndf` juntos: arquivos de momentos diferentes são recusados (5173) quando a diferença é detectada, mas **um `.ndf` mais velho em que só linhas mudaram ainda pode ser aceito, com dados desatualizados**. Banco com TDE é recusado (33111). Como no SQL Server, basta o `.mdf`: os `.ndf` que ele registra e que não foram informados são abertos no caminho gravado no `.mdf`, e se algum não estiver lá o comando falha com o erro 5120 citando o arquivo (informe-o então em outro `FILENAME`).
 
 **Vários arquivos e filegroups:** tabelas em vários `.ndf`, em filegroups diferentes, particionadas entre filegroups, LOB em filegroup próprio e filegroup somente leitura são importados. Backup parcial (`READ_WRITE_FILEGROUPS`) é aceito: a tabela de um filegroup ausente do backup é ignorada com nota, não criada vazia. Em banco com filegroup memory-optimized, as tabelas em disco entram e as memory-optimized não (a mensagem avisa). FILESTREAM não foi testado.
 
 | É importado | Não é importado |
 | :--- | :--- |
-| Tabelas com o schema original, colunas e linhas | Índices, chaves primárias e estrangeiras, `DEFAULT`, `CHECK` |
-| `IDENTITY`: semente, incremento e último valor | Views, procedures, functions e triggers |
-| Valores fora da linha: `text`/`ntext`/`image`, tipos `(max)`, row-overflow | Tabelas com compressão `ROW` ou `PAGE` |
-| Arquivos de dados secundários e tabelas particionadas | Colunas `sql_variant`, `hierarchyid`, sparse e computadas não persistidas |
+| Tabelas com o esquema original, colunas e linhas, inclusive com compressão `ROW` ou `PAGE` | Tabelas em memória e tabelas com índice columnstore clusterizado |
+| Chaves primárias e estrangeiras, `UNIQUE`, `DEFAULT`, `CHECK` e índices | Índices columnstore, XML, espaciais e de views |
+| Views, procedures, funções e gatilhos | Módulos com T-SQL que o casSQL não aceita ou criados `WITH ENCRYPTION` |
+| `IDENTITY`, sequences, sinônimos e tipos | Usuários, papéis, permissões e propriedades estendidas |
+| Valores fora da linha: `text`/`ntext`/`image`, tipos `(max)`, row-overflow | Dados FILESTREAM |
+| Arquivos de dados secundários e tabelas particionadas | Funções e esquemas de partição: a tabela entra com uma partição só |
 
-A mensagem do comando lista cada tabela ou coluna ignorada e cada tabela cuja contagem de linhas difere da registrada no catálogo de origem. Recrie índices, constraints e módulos com um script gerado na origem.
+**Leia a mensagem do `RESTORE` antes de usar o banco.** Ela lista, com nome e motivo, o que ficou de fora ou entrou diferente da origem.
+
+**O que entra diferente:**
+
+- `geography`, `geometry`, `hierarchyid` e `vector` entram como binário.
+- `sql_variant` mantém os valores, mas alguns mudam de tipo: `money` vira `decimal`, e `varchar` vira `nvarchar`.
+- Coluna esparsa perde a propriedade `SPARSE`. Coluna XML tipada perde a validação pelo esquema.
+- Tabela temporal (`SYSTEM_VERSIONING`) vira tabela comum.
+- **Coluna com máscara de dados (`MASKED WITH`) entra sem a máscara:** quem lê a tabela vê os valores reais.
+- Módulos criados com `ANSI_NULLS` ou `QUOTED_IDENTIFIER` em `OFF` entram com um aviso. O casSQL não tem essas opções por módulo.
 
 **O que é recusado, com mensagem própria:**
 
-- Backups **comprimidos** (padrão em muitas instalações), diferenciais, de log, de arquivo/filegroup (`FILEGROUP =`) e em stripe (vários arquivos).
-- Backups tirados **com transações em andamento**: o log contido no backup não é reaplicado. `WITH CONTINUE_AFTER_ERROR` importa as páginas como estão, e linhas de transações não confirmadas podem aparecer.
-- `NORECOVERY`, `STANDBY` e `RESTORE LOG` sobre backup da Microsoft.
-- Página de tabela com checksum inválido: a operação aborta com o erro 824. `RESTORE VERIFYONLY` confere todas as páginas do backup.
+- Backup com compressão ZSTD, criptografado (`WITH ENCRYPTION`) ou de banco com TDE, e banco com tabelas Ledger.
+- Backup danificado ou cortado, e conjunto com arquivo faltando (3132) ou de outro backup.
+- Diferencial de outra base (3136) ou `WITH NORECOVERY`.
+- `RESTORE LOG`, `STANDBY` e `STOPAT` sobre backup da Microsoft, e backup de arquivo ou filegroup (`FILEGROUP =`).
+- Backup com log de tabela em memória (3013), como os arquivos `WideWorldImporters-Full` e `AdventureWorks2016_EXT`, da Microsoft. `WITH CONTINUE_AFTER_ERROR` importa as páginas como estão, sem aplicar o log: **os dados podem ficar inconsistentes**.
 
-**O que foi conferido:** valores comparados um a um com exportações do SQL Server 2019 (15.0.4382) e 2025 (17.0.4025); contagem de linhas nas amostras `AdventureWorksLT` de 2012 a 2022. **O que não foi:** backups criptografados (sem amostra) e bancos maiores que 160 MB.
+O cluster Raft não tem suporte a `.bak` da Microsoft.
+
+Em todas as recusas testadas, o banco existente ficou intacto. Se o servidor cair no meio do `RESTORE`, o banco incompleto é removido na abertura seguinte.
+
+**O que foi conferido:** 368 backups feitos com o banco em uso, no SQL Server 2016, 2019, 2022 e 2025, com e sem compressão, iguais à origem; conjuntos de 2 e 3 arquivos, iguais ao arquivo único; diferencial com o banco em uso, igual à origem; 275 casos de recusa. O maior banco usado tem cerca de 545 MB. De 2012, 2014 e 2017, só a contagem de linhas das amostras `AdventureWorksLT`.
 
 Outras observações:
 
@@ -1010,6 +1059,7 @@ Guia completo: [`docs/OPERACAO_E_RESTORE.md`](docs/OPERACAO_E_RESTORE.md), seç�
 
 | Cliente / driver | Pilha | O que foi verificado | Quando |
 | :--- | :--- | :--- | :--- |
+| **SSMS 19.2 e 20.2, interface gráfica** | Servidor informado como `16.0.1000.6` | Criar e alterar tabelas: colunas, tipos, chaves, `IDENTITY`, `CHECK`, `UNIQUE`, índices e chaves estrangeiras; recriação da tabela com dados; Object Explorer, "Script as CREATE" e "Edit Top 200"; login com e sem permissão | 2027-01-01, `0.2.8` |
 | **SSMS 19 / 20 + Microsoft SMO (`172.64.0`)** | `Microsoft.Data.SqlClient 6.0.1` | Conexão, Object Explorer, `Table.Create()`/`Script()`, `View.Create()`, `BACKUP`/`RESTORE` | Auditoria de 2026-11 |
 | **Biblioteca SMO do SSMS 21 / 22 (`181.48.0`)**, servidor se anunciando 2025 (desde a `0.2.0`) | .NET / MS-TDS 7.4 | 43 de 43 cenários: conexão, `Database.Create`, `Table.Create` (inclusive com `vector`), `Script()` com `LEDGER`, `OPTIMIZED_LOCKING` e `ADR`, alteração do nível de compatibilidade e `KillDatabase` com sessão aberta. Só a biblioteca: a interface gráfica do SSMS não foi testada | 2026-12-21, `0.2.0` |
 | **SqlClient 8.0.0, ODBC 17 e 18, JDBC 13.6.3, SMO 181.48.0 e `sqlcmd`** | MS-TDS | Testes de drivers do projeto (`tools/driver-tests`), 0 falhas | 2026-12-29, `0.2.5` |
@@ -1024,7 +1074,7 @@ Guia completo: [`docs/OPERACAO_E_RESTORE.md`](docs/OPERACAO_E_RESTORE.md), seç�
 
 Ainda **não testado** com os tipos `json` e `vector` binários: ODBC Driver 18, JDBC, sessões TDS 8.0 Strict e bulk copy. Elementos `float16` em `vector` não são suportados.
 
-Desde a mudança de autenticação de 17/12/2026, o servidor recusa um `LOGIN7` cujo tamanho declarado difere do pacote recebido (17832). SqlClient, ODBC 17/18, JDBC e SMO foram testados de novo depois dela; DBeaver, FreeTDS e a interface gráfica do SSMS não.
+Desde a mudança de autenticação de 17/12/2026, o servidor recusa um `LOGIN7` cujo tamanho declarado difere do pacote recebido (17832). SqlClient, ODBC 17/18, JDBC e SMO foram testados de novo depois dela; DBeaver e FreeTDS não. A interface gráfica do SSMS 19.2 e 20.2 foi testada na `0.2.8`.
 
 ---
 
@@ -1067,8 +1117,8 @@ Antes de cadastrar o primeiro login Windows, preserve uma cópia da pasta de dad
 
 1. **Estágio Alpha / Beta:** não substitui o Microsoft SQL Server em produção crítica. Valide seu workload e mantenha backups fora do casSQL.
 2. **Escalabilidade:** os índices persistidos em `indexes.json` operam em memória e o catálogo usa um `Mutex` global. O foco hoje são cargas leves e médias.
-3. **`.bak` do Microsoft SQL Server (suporte parcial, desde a `v0.1.1`):** só backups completos, em um arquivo, sem compressão nem criptografia; importa tabelas, colunas, linhas e `IDENTITY`, e nada mais. Lista completa em [Trazer um banco do SQL Server](#trazer-um-banco-do-sql-server). Na `v0.1.0` não há suporte.
-4. **Não suportado:** Replication, Mirroring, Log Shipping, Linked Servers, MSDTC, In-Memory OLTP, Columnstore, Full-Text Search, `GEOGRAPHY`/`GEOMETRY`, `HIERARCHYID`, MARS, Bulk Load (`0x07`), autenticação Windows em servidores Linux/macOS, grupos do Windows como login, TDE, Always Encrypted, RLS e Dynamic Data Masking. Para Always On, veja o [grupo de disponibilidade](#grupo-de-disponibilidade) do cluster Raft experimental. SQL CLR, Service Broker e Ledger existem desde a `0.2.4`, com os limites descritos em cada guia.
+3. **`.bak` do Microsoft SQL Server (suporte parcial):** backups completos, em um ou mais arquivos, e diferenciais. Sem ZSTD, criptografia, TDE, `RESTORE LOG` nem uso no cluster. Nem tudo é importado: veja a lista em [Trazer um banco do SQL Server](#trazer-um-banco-do-sql-server).
+4. **Não suportado:** Replication, Mirroring, Log Shipping, Linked Servers, MSDTC, In-Memory OLTP, Columnstore, Full-Text Search, `GEOGRAPHY`/`GEOMETRY`, `HIERARCHYID`, MARS, Bulk Load (`0x07`; por isso o `TransferData` do SMO copia só a estrutura e dá erro 102 nos dados), autenticação Windows em servidores Linux/macOS, grupos do Windows como login, TDE, Always Encrypted, RLS e Dynamic Data Masking. Para Always On, veja o [grupo de disponibilidade](#grupo-de-disponibilidade) do cluster Raft experimental. SQL CLR, Service Broker e Ledger existem desde a `0.2.4`, com os limites descritos em cada guia.
 5. **Autenticação do Windows (`0.2.0`):** validada só com conta local (NTLM) e com o casStudio. Kerberos em domínio, com SPN `MSSQLSvc/<FQDN>:<porta>` registrado, ainda não foi homologado.
    **Microsoft Entra (`0.2.0`):** experimental, testado só com emissor OIDC de teste. Veja [Microsoft Entra (experimental)](#microsoft-entra-experimental).
    **SSMS 21/22 e login comum (`0.2.0`):** só a biblioteca SMO 181.48.0 foi testada; a interface gráfica e um login sem `sysadmin` numa cópia de dados real não foram homologados.
@@ -1112,11 +1162,11 @@ Encontrados nos testes da `0.2.0` e ainda sem correção; quase todos anteriores
 - **`VARCHAR`, `NVARCHAR` e `VARBINARY` sem tamanho em `CREATE TABLE` e `ALTER TABLE ... ADD` viram `(max)`:** o SQL Server cria `(1)` (`varchar(1)`, `nvarchar(1)`, `varbinary(1)`) e recusa um `INSERT` maior com o erro 8152; o casSQL aceita e grava o valor inteiro (nunca corta nem perde dado). `CHAR`, `NCHAR` e `BINARY` sem tamanho saem certos (1, 2 e 1 bytes). Em `DECLARE` o tamanho 1 é aplicado (`DECLARE @s VARCHAR = 'abcdef'` devolve `a`). O tipo anunciado de uma variável `VARCHAR`, da concatenação `CAST(a AS varchar) + CAST(b AS varchar)` e de `sys.objects.type` é `nvarchar(4000)`, onde o SQL Server anuncia `varchar(1)`, `varchar(61)` e `char(2)`; o valor está certo. Reproduz igual na `v0.1.1`. O `||` desta versão herda o mesmo tipo: `'a' || 'b'` e `varchar(3) || varchar(4)` são anunciados `nvarchar(4000)` (o SQL Server anuncia `varchar`).
 - **`ISNULL` com `varchar(n)` não corta no tamanho do 1º argumento, e o `SELECT INTO` grava na tabela nova um valor maior que a coluna:** `ISNULL(varchar5_col, 'abcdefgh')` devolve `abcdefgh` numa coluna anunciada `varchar(5)` (o SQL Server corta em 5). O `sqlcmd` (ODBC 17) aborta a leitura com "Error reading column data", e `SELECT ... INTO` cria a coluna `varchar(5)` com o valor inteiro gravado: a tabela nova recusa os próprios dados (erro 2628 no `UPDATE`). Contorno: `CAST(ISNULL(...) AS varchar(n))` com o tamanho certo. Reproduz igual na `v0.1.1`.
 - **Outras divergências de tipo, de catálogo e de sintaxe:** as colunas de uma `VIEW` não aparecem em `sys.columns`; `SELECT 1 UNION SELECT 2 INTO t` (o `INTO` fora do 1º `SELECT`) e `INSERT ... SELECT ... INTO` são aceitos e o `INTO` é ignorado (o SQL Server dá erro de sintaxe); `SELECT ... INTO ... FOR JSON` cria a tabela com uma coluna JSON (o SQL Server recusa); `CREATE FUNCTION f() RETURNS TABLE AS RETURN` sem consulta é aceita e devolve vazio; uma função escalar com `RETURN SELECT @x` é aceita e devolve `NULL` (o SQL Server rejeita no `CREATE`); `OUTPUT inserted.a` de coluna `varchar(30)` sai `nvarchar(4000)`; `OBJECT_DEFINITION` de uma default constraint é `NULL`; um literal binário (`0x010203`) numa união com `binary(n)` ou `varbinary(n)` anuncia `varbinary(8000)` (o SQL Server anuncia o tamanho do literal, `varbinary(3)`), e o `SELECT INTO` cria a coluna `varbinary(8000)`; o `sqlcmd` mostra uma coluna `varbinary(max)` como `0x0` (a largura do cabeçalho; o `SqlClient` lê os bytes inteiros, e a `v0.1.1` faz igual); numa `UNION` uma coluna ou expressão `nvarchar(max)` (`CONCAT`, `CAST(... AS NVARCHAR(MAX))`) SEM linhas, unida a `binary`/`varbinary`, anuncia o tipo binário (o SQL Server anuncia `nvarchar(max)`; o valor chega íntegro), porque uma expressão calculada sem linhas e de tipo desconhecido também é anunciada `nvarchar(max)` e as duas não se distinguem; `CAST(0x01 AS BIT)`, `CAST(0x0102 AS DECIMAL)`, `FLOAT`, `DATE` e `DATETIME` de um binário dão erro 245 ou 8114 (o SQL Server converte); `WHERE 0x0102 = 258` dá o erro 206 com texto interno do casSQL; `sys.columns.scale` é anunciado `smallint` (o SQL Server usa `tinyint`; o valor está certo). Reproduz igual na `v0.1.1`.
-- **Coluna computada (`AS (expressão)`): precisão e texto da definição podem diferir do SQL Server:** desde a `0.2.4`, `sys.columns` mostra o tipo da expressão e `sys.computed_columns` traz a definição. Com literal inteiro, a precisão sai maior: `b * 2` com `b` `decimal(9,2)` é `decimal(20,2)`, onde o SQL Server dá `decimal(11,2)`. O texto guardado é `([a] + 1)`, onde o SQL Server guarda `([a]+(1))`. Tabela criada até a `0.2.3` continua mostrando `sql_variant`: remova a coluna e adicione-a de novo. Confira o script que o SSMS gera para essa coluna antes de usar.
+- **Coluna computada (`AS (expressão)`): precisão e texto da definição podem diferir do SQL Server:** desde a `0.2.4`, `sys.columns` mostra o tipo da expressão e `sys.computed_columns` traz a definição. Com literal inteiro, a precisão saía maior até a `0.2.7`: `b * 2` com `b` `decimal(9,2)` era `decimal(20,2)`, onde o SQL Server dá `decimal(11,2)`. A `0.2.8` corrige as colunas criadas a partir dela, menos no cluster Raft. O texto guardado é `([a] + 1)`, onde o SQL Server guarda `([a]+(1))`. Tabela criada até a `0.2.3` continua mostrando `sql_variant`: remova a coluna e adicione-a de novo. Confira o script que o SSMS gera para essa coluna antes de usar.
 - **Texto com ponto decimal ou notação científica vira inteiro truncado, sem erro:** `CAST('3.5' AS INT)` devolve `3`, `CAST('1e3' AS INT)` devolve `1000`, `TRY_CAST('3.5' AS INT)` devolve `3`, `INSERT` de `'3.9'` em coluna `INT` grava `3` e `SELECT 1 UNION ALL SELECT '3.5'` devolve `1` e `3`. O SQL Server dá o erro 245 (e `TRY_CAST` devolve `NULL`). Texto sem fração (`'7'`) converte certo. Reproduz igual na `v0.1.1`.
 - **`COLLATE` na definição da coluna:** desde a `0.2.1` a collation é guardada e aparece em `sys.columns`, mas as comparações ainda ignoram maiúsculas em colunas `_CS_AS` e binárias, e `UNIQUE` e `PRIMARY KEY` recusam `'A'` quando já existe `'a'`. `COLLATE` dentro da expressão (`WHERE cs COLLATE Latin1_General_CS_AS = 'A'`) funciona, e é o contorno.
 - **Coluna `SYSNAME` em `CREATE TABLE` fica catalogada como `varchar` com `max_length` 0:** o valor é gravado e lido certo, mas `sys.columns` mostra `varchar` (167) no lugar de `nvarchar(128)` com `user_type_id` 256, e "Script Table as > CREATE" do SSMS (SMO 181) escreve `[s] [varchar] NULL`, que num SQL Server real cria `varchar(1)`. `Table.Create` do SMO com `DataType.SysName` dá o mesmo resultado. Contorno: declare `NVARCHAR(128) NOT NULL`. Reproduz igual na `v0.1.1`.
-- **`ROWVERSION` (`timestamp`) nunca é preenchida:** depois de um `INSERT` sem a coluna, `SELECT rv` devolve `NULL` (no SQL Server nunca é `NULL`), e numa `UNION` com número o inteiro vira os bytes do texto (`rv UNION ALL SELECT 5` dá `0x35`). Não use `ROWVERSION` para controle de concorrência. Reproduz igual na `v0.1.1`.
+- **`ROWVERSION` (`timestamp`):** o valor vem do relógio do servidor, não de um contador por banco; se o relógio for atrasado, valores novos podem ser menores que os antigos. `@@DBTS` e `MIN_ACTIVE_ROWVERSION()` devolvem um valor fixo. No cluster Raft a coluna não é preenchida. Numa `UNION` com número o inteiro vira os bytes do texto (`rv UNION ALL SELECT 5` dá `0x35`).
 - **`UNION` com `json` e número é aceita** (`js UNION ALL SELECT 5` devolve `nvarchar` com o `5`; o SQL Server recusa). Um `NULL` literal DEPOIS de um `*` na mesma lista do `SELECT` (`SELECT *, NULL ...`) não é reconhecido como sem tipo e impõe `int` ao outro ramo (antes do `*` funciona). `binary`/`varbinary` numa `UNION` com número, `bit` ou GUID dá erro onde o SQL Server converte (`int` com `varbinary(5)` dá 8115 e o SQL Server pega os 4 bytes da direita; `tinyint` com `0x0102` dá 8115 e o SQL Server dá 2; `bit` com `0x00` dá 245; `decimal`, `money` e GUID com binário dão 8114 ou 245); o erro substitui o `0` que a versão anterior devolvia.
 - **`DATALENGTH` de `nvarchar` e `nchar` devolve o número de caracteres, não de bytes:** `DATALENGTH(CAST('abc' AS NVARCHAR(10)))` dá `3` (SQL Server: `6`), `DATALENGTH(CAST('ab' AS NCHAR(5)))` dá `5` (SQL Server: `10`) e o mesmo vale para coluna `nvarchar`/`nchar`. O literal `N'abc'` dá `6` certo; `varchar`, `char` e `varbinary` estão certos. Reproduz igual na `v0.1.1`.
 - **`HASHBYTES` de `nvarchar`/`nchar` usa 1 byte por caractere, e o hash não bate com o do SQL Server:** `HASHBYTES('SHA2_256', N'senha')` devolve o mesmo valor que `HASHBYTES('SHA2_256', 'senha')` em `varchar` (o SQL Server calcula sobre os bytes UTF-16LE e devolve outro). Um hash de `nvarchar` gravado ou conferido num SQL Server (senha, assinatura, chave) não confere com o calculado no casSQL; o hash de `varchar` confere. É o mesmo defeito de representação que faz `DATALENGTH` de coluna `nvarchar(n)` devolver caracteres. Calcule o hash de `nvarchar` na aplicação. `CAST(... AS VARBINARY)` usa UTF-16LE desde a `0.2.4`.
@@ -1203,9 +1253,9 @@ Cada script compila os quatro binários, monta a árvore de instalação e grava
 
 | Sistema | Comando | Requisitos | Saída |
 | :--- | :--- | :--- | :--- |
-| Windows | `.\install\packaging\build-windows.ps1 -Version 0.2.7` | [Inno Setup 6](https://jrsoftware.org/isdl.php) (`winget install -e JRSoftware.InnoSetup`). Sem ele, gera um self-extractor simples. | `.exe`, `.zip` |
-| Linux | `install/packaging/build-linux.sh --version 0.2.7 --arch amd64` | `dpkg-deb`; `rpmbuild` opcional | `.deb`, `.rpm`, `.tar.gz` |
-| macOS | `install/packaging/build-macos.sh --version 0.2.7 --arch universal` | Xcode Command Line Tools (`hdiutil`, `pkgbuild`, `lipo`) | `.dmg`, `.pkg` |
+| Windows | `.\install\packaging\build-windows.ps1 -Version 0.2.8` | [Inno Setup 6](https://jrsoftware.org/isdl.php) (`winget install -e JRSoftware.InnoSetup`). Sem ele, gera um self-extractor simples. | `.exe`, `.zip` |
+| Linux | `install/packaging/build-linux.sh --version 0.2.8 --arch amd64` | `dpkg-deb`; `rpmbuild` opcional | `.deb`, `.rpm`, `.tar.gz` |
+| macOS | `install/packaging/build-macos.sh --version 0.2.8 --arch universal` | Xcode Command Line Tools (`hdiutil`, `pkgbuild`, `lipo`) | `.dmg`, `.pkg` |
 | `.dmg` fora do macOS | `install/packaging/build-dmg.sh --payload <pasta-com-binários-darwin>` | `xorriso` | `.dmg` (sem assinatura) |
 
 Detalhes, assinatura e notarização no macOS: [`install/packaging/README.md`](install/packaging/README.md).

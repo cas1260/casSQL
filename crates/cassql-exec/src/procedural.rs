@@ -930,6 +930,10 @@ pub(crate) fn exec_alter_database_w3(
             name
         ),
     })?;
+    // Mudar o estado abriria o banco sem os dados do backup que ele espera.
+    if crate::ms_pending(engine, &canon)?.is_some() {
+        return Err(CasError::Sql { number: 5052, message: "ALTER DATABASE is not permitted while a database is in the Restoring state.".into() });
+    }
     // SEC: o motor ainda não cifra páginas; aceitar `ON` faria o usuário acreditar que os dados estão protegidos.
     // `OFF` continua aceito e limpa a marca gravada por versões anteriores.
     if let Some(on) = crate::sec::tde_action(action) {
@@ -1922,6 +1926,22 @@ fn exec_exec_stmt(
     let empty_row = RowContext::empty();
     let empty_ctes = CteMap::new();
 
+    // `EXEC @nome`: a variável guarda só o nome da procedure; daqui em diante vale a chamada comum, com as mesmas permissões.
+    // No aplicador e na leitura do Raft o nome precisa estar no texto conferido antes: segue o 2812.
+    if let ExecTarget::Procedure(obj) = &exec_stmt.target {
+        if obj.parts.len() == 1 && obj.name().starts_with('@') && !cassql_core::det::is_active() && !cassql_core::det::is_local_query() {
+            let name = eval_expr(engine, session, &Expr::Variable(obj.name().to_string()), &empty_row, &empty_ctes, None)?;
+            let name = if name.is_null() { String::new() } else { name.to_string_repr() };
+            let target = match parse_sql(&format!("EXEC {name}")).as_deref() {
+                Ok([Statement::Exec(ExecStmt { return_var: None, target: ExecTarget::Procedure(target), args })])
+                    if args.is_empty() && !target.name().starts_with('@') => target.clone(),
+                _ => return Err(CasError::Sql { number: 2812, message: format!("Could not find stored procedure '{name}'.") }),
+            };
+            let call = ExecStmt { target: ExecTarget::Procedure(target), ..exec_stmt.clone() };
+            return exec_exec_stmt(engine, session, &call, out);
+        }
+    }
+
     match &exec_stmt.target {
         ExecTarget::DynamicSql(sql_expr) => {
             // `EXEC ('..' + (SELECT ..))`: a subconsulta do texto era avaliada sem conferir SELECT (NEO3A r17)
@@ -1968,6 +1988,7 @@ fn exec_exec_stmt(
                 }
                 // CAT2: `EXEC p @tvp` com variável de tabela => marcador consumido por exec_user_procedure
                 let val = match &arg.value {
+                    Expr::Identifier(s) if idx == 0 && obj.name().eq_ignore_ascii_case("sp_MShelpindex") => SqlValue::String(s.clone()),
                     Expr::Variable(v) if session.temp_tables.contains_key(&v.to_ascii_lowercase()) => {
                         SqlValue::String(format!("\u{1}tvp:{}", v))
                     }
@@ -1981,7 +2002,7 @@ fn exec_exec_stmt(
                 }
             }
 
-            let proc_name = obj.full_name();
+            let proc_name = crate::eval::join_name_parts(&obj.parts);
             let sub = match execute_typed_procedure_call(engine, session, &proc_name, &params, &types) {
                 Ok(sub) => sub,
                 Err(err @ CasError::ProcedureParameterConversion(_)) if !cassql_core::det::is_active()
@@ -2119,11 +2140,13 @@ fn call_procedure(
     params: &[(Option<String>, SqlValue, bool)],
     types: &[SqlType],
 ) -> CasResult<ExecResult> {
-    let cleaned = proc_name.trim().replace(['[', ']'], "");
-    if let Some((db, rest)) = cleaned.split_once('.').filter(|(db, rest)| {
-        rest.contains('.') && !db.eq_ignore_ascii_case(&session.current_db) && engine.catalog.lock().unwrap().database_exists(db)
-    }) {
-        return crate::sec::in_database(engine, session, db, |s| call_procedure(engine, s, rest, params, types));
+    let parts = crate::eval::name_parts(proc_name);
+    let cleaned = parts.join(".");
+    if let [db, rest @ ..] = parts.as_slice() {
+        if rest.len() > 1 && !db.eq_ignore_ascii_case(&session.current_db) && engine.catalog.lock().unwrap().database_exists(db) {
+            let rest = crate::eval::join_name_parts(rest);
+            return crate::sec::in_database(engine, session, db, |s| call_procedure(engine, s, &rest, params, types));
+        }
     }
     let short_lower = cleaned
         .rsplit('.')
@@ -2266,9 +2289,18 @@ fn call_procedure(
             });
         }
         "sp_help" => return exec_sp_help(engine, session, params),
-        "sp_helpdb" => return exec_sp_helpdb(engine, params),
+        "sp_helpdb" => return exec_sp_helpdb(engine, session, params),
         "sp_helpindex" => return exec_sp_helpindex(engine, session, params),
         "sp_helptext" => return exec_sp_helptext(engine, session, params),
+        "sp_helptrigger" => return exec_sp_helptrigger(engine, session, params),
+        "sp_mstablechecks" | "sp_mshelpindex" | "sp_mshelpcolumns" => return designer_table(engine, session, &short_lower, params),
+        "sp_msobjectprivs" if params.len() == 1 => return designer_table(engine, session, &short_lower, params),
+        "sp_msdependencies" if params.len() == 5 && params[1].1.is_null() && params[2].1.to_i64().ok() == Some(0x60005)
+            && params[3].1.is_null() && params[4].1.to_i64().ok() == Some(1) => return designer_table(engine, session, &short_lower, params),
+        "sp_mstablerefs" if sproc_opt_str(params, &["@direction"], 2).is_some_and(|d| d.eq_ignore_ascii_case("both")) => {
+            return designer_refs(engine, session, params);
+        }
+        "sp_help_fulltext_catalogs" => return exec_sp_help_fulltext_catalogs(session, params),
         "sp_spaceused" => return exec_sp_spaceused(engine, session, params),
         "sp_who" => return exec_sp_who(engine, session, false),
         "sp_who2" => return exec_sp_who(engine, session, true),
@@ -2438,7 +2470,7 @@ fn call_procedure(
                     vec![
                         SqlValue::I32(2),
                         SqlValue::String("DBMS_VER".into()),
-                        SqlValue::String(format!("casSQL 2025 ({})", cassql_core::version::RESOURCE_VERSION)),
+                        SqlValue::String(format!("casSQL {} ({})", session.server_version.year, session.server_version.resource)),
                     ],
                 ],
             };
@@ -2495,7 +2527,7 @@ fn call_procedure(
             let mut res = ExecResult::default();
             let all_rows = vec![
                 vec![SqlValue::I32(1), SqlValue::String("ProductName".into()), SqlValue::Null, SqlValue::String("Microsoft SQL Server".into())],
-                vec![SqlValue::I32(2), SqlValue::String("ProductVersion".into()), SqlValue::I32(((cassql_core::version::PRODUCT_MAJOR as i32) << 16) | cassql_core::version::PRODUCT_MINOR as i32), SqlValue::String(cassql_core::version::PRODUCT_VERSION.into())],
+                vec![SqlValue::I32(2), SqlValue::String("ProductVersion".into()), SqlValue::I32(((session.server_version.major as i32) << 16) | session.server_version.minor as i32), SqlValue::String(session.server_version.product.into())],
                 vec![SqlValue::I32(3), SqlValue::String("Language".into()), SqlValue::I32(1033), SqlValue::String("English (United States)".into())],
                 vec![SqlValue::I32(4), SqlValue::String("Platform".into()), SqlValue::Null, SqlValue::String(format!("NT {}", std::env::consts::ARCH))],
                 vec![SqlValue::I32(15), SqlValue::String("WindowsVersion".into()), SqlValue::I32(17763), SqlValue::String("10.0 (17763)".into())],
@@ -2530,7 +2562,7 @@ fn call_procedure(
                 columns: vec![
                     TypedColumn { name: "Character_Value".into(), sql_type: SqlType::NVarChar { max: Some(64) }, nullable: false },
                 ],
-                rows: vec![vec![SqlValue::String(cassql_core::version::PRODUCT_VERSION.into())]],
+                rows: vec![vec![SqlValue::String(session.server_version.product.into())]],
             });
             res.return_status = Some(0);
             return Ok(res);
@@ -2570,9 +2602,7 @@ fn call_procedure(
 
     // 2. Look up user stored procedure in catalog (with synonym resolution)
     let (db, schema, name) = {
-        let obj = cassql_sql_parser::ObjectName::from_parts(
-            cleaned.split('.').map(|s| s.to_string()).collect(),
-        );
+        let obj = cassql_sql_parser::ObjectName::from_parts(parts);
         let cat = engine.catalog.lock().unwrap();
         resolve_object_with_synonym(&cat, &session.current_db, &obj)
     };
@@ -3441,7 +3471,7 @@ pub fn validate_raft_dml_in_database(engine: &Engine, stmt: &Statement, database
     }
     if cassql_core::det::is_raft_sql_v3() && meta.ledger.is_none() {
         if meta.partition_map.is_some() || !cat.list_triggers_for_table(database, "dbo", name).is_empty()
-            || meta.columns.iter().any(|column| column.computed_expr.is_some() || column.user_type.is_some() || column.clr_type.is_some()
+            || meta.columns.iter().any(|column| column.computed_expr.is_some() || column.has_user_type()
                 || !matches!(parse_sql_type_str(&column.type_name), SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::BigInt | SqlType::Bit
                     | SqlType::Decimal { .. } | SqlType::Numeric { .. } | SqlType::Money | SqlType::SmallMoney | SqlType::Float { .. } | SqlType::Real | SqlType::Char { .. } | SqlType::VarChar { .. }
                     | SqlType::NChar { .. } | SqlType::NVarChar { .. } | SqlType::Binary { .. } | SqlType::VarBinary { .. }
@@ -3919,6 +3949,7 @@ fn exec_sp_help(
 
 fn exec_sp_helpdb(
     engine: &Engine,
+    session: &SessionState,
     params: &[(Option<String>, SqlValue, bool)],
 ) -> CasResult<ExecResult> {
     let db_filter = params
@@ -3999,7 +4030,7 @@ fn exec_sp_helpdb(
                 cassql_core::version::DATABASE_INTERNAL_VERSION,
                 acc.collation.clone().unwrap_or_else(|| d.collation_name.clone()),
             )),
-            SqlValue::I16(d.compatibility_level as i16),
+            SqlValue::I16(d.compatibility_level.min(session.server_version.max_compatibility_level) as i16),
         ]);
     }
     let mut out = ExecResult::default();
@@ -4081,7 +4112,7 @@ fn exec_sp_helptext(
                 if v.definition_sql.trim_start().to_ascii_lowercase().starts_with("create") {
                     v.definition_sql.clone()
                 } else {
-                    format!("CREATE VIEW [{}].[{}] AS\r\n{}", v.schema, v.name, v.definition_sql)
+                    v.full_text()
                 }
             })
             .or_else(|| {
@@ -4114,6 +4145,234 @@ fn exec_sp_helptext(
     out.push_result_set(string_table_to_result_set(admin_tbl.columns, admin_tbl.rows));
     out.return_status = Some(0);
     Ok(out)
+}
+
+/// Colunas e erros medidos no SQL Server 2019 e 2025.
+fn exec_sp_helptrigger(engine: &Engine, session: &SessionState, params: &[(Option<String>, SqlValue, bool)]) -> CasResult<ExecResult> {
+    use cassql_catalog::{TriggerEvent, TriggerTiming};
+    let failure = |number, message: String| CasError::Sql { number, message };
+    let Some(raw) = find_sproc_param(params, &["@tabname"], 0) else {
+        return Err(failure(201, "Procedure or function 'sp_helptrigger' expects parameter '@tabname', which was not supplied.".into()));
+    };
+    let raw = raw.to_string_repr();
+    let (db, schema, name) = crate::eval::resolve_three_part_str(&session.current_db, &raw);
+    if !db.eq_ignore_ascii_case(&session.current_db) {
+        return Err(failure(15250, "The database name component of the object qualifier must be the name of the current database.".into()));
+    }
+    let (exists, triggers) = {
+        let cat = engine.catalog.lock().unwrap();
+        (cat.get_table_in_db(&db, &schema, &name).is_some() || cat.get_view_in_db(&db, &schema, &name).is_some(), cat.list_triggers_in_db(&db, None))
+    };
+    // Objeto que a sessão não vê responde como inexistente.
+    if !exists || !crate::sec::metadata_visible(engine, session, &db, &schema, &name) {
+        return Err(failure(15009, format!("The object '{raw}' does not exist in database '{db}' or is invalid for this operation.")));
+    }
+    let event = match sproc_opt_str(params, &["@triggertype"], 1).map(|kind| kind.trim_end().to_ascii_uppercase()).as_deref() {
+        None => None,
+        Some("INSERT") => Some(TriggerEvent::Insert),
+        Some("UPDATE") => Some(TriggerEvent::Update),
+        Some("DELETE") => Some(TriggerEvent::Delete),
+        Some(_) => return Err(failure(15305, "The @TriggerType parameter value must be 'insert', 'update', or 'delete'.".into())),
+    };
+    let rows = triggers.into_iter()
+        .filter(|t| t.table_schema.eq_ignore_ascii_case(&schema) && t.table_name.eq_ignore_ascii_case(&name) && event.is_none_or(|event| t.events.contains(&event)))
+        .map(|t| {
+            let has = |event| SqlValue::I32(t.events.contains(&event) as i32);
+            let instead = t.timing == TriggerTiming::InsteadOf;
+            vec![SqlValue::String(t.name.clone()), SqlValue::String("dbo".into()), has(TriggerEvent::Update), has(TriggerEvent::Delete), has(TriggerEvent::Insert),
+                SqlValue::I32(!instead as i32), SqlValue::I32(instead as i32), SqlValue::String(t.schema.clone())]
+        }).collect();
+    let sysname = |name: &str, nullable| TypedColumn { name: name.into(), sql_type: SqlType::NVarChar { max: Some(128) }, nullable };
+    Ok(w3_result(vec![sysname("trigger_name", false), sysname("trigger_owner", true), int_col("isupdate"), int_col("isdelete"), int_col("isinsert"),
+        int_col("isafter"), int_col("isinsteadof"), sysname("trigger_schema", true)], rows))
+}
+
+fn designer_text(name: &str, max: usize) -> TypedColumn {
+    TypedColumn { name: name.into(), sql_type: SqlType::NVarChar { max: Some(max) }, nullable: true }
+}
+
+fn designer_refs(engine: &Engine, session: &SessionState, params: &[(Option<String>, SqlValue, bool)]) -> CasResult<ExecResult> {
+    let db = &session.current_db;
+    let target = sproc_opt_str(params, &["@tablename"], 0).map(|s| crate::eval::resolve_three_part_str(db, &s));
+    let mut cols = vec![designer_text("PK_Table",128), designer_text("FK_Table",128), designer_text("Constraint",128), int_col("status")];
+    for label in ["cKeyCol", "cRefCol"] {
+        cols.extend((1..=16).map(|i| designer_text(&format!("{label}{i}"), 132)));
+    }
+    cols.extend([designer_text("PK_Table_Owner",128), designer_text("FK_Table_Owner",128), int_col("DeleteCascade"), int_col("UpdateCascade")]);
+    let mut rows = Vec::new();
+    let cat = engine.catalog.lock().unwrap();
+    for t in cat.list_tables_in_db(db, None) {
+        if !crate::sec::metadata_visible(engine, session, db, &t.schema, &t.name) { continue; }
+        for c in &t.constraints {
+            let ConstraintKind::ForeignKey { columns, ref_schema, ref_table, ref_columns, on_delete, on_update } = &c.kind else { continue };
+            if target.as_ref().is_some_and(|(database, schema, name)| !db.eq_ignore_ascii_case(database) ||
+                !(schema.eq_ignore_ascii_case(ref_schema) && name.eq_ignore_ascii_case(ref_table) || schema.eq_ignore_ascii_case(&t.schema) && name.eq_ignore_ascii_case(&t.name)))
+                || !crate::sec::metadata_visible(engine, session, db, ref_schema, ref_table) { continue; }
+            let status = 2067 | if c.is_disabled { 16384 } else { 0 };
+            let mut row = vec![SqlValue::String(ref_table.clone()), SqlValue::String(t.name.clone()), SqlValue::String(c.name.clone()), SqlValue::I32(status)];
+            for names in [columns, ref_columns] {
+                row.extend((0..16).map(|i| names.get(i).cloned().map_or(SqlValue::Null, SqlValue::String)));
+            }
+            row.extend([SqlValue::String(ref_schema.clone()), SqlValue::String(t.schema.clone()), SqlValue::I32((*on_delete == ReferentialAction::Cascade) as i32), SqlValue::I32((*on_update == ReferentialAction::Cascade) as i32)]);
+            rows.push(row);
+        }
+    }
+    Ok(w3_result(cols, rows))
+}
+
+fn designer_table(engine: &Engine, session: &SessionState, proc_name: &str, params: &[(Option<String>, SqlValue, bool)]) -> CasResult<ExecResult> {
+    let Some(raw) = find_sproc_param(params, &["@tablename", "@objname"], 0) else {
+        return Err(CasError::Sql { number: 201, message: format!("Procedure or function '{proc_name}' expects parameter '@tablename', which was not supplied.") });
+    };
+    let raw = raw.to_string_repr();
+    let (db, schema, name) = crate::eval::resolve_three_part_str(&session.current_db, &raw);
+    let missing = || CasError::Sql { number: 15001, message: format!("Object '{raw}' does not exist or is not a valid object for this operation.") };
+    if !db.eq_ignore_ascii_case(&session.current_db) || !crate::sec::metadata_visible(engine, session, &db, &schema, &name) {
+        return Err(missing());
+    }
+    let cat = engine.catalog.lock().unwrap();
+    let table = cat.get_table_in_db(&db, &schema, &name).ok_or_else(missing)?;
+    if proc_name == "sp_msobjectprivs" {
+        use cassql_auth::{PermClass, Permission, PermissionState};
+        let principals = engine.auth.database_principals_full(&db);
+        let principal = |id| principals.iter().find(|p| p.principal_id == id).map_or(SqlValue::Null, |p| SqlValue::String(p.name.clone()));
+        let object = format!("{schema}.{name}");
+        let mut rows = Vec::new();
+        let caller = crate::sec::caller_to_check(engine, session);
+        let all = caller.as_ref().is_none_or(|c| engine.auth.is_dbo(c,&db) || engine.auth.authorize_database(c,&db,Permission::ViewDefinition).is_ok());
+        let own = caller.as_ref().and_then(|c| engine.auth.current_db_user(c,&db)).and_then(|u| engine.auth.db_principal_id(&db,&u));
+        for p in engine.auth.database_permission_rows(&db) {
+            if p.class != PermClass::Object || !p.object.as_ref().is_some_and(|n| n.eq_ignore_ascii_case(&object)) || !all && Some(p.grantee_id) != own { continue; }
+            let action = match p.permission { Permission::Select => 193, Permission::Insert => 195, Permission::Delete => 196, Permission::Update => 197, Permission::References => 26, _ => continue };
+            let state = match p.state { PermissionState::GrantWithGrantOption => 204, PermissionState::Grant => 205, PermissionState::Deny => 206, PermissionState::Revoke => continue };
+            let grantor = if p.grantor_is_owner { crate::sec::permission_owner_id(&cat, &db, p.class, &object) } else { p.grantor_id };
+            let column = match p.column {
+                Some(n) => match table.columns.iter().find(|c| c.name.eq_ignore_ascii_case(&n)) { Some(c) => SqlValue::String(c.name.clone()), None => continue },
+                None => SqlValue::Null,
+            };
+            rows.push(vec![SqlValue::I32(action), column, SqlValue::I32(p.grantee_id), principal(p.grantee_id), SqlValue::I32(state),
+                SqlValue::String(table.name.clone()), SqlValue::String(table.schema.clone()), SqlValue::I32(table.object_id), principal(grantor)]);
+        }
+        rows.sort_by_key(|r| [2,4,0].map(|i| r[i].to_i64().unwrap_or(0)));
+        return Ok(w3_result(vec![int_col(""), designer_text("column",128), int_col("uid"), designer_text("username",128), int_col("protecttype"),
+            designer_text("name",128), designer_text("owner",128), int_col("id"), designer_text("grantor",128)], rows));
+    }
+    if proc_name == "sp_msdependencies" {
+        // ponytail: referências diretas no FROM de views; dependências transitivas exigem um grafo de módulos.
+        let mut rows = Vec::new();
+        for view in cat.list_views_in_db(&db, None) {
+            if !crate::sec::metadata_visible(engine,session,&db,&view.schema,&view.name) { continue; }
+            let Ok(statements) = parse_sql(&view.definition_sql) else { continue };
+            let Some(Statement::Query(q)) = statements.first() else { continue };
+            let cassql_sql_parser::SetExpr::Select(sel) = &q.body else { continue };
+            let mut from = Vec::new();
+            crate::from_items(&sel.from, &mut from);
+            if from.iter().any(|t| match t {
+                cassql_sql_parser::TableFactor::Table { name: source, .. } => {
+                    let (d,s,n) = resolve_object_with_synonym(&cat, &db, source);
+                    d.eq_ignore_ascii_case(&db) && s.eq_ignore_ascii_case(&schema) && n.eq_ignore_ascii_case(&name)
+                }
+                _ => false,
+            }) {
+                rows.push(vec![SqlValue::I32(4), SqlValue::String(view.name), SqlValue::String(view.schema), SqlValue::I16(1)]);
+            }
+        }
+        return Ok(w3_result(vec![int_col("oType"), designer_text("oObjName",128), designer_text("oOwner",128), TypedColumn { sql_type: SqlType::SmallInt, ..int_col("oSequence") }], rows));
+    }
+    if proc_name == "sp_mshelpindex" {
+        let filter = sproc_opt_str(params, &["@indexname"], 1);
+        let mut cols = vec![designer_text("name",128), int_col("status"), TypedColumn { sql_type: SqlType::SmallInt, ..int_col("indid") },
+            TypedColumn { sql_type: SqlType::TinyInt, ..int_col("OrigFillFactor") }];
+        cols.extend((1..=16).map(|i| designer_text(&format!("IndCol{i}"),128)));
+        cols.extend([designer_text("SegName",128), int_col("FullTextKey"), int_col("Descending"), int_col("Computed"), int_col("IsTable")]);
+        let mut rows = Vec::new();
+        for i in table.indexes.iter().filter(|i| i.index_id < 255 && filter.as_ref().is_none_or(|f| f.eq_ignore_ascii_case(&i.name))) {
+            let status = ((i.is_unique as i32) << 1) | ((i.is_clustered as i32) << 4) | ((i.is_primary_key as i32) << 11) | ((i.is_unique_constraint as i32) << 12);
+            let mut row = vec![SqlValue::String(i.name.clone()), SqlValue::I32(status), SqlValue::I16(i.index_id as i16), SqlValue::I8(0)];
+            let (mut desc, mut computed) = (0, 0);
+            for pos in 0..16 {
+                row.push(i.columns.get(pos).map_or(SqlValue::Null, |k| {
+                    if k.is_descending { desc |= 1 << pos; }
+                    if table.columns.iter().any(|c| c.computed_expr.is_some() && c.name.eq_ignore_ascii_case(&k.name)) { computed = 1; }
+                    SqlValue::String(k.name.clone())
+                }));
+            }
+            row.extend([SqlValue::String("PRIMARY".into()), SqlValue::I32(0), SqlValue::I32(desc), SqlValue::I32(computed), SqlValue::I32(1)]);
+            rows.push(row);
+        }
+        rows.sort_by_key(|r| r[2].to_i64().unwrap_or(0));
+        return Ok(w3_result(cols, rows));
+    }
+    let flags = find_sproc_param(params, &["@flags"], 1).filter(|v| !v.is_null()).map(SqlValue::to_i64).transpose()?.unwrap_or(0);
+    if proc_name == "sp_mshelpcolumns" {
+        let numeric = find_sproc_param(params, &["@flags2"], 3).filter(|v| !v.is_null()).map(SqlValue::to_i64).transpose()?.unwrap_or(0) & 1 != 0;
+        let bit = |name| TypedColumn { sql_type: SqlType::Bit, ..int_col(name) };
+        let text = |name| designer_text(name,128);
+        let cols = vec![text("col_name"),int_col("col_id"),text("col_typename"),int_col("col_len"),int_col("col_prec"),int_col("col_scale"),text("col_basetypename"),
+            designer_text("col_defname",257),designer_text("col_rulname",257),bit("col_null"),bit("col_identity"),int_col("col_flags"),designer_text("col_seed",40),
+            designer_text("col_increment",40),text("col_dridefname"),designer_text("text",4000),int_col("col_iscomputed"),designer_text("text",4000),bit("col_NotForRepl"),
+            bit("col_fulltext"),bit("col_AnsiPad"),text("col_DOwner"),text("col_DName"),text("col_ROwner"),text("col_RName"),text("collation"),text("ColType"),int_col(""),int_col("")];
+        let mut rows = Vec::new();
+        for (index,c) in table.columns.iter().enumerate() {
+            let base = c.type_name.split('(').next().unwrap_or_default().trim().to_ascii_lowercase();
+            let alias = c.user_type.as_ref().filter(|_| flags & 0x400 == 0);
+            let ty = alias.map_or(base.as_str(), |n| n.strip_prefix("sys.").unwrap_or(n));
+            let length = if matches!(base.as_str(),"nchar" | "nvarchar") { c.max_length / 2 } else { c.max_length };
+            let number = matches!(base.as_str(),"numeric" | "decimal") || numeric && matches!(base.as_str(),"tinyint" | "smallint" | "int" | "real" | "money" | "float" | "smallmoney" | "bigint");
+            let prec = |p| if number { SqlValue::I32(p as i32) } else { SqlValue::Null };
+            let mut bits = match ty { "char" | "varchar" | "binary" | "varbinary" | "nchar" | "nvarchar" => 1, "numeric" | "decimal" => 2, _ => 0 };
+            if flags & 0x200 == 0 && table.indexes.iter().any(|i| i.is_primary_key && i.columns.iter().any(|k| k.name.eq_ignore_ascii_case(&c.name))) { bits |= 4; }
+            let default = table.constraints.iter().find_map(|k| match &k.kind {
+                ConstraintKind::Default { column, expr_sql } if flags & 0x200 == 0 && column.eq_ignore_ascii_case(&c.name) => Some((&k.name,expr_sql)),
+                _ => None,
+            });
+            let ident = |v: i64| if c.is_identity { SqlValue::String(v.to_string()) } else { SqlValue::Null };
+            let pad = if matches!(base.as_str(),"char" | "varchar" | "binary" | "varbinary") { SqlValue::Bool(true) } else { SqlValue::Null };
+            let indexable = c.max_length != -1 && !matches!(base.as_str(),"image" | "text" | "ntext" | "xml") && c.computed_expr.is_none();
+            rows.push(vec![SqlValue::String(c.name.clone()),SqlValue::I32(index as i32 + 1),SqlValue::String(ty.into()),SqlValue::I32(length as i32),prec(c.precision),prec(c.scale),
+                SqlValue::String(base),SqlValue::Null,SqlValue::Null,SqlValue::Bool(c.nullable),SqlValue::Bool(c.is_identity && flags & 0x40000000 == 0),SqlValue::I32(bits),
+                ident(c.identity_seed),ident(c.identity_increment),default.map_or(SqlValue::Null, |(n,_)| SqlValue::String(n.clone())),default.map_or(SqlValue::Null, |(_,s)| SqlValue::String(s.clone())),
+                SqlValue::I32(c.computed_expr.is_some() as i32),c.computed_expr.clone().map_or(SqlValue::Null,SqlValue::String),SqlValue::Bool(false),SqlValue::Bool(false),pad,
+                SqlValue::Null,SqlValue::Null,SqlValue::Null,SqlValue::Null,if c.collation.is_empty() {SqlValue::Null} else {SqlValue::String(c.collation.clone())},SqlValue::Null,SqlValue::I32(indexable as i32),SqlValue::I32(0)]);
+        }
+        if sproc_opt_str(params, &["@orderby"], 2).is_some_and(|s| !s.eq_ignore_ascii_case("id")) { rows.sort_by_key(|r| r[0].to_string_repr().to_ascii_lowercase()); }
+        return Ok(w3_result(cols, rows));
+    }
+    let mut checks: Vec<_> = table.constraints.iter().filter_map(|c| match &c.kind {
+        cassql_catalog::ConstraintKind::Check { expr_sql } => Some((c, expr_sql)),
+        _ => None,
+    }).collect();
+    checks.sort_by_key(|(c, _)| c.name.to_ascii_lowercase());
+    let mut rows = Vec::new();
+    for (c, sql) in checks {
+        let mut add = |text| rows.push(vec![SqlValue::String(c.name.clone()), text, SqlValue::I32(if c.is_disabled { 16384 } else { 0 }), SqlValue::I32(c.is_disabled as i32)]);
+        if flags & 1 == 0 && sql.encode_utf16().count() > 4000 {
+            add(SqlValue::Null);
+        } else {
+            let mut text = String::new();
+            let mut len = 0;
+            for ch in sql.chars() {
+                if len + ch.len_utf16() > 4000 {
+                    add(SqlValue::String(std::mem::take(&mut text)));
+                    len = 0;
+                }
+                text.push(ch);
+                len += ch.len_utf16();
+            }
+            add(SqlValue::String(text));
+        }
+    }
+    Ok(w3_result(vec![designer_text("", 128), designer_text("", 4000), int_col(""), int_col("")], rows))
+}
+
+/// Não há catálogo full-text: lista vazia, ou 7641 para o nome pedido.
+fn exec_sp_help_fulltext_catalogs(session: &SessionState, params: &[(Option<String>, SqlValue, bool)]) -> CasResult<ExecResult> {
+    if let Some(name) = find_sproc_param(params, &["@fulltext_catalog_name"], 0).filter(|name| !name.is_null()) {
+        return Err(CasError::Sql { number: 7641, message: format!(
+            "Full-Text catalog '{}' does not exist in database '{}' or user does not have permission to perform this action.", name.to_string_repr(), session.current_db) });
+    }
+    let text = |name: &str, max, nullable| TypedColumn { name: name.into(), sql_type: SqlType::NVarChar { max: Some(max) }, nullable };
+    Ok(w3_result(vec![TypedColumn { nullable: false, ..int_col("ftcatid") }, text("NAME", 128, false), text("PATH", 260, true), int_col("STATUS"), int_col("NUMBER_FULLTEXT_TABLES")], vec![]))
 }
 
 fn exec_sp_spaceused(

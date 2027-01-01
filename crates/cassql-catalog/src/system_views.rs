@@ -149,6 +149,7 @@ const SUPPORTED_VIEWS: &[(&str, &str)] = &[
     ("sys", "database_recovery_status"),
     ("sys", "database_filestream_options"),
     ("dbo", "syspolicy_system_health_state"),
+    ("dbo", "syspolicy_configuration"),
     ("dbo", "sysjobs_view"),
     ("sys", "servers"),
     ("sys", "linked_logins"),
@@ -180,6 +181,7 @@ const SUPPORTED_VIEWS: &[(&str, &str)] = &[
     ("sys", "periods"),
     ("sys", "server_triggers"),
     ("sys", "server_assembly_modules"),
+    ("sys", "server_sql_modules"),
     ("sys", "server_audits"),
     ("sys", "server_audit_specifications"),
     ("sys", "database_audit_specifications"),
@@ -245,11 +247,17 @@ const SUPPORTED_VIEWS: &[(&str, &str)] = &[
     ("sys", "stats_columns"),
     ("sys", "partition_schemes"),
     ("sys", "partition_functions"),
+    ("sys", "partition_range_values"),
+    ("sys", "partition_parameters"),
+    ("sys", "destination_data_spaces"),
     ("sys", "xml_schema_collections"),
     ("sys", "xml_indexes"),
     ("sys", "spatial_indexes"),
     ("sys", "fulltext_indexes"),
     ("sys", "fulltext_catalogs"),
+    ("sys", "sysfulltextcatalogs"),
+    ("sys", "edge_constraints"),
+    ("sys", "edge_constraint_clauses"),
     ("sys", "fulltext_languages"),
     ("sys", "change_tracking_databases"),
     ("sys", "database_scoped_configurations"),
@@ -954,6 +962,9 @@ fn query_system_view_raw(
         ("sys", "database_recovery_status") => Some(sys_database_recovery_status(catalog)),
         ("sys", "database_filestream_options") => Some(empty_view(&["database_id", "non_transacted_access", "non_transacted_access_desc", "directory_name"])),
         ("dbo", "syspolicy_system_health_state") => Some(empty_view(&["health_state_id", "policy_id", "last_run_date", "target_query_expression_with_id", "target_query_expression", "result"])),
+        // Gerenciamento por política desligado, com os valores de fábrica do SQL Server 2019 e 2025.
+        ("dbo", "syspolicy_configuration") if db.eq_ignore_ascii_case("msdb") => Some((cols(&["name", "current_value"]),
+            ["Enabled", "HistoryRetentionInDays", "LogOnSuccess"].map(|name| vec![s(name), i32v(0)]).to_vec())),
         ("dbo", "sysjobs_view") => Some(empty_view(&[
             "job_id",
             "originating_server_id",
@@ -997,6 +1008,7 @@ fn query_system_view_raw(
         ("sys", "periods") => Some(empty_view(&["name", "period_type", "period_type_desc", "object_id", "start_column_id", "end_column_id"])),
         ("sys", "server_triggers") => Some(empty_view(&["name", "object_id", "parent_class", "parent_class_desc", "parent_id", "type", "type_desc", "create_date", "modify_date", "is_ms_shipped", "is_disabled"])),
         ("sys", "server_assembly_modules") => Some(empty_view(&["object_id", "assembly_id", "assembly_class", "assembly_method", "execute_as_principal_id"])),
+        ("sys", "server_sql_modules") => Some(empty_view(&["object_id", "definition", "uses_ansi_nulls", "uses_quoted_identifier", "is_schema_bound", "uses_database_collation", "is_recompiled", "null_on_null_input", "execute_as_principal_id"])),
         ("sys", "server_audits") => Some(empty_view(&["audit_id", "name", "audit_guid", "create_date", "modify_date", "principal_id", "type", "type_desc", "on_failure", "on_failure_desc", "is_state_enabled"])),
         ("sys", "server_audit_specifications") => Some(empty_view(&["server_specification_id", "name", "create_date", "modify_date", "audit_guid", "is_state_enabled"])),
         ("sys", "database_audit_specifications") => Some(empty_view(&["database_specification_id", "name", "create_date", "modify_date", "audit_guid", "is_state_enabled"])),
@@ -1030,10 +1042,10 @@ fn query_system_view_raw(
         ("sys", "backup_devices") => Some(empty_view(&["name", "type", "type_desc", "physical_name"])),
         ("sys", "syslanguages") => Some(sys_syslanguages()),
         ("sys", "syscharsets") => Some(empty_view(&["type", "id", "csid", "status", "name", "description"])),
-        ("sys", "syscomments") => Some(empty_view(&["id", "number", "colid", "status", "ctext", "texttype", "language", "encrypted", "compressed", "text"])),
-        ("sys", "sysfiles") => Some(sys_database_files(catalog, db)),
-        ("sys", "sysfilegroups") => Some(sys_filegroups()),
-        ("sys", "systypes") => Some(sys_types(catalog, db)),
+        ("sys", "syscomments") => Some(sys_syscomments(catalog, db)),
+        ("sys", "sysfiles") => Some(sys_sysfiles(catalog, db)),
+        ("sys", "sysfilegroups") => Some((cols(&["groupid", "allocpolicy", "status", "groupname"]), vec![vec![SqlValue::I16(1), SqlValue::I16(0), i32v(16), s("PRIMARY")]])),
+        ("sys", "systypes") => Some(sys_systypes(catalog, db)),
         ("sys", "system_views") => Some(sys_system_views()),
         ("sys", "parameters") | ("sys", "all_parameters") => Some(with_extra(sys_parameters(catalog, db), vec![("xml_collection_id", i32v(0))])), // CAT2
         ("sys", "computed_columns") => Some(sys_computed_columns(catalog, db)),
@@ -1044,11 +1056,19 @@ fn query_system_view_raw(
         ("sys", "extended_properties") => Some(empty_view(&["class", "class_desc", "major_id", "minor_id", "name", "value"])),
         ("sys", "partition_schemes") => Some(empty_view(&["name", "data_space_id", "type", "type_desc", "is_default", "is_system", "function_id"])),
         ("sys", "partition_functions") => Some(empty_view(&["name", "function_id", "type", "type_desc", "fanout", "boundary_value_on_right", "is_system", "create_date", "modify_date"])),
+        ("sys", "partition_range_values") => Some(empty_view(&["function_id", "boundary_id", "parameter_id", "value"])),
+        ("sys", "partition_parameters") => Some(empty_view(&["function_id", "parameter_id", "system_type_id", "max_length", "precision", "scale", "collation_name", "user_type_id"])),
+        ("sys", "destination_data_spaces") => Some(empty_view(&["partition_scheme_id", "destination_id", "data_space_id"])),
         ("sys", "xml_schema_collections") => Some(empty_view(&["xml_collection_id", "schema_id", "principal_id", "name", "create_date", "modify_date"])),
         ("sys", "xml_indexes") => Some(empty_view(&["object_id", "name", "index_id", "type", "type_desc", "using_xml_index_id", "secondary_type", "secondary_type_desc"])),
         ("sys", "spatial_indexes") => Some(empty_view(&["object_id", "name", "index_id", "type", "type_desc", "spatial_index_type", "spatial_index_type_desc"])),
         ("sys", "fulltext_indexes") => Some(empty_view(&["object_id", "unique_index_id", "fulltext_catalog_id", "is_enabled", "change_tracking_state", "change_tracking_state_desc"])),
         ("sys", "fulltext_catalogs") => Some(empty_view(&["fulltext_catalog_id", "name", "path", "is_default", "is_accent_sensitivity_on", "data_space_id", "file_id", "principal_id", "is_importing"])),
+        ("sys", "sysfulltextcatalogs") => Some(empty_view(&["ftcatid", "name", "status", "path"])),
+        // Não há tabela de grafo; o Transfer do SMO consulta as duas.
+        ("sys", "edge_constraints") => Some(empty_view(&["name", "object_id", "principal_id", "schema_id", "parent_object_id", "type", "type_desc", "create_date", "modify_date",
+            "is_ms_shipped", "is_published", "is_schema_published", "is_disabled", "is_not_trusted", "is_system_named", "delete_referential_action", "delete_referential_action_desc"])),
+        ("sys", "edge_constraint_clauses") => Some(empty_view(&["object_id", "clause_number", "from_object_id", "to_object_id"])),
         ("sys", "fulltext_languages") => Some((cols(&["lcid", "name"]), vec![vec![SqlValue::I32(1033), s("English")]])),
         ("sys", "change_tracking_databases") => Some(empty_view(&["database_id", "is_auto_cleanup_on", "retention_period", "retention_period_units", "retention_period_units_desc"])),
         ("sys", "database_scoped_configurations") => Some(empty_view(&["configuration_id", "name", "value", "value_for_secondary", "is_value_default"])),
@@ -1101,7 +1121,20 @@ fn query_system_view_raw(
                 ("collation", nul()),
             ],
         )),
-        ("sys", "sysusers") => Some(sys_sysusers()),
+        ("sys", "sysusers") => Some(with_extra(
+            sys_sysusers(),
+            vec![
+                ("altuid", nul()),
+                ("gid", SqlValue::I16(0)),
+                ("hasdbaccess", i32v(1)),
+                ("isntname", i32v(0)),
+                ("isntgroup", i32v(0)),
+                ("isntuser", i32v(0)),
+                ("isaliased", i32v(0)),
+                ("issqlrole", i32v(0)),
+                ("isapprole", i32v(0)),
+            ],
+        )),
         ("sys", "sysconfigures") | ("sys", "syscurconfigs") => Some(empty_view(&["value", "config", "comment", "status"])),
         ("information_schema", "tables") => Some(info_schema_tables(catalog, db)),
         ("information_schema", "columns") => Some(info_schema_columns(catalog, db)),
@@ -1700,12 +1733,14 @@ fn sys_tables(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec<SqlVa
         "has_replication_filter",
         "is_memory_optimized",
         "is_external",
+        "lob_data_space_id",
     ]);
     let rows = catalog
         .list_tables_in_db(db, None)
         .into_iter()
         .map(|t| {
             let sid = schema_id_of(catalog, db, &t.schema);
+            let lob = t.columns.iter().any(|c| parse_type_attributes(&c.type_name).0 == -1 || matches!(base_type_name(&c.type_name).to_ascii_lowercase().as_str(), "text" | "ntext" | "image"));
             vec![
                 s(t.name),
                 SqlValue::I32(t.object_id),
@@ -1721,6 +1756,7 @@ fn sys_tables(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec<SqlVa
                 SqlValue::Bool(false),
                 SqlValue::Bool(false),
                 SqlValue::Bool(false),
+                SqlValue::I32(i32::from(lob)),
             ]
         })
         .collect();
@@ -1793,6 +1829,7 @@ fn sys_columns(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec<SqlV
                 .as_ref()
                 .and_then(|clr| catalog.get_user_type_in_db(&clr.database, &clr.schema, &clr.name))
                 .map(|ut| ut.object_id)
+                .or_else(|| (col.user_type.as_deref() == Some("sys.sysname")).then_some(256))
                 .or_else(|| col.user_type
                 .as_deref()
                 .and_then(|u| catalog.list_user_types_in_db(db).into_iter().find(|x| x.name.eq_ignore_ascii_case(u)))
@@ -1810,7 +1847,7 @@ fn sys_columns(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec<SqlV
                 SqlValue::I16(scale as i16),
                 collation_val,
                 SqlValue::Bool(col.nullable),
-                SqlValue::Bool(is_character_type(&col.type_name)),
+                SqlValue::Bool(matches!(type_id, 165 | 167 | 173 | 175 | 231 | 239)),
                 SqlValue::Bool(false),
                 SqlValue::Bool(col.is_identity),
                 SqlValue::Bool(col.computed_expr.is_some()),
@@ -2451,7 +2488,7 @@ fn sys_sql_modules(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec<
                 s(if v.definition_sql.trim_start().to_ascii_lowercase().starts_with("create") {
                     v.definition_sql
                 } else {
-                    format!("CREATE VIEW [{}].[{}] AS\r\n{}", v.schema, v.name, v.definition_sql)
+                    v.full_text()
                 }),
                 SqlValue::Bool(true),
                 SqlValue::Bool(true),
@@ -3343,13 +3380,19 @@ fn info_schema_parameters(catalog: &CatalogManager, db: &str) -> ViewData {
         "SPECIFIC_CATALOG", "SPECIFIC_SCHEMA", "SPECIFIC_NAME", "ORDINAL_POSITION", "PARAMETER_MODE", "IS_RESULT",
         "AS_LOCATOR", "PARAMETER_NAME", "DATA_TYPE", "CHARACTER_MAXIMUM_LENGTH", "CHARACTER_OCTET_LENGTH",
         "NUMERIC_PRECISION", "NUMERIC_PRECISION_RADIX", "NUMERIC_SCALE",
+        "USER_DEFINED_TYPE_CATALOG", "USER_DEFINED_TYPE_SCHEMA", "USER_DEFINED_TYPE_NAME",
     ]);
     let mut rows = Vec::new();
     let mut add = |schema: &str, name: &str, params: &[crate::ParamMeta]| {
         for (i, p) in params.iter().enumerate() {
-            let base = base_type_name(&p.type_name);
-            let (ml, prec, sc) = parse_type_attributes(&p.type_name);
-            let chr = is_character_type(&p.type_name);
+            let plain = p.type_name.trim().replace(['[', ']'], "");
+            let (type_schema, type_name) = plain.rsplit_once('.').map_or((None, plain.as_str()), |(sch, n)| (Some(sch), n));
+            let user_type = catalog.find_user_type(db, type_schema, type_name);
+            // Tipo do usuário: DATA_TYPE é o tipo base, ou `table type`.
+            let declared = user_type.filter(|ty| !ty.is_table_type && !ty.base_type.is_empty()).map_or(p.type_name.as_str(), |ty| ty.base_type.as_str());
+            let base = if user_type.is_some_and(|ty| ty.is_table_type) { "table type".into() } else { base_type_name(declared) };
+            let (ml, prec, sc) = parse_type_attributes(declared);
+            let chr = is_character_type(declared);
             let clen = if !chr { nul() } else if ml == -1 { i32v(-1) } else if matches!(base.as_str(), "nchar" | "nvarchar") { i32v(ml as i32 / 2) } else { i32v(ml as i32) };
             let octet = if !chr { nul() } else if ml == -1 { i32v(-1) } else { i32v(ml as i32) };
             rows.push(vec![
@@ -3359,6 +3402,9 @@ fn info_schema_parameters(catalog: &CatalogManager, db: &str) -> ViewData {
                 if !chr && prec > 0 { SqlValue::I8(prec as i8) } else { nul() },
                 if !chr && prec > 0 { SqlValue::I16(10) } else { nul() },
                 if !chr && prec > 0 { i32v(sc as i32) } else { nul() },
+                user_type.map_or_else(nul, |_| s(db_name.clone())),
+                user_type.map_or_else(nul, |ty| s(ty.schema.clone())),
+                user_type.map_or_else(nul, |ty| s(ty.name.clone())),
             ]);
         }
     };
@@ -3569,6 +3615,7 @@ fn sys_master_files(catalog: &CatalogManager) -> (Vec<String>, Vec<Vec<SqlValue>
         "size",
         "max_size",
         "growth",
+        "data_space_id",
     ]);
     let data_dir = catalog.data_dir().display().to_string();
     let mut rows = Vec::new();
@@ -3585,6 +3632,7 @@ fn sys_master_files(catalog: &CatalogManager) -> (Vec<String>, Vec<Vec<SqlValue>
             SqlValue::I32(1024),
             SqlValue::I32(-1),
             SqlValue::I32(128),
+            SqlValue::I32(1),
         ]);
         rows.push(vec![
             SqlValue::I32(d.database_id),
@@ -3598,9 +3646,46 @@ fn sys_master_files(catalog: &CatalogManager) -> (Vec<String>, Vec<Vec<SqlValue>
             SqlValue::I32(256),
             SqlValue::I32(-1),
             SqlValue::I32(64),
+            SqlValue::I32(0),
         ]);
     }
     (columns, rows)
+}
+
+fn sys_sysfiles(catalog: &CatalogManager, db: &str) -> ViewData {
+    let (names, rows) = sys_database_files(catalog, db);
+    let order = ["file_id", "data_space_id", "size", "max_size", "growth", "state", "name", "physical_name"]
+        .map(|name| names.iter().position(|column| column == name).expect("coluna de sys.database_files"));
+    let rows = rows.into_iter().map(|row| order.iter().map(|&i| row[i].clone()).collect()).collect();
+    (cols(&["fileid", "groupid", "size", "maxsize", "growth", "status", "name", "filename"]), rows)
+}
+
+fn sys_systypes(catalog: &CatalogManager, db: &str) -> ViewData {
+    let (mut names, mut rows) = sys_types(catalog, db);
+    let legacy = [("xtype", "system_type_id"), ("xusertype", "user_type_id"), ("uid", "schema_id"), ("length", "max_length"),
+        ("prec", "precision"), ("tdefault", "default_object_id"), ("domain", "rule_object_id"), ("allownulls", "is_nullable"), ("collation", "collation_name")]
+        .map(|(old, new)| (old, names.iter().position(|column| column == new).expect("coluna de sys.types")));
+    for (old, i) in legacy {
+        names.push(old.into());
+        for row in &mut rows { row.push(row[i].clone()); }
+    }
+    (names, rows)
+}
+
+/// Texto dos módulos em partes de 4000 caracteres, como no SQL Server.
+fn sys_syscomments(catalog: &CatalogManager, db: &str) -> ViewData {
+    let mut rows = Vec::new();
+    for module in sys_sql_modules(catalog, db).1 {
+        let text = match &module[1] { SqlValue::String(text) => Some(text.chars().collect::<Vec<_>>()), _ => None };
+        let parts: Vec<SqlValue> = text.as_ref().map_or_else(|| vec![SqlValue::Null], |text| text.chunks(4000).map(|part| s(part.iter().collect::<String>())).collect());
+        for (i, part) in parts.into_iter().enumerate() {
+            rows.push(vec![
+                module[0].clone(), SqlValue::I16(1), SqlValue::I16(i as i16 + 1), SqlValue::I16(if text.is_some() { 0 } else { 1 }), nul(),
+                SqlValue::I16(if text.is_some() { 2 } else { 6 }), SqlValue::I16(0), SqlValue::Bool(text.is_none()), b0(), part,
+            ]);
+        }
+    }
+    (cols(&["id", "number", "colid", "status", "ctext", "texttype", "language", "encrypted", "compressed", "text"]), rows)
 }
 
 fn sys_database_files(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec<SqlValue>>) {
@@ -3617,6 +3702,7 @@ fn sys_database_files(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<V
         "size",
         "max_size",
         "growth",
+        "data_space_id",
     ]);
     let rows = vec![
         vec![
@@ -3630,6 +3716,7 @@ fn sys_database_files(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<V
             SqlValue::I32(1024),
             SqlValue::I32(-1),
             SqlValue::I32(128),
+            SqlValue::I32(1),
         ],
         vec![
             SqlValue::I32(2),
@@ -3642,6 +3729,7 @@ fn sys_database_files(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<V
             SqlValue::I32(256),
             SqlValue::I32(-1),
             SqlValue::I32(64),
+            SqlValue::I32(0),
         ],
     ];
     (columns, rows)
@@ -4143,17 +4231,27 @@ fn sys_parameters(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec<S
         "is_readonly",
         "is_nullable",
     ]);
+    let attributes = |declared: &str| {
+        let (schema, name) = declared.rsplit_once('.').map_or((None, declared), |(s, n)| (Some(s), n));
+        let alias = catalog.find_user_type(db, schema, name).filter(|t| !t.is_table_type && t.clr.is_none());
+        if alias.is_none() && name.eq_ignore_ascii_case("sysname") && schema.is_none_or(|s| s.eq_ignore_ascii_case("sys")) {
+            return (231, 256, 256, 0, 0);
+        }
+        let base = alias.map_or(declared, |t| t.base_type.as_str());
+        let tid = system_type_id_for_name(base) as i32;
+        let (ml, prec, sc) = parse_type_attributes(base);
+        (tid, alias.map_or(tid, |t| t.object_id), ml, prec, sc)
+    };
     let mut rows = Vec::new();
     for p in catalog.list_procedures_in_db(db, None) {
         for (idx, param) in p.params.iter().enumerate() {
-            let tid = system_type_id_for_name(&param.type_name) as i32;
-            let (ml, prec, sc) = parse_type_attributes(&param.type_name);
+            let (tid, utid, ml, prec, sc) = attributes(&param.type_name);
             rows.push(vec![
                 SqlValue::I32(p.object_id),
                 s(param.name.clone()),
                 SqlValue::I32((idx + 1) as i32),
                 SqlValue::I8(tid as i8),
-                SqlValue::I32(tid),
+                SqlValue::I32(utid),
                 SqlValue::I16(ml),
                 SqlValue::I8(prec as i8),
                 SqlValue::I8(sc as i8),
@@ -4168,24 +4266,21 @@ fn sys_parameters(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec<Vec<S
         }
     }
     // CAT: funções também têm parâmetros (SMO UserDefinedFunction.Parameters).
-    // ponytail: sem a linha parameter_id=0 do retorno de função escalar.
     for f in catalog.list_functions_in_db(db, None) {
-        if f.external.is_some() && f.kind == crate::FunctionKind::Scalar {
-            let tid = system_type_id_for_name(&f.return_type) as i32;
-            let (ml, prec, sc) = parse_type_attributes(&f.return_type);
-            rows.push(vec![SqlValue::I32(f.object_id), s(""), SqlValue::I32(0), SqlValue::I8(tid as i8), SqlValue::I32(tid),
+        if f.kind == crate::FunctionKind::Scalar {
+            let (tid, utid, ml, prec, sc) = attributes(&f.return_type);
+            rows.push(vec![SqlValue::I32(f.object_id), s(""), SqlValue::I32(0), SqlValue::I8(tid as i8), SqlValue::I32(utid),
                 SqlValue::I16(ml), SqlValue::I8(prec as i8), SqlValue::I8(sc as i8), SqlValue::Bool(true), SqlValue::Bool(false),
                 SqlValue::Bool(false), SqlValue::Bool(false), SqlValue::Null, SqlValue::Bool(false), SqlValue::Bool(true)]);
         }
         for (idx, param) in f.params.iter().enumerate() {
-            let tid = system_type_id_for_name(&param.type_name) as i32;
-            let (ml, prec, sc) = parse_type_attributes(&param.type_name);
+            let (tid, utid, ml, prec, sc) = attributes(&param.type_name);
             rows.push(vec![
                 SqlValue::I32(f.object_id),
                 s(param.name.clone()),
                 SqlValue::I32((idx + 1) as i32),
                 SqlValue::I8(tid as i8),
-                SqlValue::I32(tid),
+                SqlValue::I32(utid),
                 SqlValue::I16(ml),
                 SqlValue::I8(prec as i8),
                 SqlValue::I8(sc as i8),
@@ -4222,7 +4317,7 @@ fn sys_identity_columns(catalog: &CatalogManager, db: &str) -> (Vec<String>, Vec
                     SqlValue::I32((idx + 1) as i32),
                     SqlValue::I64(c.identity_seed),
                     SqlValue::I64(c.identity_increment),
-                    SqlValue::I64(c.identity_current),
+                    if c.identity_has_generated { SqlValue::I64(c.identity_current) } else { SqlValue::Null },
                     SqlValue::Bool(false),
                 ]);
             }
@@ -4468,19 +4563,30 @@ fn sys_partitions(catalog: &CatalogManager, db: &str, count: &dyn Fn(&str) -> i6
             .storage_key_for(db, &t.schema, &t.name)
             .unwrap_or_else(|| t.storage_key.clone());
         let row_cnt = count(&skey);
-        rows.push(vec![
-            SqlValue::I64(t.object_id as i64),
-            SqlValue::I32(t.object_id),
-            SqlValue::I32(0),
-            SqlValue::I32(1),
-            SqlValue::I64(t.object_id as i64),
-            SqlValue::I64(row_cnt),
-            SqlValue::I16(0),
-            SqlValue::I8(0),
-            s("NONE"),
-            SqlValue::Bool(false),
-            s("OFF"),
-        ]);
+        let heap = (!t.indexes.iter().any(|i| i.is_clustered)).then_some((0, row_cnt));
+        let indexes = t.indexes.iter().filter(|i| !i.is_disabled || i.is_clustered).map(|i| {
+            let n = if i.filter_expr.is_some() {
+                t.storage_index(i).and_then(|m| catalog.storage_ref().get_index(&m.name)).map_or(0, |index| index.len() as i64)
+            } else { row_cnt };
+            (i.index_id, n)
+        });
+        for (index_id, n) in heap.into_iter().chain(indexes) {
+            // As linhas da tabela ficam no id dela, o `container_id` de `sys.allocation_units`.
+            let partition_id = i64::from(t.object_id) | if index_id > 1 { i64::from(index_id) << 32 } else { 0 };
+            rows.push(vec![
+                SqlValue::I64(partition_id),
+                SqlValue::I32(t.object_id),
+                SqlValue::I32(index_id),
+                SqlValue::I32(1),
+                SqlValue::I64(partition_id),
+                SqlValue::I64(n),
+                SqlValue::I16(0),
+                SqlValue::I8(0),
+                s("NONE"),
+                SqlValue::Bool(false),
+                s("OFF"),
+            ]);
+        }
     }
     (columns, rows)
 }
@@ -4921,8 +5027,11 @@ mod driver_compat_tests {
         })
         .unwrap();
         let (_, rows) = query_system_view(&cat, "master", "sys", "parameters").unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0][1], SqlValue::String("@x".into()));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(&rows[0][1..3], [SqlValue::String(String::new()), SqlValue::I32(0)]);
+        assert_eq!(rows[0][8], SqlValue::Bool(true));
+        assert_eq!(&rows[1][1..3], [SqlValue::String("@x".into()), SqlValue::I32(1)]);
+        assert_eq!(rows[1][8], SqlValue::Bool(false));
         let (_, ip) = query_system_view(&cat, "master", "INFORMATION_SCHEMA", "PARAMETERS").unwrap();
         assert_eq!(ip.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);

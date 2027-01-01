@@ -904,10 +904,11 @@ fn gatilho_le_inserted_e_excecao_desfaz_o_comando() {
     assert_eq!(b.ver("SELECT COUNT(*) FROM dbo.registro"), "3");
 }
 
-/// Auxiliares vivos deste processo de teste.
+/// Auxiliares vivos do banco `dir`: a linha de comando traz a pasta de dados, e outros testes podem rodar ao mesmo tempo.
 #[cfg(windows)]
-fn auxiliares() -> Vec<u32> {
-    let filtro = format!("Get-CimInstance Win32_Process -Filter \"ParentProcessId={} AND Name='dotnet.exe'\" | ForEach-Object ProcessId", std::process::id());
+fn auxiliares(dir: &Path) -> Vec<u32> {
+    let filtro = format!("Get-CimInstance Win32_Process -Filter \"ParentProcessId={} AND Name='dotnet.exe'\" | Where-Object {{ $_.CommandLine -like '*{}*' }} | ForEach-Object ProcessId",
+        std::process::id(), dir.file_name().unwrap().to_str().unwrap());
     let saida = Command::new("powershell").args(["-NoProfile", "-Command", &filtro]).output().unwrap();
     assert!(saida.status.success(), "{saida:?}");
     String::from_utf8_lossy(&saida.stdout).split_whitespace().map(|pid| pid.parse().unwrap()).collect()
@@ -932,11 +933,11 @@ fn laco_sem_fim_estoura_o_prazo_e_mata_o_processo() {
         panic!("o auxiliar não partiu em 2 s");
     };
     assert_eq!(dobro(&mut b), "42");
-    let antes = auxiliares();
+    let antes = auxiliares(&b.dir);
     let inicio = Instant::now();
     let erro = b.engine.execute_in_session_strict(&mut b.sessao, "SELECT dbo.Girar(1)").unwrap_err();
     let durou = inicio.elapsed();
-    let depois = auxiliares();
+    let depois = auxiliares(&b.dir);
     println!("LACO: {durou:?}, auxiliares {antes:?} -> {depois:?}, {erro:?}");
     assert!(matches!(erro, CasError::Sql { number: 6522, .. }), "{erro:?}");
     assert!(durou.as_secs() < 5, "{durou:?}");
@@ -1033,7 +1034,7 @@ fn kill_encerra_o_laco_sem_fim_e_o_auxiliar() {
     let mut b = Banco::novo();
     b.ver("CREATE FUNCTION dbo.Girar(@n int) RETURNS int AS EXTERNAL NAME Exemplo.[Limites].Girar");
     assert_eq!(b.ver("SELECT dbo.Dobro(21)"), "42");
-    let antes = auxiliares();
+    let antes = auxiliares(&b.dir);
     let spid = b.sessao.session_id;
     let (engine, sessao) = (&b.engine, &mut b.sessao);
     let (erro, durou) = std::thread::scope(|escopo| {
@@ -1047,7 +1048,7 @@ fn kill_encerra_o_laco_sem_fim_e_o_auxiliar() {
         let fim = Instant::now();
         (erro, fim.saturating_duration_since(quem.join().unwrap()))
     });
-    let depois = auxiliares();
+    let depois = auxiliares(&b.dir);
     println!("KILL: {durou:?}, auxiliares {antes:?} -> {depois:?}, {erro:?}");
     assert!(matches!(erro, CasError::Sql { number: 596, .. }), "{erro:?}");
     assert!(durou.as_secs() < 5, "{durou:?}");

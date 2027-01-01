@@ -2190,7 +2190,8 @@ fn identity_reseed_explicito_alter_e_backup_preservam_o_contador() {
     b.run(&mut s, "EXEC sp_rename 't.id', 'codigo', 'COLUMN'");
     let caido = Banco::abrir(b.copia(), 256);
     caido.run(&mut caido.engine.new_session(), "INSERT t(v) VALUES(10)");
-    assert_eq!(caido.ver("SELECT MAX(codigo) FROM t"), "1020");
+    // O 20 cabe na reserva do RESEED (10 a 1009): a queda pula o resto dela.
+    assert_eq!(caido.ver("SELECT MAX(codigo) FROM t"), "1010");
 
     let backup = b.dir.join("identity.bak").to_string_lossy().replace('\'', "''");
     b.run(&mut s, &format!("BACKUP DATABASE master TO DISK='{backup}' WITH INIT"));

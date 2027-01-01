@@ -13,7 +13,7 @@ binários já compilados.
 
 ```powershell
 .\install\packaging\build-windows.ps1
-.\install\packaging\build-windows.ps1 -Version 0.2.7 -SkipBuild
+.\install\packaging\build-windows.ps1 -Version 0.2.8 -SkipBuild
 ```
 
 | Artefato | Conteúdo |
@@ -145,7 +145,7 @@ casSQL-setup.exe /EXTRACT=C:\x   apenas extrai
 
 ```bash
 install/packaging/build-linux.sh
-install/packaging/build-linux.sh --version 0.2.7 --arch amd64 --skip-build
+install/packaging/build-linux.sh --version 0.2.8 --arch amd64 --skip-build
 ```
 
 | Artefato | Requer |
@@ -242,10 +242,10 @@ Para assinar os artefatos macOS no CI, defina o secret `CASSQL_CODESIGN_ID`.
 ## Verificação
 
 ```bash
-sha256sum -c dist/cassql_0.2.7_amd64.deb.sha256   # Linux / macOS (shasum -a 256 -c)
+sha256sum -c dist/cassql_0.2.8_amd64.deb.sha256   # Linux / macOS (shasum -a 256 -c)
 ```
 
 ```powershell
-(Get-FileHash dist\casSQL-0.2.7-x86_64-setup.exe -Algorithm SHA256).Hash
-Get-Content dist\casSQL-0.2.7-x86_64-setup.exe.sha256
+(Get-FileHash dist\casSQL-0.2.8-x86_64-setup.exe -Algorithm SHA256).Hash
+Get-Content dist\casSQL-0.2.8-x86_64-setup.exe.sha256
 ```

@@ -2020,6 +2020,7 @@ impl Backend {
                 let mut reader = SessionState {
                     session_id: session.session_id, login_name: session.login_name.clone(), cluster_principal_id: Some(principal_id),
                     read_intent: session.read_intent, auth_scheme: session.auth_scheme.clone(), host_name: session.host_name.clone(), app_name: session.app_name.clone(),
+                    server_version: session.server_version,
                     current_db: session.current_db.clone(), current_txn: session.current_txn, trancount: session.trancount,
                     isolation_level: session.isolation_level, nocount: session.nocount, xact_abort: session.xact_abort,
                     implicit_transactions: session.implicit_transactions, date_format: session.date_format.clone(), date_first: session.date_first,
@@ -3732,7 +3733,7 @@ fn conversion_table_issues(catalog: &cassql_catalog::CatalogManager, database: &
         let bad_default = column.default_expr.is_some() && default.is_none();
         constraints.extend(default.map(ColumnConstraint::Default));
         let definition = ColumnDef { name: column.name.clone(), data_type, computed: None, constraints, generated: None };
-        if column.user_type.is_some() || column.clr_type.is_some() || column.computed_expr.is_some() || bad_default
+        if column.has_user_type() || column.computed_expr.is_some() || bad_default
             || !cluster_resources::column_v3(&definition)
         {
             let reason = if foreign_collation { "COLLATE diferente do padrão do banco" } else { "definição fora do subconjunto Raft" };
@@ -5293,6 +5294,16 @@ mod tests {
         catalog.storage().insert_row(&key, row.clone()).unwrap();
         catalog.storage().insert_row(&key, row).unwrap();
         drop(catalog);
+        {
+            let mut catalog = engine.catalog.lock().unwrap();
+            let mut nomes = catalog.create_table_in_db("master", "dbo", "nomes", vec![cassql_catalog::ColumnMeta::new("n", "nvarchar(128)", true, false)]).unwrap();
+            for (tipo, aceito) in [("sys.sysname", true), ("apelido", false)] {
+                nomes.columns[0].user_type = Some(tipo.into());
+                let mut found = Vec::new();
+                conversion_table_issues(&catalog, catalog.get_database("master").unwrap(), &nomes, "nomes", &mut found);
+                assert_eq!(found.is_empty(), aceito, "{tipo}: {found:?}");
+            }
+        }
         let mut issues = Vec::new();
         conversion_issues(&engine, &BTreeMap::new(), &mut issues).unwrap();
         assert!(issues.iter().any(|issue| issue.contains("master.dbo.grandes: 2 linha(s) serializada(s) acima de 1 MiB")));

@@ -4,7 +4,12 @@ mod codepage;
 pub mod engine;
 pub mod history;
 pub mod mdf_reader;
+mod mdf_state;
 pub mod mdf_types;
+mod ms_log;
+pub mod ms_schema;
+mod ms_xpress;
+mod ms_rowcomp;
 pub mod msbak;
 pub mod mtf;
 pub mod sql_page;
@@ -34,7 +39,7 @@ pub use sql_page::{
     SqlVarColumn, SQL_PAGE_HEADER_SIZE, SQL_PAGE_SIZE,
 };
 
-use cassql_core::CasResult;
+use cassql_core::{CasError, CasResult};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -73,7 +78,7 @@ pub fn inspect_backup(path: &Path) -> CasResult<BackupInfo> {
     let sig = String::from_utf8_lossy(&head[..4.min(n)]).to_string();
 
     // Backups written by Microsoft SQL Server have their own container reader.
-    let ms = msbak::MsBackup::open(path);
+    let ms = msbak::MsBackup::open_metadata(path);
     if let Ok(Some(ms)) = &ms {
         let sets: Vec<String> = ms.sets.iter().map(|s| format!("{} '{}'", s.kind, s.db_name)).collect();
         return Ok(BackupInfo {
@@ -97,13 +102,17 @@ pub fn inspect_backup(path: &Path) -> CasResult<BackupInfo> {
             sql_server_version: ms.sets.first().map(|s| {
                 format!("{}.{} (internal version {}, compat {})", s.software_major, s.software_minor, s.db_version, s.compat_level)
             }),
-            is_compressed: false,
+            is_compressed: ms.is_compressed(),
             is_encrypted: false,
             source_format: Some(BackupSourceFormat::MicrosoftSqlServerMtf),
         });
     }
 
-    match parse_mtf_container(&mut f) {
+    let container = match ms {
+        Err(err @ CasError::NotImplemented(_)) => Err(err),
+        _ => parse_mtf_container(&mut f).map_err(|err| ms.err().unwrap_or(err)),
+    };
+    match container {
         Ok(container) => {
             let mut stream_set = BTreeSet::new();
             let mut is_compressed = false;
@@ -177,8 +186,6 @@ pub fn inspect_backup(path: &Path) -> CasResult<BackupInfo> {
             })
         }
         Err(err) => {
-            // a Microsoft backup this build cannot read (compressed, damaged) explains itself better
-            let err = ms.err().unwrap_or(err);
             let is_mtf_like = n >= 4 && (&head[..4] == b"TAPE" || &head[..4] == b"MSSQ");
             Ok(BackupInfo {
                 path: path.display().to_string(),

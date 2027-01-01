@@ -1124,6 +1124,8 @@ pub struct SessionState {
     pub login_name: String,
     pub host_name: String,
     pub app_name: String,
+    /// Versão do servidor informada a este cliente: a mesma no LOGINACK e em toda consulta da conexão.
+    pub server_version: &'static cassql_core::version::ServerVersion,
     pub isolation_level: IsolationLevel,
     /// UPDATE e DELETE procurando as linhas em disputa, que precisam esperar: veem o pendente também no cluster.
     pub sees_pending: bool,
@@ -1229,6 +1231,7 @@ impl SessionState {
             login_name: "sa".to_string(),
             host_name: "localhost".to_string(),
             app_name: "casSQL".to_string(),
+            server_version: &cassql_core::version::SQL_SERVER_2025,
             isolation_level: IsolationLevel::ReadCommitted,
             sees_pending: false,
             current_txn: None,
@@ -1670,6 +1673,9 @@ impl Engine {
         if let Err(error) = ledger::clean_snapshots(&engine.data_dir) {
             tracing::warn!(%error, "Falha ao listar a pasta de dados na limpeza Ledger");
         }
+        if let Err(error) = attach::discard_unfinished_imports(&engine) {
+            tracing::error!(%error, "Falha ao remover um banco importado pela metade; a proxima abertura tenta de novo");
+        }
         Ok(engine)
     }
 
@@ -1949,6 +1955,7 @@ impl Engine {
         reset.login_name = std::mem::take(&mut session.login_name);
         reset.host_name = std::mem::take(&mut session.host_name);
         reset.app_name = std::mem::take(&mut session.app_name);
+        reset.server_version = session.server_version;
         reset.auth_scheme = std::mem::take(&mut session.auth_scheme);
         reset.auth_disabled = session.auth_disabled;
         reset.cluster_principal_id = session.cluster_principal_id;
@@ -3457,6 +3464,7 @@ fn exec_statement(
                 cat.drop_database(name)?;
                 if let Some(id) = dropped_id {
                     clr::invalidate(engine, id);
+                    cassql_backup::msbak::PendingBase::forget(&engine.data_dir, id);
                     ledger::after_drop(engine, id);
                     engine.query_store.after_drop(id);
                 }
@@ -5256,7 +5264,7 @@ fn exec_insert_rows(
 
         let mut inserted = Vec::with_capacity(source_rows.len());
         for src_row in &source_rows {
-            ensure_not_killed(engine, sess)?;
+            ensure_not_interrupted(engine, sess)?;
             let mut built = build_row_for_insert(engine, sess, meta, columns, src_row, false, preconverted)?;
             lock_row_keys(engine, sess, tid, &keys, None, Some(&built))?;
             validate_row_constraints(engine, sess, meta, &built, None)?;
@@ -5433,6 +5441,13 @@ fn build_row_for_insert(
         if col.computed_expr.is_some() || meta.ledger_generated(&col.name).is_some() || meta.ledger_column_dropped(&col.name) {
             continue;
         }
+        if fills_rowversion(col) {
+            if matches!(&mapped[idx], Some(Some(v)) if !v.is_null()) {
+                return Err(CasError::Sql { number: 273, message: "Cannot insert an explicit value into a timestamp column. Use INSERT with a column list to exclude the timestamp column, or insert a DEFAULT into the timestamp column.".into() });
+            }
+            row[idx] = next_rowversion();
+            continue;
+        }
         let target_ty = parse_sql_type_str(&col.type_name);
         let raw_val = match &mapped[idx] {
             Some(Some(v)) => {
@@ -5457,7 +5472,7 @@ fn build_row_for_insert(
                                     };
                                     match reset {
                                         Some(state) => *state = (n, true),
-                                        None => cat.reseed_identity(&meta.database, &meta.schema, &meta.name, n)?,
+                                        None => cat.raise_identity(&meta.database, &meta.schema, &meta.name, n)?,
                                     }
                                 }
                             }
@@ -5535,6 +5550,26 @@ fn build_row_for_insert(
 
     let _ = empty_ctes;
     Ok(row)
+}
+
+/// Coluna `rowversion` que o motor preenche. No cluster continua como era: o valor sairia diferente em cada nó.
+fn fills_rowversion(col: &ColumnMeta) -> bool {
+    let ty = col.type_name.trim();
+    (ty.eq_ignore_ascii_case("rowversion") || ty.eq_ignore_ascii_case("timestamp")) && !cassql_core::det::is_active()
+}
+
+/// Valor de `rowversion` maior que todos os anteriores: o relógio em microssegundos, e nunca o mesmo duas vezes.
+/// ponytail: não grava contador; se o relógio do servidor for atrasado entre duas aberturas, os valores novos podem ser
+/// menores que os antigos. Guardar o último por banco, como o SQL Server, se isso ou o `@@DBTS` fizer falta.
+fn next_rowversion() -> SqlValue {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = Utc::now().timestamp_micros().max(1) as u64;
+    let last = LAST.try_update(Ordering::Relaxed, Ordering::Relaxed, |last| Some(now.max(last + 1))).unwrap_or_default();
+    SqlValue::Bytes(now.max(last + 1).to_be_bytes().to_vec())
+}
+
+fn stamp_rowversion(meta: &TableMeta, row: &mut [SqlValue]) {
+    for (value, _) in row.iter_mut().zip(&meta.columns).filter(|(_, col)| fills_rowversion(col)) { *value = next_rowversion(); }
 }
 
 fn column_convert(col: &ColumnMeta, val: &SqlValue, ty: &SqlType) -> CasResult<SqlValue> {
@@ -5815,6 +5850,16 @@ fn validate_row_constraints(
     Ok(())
 }
 
+/// O CHECK já lido sobre uma linha: 547 quando dá falso; NULL passa.
+fn check_row_expr(engine: &Engine, session: &mut SessionState, meta: &TableMeta, constraint: &ConstraintMeta, expr: &Expr, row: &RowContext<'_>) -> CasResult<()> {
+    if sec::in_table_db(session, meta, |s| eval_predicate(engine, s, expr, row, &CteMap::new(), None))? == SqlBool::False {
+        return alter_error(547, format!(
+            "The statement conflicted with the CHECK constraint \"{}\". The conflict occurred in table \"{}.{}\".",
+            constraint.name, meta.schema, meta.name));
+    }
+    Ok(())
+}
+
 fn check_row_constraint(
     engine: &Engine, session: &mut SessionState, meta: &TableMeta, row: &[SqlValue],
     constraint: &ConstraintMeta, confirmed_parent: Option<&HashSet<Vec<u8>>>,
@@ -5828,12 +5873,7 @@ fn check_row_constraint(
                     }).collect(),
                     values: row.to_vec(), outer: None,
                 };
-                let res = sec::in_table_db(session, meta, |s| eval_predicate(engine, s, &expr, &rctx, &CteMap::new(), None))?;
-                if res == SqlBool::False {
-                    return alter_error(547, format!(
-                        "The statement conflicted with the CHECK constraint \"{}\". The conflict occurred in table \"{}.{}\".",
-                        constraint.name, meta.schema, meta.name));
-                }
+                check_row_expr(engine, session, meta, constraint, &expr, &rctx)?;
             }
         }
         ConstraintKind::ForeignKey { columns, ref_schema, ref_table, ref_columns, .. } => {
@@ -5843,31 +5883,35 @@ fn check_row_constraint(
             if values.iter().any(SqlValue::is_null) {
                 return Ok(());
             }
-            let catalog_parent;
-            let parent = if ref_schema.eq_ignore_ascii_case(&meta.schema) && ref_table.eq_ignore_ascii_case(&meta.name) {
-                meta
-            } else {
-                catalog_parent = engine.catalog.lock().unwrap().get_table_in_db(&meta.database, ref_schema, ref_table)
-                    .filter(|table| !table.internal && table.queue.is_none())
-                    .cloned().ok_or_else(|| CasError::Sql { number: 547, message: format!(
-                        "FOREIGN KEY '{}' references missing table '{}.{}'.", constraint.name, ref_schema, ref_table) })?;
-                &catalog_parent
+            // PERF: só a chave do pai sai do catálogo; copiar a definição dele a cada linha dominava a conferência da FK.
+            let (parent_key, indexes) = {
+                let cat;
+                let parent = if ref_schema.eq_ignore_ascii_case(&meta.schema) && ref_table.eq_ignore_ascii_case(&meta.name) {
+                    meta
+                } else {
+                    cat = engine.catalog.lock().unwrap();
+                    cat.get_table_in_db(&meta.database, ref_schema, ref_table)
+                        .filter(|table| !table.internal && table.queue.is_none())
+                        .ok_or_else(|| CasError::Sql { number: 547, message: format!(
+                            "FOREIGN KEY '{}' references missing table '{}.{}'.", constraint.name, ref_schema, ref_table) })?
+                };
+                check_udt_fk(&meta.name, &meta.columns, columns, &parent.name, &parent.columns, ref_columns)?;
+                let indexes: Vec<_> = if ref_columns.is_empty() {
+                    parent.columns.iter().enumerate().filter_map(|(i, c)| c.is_pk.then_some(i)).collect()
+                } else { positions(parent, ref_columns) };
+                (parent.storage_key.clone(), indexes)
             };
-            check_udt_fk(&meta.name, &meta.columns, columns, &parent.name, &parent.columns, ref_columns)?;
-            if cassql_core::det::is_raft_sql_v3() && parent.storage_key != meta.storage_key {
+            if cassql_core::det::is_raft_sql_v3() && parent_key != meta.storage_key {
                 if let Some(tid) = session.current_txn {
-                    lock_wait(engine, session, tid, LockResource::Table(parent.storage_key.clone()), LockMode::Shared)?;
+                    lock_wait(engine, session, tid, LockResource::Table(parent_key.clone()), LockMode::Shared)?;
                 }
             }
-            let indexes: Vec<_> = if ref_columns.is_empty() {
-                parent.columns.iter().enumerate().filter_map(|(i, c)| c.is_pk.then_some(i)).collect()
-            } else { positions(parent, ref_columns) };
             let n = indexes.len().min(values.len());
             let (indexes, values) = (&indexes[..n], &values[..n]);
             let found = if let Some(keys) = confirmed_parent {
                 keys.contains(&sql_value_group_key(values, session.collation))
             } else {
-                perf_key_exists(engine, &parent.storage_key, indexes, session.collation, values, false, None)?
+                perf_key_exists(engine, &parent_key, indexes, session.collation, values, false, None)?
             };
             if !found {
                 return alter_error(547, format!(
@@ -6443,12 +6487,14 @@ fn exec_update(
         // Subconsulta que não depende da linha é calculada uma vez só, mesmo lendo a variável do `SET @v`.
         let subqueries = eval::SubqScope::enter();
         for (rid, old_bytes, old_vals, rctx) in matches {
+            ensure_not_interrupted(engine, sess)?;
             let prepared = converted.as_mut().and_then(|(index, values)| values.next().map(|value| (*index, value)));
             let new_vals = apply_update_assignments_inner(engine, sess, &meta, &old_vals, &rctx, assignments, &cte_map, prepared)?;
             writes.push((rid, old_bytes, old_vals, new_vals));
         }
         drop(subqueries);
         for (rid, old_bytes, old_vals, mut new_vals) in writes {
+            ensure_not_interrupted(engine, sess)?;
             lock_row_keys(engine, sess, tid, &keys, Some(&old_vals), Some(&new_vals))?;
             validate_row_constraints(engine, sess, &meta, &new_vals, Some((rid, &old_vals)))?;
             update_indexed_row(engine, tid, &meta.storage_key, rid, &old_bytes, &old_vals, &mut new_vals)?;
@@ -6559,6 +6605,9 @@ fn apply_update_assignments_inner(engine: &Engine, session: &mut SessionState, m
                 message: format!("Invalid column name '{}'.", col_name),
             })?;
         ledger::writable_column(meta, col_name)?;
+        if fills_rowversion(&meta.columns[idx]) {
+            return Err(CasError::Sql { number: 272, message: "Cannot update a timestamp column.".into() });
+        }
         if let Some((index, value)) = prepared.take() {
             if index != idx { return Err(clr::udt_value_unavailable()); }
             new_vals[index] = value;
@@ -6586,6 +6635,7 @@ fn apply_update_assignments_inner(engine: &Engine, session: &mut SessionState, m
             column_convert(&meta.columns[idx], &computed, &target_ty)?
         };
     }
+    stamp_rowversion(meta, &mut new_vals);
 
     // Recompute any computed columns
     let bindings: Vec<ColumnBinding> = meta
@@ -6744,7 +6794,7 @@ fn exec_delete(
 
         let mut del_out = Vec::with_capacity(matches.len());
         for (rid, old_bytes, old_vals, _) in matches {
-            ensure_not_killed(engine, sess)?;
+            ensure_not_interrupted(engine, sess)?;
             lock_row_keys(engine, sess, tid, &keys, Some(&old_vals), None)?;
             let (v_before, v_after) = {
                 let mut cat = engine.catalog.lock().unwrap();
@@ -7001,6 +7051,7 @@ fn apply_referential_actions(
                         };
                         others[ci] = SqlValue::Null;
                     }
+                    stamp_rowversion(child, &mut vals);
                     lock_row_keys(engine, session, tid, &keys, Some(&old), Some(&vals))?;
                     validate_row_constraints(engine, session, child, &vals, Some((rid, &others)))?;
                     update_indexed_row(engine, tid, &child.storage_key, rid, &raw, &old, &mut vals)?;
@@ -8111,7 +8162,7 @@ fn exec_truncate(
             cat.storage_ref().scan_rows_with_ids(&meta.storage_key)?
         };
         for (rid, old_bytes) in rows {
-            ensure_not_killed(engine, sess)?;
+            ensure_not_interrupted(engine, sess)?;
             let old_vals: Vec<SqlValue> = serde_json::from_slice(&old_bytes).unwrap_or_default();
             delete_indexed_row(engine, tid, &meta.storage_key, rid, old_bytes, &old_vals)?;
         }
@@ -11047,6 +11098,8 @@ fn apply_alter_steps(
                     c.identity_has_generated = true;
                 }
                 SqlValue::I64(id)
+            } else if fills_rowversion(col) {
+                next_rowversion()
             } else {
                 // Sem WITH VALUES, a coluna anulável começa em NULL mesmo com DEFAULT, como no SQL Server.
                 match col.default_expr.as_deref().filter(|_| !col.nullable || matches!(step, AlterStep::Add(_, true))) {
@@ -11503,6 +11556,11 @@ fn exec_drop_index(
     Ok(())
 }
 
+/// The lexer counts characters; a slice needs bytes.
+fn byte_offset(sql: &str, chars: usize) -> usize {
+    sql.char_indices().nth(chars).map_or(sql.len(), |(i, _)| i)
+}
+
 fn extract_body_after_as(raw_sql: Option<&str>) -> String {
     let Some(sql) = raw_sql else {
         return String::new();
@@ -11521,10 +11579,7 @@ fn extract_body_after_as(raw_sql: Option<&str>) -> String {
             Token::LParen => paren_depth += 1,
             Token::RParen => paren_depth = (paren_depth - 1).max(0),
             Token::As if paren_depth == 0 && !exec_as => {
-                let pos = st.span.offset + st.span.len;
-                if pos <= sql.len() {
-                    return sql[pos..].trim().to_string();
-                }
+                return sql[byte_offset(sql, st.span.offset + st.span.len)..].trim().to_string();
             }
             _ => {}
         }
@@ -12338,6 +12393,7 @@ fn exec_backup(
     // BACKUP LOG ... WITH NORECOVERY (tail-log backup): the database is left RESTORING.
     if kind == BackupKind::Log && options.iter().any(|o| matches!(o, BackupOption::NoRecovery)) {
         let mut cat = engine.catalog.lock().unwrap();
+        if let Some(id) = cat.get_database(&canon).map(|db| db.database_id) { forget_ms_base(engine, id)?; }
         cat.alter_database_state(&canon, DatabaseState::Restoring)?;
     }
     let kind_txt = if kind == BackupKind::Log { "LOG" } else { "DATABASE" };
@@ -12417,6 +12473,116 @@ fn restore_broker_option(options: &[RestoreOption]) -> CasResult<Option<cassql_c
     Ok(mode)
 }
 
+fn restore_allows_errors(options: &[RestoreOption]) -> bool {
+    options.iter().any(|o| matches!(o, RestoreOption::Custom(k, _) if k.eq_ignore_ascii_case("CONTINUE_AFTER_ERROR")))
+}
+
+/// Banco em RESTORING à espera do diferencial de um backup da Microsoft: o id dele e o backup completo.
+pub(crate) fn ms_pending(engine: &Engine, name: &str) -> CasResult<Option<(i32, cassql_backup::msbak::PendingBase)>> {
+    let id = engine.catalog.lock().unwrap().get_database(name).filter(|db| db.state == DatabaseState::Restoring).map(|db| db.database_id);
+    let Some(id) = id else { return Ok(None) };
+    Ok(cassql_backup::msbak::PendingBase::load(&engine.data_dir, id)?.map(|base| (id, base)))
+}
+
+/// O RESTORE nativo mantém o id do banco: uma referência que sobrasse valeria para os dados novos.
+fn forget_ms_base(engine: &Engine, id: i32) -> CasResult<()> {
+    use cassql_backup::msbak::PendingBase;
+    PendingBase::forget(&engine.data_dir, id);
+    if matches!(PendingBase::load(&engine.data_dir, id), Ok(None)) { return Ok(()); }
+    Err(CasError::Storage(format!("Não foi possível apagar ms_restore_{id}.json, de um RESTORE anterior. Apague o arquivo antes de continuar.")))
+}
+
+/// RESTORE de backup da Microsoft: o completo, ou o completo WITH NORECOVERY e depois o diferencial WITH RECOVERY.
+fn exec_restore_ms(
+    engine: &Engine, session: &SessionState, ms: cassql_backup::msbak::MsBackup, sources: &[PathBuf],
+    mut opts: RestoreOptions, allow_fuzzy: bool, out: &mut ExecResult,
+) -> CasResult<()> {
+    use cassql_backup::msbak::PendingBase;
+    let set = ms.set(opts.file_number)?;
+    let no = |why: &str| Err(CasError::NotImplemented(format!("cannot restore the Microsoft SQL Server backup: {why}")));
+    if opts.is_log_restore || set.kind == 'L' {
+        return no("RESTORE LOG and transaction log backups are not supported; only a full backup, or a full one WITH NORECOVERY followed by its differential");
+    }
+    if matches!(opts.recovery_mode, RecoveryMode::Standby(_)) {
+        return no("WITH STANDBY is not supported");
+    }
+    if opts.stop_at.is_some() || opts.stop_mark.is_some() {
+        return no("STOPAT, STOPATMARK and STOPBEFOREMARK are not supported");
+    }
+    let wait = opts.recovery_mode == RecoveryMode::NoRecovery;
+    let name = opts.target_db_name.clone().unwrap_or_else(|| set.db_name.clone());
+    let pending = ms_pending(engine, &name)?;
+    let ms = match set.kind {
+        'I' if wait => return no("a differential backup WITH NORECOVERY would wait for a log backup, which is not supported; use WITH RECOVERY"),
+        'I' => {
+            let Some((_, base)) = &pending else {
+                return Err(if engine.catalog.lock().unwrap().database_exists(&name) {
+                    CasError::Sql { number: 3117, message: "The log or differential backup cannot be restored because no files are ready to rollforward.".into() }
+                } else {
+                    CasError::Sql { number: 3118, message: format!("The database \"{name}\" does not exist. RESTORE can only create a database when restoring either a full backup or a file backup of the primary file.") }
+                });
+            };
+            opts.replace = true;
+            ms.over_base(opts.file_number, &base.open(&engine.data_dir)?, base.file_number, &engine.data_dir)?
+        }
+        'D' if wait => {
+            let (name, existing) = attach::restore_ms_target(engine, &ms, &opts)?;
+            ms.verify(opts.file_number, opts.require_checksum)?;
+            let base = PendingBase::new(sources, &ms, opts.file_number)?;
+            let mut cat = engine.catalog.lock().unwrap();
+            let mut mark = None;
+            let id = match &existing {
+                Some(db) => {
+                    if database_feature_ddl_in_progress(engine, &name) || has_open_ddl(engine, &name)
+                        || ledger::has_open_changes(&cat, &engine.txn.lock().unwrap(), &name) {
+                        return Err(CasError::Sql { number: 3101, message: format!("Exclusive access could not be obtained because the database '{name}' is in use.") });
+                    }
+                    settle_aborts(engine, &mut cat)?;
+                    db.database_id
+                }
+                None => {
+                    sec::check_new_name(engine, &cat, &name)?;
+                    let id = cat.create_database(&name)?.database_id;
+                    mark = Some(attach::open_mark(engine, id).inspect_err(|_| { let _ = cat.drop_database(&name); })?);
+                    id
+                }
+            };
+            // O banco existente guarda os dados dele, sem acesso, até o novo ficar completo. A referência é gravada antes do estado:
+            // um banco em RESTORING sem ela não sai mais daí, e a abertura apaga a que sobrar de um banco aberto.
+            let held = if existing.is_none() { claim_database_name(engine, session, &name) } else { Ok(()) }
+                .and_then(|()| base.save(&engine.data_dir, id))
+                .and_then(|()| cat.alter_database_state(&name, DatabaseState::Restoring))
+                .and_then(|()| mark.as_deref().map_or(Ok(()), attach::close_mark));
+            if held.is_err() {
+                match &pending {
+                    Some((_, old)) => { let _ = old.save(&engine.data_dir, id); }
+                    None => PendingBase::forget(&engine.data_dir, id),
+                }
+                if let Some(db) = &existing {
+                    let _ = cat.alter_database_state(&name, db.state);
+                } else {
+                    if cat.drop_database(&name).is_ok() {
+                        if let Some(mark) = &mark { let _ = std::fs::remove_file(mark); }
+                    }
+                    let _ = engine.auth.drop_database_security(&name);
+                }
+            }
+            held?;
+            out.push_info(format!(
+                "RESTORE DATABASE successfully processed database '{name}' from a Microsoft SQL Server backup ('{}', FILE = {}) WITH NORECOVERY: it stays in RESTORING. \
+                 The data is imported with the differential backup or RESTORE DATABASE ... WITH RECOVERY; until then keep the backup file(s) as they are.",
+                ms.set(opts.file_number)?.db_name, opts.file_number,
+            ));
+            return Ok(());
+        }
+        _ if wait => return no("WITH NORECOVERY is only supported for a full database backup"),
+        _ => ms,
+    };
+    attach::exec_restore_ms(engine, session, &ms, &opts, pending.as_ref().map(|(_, base)| base), allow_fuzzy, out)?;
+    if let Some((id, _)) = pending { PendingBase::forget(&engine.data_dir, id); }
+    Ok(())
+}
+
 fn exec_restore(
     engine: &Engine,
     session: &SessionState,
@@ -12467,6 +12633,13 @@ fn exec_restore(
         };
         let _broker_pause = broker::pause_activation(engine, session, &canon)?;
         let broker_option = restore_broker_option(options)?;
+        if let Some((_, base)) = ms_pending(engine, &canon)? {
+            let recovery_mode = options.iter().find_map(|o| match o { RestoreOption::Standby(p) => Some(RecoveryMode::Standby(p.into())), _ => None })
+                .unwrap_or(RecoveryMode::Recovery);
+            let opts = RestoreOptions { target_db_name: Some(canon), file_number: base.file_number, is_log_restore: kind == RestoreKind::Log, replace: true,
+                recovery_mode, broker: broker_option, user_name: session.login_name.clone(), ..Default::default() };
+            return exec_restore_ms(engine, session, base.open(&engine.data_dir)?, &[], opts, restore_allows_errors(options), out);
+        }
         {
             let mut cat_guard = engine.catalog.lock().unwrap();
             let capacity = prepare(&mut cat_guard)?;
@@ -12507,6 +12680,10 @@ fn exec_restore(
         }
     }
     let with_checksum = options.iter().any(|o| matches!(o, RestoreOption::Checksum));
+    let sources: Vec<PathBuf> = std::iter::once(&path_buf).chain(&extra_sources).cloned().collect();
+    if sources.len() > 1 && matches!(kind, RestoreKind::HeaderOnly | RestoreKind::FileListOnly | RestoreKind::LabelOnly) {
+        cassql_backup::msbak::MsBackup::check_device_count(path, sources.len())?;
+    }
 
     match kind {
         RestoreKind::HeaderOnly => {
@@ -12725,7 +12902,7 @@ fn exec_restore(
             ];
             let fam = {
                 let mut b = [0u8; 16];
-                b[..4].copy_from_slice(&lbl.media_family_id.to_le_bytes());
+                b[..4].copy_from_slice(&lbl.media_family_id.to_be_bytes());
                 SqlValue::Guid(b)
             };
             let media_set = uuid::Uuid::parse_str(&lbl.media_set_id)
@@ -12746,13 +12923,17 @@ fn exec_restore(
                     .map(|d| SqlValue::datetime_micros(d.with_timezone(&Utc).timestamp_micros()))
                     .unwrap_or(SqlValue::Null),
                 SqlValue::I32(1),
-                SqlValue::Bool(false),
+                SqlValue::Bool(lbl.is_compressed),
             ]];
             out.push_result_set(ResultSet { columns, rows });
             Ok(())
         }
         RestoreKind::VerifyOnly => {
-            let vr = cassql_backup::restore_verifyonly_opts(path, file_num, with_checksum)?;
+            let vr = if let Some(ms) = cassql_backup::msbak::MsBackup::open_set(&sources, file_num, &engine.data_dir)? {
+                ms.verify(file_num, with_checksum)?
+            } else {
+                cassql_backup::restore_verifyonly_opts(path, file_num, with_checksum)?
+            };
             // Like SQL Server: no result set, only the message "The backup set on file n is valid." (SMO SqlVerify
             // returns false when a result set comes back).
             out.push_info(format!("The backup set on file {} is valid.", vr.checked_file_number));
@@ -12810,9 +12991,13 @@ fn exec_restore(
             }
 
             // BAK: RESTORE over a database other sessions are using is 3101 (RT keeps the usage registry).
+            let ms = cassql_backup::msbak::MsBackup::open_set(&sources, opts.file_number, &engine.data_dir)?;
             let inferred_database = if database.is_none() {
-                restore_headeronly(path)?.into_iter().find(|header| header.position == opts.file_number)
-                    .map(|header| header.database_name)
+                match &ms {
+                    Some(ms) => Some(ms.set(opts.file_number)?.db_name.clone()),
+                    None => restore_headeronly(path)?.into_iter().find(|header| header.position == opts.file_number)
+                        .map(|header| header.database_name),
+                }
             } else { None };
             let restore_target = database.or(inferred_database.as_deref());
             let _broker_pause = restore_target.map(|db| broker::pause_activation(engine, session, db)).transpose()?;
@@ -12836,18 +13021,16 @@ fn exec_restore(
             }
 
             // BAK: a backup written by Microsoft SQL Server is imported table by table through the page reader.
-            if let Some(ms) = cassql_backup::msbak::MsBackup::open(path)? {
-                if kind == RestoreKind::Log || opts.recovery_mode != RecoveryMode::Recovery {
-                    return Err(CasError::NotImplemented(
-                        "a Microsoft SQL Server backup can only be restored as a full database WITH RECOVERY (no RESTORE LOG, NORECOVERY or STANDBY)".into(),
-                    ));
-                }
-                let allow_fuzzy = options
-                    .iter()
-                    .any(|o| matches!(o, RestoreOption::Custom(k, _) if k.eq_ignore_ascii_case("CONTINUE_AFTER_ERROR")));
-                return attach::exec_restore_ms(engine, session, &ms, &opts, allow_fuzzy, out);
+            if let Some(ms) = ms {
+                return exec_restore_ms(engine, session, ms, &sources, opts, restore_allows_errors(options), out);
             }
 
+            // Só um backup completo substitui a espera por um diferencial da Microsoft; log e diferencial do casSQL são de outra base.
+            if restore_target.map(|db| ms_pending(engine, db)).transpose()?.flatten().is_some() && (kind == RestoreKind::Log
+                || restore_headeronly(path)?.iter().any(|header| header.position == opts.file_number && header.backup_kind == "I")) {
+                return Err(CasError::Sql { number: 3136, message: format!("The backup in '{}' does not follow the Microsoft SQL Server full backup that this database is waiting on. \
+                    Restore the differential of that full backup, or finish with RESTORE DATABASE ... WITH RECOVERY.", path.display()) });
+            }
             for device in std::iter::once(path).chain(opts.extra_sources.iter().map(|p| p.as_path())) {
                 if cassql_backup::engine::backup_is_incomplete(device)? {
                     out.push_info(format!("Warning: the backup file '{}' is incomplete, its closing blocks are missing. The selected backup set was read, \
@@ -12876,7 +13059,10 @@ fn exec_restore(
                 let (rep, model_catalog) = restored?;
                 install(&mut cat_guard, model_catalog)?;
                 if kind == RestoreKind::Database {
-                    if let Some(id) = previous_id { engine.query_store.after_drop(id); }
+                    if let Some(id) = previous_id {
+                        forget_ms_base(engine, id)?;
+                        engine.query_store.after_drop(id);
+                    }
                     engine.query_store.after_create(&cat_guard, &rep.db_name);
                 }
                 // O acesso passa a ser o do banco restaurado (STANDBY é READ_ONLY), não o do que estava no lugar dele.
@@ -13430,6 +13616,46 @@ mod tests {
             }
             assert!(restaurar(&mut e));
         }
+        drop(e);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn corr_nome_com_colchete_e_ponto() {
+        let dir = temp_engine_dir("nome_colchete");
+        let mut e = Engine::open(dir.clone()).unwrap();
+        e.execute("CREATE DATABASE outro").unwrap();
+        for nome in ["[a]]b]", "[a.b]", "[com espaço]"] {
+            e.execute(&format!("CREATE PROCEDURE dbo.{nome} AS SELECT 7 AS n")).unwrap();
+            for sql in [format!("EXEC {nome}"), format!("EXEC dbo.{nome}"), format!("USE outro; EXEC master.dbo.{nome}"), format!("USE master; DECLARE @p nvarchar(50) = N'dbo.{nome}'; EXEC @p")] {
+                assert_eq!(e.execute(&sql).unwrap_or_else(|erro| panic!("{sql}: {erro}")).rows[0][0], "7", "{sql}");
+            }
+            assert_ne!(e.execute(&format!("SELECT OBJECT_ID(N'dbo.{nome}')")).unwrap().rows[0][0], "NULL", "{nome}");
+        }
+        e.execute("CREATE TABLE #t (a int)").unwrap();
+        assert_ne!(e.execute("SELECT OBJECT_ID('tempdb..[#t]')").unwrap().rows[0][0], "NULL");
+        drop(e);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn corr_rowversion_muda_a_cada_gravacao() {
+        let dir = temp_engine_dir("rowversion");
+        let mut e = Engine::open(dir.clone()).unwrap();
+        e.execute("CREATE TABLE p (id int PRIMARY KEY); CREATE TABLE t (id int PRIMARY KEY, a int, p int REFERENCES p(id) ON UPDATE CASCADE, v rowversion NOT NULL)").unwrap();
+        e.execute("INSERT p VALUES (1), (2); INSERT t (id, a, p) VALUES (1, 1, 1), (2, 1, 2); INSERT t VALUES (3, 1, NULL, DEFAULT)").unwrap();
+        let ver = |e: &mut Engine| -> Vec<String> { e.execute("SELECT v FROM t ORDER BY id").unwrap().rows.into_iter().map(|r| r[0].clone()).collect() };
+        let a = ver(&mut e);
+        assert!(a[0] < a[1] && a[1] < a[2], "{a:?}");
+        e.execute("UPDATE t SET a = 1 WHERE id = 1").unwrap();
+        e.execute("MERGE t USING (SELECT 3 AS id) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a = 5;").unwrap();
+        e.execute("UPDATE p SET id = 9 WHERE id = 2").unwrap();
+        let b = ver(&mut e);
+        assert!(b.iter().zip(&a).all(|(novo, velho)| novo > velho), "{a:?} {b:?}");
+        assert!(matches!(e.execute("INSERT t VALUES (4, 1, NULL, 0x01)"), Err(CasError::Sql { number: 273, .. })));
+        assert!(matches!(e.execute("UPDATE t SET v = 0x01"), Err(CasError::Sql { number: 272, .. })));
+        e.execute("ALTER TABLE p ADD w rowversion").unwrap();
+        assert_eq!(e.execute("SELECT COUNT(DISTINCT w) FROM p").unwrap().rows[0][0], "2");
         drop(e);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -17165,8 +17391,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Na pilha das threads do servidor (`thread_stack_size` em cassql-server): sem otimização, 256 níveis não cabem nos 2 MiB de um teste.
     #[test]
     fn test_eval_expr_recursion_guard_returns_8631() {
+        std::thread::Builder::new().stack_size(16 * 1024 * 1024).spawn(eval_expr_recursion_guard).unwrap().join().unwrap();
+    }
+
+    fn eval_expr_recursion_guard() {
         let dir = temp_engine_dir("eval_depth_8631");
         let eng = Engine::open_with_buffer_pool(dir.clone(), 64).unwrap();
         let mut sess = eng.new_session();

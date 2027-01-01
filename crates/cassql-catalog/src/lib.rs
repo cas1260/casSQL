@@ -212,6 +212,7 @@ pub fn parse_type_attributes(type_name: &str) -> (i16, u8, u8) {
             (len, if s == 0 { 26 } else { 27 + s }, s)
         }
         "uniqueidentifier" => (16, 0, 0),
+        "sql_variant" => (8016, 0, 0),
         "xml" => (-1, 0, 0),
         "json" => (-1, 0, 0),
         // vector(n): cabecalho de 8 bytes + 4 por float32.
@@ -905,6 +906,11 @@ impl ColumnMeta {
         self.user_type = Some(ut.name.clone());
     }
 
+    /// Tem tipo criado pelo usuário; `sysname`, que o RESTORE do SQL Server guarda, é do sistema.
+    pub fn has_user_type(&self) -> bool {
+        self.clr_type.is_some() || self.user_type.as_deref().is_some_and(|name| name != "sys.sysname")
+    }
+
     pub fn sql_type(&self, ordinary: impl FnOnce(&str) -> SqlType) -> SqlType {
         self.clr_type.as_ref().map_or_else(|| ordinary(&self.type_name), |clr| SqlType::ClrUdt(Box::new(clr.clone())))
     }
@@ -1398,6 +1404,9 @@ pub struct ViewMeta {
     pub schema: String,
     pub name: String,
     pub definition_sql: String,
+    /// `CREATE VIEW` inteiro, como veio de um backup do SQL Server; `None` quando só a consulta foi guardada.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_sql: Option<String>,
     #[serde(default)]
     pub columns: Vec<ColumnMeta>,
     #[serde(default)]
@@ -1406,6 +1415,13 @@ pub struct ViewMeta {
     pub created_at_ms: i64,
     #[serde(default)]
     pub modified_at_ms: i64,
+}
+
+impl ViewMeta {
+    /// Texto que `sys.sql_modules`, `OBJECT_DEFINITION` e `sp_helptext` mostram.
+    pub fn full_text(&self) -> String {
+        self.source_sql.clone().unwrap_or_else(|| format!("CREATE VIEW [{}].[{}] AS\r\n{}", self.schema, self.name, self.definition_sql))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4071,6 +4087,7 @@ impl CatalogManager {
         target.precision = column.precision;
         target.scale = column.scale;
         target.collation = column.collation;
+        target.user_type = column.user_type;
         tbl.modified_at_ms = now_epoch_ms();
         self.persist()
     }
@@ -4216,6 +4233,15 @@ impl CatalogManager {
         if let Some(meta) = self.tables.get(&key) { meta.ensure_user_writable()?; }
         let (table_id, at) = self.identity_column(db, &key)?;
         self.advance_identity(&key, table_id, at, new_reseed_value, true)
+    }
+
+    /// IDENTITY_INSERT passou do contador. PERF: usa a reserva do INSERT comum, sem regravar o catálogo a cada linha.
+    pub fn raise_identity(&mut self, db: &str, schema: &str, table: &str, value: i64) -> CasResult<()> {
+        let key = Self::obj_key(db, schema, table);
+        if let Some(meta) = self.tables.get(&key) { meta.ensure_user_writable()?; }
+        let (table_id, at) = self.identity_column(db, &key)?;
+        let reseed = !self.tables[&key].columns[at].identity_has_generated;
+        self.advance_identity(&key, table_id, at, value, reseed)
     }
 
     pub fn reset_identity(&mut self, db: &str, schema: &str, table: &str) -> CasResult<()> {
@@ -4820,6 +4846,7 @@ impl CatalogManager {
             schema: schema_canon.clone(),
             name: name.to_string(),
             definition_sql: definition_sql.to_string(),
+            source_sql: None,
             columns,
             is_schema_bound: false,
             created_at_ms: now,
@@ -4862,6 +4889,7 @@ impl CatalogManager {
             .get_mut(&key)
             .ok_or_else(|| CasError::NotFound(format!("view '{}.{}'", schema, name)))?;
         view.definition_sql = definition_sql.to_string();
+        view.source_sql = None;
         if let Some(cols) = columns {
             view.columns = cols;
         }
@@ -4869,6 +4897,13 @@ impl CatalogManager {
         let cloned = view.clone();
         self.persist()?;
         Ok(cloned)
+    }
+
+    pub fn set_view_source(&mut self, db: &str, schema: &str, name: &str, source: &str) -> CasResult<()> {
+        let key = Self::obj_key(db, schema, name);
+        let view = self.views.get_mut(&key).ok_or_else(|| CasError::NotFound(format!("view '{schema}.{name}'")))?;
+        view.source_sql = Some(source.to_string());
+        self.persist()
     }
 
     pub fn drop_view(&mut self, schema: &str, name: &str) -> CasResult<()> {
@@ -7121,6 +7156,32 @@ mod tests {
         assert!(!cat.schema_exists("master", "HumanResources"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// IDENTITY_INSERT crescente grava o catálogo uma vez por bloco, e depois de uma queda o contador não volta.
+    #[test]
+    fn valor_informado_no_identity_usa_a_reserva() {
+        let (dir, copy) = (temp_dir("raise_ident"), temp_dir("raise_ident_queda"));
+        let mut cat = CatalogManager::open(dir.clone()).unwrap();
+        cat.create_table("dbo", "t", vec![ColumnMeta::new("Id", "int", false, true).with_identity(1, 1)]).unwrap();
+        cat.raise_identity("master", "dbo", "t", 10).unwrap();
+        let file = dir.join("catalog_meta.json");
+        let saved = std::fs::read(&file).unwrap();
+        for value in 11..=60 { cat.raise_identity("master", "dbo", "t", value).unwrap(); }
+        assert!(std::fs::read(&file).unwrap() == saved);
+        // Queda agora: a pasta é copiada com o catálogo aberto.
+        std::fs::create_dir_all(&copy).unwrap();
+        for item in std::fs::read_dir(&dir).unwrap().map(Result::unwrap) {
+            std::fs::copy(item.path(), copy.join(item.file_name())).unwrap();
+        }
+        let mut after = CatalogManager::open(copy.clone()).unwrap();
+        assert!(after.next_identity("dbo", "t").unwrap() > 60);
+        assert_eq!(cat.next_identity("dbo", "t").unwrap(), 61);
+        cat.raise_identity("master", "dbo", "t", 1_000_000).unwrap();
+        assert!(std::fs::read(&file).unwrap() != saved);
+        assert_eq!(cat.next_identity("dbo", "t").unwrap(), 1_000_001);
+        drop((cat, after));
+        let _ = (std::fs::remove_dir_all(dir), std::fs::remove_dir_all(copy));
     }
 
     #[test]

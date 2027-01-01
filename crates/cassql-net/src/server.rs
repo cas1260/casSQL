@@ -48,9 +48,6 @@ use uuid::Uuid;
 use crate::local_ips;
 
 const SERVER_NAME: &str = "casSQL";
-const SERVER_MAJOR: u8 = cassql_core::version::PRODUCT_MAJOR;
-const SERVER_MINOR: u8 = cassql_core::version::PRODUCT_MINOR;
-const SERVER_BUILD: u16 = cassql_core::version::PRODUCT_BUILD;
 const MIN_NEGOTIATED_PACKET_SIZE: usize = 512;
 const MAX_NEGOTIATED_PACKET_SIZE: usize = 32767;
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -128,6 +125,8 @@ pub struct ConnectionContext {
     pub handshake_timeout: Duration,
     pub idle_timeout: Option<Duration>,
     pub entra: Option<EntraConfig>,
+    /// Versão (major, minor) do driver, do PRELOGIN lido antes do TLS.
+    pub client_driver: Option<(u8, u8)>,
     #[cfg(windows)]
     pub tls_leaf_certificate: Option<Arc<[u8]>>,
 }
@@ -144,6 +143,7 @@ impl Default for ConnectionContext {
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             idle_timeout: Some(DEFAULT_IDLE_TIMEOUT),
             entra: None,
+            client_driver: None,
             #[cfg(windows)]
             tls_leaf_certificate: None,
         }
@@ -583,6 +583,7 @@ impl TdsServer {
                                 handshake_timeout: self.config.handshake_timeout,
                                 idle_timeout: self.config.idle_timeout,
                                 entra: self.config.entra.clone(),
+                                client_driver: None,
                                 #[cfg(windows)]
                                 tls_leaf_certificate: tls_acceptor.as_ref().map(|tls| tls.leaf.clone()),
                             };
@@ -757,6 +758,7 @@ async fn handle_tcp_connection(
 
     if first_pkt.ptype == PacketType::PreLogin as u8 {
         let req = parse_prelogin(&first_pkt.data)?;
+        ctx.client_driver = req.version.map(|v| (v.major, v.minor));
         // TYP: com certificado configurado o servidor se comporta como "Force Encryption": ENCRYPT_OFF do
         // cliente (Encrypt=False/Optional) vira ON; so NOT_SUP continua em texto claro.
         let enc_mode = match req.encryption {
@@ -941,6 +943,7 @@ struct ConnState {
     txn_descriptor: [u8; 8],
     next_txn_seq: u64,
     prelogin_done: bool,
+    client_driver: Option<(u8, u8)>,
     fedauth_echo: bool,
     entra_session: Option<(String, i32, i64)>,
     cluster: Option<ClusterTds>,
@@ -962,6 +965,7 @@ impl ConnState {
             txn_descriptor: [0u8; 8],
             next_txn_seq: 1,
             prelogin_done,
+            client_driver: None,
             fedauth_echo: false,
             entra_session: None,
             cluster: None,
@@ -993,6 +997,7 @@ where
     let mut state = ConnState::new(prelogin_done);
     state.cluster = cluster;
     state.fedauth_echo = fedauth_echo;
+    state.client_driver = ctx.client_driver;
     if state.cluster.is_some() {
         state.cluster_connection = Arc::new(Uuid::new_v4());
     }
@@ -1422,6 +1427,7 @@ where
     S: AsyncWrite + Unpin,
 {
     let req = parse_prelogin(&pkt.data)?;
+    state.client_driver = req.version.map(|v| (v.major, v.minor));
     let enc_mode = if !ctx.tls_supported {
         EncryptionMode::NotSup
     } else if ctx.tls_enabled {
@@ -1633,6 +1639,7 @@ where
         debug!(peer = %ctx.peer_addr, features = %ids.join(","), json = wire_caps.json, vector = wire_caps.vector, "LOGIN7 FeatureExt");
     }
     let negotiated_ver = negotiate_tds_version(login.tds_version).unwrap_or(TDS_7_4);
+    let server_version = cassql_core::version::ServerVersion::for_client(&login.app_name, state.client_driver);
     let requested_pkt_size = if login.packet_size == 0 {
         DEFAULT_PACKET_SIZE
     } else {
@@ -1756,7 +1763,7 @@ where
                     reject_cluster_packet(stream, engine, state, "Autorização de redirecionamento indisponível.", false).await?;
                     return Ok(false);
                 }
-                let mut tokens = encode_login_ack_full(negotiated_ver, SERVER_NAME, SERVER_MAJOR, SERVER_MINOR, SERVER_BUILD);
+                let mut tokens = encode_login_ack_full(negotiated_ver, SERVER_NAME, server_version.major, server_version.minor, server_version.build);
                 tokens.extend_from_slice(&routing);
                 if !feature_ack.is_empty() { tokens.extend_from_slice(&encode_feature_ext_ack(&feature_ack)); }
                 tokens.extend_from_slice(&encode_done_with_status(DONE_FINAL, 0, 0));
@@ -1794,6 +1801,7 @@ where
     if !login.app_name.is_empty() {
         session.app_name = login.app_name.clone();
     }
+    session.server_version = server_version;
     if !target_db.eq_ignore_ascii_case("master") {
         let opened = if let Some(cluster) = &state.cluster {
             cluster.sql.open_database(&mut session, &target_db).await
@@ -1889,9 +1897,9 @@ where
     tokens.extend_from_slice(&encode_login_ack_full(
         negotiated_ver,
         SERVER_NAME,
-        SERVER_MAJOR,
-        SERVER_MINOR,
-        SERVER_BUILD,
+        server_version.major,
+        server_version.minor,
+        server_version.build,
     ));
     // FEATUREEXTACK vem depois do LOGINACK e antes do DONE; sem recurso confirmado o token nao e enviado.
     if !feature_ack.is_empty() {
@@ -3186,6 +3194,7 @@ async fn reset_cluster_session(state: &mut ConnState, mode: ClusterResetMode) ->
     reset.read_intent = session.read_intent;
     reset.auth_scheme.clone_from(&session.auth_scheme);
     reset.app_name.clone_from(&session.app_name);
+    reset.server_version = session.server_version;
     reset.host_name.clone_from(&session.host_name);
     reset.isolation_level = session.isolation_level;
     reset.next_prepared_handle = session.next_prepared_handle;
@@ -4619,6 +4628,32 @@ mod tests {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let handle = tokio::spawn(async move { server.run_until_shutdown(shutdown_rx).await });
         (dir, engine, addr, shutdown_tx, handle)
+    }
+
+    #[tokio::test]
+    async fn loginack_segue_a_versao_do_ssms() {
+        let (_dir, _engine, addr, shutdown, handle) = spawn_test_server("ssms-versao", "Senha#Teste1").await;
+        for (program, major, minor, expected) in [
+            ("Microsoft SQL Server Management Studio", 3, 13, 16u8),
+            ("Microsoft SQL Server Management Studio - Consulta", 5, 15, 16),
+            ("Microsoft SQL Server Management Studio", 6, 11, 17),
+            ("Core Microsoft SqlClient Data Provider", 5, 15, 17),
+        ] {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            let version = PreLoginVersion { major, minor, build: 0, subbuild: 0 };
+            let prelogin = encode_prelogin_response_full(version, EncryptionMode::NotSup, "", 1, false);
+            write_packet_async(&mut stream, PacketType::PreLogin as u8, &prelogin).await.unwrap();
+            read_packet_async(&mut stream).await.unwrap();
+            let login = cassql_tds::encode_login7(&Login7Request {
+                username: "sa".into(), password: "Senha#Teste1".into(), app_name: program.into(), ..Default::default()
+            });
+            write_packet_async(&mut stream, PacketType::Login7 as u8, &login).await.unwrap();
+            let reply = read_packet_async(&mut stream).await.unwrap();
+            let expected_ack = super::encode_login_ack_full(TDS_7_4, super::SERVER_NAME, expected, 0, 1000);
+            assert!(reply.data.windows(expected_ack.len()).any(|w| w == expected_ack), "{program} {major}.{minor}");
+        }
+        shutdown.send_replace(true);
+        handle.await.unwrap().unwrap();
     }
 
     async fn do_prelogin(stream: &mut TcpStream) -> cassql_tds::PreLoginRequest {

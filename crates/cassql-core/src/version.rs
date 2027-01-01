@@ -65,14 +65,71 @@ pub fn refuse_newer_format(data_dir: &Path) -> CasResult<()> {
     Ok(())
 }
 
-/// Texto de `@@VERSION`.
-pub fn banner(engine_version: &str) -> String {
-    format!(
-        "Microsoft SQL Server 2025 (RTM) - {} (X64) \n\tcasSQL compatible engine ({})",
-        PRODUCT_VERSION, engine_version
-    )
+/// Versão que o servidor informa a uma sessão. Só identidade: não muda o que é gravado, permitido ou executado.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ServerVersion {
+    pub year: u16,
+    pub major: u8,
+    pub minor: u8,
+    pub build: u16,
+    pub product: &'static str,
+    pub resource: &'static str,
+    pub edition: &'static str,
+    /// Maior nível de compatibilidade que essa versão conhece.
+    pub max_compatibility_level: u8,
 }
 
+pub static SQL_SERVER_2025: ServerVersion = ServerVersion {
+    year: 2025,
+    major: PRODUCT_MAJOR,
+    minor: PRODUCT_MINOR,
+    build: PRODUCT_BUILD,
+    product: PRODUCT_VERSION,
+    resource: RESOURCE_VERSION,
+    edition: EDITION,
+    max_compatibility_level: DEFAULT_COMPATIBILITY_LEVEL,
+};
+
+pub static SQL_SERVER_2022: ServerVersion = ServerVersion {
+    year: 2022,
+    major: 16,
+    minor: 0,
+    build: 1000,
+    product: "16.0.1000.6",
+    resource: "16.00.1000",
+    edition: "Developer Edition (64-bit)",
+    max_compatibility_level: 160,
+};
+
+impl ServerVersion {
+    /// Maior versão que o cliente suporta. O designer do SSMS 19 e do 20 recusa o major 17 do LOGINACK. O LOGIN7 dos dois é
+    /// igual ao do 21 e do 22: só a versão do Microsoft.Data.SqlClient, no PRELOGIN, os separa. O sufixo do programa é traduzido.
+    /// Medidos: 3.13 (SSMS 19.2) e 5.15 (SSMS 20.2). O SSMS 21 usa o 5.1.6 e o 22 usa o 6.1, pelas notas de versão.
+    pub fn for_client(program: &str, driver: Option<(u8, u8)>) -> &'static Self {
+        match driver {
+            Some((3, 10..=19) | (5, 10..=15)) if program.starts_with("Microsoft SQL Server Management Studio") => &SQL_SERVER_2022,
+            _ => &SQL_SERVER_2025,
+        }
+    }
+
+    /// `@@MICROSOFTVERSION`.
+    pub fn microsoft_version(&self) -> i32 {
+        ((self.major as i32) << 24) | ((self.minor as i32) << 16) | self.build as i32
+    }
+
+    /// Texto de `@@VERSION`.
+    pub fn banner(&self, engine_version: &str) -> String {
+        format!(
+            "Microsoft SQL Server {} (RTM) - {} (X64) \n\tcasSQL compatible engine ({})",
+            self.year, self.product, engine_version
+        )
+    }
+}
+
+/// Texto de `@@VERSION` da versão padrão.
+pub fn banner(engine_version: &str) -> String {
+    SQL_SERVER_2025.banner(engine_version)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -88,5 +145,27 @@ mod tests {
         assert_eq!(DATABASE_INTERNAL_VERSION, 998);
         assert_eq!(DEFAULT_COMPATIBILITY_LEVEL, 170);
         assert!(banner("0.1.1").starts_with("Microsoft SQL Server 2025 (RTM) - 17.0.1000.7 (X64)"));
+    }
+
+    #[test]
+    fn versao_por_cliente() {
+        let ssms = "Microsoft SQL Server Management Studio";
+        for program in [ssms.to_string(), format!("{ssms} - Query"), format!("{ssms} - Consulta"), format!("{ssms} - Transact-SQL IntelliSense")] {
+            for (driver, major) in [((3, 13), 16), ((5, 15), 16), ((5, 16), 17), ((6, 11), 17), ((4, 8), 17)] {
+                assert_eq!(ServerVersion::for_client(&program, Some(driver)).major, major, "{program} {driver:?}");
+            }
+            assert_eq!(ServerVersion::for_client(&program, None), &SQL_SERVER_2025);
+        }
+        for program in ["", "sqlcmd", ".Net SqlClient Data Provider", "App - Microsoft SQL Server Management Studio"] {
+            assert_eq!(ServerVersion::for_client(program, Some((5, 15))), &SQL_SERVER_2025, "{program}");
+        }
+        for v in [&SQL_SERVER_2022, &SQL_SERVER_2025] {
+            assert!(v.product.starts_with(&format!("{}.{}.{}.", v.major, v.minor, v.build)));
+            assert_eq!(v.resource, format!("{}.{:02}.{}", v.major, v.minor, v.build));
+            assert_eq!(v.max_compatibility_level, v.major * 10);
+            assert!(v.banner("x").contains(v.product));
+        }
+        assert_eq!(SQL_SERVER_2022.microsoft_version(), 0x1000_03E8);
+        assert_eq!(SQL_SERVER_2025.microsoft_version(), MICROSOFT_VERSION);
     }
 }

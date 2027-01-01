@@ -1126,6 +1126,26 @@ pub fn preprocess_sql(sql: &str) -> String {
     let mut replacements: Vec<(usize, usize, String)> = Vec::new();
     let mut i = 0;
     while i + 3 < toks.len() {
+        // O script de diagramas do SSMS omite a vírgula antes da restrição de tabela: `definition varbinary(max) CONSTRAINT UK UNIQUE (a, b)`.
+        if i > 0 && matches!(toks[i].token, Token::Constraint) && !matches!(toks[i - 1].token, Token::Comma | Token::LParen | Token::Add)
+            && matches!(toks[i + 2].token, Token::Unique) && matches!(toks[i + 3].token, Token::LParen)
+        {
+            let start = toks[i].span.offset;
+            replacements.push((start, start, ", ".into()));
+        }
+        // Dicas de tabela sem vírgula, como o designer do SSMS copia os dados ao recriar a tabela: `WITH (HOLDLOCK TABLOCKX)`.
+        if matches!(toks[i].token, Token::With) && matches!(toks[i + 1].token, Token::LParen) {
+            let hint = |j: usize| toks.get(j).and_then(|t| token_ident_text(&t.token)).is_some_and(|word| {
+                ["HOLDLOCK", "NOLOCK", "PAGLOCK", "READPAST", "ROWLOCK", "SERIALIZABLE", "TABLOCK", "TABLOCKX", "UPDLOCK", "XLOCK"]
+                    .iter().any(|known| word.eq_ignore_ascii_case(known))
+            });
+            let mut j = i + 2;
+            while hint(j) && hint(j + 1) {
+                j += 1;
+                let start = toks[j].span.offset;
+                replacements.push((start, start, ", ".into()));
+            }
+        }
         let is_next = matches!(&toks[i].token, Token::Next)
             || matches!(&toks[i].token, Token::Ident(s) if s.eq_ignore_ascii_case("NEXT"));
         let is_value =
@@ -1573,7 +1593,7 @@ pub fn build_func_context_for(engine: &Engine, session: &SessionState, func: &st
         host_name: session.host_name.clone(),
         app_name: session.app_name.clone(),
         server_name: "CASSQL".to_string(),
-        version: cassql_core::version::banner(env!("CARGO_PKG_VERSION")),
+        version: session.server_version,
         collation: session.collation,
         ident_current,
         date_first: session.date_first, // TYP:
@@ -2338,7 +2358,7 @@ pub(super) fn unicode_expr(engine: &Engine, session: &SessionState, row: &RowCon
             when_clauses.iter().map(|(_, r)| r).chain(else_result.as_deref()).map(check).max().unwrap_or_default()
         }
         Expr::Function { name, args, .. } if name.parts.len() == 1 => match name.name().to_ascii_uppercase().as_str() {
-            "NCHAR" | "QUOTENAME" | "FORMAT" | "DB_NAME" | "OBJECT_NAME" | "SCHEMA_NAME" | "USER_NAME" | "SUSER_NAME"
+            "NCHAR" | "QUOTENAME" | "FORMAT" | "DB_NAME" | "OBJECT_NAME" | "OBJECT_SCHEMA_NAME" | "SCHEMA_NAME" | "USER_NAME" | "SUSER_NAME"
             | "SUSER_SNAME" | "ORIGINAL_LOGIN" | "HOST_NAME" | "APP_NAME" | "ERROR_MESSAGE" | "JSON_VALUE" => UnicodeText::Bounded,
             "JSON_QUERY" => UnicodeText::Max,
             "ISNULL" => {
@@ -3237,16 +3257,15 @@ fn eval_function_expr(
                     return Ok(SqlValue::Null);
                 }
                 let raw = val.to_string_repr();
-                let cleaned = raw.trim().replace(['[', ']'], "");
+                let (db, schema, obj) = resolve_three_part_str(&session.current_db, &raw);
                 // Support temp table lookup: OBJECT_ID('tempdb..#t') or OBJECT_ID('#t')
-                if let Some(hash_pos) = cleaned.find('#') {
-                    let tname = cleaned[hash_pos..].to_ascii_lowercase();
+                if obj.starts_with('#') {
+                    let tname = obj.to_ascii_lowercase();
                     if session.temp_tables.contains_key(&tname) {
                         return Ok(SqlValue::I32(-1000));
                     }
                     return Ok(SqlValue::Null);
                 }
-                let (db, schema, obj) = resolve_three_part_str(&session.current_db, &cleaned);
                 crate::sec::check_foreign_db(engine, session, &db)?;
                 let cat = engine.catalog.lock().unwrap();
                 return Ok(cat
@@ -3303,7 +3322,13 @@ fn eval_function_expr(
                         "isidentity" => b(c.is_identity),
                         "allowsnull" => b(c.nullable),
                         "iscomputed" => b(c.computed_expr.is_some()),
+                        "isdeterministic" | "isprecise" if c.computed_expr.is_none() => SqlValue::Null,
                         "isdeterministic" | "isprecise" => b(true),
+                        // Sem isto o designer do SSMS avisa que a tabela foi criada com ANSI_PADDING desligado.
+                        "usesansitrim" => {
+                            let ty = c.type_name.split('(').next().unwrap_or_default().trim().to_ascii_lowercase();
+                            if matches!(ty.as_str(), "char" | "varchar" | "binary" | "varbinary") { b(true) } else { SqlValue::Null }
+                        }
                         "columnid" => SqlValue::I32(t.columns.iter().position(|x| std::ptr::eq(x, c)).map(|p| p as i32 + 1).unwrap_or(0)),
                         _ => SqlValue::I32(0),
                     });
@@ -3339,7 +3364,7 @@ fn eval_function_expr(
                         let mut code = code_of(&session.current_db, &sch, &nm);
                         if code.is_none() {
                             if let Some(syn) = cat.get_synonym_in_db(&session.current_db, &sch, &nm) {
-                                let (d, s2, n2) = resolve_three_part_str(&session.current_db, &syn.target_name.replace(['[', ']'], ""));
+                                let (d, s2, n2) = resolve_three_part_str(&session.current_db, &syn.target_name);
                                 code = code_of(&d, &s2, &n2);
                             }
                         }
@@ -3349,7 +3374,22 @@ fn eval_function_expr(
                     "isview" => b(kind_is("view")),
                     "isprocedure" => b(kind_is("proc")),
                     "istrigger" => b(kind_is("trigger")),
-                    "isscalarfunction" | "istablefunction" | "isinlinefunction" => b(kind_is("func")),
+                    "isscalarfunction" | "istablefunction" | "isinlinefunction" => b(cat.get_function_in_db(&session.current_db, &sch, &nm).is_some_and(|f| match prop.as_str() {
+                        "isscalarfunction" => f.kind == cassql_catalog::FunctionKind::Scalar,
+                        "isinlinefunction" => f.kind.sql_type_code() == "IF",
+                        _ => f.kind != cassql_catalog::FunctionKind::Scalar,
+                    })),
+                    "isansinullson" | "isquotedidenton" => b(true),
+                    "isindexable" => b(tbl.is_some()),
+                    "execisinserttrigger" | "execisupdatetrigger" | "execisdeletetrigger" | "execisaftertrigger" | "execisinsteadoftrigger" => {
+                        b(cat.get_trigger_in_db(&session.current_db, &sch, &nm).is_some_and(|t| match prop.as_str() {
+                            "execisinserttrigger" => t.events.contains(&cassql_catalog::TriggerEvent::Insert),
+                            "execisupdatetrigger" => t.events.contains(&cassql_catalog::TriggerEvent::Update),
+                            "execisdeletetrigger" => t.events.contains(&cassql_catalog::TriggerEvent::Delete),
+                            "execisinsteadoftrigger" => t.timing == cassql_catalog::TriggerTiming::InsteadOf,
+                            _ => t.timing != cassql_catalog::TriggerTiming::InsteadOf,
+                        }))
+                    }
                     "isprimarykey" => b(cons(|k| matches!(k, cassql_catalog::ConstraintKind::PrimaryKey { .. }))),
                     "isuniquecnst" => b(cons(|k| matches!(k, cassql_catalog::ConstraintKind::Unique { .. }))),
                     "isforeignkey" => b(cons(|k| matches!(k, cassql_catalog::ConstraintKind::ForeignKey { .. }))),
@@ -3371,7 +3411,7 @@ fn eval_function_expr(
                     _ => SqlValue::I32(0),
                 });
             }
-            "OBJECT_NAME" => {
+            "OBJECT_NAME" | "OBJECT_SCHEMA_NAME" if upper == "OBJECT_NAME" || (1..=2).contains(&args.len()) => {
                 let eval_args = eval_func_args(engine, session, args, row, ctes, overrides)?;
                 let Some(val) = eval_args.first() else {
                     return Ok(SqlValue::Null);
@@ -3380,11 +3420,22 @@ fn eval_function_expr(
                     return Ok(SqlValue::Null);
                 }
                 let oid = val.to_i64()? as i32;
-                let cat = engine.catalog.lock().unwrap();
-                return Ok(cat
-                    .get_object_name(&session.current_db, oid)
-                    .map(|(_, n)| SqlValue::String(n))
-                    .unwrap_or(SqlValue::Null));
+                let db = if let Some(id) = eval_args.get(1).filter(|_| upper == "OBJECT_SCHEMA_NAME") {
+                    if id.is_null() { return Ok(SqlValue::Null); }
+                    let id = id.to_i64()? as i32;
+                    let Some(db) = engine.catalog.lock().unwrap().list_databases().into_iter().find(|d| d.database_id == id) else {
+                        return Ok(SqlValue::Null);
+                    };
+                    crate::sec::check_foreign_db(engine, session, &db.name)?;
+                    db.name
+                } else {
+                    session.current_db.clone()
+                };
+                let Some((schema, n)) = engine.catalog.lock().unwrap().get_object_name(&db, oid) else {
+                    return Ok(SqlValue::Null);
+                };
+                if upper == "OBJECT_NAME" { return Ok(SqlValue::String(n)); }
+                return Ok(if crate::sec::metadata_visible(engine, session, &db, &schema, &n) { SqlValue::String(schema) } else { SqlValue::Null });
             }
             "SCHEMA_NAME" => {
                 let eval_args = eval_func_args(engine, session, args, row, ctes, overrides)?;
@@ -3482,6 +3533,15 @@ fn eval_function_expr(
                     })
                     .unwrap_or(SqlValue::Null));
             }
+            "TYPE_NAME" => {
+                let values = eval_func_args(engine, session, args, row, ctes, overrides)?;
+                let system = eval_function(&upper, &values, &build_func_context(engine, session))?;
+                let Some(id) = values.first().and_then(|v| v.to_i64().ok()).filter(|id| *id > 256) else { return Ok(system) };
+                let types = engine.catalog.lock().unwrap().list_user_types_in_db(&session.current_db);
+                let Some(ty) = types.into_iter().find(|t| i64::from(t.object_id) == id) else { return Ok(system) };
+                let name = format!("{}.{}", ty.schema, ty.name);
+                return Ok(if crate::sec::user_type_id(engine, session, &name) == Some(ty.object_id) { SqlValue::String(ty.name) } else { SqlValue::Null });
+            }
             "TYPE_ID" => {
                 let eval_args = eval_func_args(engine, session, args, row, ctes, overrides)?;
                 let system = eval_function(&upper, &eval_args, &build_func_context(engine, session))?;
@@ -3520,7 +3580,7 @@ fn eval_function_expr(
                         Some(if v.definition_sql.trim_start().to_ascii_lowercase().starts_with("create") {
                             v.definition_sql.clone()
                         } else {
-                            format!("CREATE VIEW [{}].[{}] AS\r\n{}", v.schema, v.name, v.definition_sql)
+                            v.full_text()
                         })
                     } else if let Some(p) = cat.get_procedure_in_db(db, &sch, &nm) {
                         Some(if p.definition_sql.is_empty() { p.body_sql.clone() } else { p.definition_sql.clone() })
@@ -3598,7 +3658,7 @@ fn eval_function_expr(
                         "recovery" => Some(SqlValue::String(rec)),
                         "collation" => Some(SqlValue::String(coll)),
                         "version" => Some(SqlValue::I32(cassql_core::version::DATABASE_INTERNAL_VERSION as i32)),
-                        "compatibilitylevel" => Some(SqlValue::I32(compat as i32)),
+                        "compatibilitylevel" => Some(SqlValue::I32(compat.min(session.server_version.max_compatibility_level) as i32)),
                         "isreadonly" => Some(SqlValue::I32(ro as i32)),
                         _ => None,
                     };
@@ -4119,12 +4179,31 @@ pub fn sql_value_group_key(vals: &[SqlValue], collation: Collation) -> Vec<u8> {
     buf
 }
 
+/// Partes de um nome com pontos. Entre colchetes o ponto é do nome, e `]]` é um `]`.
+pub(crate) fn name_parts(raw: &str) -> Vec<String> {
+    let (mut parts, mut part, mut quoted) = (Vec::new(), String::new(), false);
+    let mut chars = raw.trim().chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            ']' if quoted && chars.peek() == Some(&']') => { chars.next(); part.push(']'); }
+            ']' if quoted => quoted = false,
+            '[' if !quoted && part.trim().is_empty() => { part.clear(); quoted = true; }
+            '.' if !quoted => parts.push(std::mem::take(&mut part).trim().to_string()),
+            c => part.push(c),
+        }
+    }
+    parts.push(part.trim().to_string());
+    parts
+}
+
+/// O contrário de `name_parts`: só leva colchetes a parte que sem eles seria lida de outra forma.
+pub(crate) fn join_name_parts(parts: &[String]) -> String {
+    parts.iter().map(|p| if p.contains(['.', '[', ']']) { format!("[{}]", p.replace(']', "]]")) } else { p.clone() }).collect::<Vec<_>>().join(".")
+}
+
 /// Resolves a dotted string like `"dbo.MySeq"` or `"mydb.sales.MySeq"` into `(db, schema, name)`.
 pub fn resolve_three_part_str(current_db: &str, raw: &str) -> (String, String, String) {
-    let parts: Vec<String> = raw
-        .split('.')
-        .map(|p| p.trim().trim_start_matches('[').trim_end_matches(']').to_string())
-        .collect();
+    let parts = name_parts(raw);
     match parts.as_slice() {
         [name] => (current_db.to_string(), "dbo".to_string(), name.clone()),
         [schema, name] => (
