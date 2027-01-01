@@ -39,12 +39,12 @@ if(c?c==='en':!(navigator.languages||[navigator.language]).some(l=>/^pt/i.test(l
 <meta name="twitter:card" content="summary_large_image">
 <script type="application/ld+json">
 {"@context":"https://schema.org","@graph":[
-{"@type":"SoftwareApplication","name":"casSQL","url":"https://cassql.pages.dev/","image":"https://cassql.pages.dev/og.png","description":"Banco de dados relacional open source escrito em Rust, compatível com o protocolo MS-TDS e a linguagem T-SQL do Microsoft SQL Server.","applicationCategory":"DeveloperApplication","applicationSubCategory":"Database","operatingSystem":"Windows, macOS, Linux","softwareVersion":"0.2.7","license":"https://opensource.org/licenses/MIT","downloadUrl":"https://github.com/cas1260/casSQL/releases/latest","offers":{"@type":"Offer","price":"0","priceCurrency":"BRL"},"author":{"@id":"#autor"},"sameAs":["https://github.com/cas1260/casSQL"]},
+{"@type":"SoftwareApplication","name":"casSQL","url":"https://cassql.pages.dev/","image":"https://cassql.pages.dev/og.png","description":"Banco de dados relacional open source escrito em Rust, compatível com o protocolo MS-TDS e a linguagem T-SQL do Microsoft SQL Server.","applicationCategory":"DeveloperApplication","applicationSubCategory":"Database","operatingSystem":"Windows, macOS, Linux","softwareVersion":"0.2.8","license":"https://opensource.org/licenses/MIT","downloadUrl":"https://github.com/cas1260/casSQL/releases/latest","offers":{"@type":"Offer","price":"0","priceCurrency":"BRL"},"author":{"@id":"#autor"},"sameAs":["https://github.com/cas1260/casSQL"]},
 {"@type":"Person","@id":"#autor","name":"Cleber Almeida Soares","email":"mailto:cas1260@gmail.com","url":"https://github.com/cas1260"},
 {"@type":"FAQPage","inLanguage":"pt-BR","mainEntity":[
 {"@type":"Question","name":"O que é o casSQL?","acceptedAnswer":{"@type":"Answer","text":"Um banco de dados relacional open source, escrito em Rust, que implementa o protocolo MS-TDS e a linguagem T-SQL do Microsoft SQL Server. Para as ferramentas e os drivers, ele se apresenta como um SQL Server 2025."}},
 {"@type":"Question","name":"Preciso de um driver novo para conectar?","acceptedAnswer":{"@type":"Answer","text":"Não. SSMS, DBeaver, sqlcmd e os drivers ODBC, JDBC e .NET conectam no casSQL como em um SQL Server, com autenticação SQL Server."}},
-{"@type":"Question","name":"Como trago um banco do SQL Server para o casSQL?","acceptedAnswer":{"@type":"Answer","text":"Com RESTORE DATABASE a partir de um backup completo (.bak) ou com CREATE DATABASE ... FOR ATTACH usando os arquivos .mdf e .ndf. Tabelas, colunas, linhas e IDENTITY são importados."}},
+{"@type":"Question","name":"Como trago um banco do SQL Server para o casSQL?","acceptedAnswer":{"@type":"Answer","text":"Com RESTORE DATABASE a partir de um backup completo ou diferencial (.bak) ou com CREATE DATABASE ... FOR ATTACH usando os arquivos .mdf e .ndf. Tabelas, linhas, chaves, índices, views, procedures, funções e gatilhos são importados. A mensagem do comando lista o que ficou de fora."}},
 {"@type":"Question","name":"Em quais sistemas o casSQL roda?","acceptedAnswer":{"@type":"Answer","text":"Windows x64, macOS (Intel e Apple Silicon) e Linux, com instaladores nativos, pacotes portáteis e imagem Docker."}},
 {"@type":"Question","name":"Quanto custa o casSQL?","acceptedAnswer":{"@type":"Answer","text":"Nada. O casSQL é distribuído sob a Licença MIT e o código está no GitHub."}},
 {"@type":"Question","name":"Como posso contribuir?","acceptedAnswer":{"@type":"Answer","text":"Abra uma issue ou um pull request no GitHub. O guia de contribuição está em CONTRIBUTING.md."}}
@@ -392,7 +392,7 @@ footer a:hover{text-decoration:underline;color:#262626}
     </details>
   </div>
 </header>
-<p class="news"><strong>casSQL 0.2.7 saiu.</strong> O cluster Raft experimental agora roda procedures, gatilhos e lotes com várias gravações, com failover manual pelo casStudio. <a href="#novidades">Veja o que mudou</a></p>
+<p class="news"><strong>casSQL 0.2.8 saiu.</strong> Restaure backups do SQL Server comprimidos e feitos com o banco em uso, com chaves, índices e procedures. <a href="#novidades">Veja o que mudou</a></p>
 
 <main id="conteudo">
 <section class="hero" aria-labelledby="titulo">
@@ -401,7 +401,7 @@ footer a:hover{text-decoration:underline;color:#262626}
     <h1 id="titulo">casSQL</h1>
     <p class="lead">O banco de dados relacional open source, escrito em Rust, que fala o protocolo MS-TDS e a linguagem T-SQL do SQL Server. Suas ferramentas, drivers e scripts conectam nele sem mudar nada.</p>
     <div class="ctas">
-      <a class="btn pri" href="#download"><svg aria-hidden="true"><use href="#down"/></svg>Baixar a v0.2.7</a>
+      <a class="btn pri" href="#download"><svg aria-hidden="true"><use href="#down"/></svg>Baixar a v0.2.8</a>
       <a class="btn sec" href="https://github.com/cas1260/casSQL" rel="noopener"><svg aria-hidden="true"><use href="#gh"/></svg>Ver no GitHub</a>
     </div>
     <div class="glass">
@@ -582,12 +582,12 @@ Bruno    <span class="n"> 80.00</span>  <span class="n">2</span>
       <div class="txt">
         <span class="eyebrow">Migração</span>
         <h2 id="t-mig">Traga seu banco do SQL Server em um comando</h2>
-        <p class="muted">O casSQL lê as páginas de um <code>.bak</code> ou dos arquivos <code>.mdf</code> e <code>.ndf</code> da Microsoft e importa suas tabelas direto, sem exportar CSV.</p>
+        <p class="muted">O casSQL lê as páginas de um <code>.bak</code> ou dos arquivos <code>.mdf</code> e <code>.ndf</code> da Microsoft e importa seu banco direto, sem exportar CSV.</p>
         <ul class="checks">
-          <li>Tabelas, colunas, linhas e <code>IDENTITY</code> com semente, incremento e último valor</li>
+          <li>Tabelas, chaves, índices, views, procedures, funções e gatilhos</li>
           <li><code>text</code>, <code>image</code>, tipos <code>(max)</code> e row-overflow</li>
-          <li>Vários arquivos, filegroups e tabelas particionadas</li>
-          <li>Conferido valor a valor contra SQL Server 2019 e 2025</li>
+          <li>Backup comprimido, com o banco em uso, em vários arquivos e diferencial</li>
+          <li>Testado com backups do SQL Server 2016, 2019, 2022 e 2025</li>
         </ul>
         <div class="ctas" style="margin-top:8px"><a class="btn pri" href="https://github.com/cas1260/casSQL/blob/main/docs/OPERACAO_E_RESTORE.md" rel="noopener">Leia o guia de migração</a></div>
       </div>
@@ -624,6 +624,7 @@ Bruno    <span class="n"> 80.00</span>  <span class="n">2</span>
       <table class="tbl">
         <thead><tr><th scope="col">Cliente</th><th scope="col">Pilha</th><th scope="col">Status</th><th scope="col">O que foi validado</th></tr></thead>
         <tbody>
+          <tr><td>SSMS 19.2 e 20.2</td><td class="mono" data-label="Pilha">Interface gráfica</td><td data-label="Status"><span class="ok">OK</span></td><td data-label="Validado">Criar e alterar tabelas pelo designer, com chaves, índices e dados, na 0.2.8</td></tr>
           <tr><td>SSMS 19 e 20 + SMO</td><td class="mono" data-label="Pilha">SqlClient 6.0.1</td><td data-label="Status"><span class="ok">OK</span></td><td data-label="Validado">Conexão, Object Explorer, criação e script de tabelas e views, backup e restore</td></tr>
           <tr><td>Biblioteca SMO do SSMS 21/22</td><td class="mono" data-label="Pilha">SMO 181.48.0</td><td data-label="Status"><span class="ok">43/43</span></td><td data-label="Validado">Criação e script de bancos e tabelas, nível 170 e <code>KillDatabase</code> com sessão aberta (interface gráfica não testada)</td></tr>
           <tr><td>SqlClient, ODBC e JDBC</td><td class="mono" data-label="Pilha">8.0.0 · ODBC 17/18 · 13.6.3</td><td data-label="Status"><span class="ok">OK</span></td><td data-label="Validado">Reset do pool, comandos com parâmetros e preparados e cancelamento contra o pacote da 0.2.3</td></tr>
@@ -684,10 +685,32 @@ Bruno    <span class="n"> 80.00</span>  <span class="n">2</span>
 <section id="novidades" aria-labelledby="t-nov">
   <div class="wrap">
     <div class="head">
+      <span class="eyebrow">Novidades da 0.2.8</span>
+      <h2 id="t-nov">Traga o backup do SQL Server como ele é</h2>
+      <p class="lead">Comprimido, com o banco em uso, em vários arquivos ou diferencial. E com chaves, índices e procedures.</p>
+      <nav class="lead" style="margin-top:16px" aria-label="Novidades por versão">Versões: <a href="#novidades">0.2.8</a> · <a href="#novidades-027">0.2.7</a> · <a href="#novidades-026">0.2.6</a> · <a href="#novidades-025">0.2.5</a> · <a href="#novidades-024">0.2.4</a> · <a href="#novidades-023">0.2.3</a> · <a href="#novidades-022">0.2.2</a> · <a href="#novidades-021">0.2.1</a> · <a href="#novidades-020">0.2.0</a> · <a href="#novidades-011">0.1.1</a> · <a href="#novidades-010">0.1.0</a></nav>
+    </div>
+    <div class="nov">
+        <article class="card"><h3>Backups do SQL Server</h3><p><code>RESTORE</code> de <code>.bak</code> do 2016, 2019, 2022 e 2025, com ou sem compressão. O log do backup feito com o banco em uso é aplicado.</p></article>
+        <article class="card"><h3>Vários arquivos e diferencial</h3><p>Informe os arquivos do conjunto em qualquer ordem. Restaure o completo com <code>NORECOVERY</code> e depois o diferencial.</p></article>
+        <article class="card"><h3>Mais do seu banco</h3><p>Chaves, índices, <code>DEFAULT</code>, <code>CHECK</code>, views, procedures, funções, gatilhos, sequences, sinônimos e tipos. A mensagem lista o que ficou de fora, com nome e motivo.</p></article>
+        <article class="card"><h3>Tabelas pelo SSMS</h3><p>Crie e altere tabelas pelo designer do SSMS 19.2 e 20.2.</p></article>
+        <article class="card"><h3>Banco existente protegido</h3><p>Backup danificado, cortado, criptografado ou de outro conjunto é recusado. Uma queda do servidor no meio do <code>RESTORE</code> não deixa banco incompleto.</p></article>
+        <article class="card"><h3><code>FOR ATTACH</code> mais seguro</h3><p>Arquivos que dependem do log, incompletos ou com TDE são recusados.</p></article>
+    </div>
+    <div class="release-notes">
+      <p><strong>Antes de atualizar:</strong> Pare o servidor e copie a pasta de dados. Na 0.2.7 e nas anteriores, um backup do SQL Server feito com o banco em uso podia entrar com a contagem de linhas errada, sem aviso. Refaça esses <code>RESTORE</code> com a 0.2.8. <a href="https://github.com/cas1260/casSQL/blob/main/CHANGELOG.md#028---2027-01-01">Leia o CHANGELOG</a>.</p>
+      <p>Backups com ZSTD, criptografia ou TDE são recusados. Tabelas em memória e columnstore clusterizado não entram. <a href="https://github.com/cas1260/casSQL#trazer-um-banco-do-sql-server">Veja o que é importado</a>.</p>
+    </div>
+  </div>
+</section>
+
+<section id="novidades-027" aria-labelledby="t-nov27">
+  <div class="wrap">
+    <div class="head">
       <span class="eyebrow">Novidades da 0.2.7</span>
-      <h2 id="t-nov">Procedures e failover manual no cluster Raft experimental</h2>
+      <h2 id="t-nov27">Procedures e failover manual no cluster Raft experimental</h2>
       <p class="lead">Rode mais do seu T-SQL no cluster e escolha qual nó lidera.</p>
-      <nav class="lead" style="margin-top:16px" aria-label="Novidades por versão">Versões: <a href="#novidades">0.2.7</a> · <a href="#novidades-026">0.2.6</a> · <a href="#novidades-025">0.2.5</a> · <a href="#novidades-024">0.2.4</a> · <a href="#novidades-023">0.2.3</a> · <a href="#novidades-022">0.2.2</a> · <a href="#novidades-021">0.2.1</a> · <a href="#novidades-020">0.2.0</a> · <a href="#novidades-011">0.1.1</a> · <a href="#novidades-010">0.1.0</a></nav>
     </div>
     <div class="nov">
         <article class="card"><h3>T-SQL ampliado</h3><p>Procedures, views, funções, gatilhos, <code>MERGE</code>, <code>OUTPUT</code>, tabelas temporárias e <code>TRY</code>/<code>CATCH</code> na porta <code>rw</code>.</p></article>
@@ -1186,7 +1209,7 @@ Bruno    <span class="n"> 80.00</span>  <span class="n">2</span>
 <section id="download" aria-labelledby="t-dl">
   <div class="wrap">
     <div class="head">
-      <span class="eyebrow">Download · v0.2.7</span>
+      <span class="eyebrow">Download · v0.2.8</span>
       <h2 id="t-dl">Comece hoje com o casSQL</h2>
       <p class="lead">Instaladores nativos com serviço do sistema, pacotes portáteis e checksums SHA-256 em toda release.</p>
     </div>
@@ -1194,32 +1217,32 @@ Bruno    <span class="n"> 80.00</span>  <span class="n">2</span>
       <div class="card">
         <h3>Windows x64</h3>
         <p>Instalador gráfico com serviço nativo e casStudio.</p>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.7/casSQL-0.2.7-x86_64-setup.exe">Instalador <small>.exe</small></a>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.7/casSQL-0.2.7-x86_64.zip">Portátil <small>.zip</small></a>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.7/casStudio-0.2.7-x86_64-setup.exe">Só o casStudio <small>.exe</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.8/casSQL-0.2.8-x86_64-setup.exe">Instalador <small>.exe</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.8/casSQL-0.2.8-x86_64.zip">Portátil <small>.zip</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.8/casStudio-0.2.8-x86_64-setup.exe">Só o casStudio <small>.exe</small></a>
       </div>
       <div class="card">
         <h3>macOS</h3>
         <p>Universal: Intel e Apple Silicon. Os pacotes não são assinados nem notarizados.</p>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.7/casSQL-0.2.7-universal.dmg">Imagem de disco <small>.dmg</small></a>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.7/casSQL-0.2.7-universal.pkg">Instalador Apple <small>.pkg</small></a>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.7/casStudio-0.2.7-universal.dmg">Só o casStudio <small>.dmg</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.8/casSQL-0.2.8-universal.dmg">Imagem de disco <small>.dmg</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.8/casSQL-0.2.8-universal.pkg">Instalador Apple <small>.pkg</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.8/casStudio-0.2.8-universal.dmg">Só o casStudio <small>.dmg</small></a>
       </div>
       <div class="card">
         <h3>Linux</h3>
         <p>x86-64 com glibc 2.39 ou mais nova (Ubuntu 24.04+). Unit systemd e usuário dedicado.</p>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.7/cassql_0.2.7_amd64.deb">Debian e Ubuntu <small>.deb</small></a>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.7/cassql-0.2.7-1.x86_64.rpm">Fedora, RHEL e openSUSE <small>.rpm</small></a>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.7/cassql-0.2.7-amd64-linux.tar.gz">Portátil <small>.tar.gz</small></a>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.7/casstudio_0.2.7_amd64.deb">Só o casStudio <small>.deb</small></a>
-        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.7/casstudio-0.2.7-1.x86_64.rpm">Só o casStudio <small>.rpm</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.8/cassql_0.2.8_amd64.deb">Debian e Ubuntu <small>.deb</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.8/cassql-0.2.8-1.x86_64.rpm">Fedora, RHEL e openSUSE <small>.rpm</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.8/cassql-0.2.8-amd64-linux.tar.gz">Portátil <small>.tar.gz</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.8/casstudio_0.2.8_amd64.deb">Só o casStudio <small>.deb</small></a>
+        <a class="f" href="https://github.com/cas1260/casSQL/releases/download/v0.2.8/casstudio-0.2.8-1.x86_64.rpm">Só o casStudio <small>.rpm</small></a>
       </div>
       <div class="card">
         <h3>Docker</h3>
         <p>Imagem pronta no <a href="https://hub.docker.com/r/webfinan/cassql" rel="noopener">Docker Hub</a>, para Intel/AMD de 64 bits: só o motor e a linha de comando. Troque a senha.</p>
-<pre>docker run -d --name cassql --restart unless-stopped -p 127.0.0.1:1433:1433 -e CASSQL_SA_PASSWORD='TroqueEstaSenha!2026' -v cassql_data:/var/lib/cassql webfinan/cassql:0.2.7</pre>
+<pre>docker run -d --name cassql --restart unless-stopped -p 127.0.0.1:1433:1433 -e CASSQL_SA_PASSWORD='TroqueEstaSenha!2026' -v cassql_data:/var/lib/cassql webfinan/cassql:0.2.8</pre>
         <a class="f" href="https://github.com/cas1260/casSQL#docker" rel="noopener">Guia do Docker <small>Compose e TLS</small></a>
-        <p>Confira os arquivos com <a href="https://github.com/cas1260/casSQL/releases/download/v0.2.7/SHA256SUMS.txt">SHA256SUMS.txt</a>.</p>
+        <p>Confira os arquivos com <a href="https://github.com/cas1260/casSQL/releases/download/v0.2.8/SHA256SUMS.txt">SHA256SUMS.txt</a>.</p>
       </div>
     </div>
   </div>
@@ -1239,7 +1262,7 @@ Bruno    <span class="n"> 80.00</span>  <span class="n">2</span>
       </details>
       <details>
         <summary><span class="n">03/</span><span class="q">Como trago um banco do SQL Server para o casSQL?</span><span class="pm" aria-hidden="true"></span></summary>
-        <p class="a">Com <code>RESTORE DATABASE</code> a partir de um backup completo (<code>.bak</code>) ou com <code>CREATE DATABASE ... FOR ATTACH</code> usando os arquivos <code>.mdf</code> e <code>.ndf</code>. Tabelas, colunas, linhas e <code>IDENTITY</code> são importados. O passo a passo está no <a href="https://github.com/cas1260/casSQL/blob/main/docs/OPERACAO_E_RESTORE.md" rel="noopener">guia de operação</a>.</p>
+        <p class="a">Com <code>RESTORE DATABASE</code> a partir de um backup completo ou diferencial (<code>.bak</code>) ou com <code>CREATE DATABASE ... FOR ATTACH</code> usando os arquivos <code>.mdf</code> e <code>.ndf</code>. Tabelas, linhas, chaves, índices, views, procedures, funções e gatilhos são importados. A mensagem do comando lista o que ficou de fora. O passo a passo está no <a href="https://github.com/cas1260/casSQL/blob/main/docs/OPERACAO_E_RESTORE.md" rel="noopener">guia de operação</a>.</p>
       </details>
       <details>
         <summary><span class="n">04/</span><span class="q">Em quais sistemas o casSQL roda?</span><span class="pm" aria-hidden="true"></span></summary>
